@@ -130,3 +130,19 @@ def normalize_target(raw: str) -> tuple[str | None, str]:
     if env in DEV_ENVS:
         return None, f"{env}:{comp} is not in deploy-scripts config"
     return None, f"unknown target '{t}'"
+
+
+def predict_targets(repos) -> set[str]:
+    """Deploy targets a task working in these repos would claim (config-derived), for scheduling conflicts."""
+    out: set[str] = set()
+    for r in repos:
+        if r == "acme-frontend":
+            out |= {f"{ed}:{port}" for ed, port in FRONTENDS.items()}
+        for env in DEV_ENVS:
+            for comp, entry in components().get(env, {}).items():
+                if isinstance(entry, dict) and (entry.get("repo_path") or "").rstrip("/").split("/")[-1] == r \
+                        and component_allowed(env, comp):
+                    c = canonical_target(env, comp)
+                    if c:
+                        out.add(c)
+    return out

@@ -15,9 +15,21 @@ def _day_bounds(day: dt.date) -> tuple[str, str]:
     return a.isoformat(sep=" ", timespec="seconds"), (a + dt.timedelta(days=1)).isoformat(sep=" ", timespec="seconds")
 
 
-def _line(t) -> str:
+def _repos(store: Store, t) -> str:
+    names = store.kv_json(f"approved_repos:{t['id']}", []) or []
+    if not names and t["repo"]:
+        names = [t["repo"]]
+    if not names:
+        try:
+            names = json.loads(t["details_json"] or "{}").get("repos") or []
+        except ValueError:
+            names = []
+    return f" [{', '.join(names)}]" if names else ""
+
+
+def _line(t, store: Store | None = None) -> str:
     title = short(t["title"] or "", 60)
-    return f"• {t['id']} {title}".rstrip()
+    return f"• {t['id']} {title}{_repos(store, t) if store else ''}".rstrip()
 
 
 def _fp(t) -> dict | None:
@@ -43,13 +55,13 @@ def render_digest(store: Store, now: dt.datetime | None = None,
 
     done = store.done_between(start, end)
     out.append(f"\n✅ Done today ({len(done)})")
-    out += [_line(t) for t in done] or ["• nothing yet"]
+    out += [_line(t, store) for t in done] or ["• nothing yet"]
 
     waiting = store.by_status("review", "waiting")
     qs = list(open_questions)
     out.append(f"\n👀 Waiting on you ({len(waiting) + len(qs)})")
     for t in waiting:
-        out.append(f"{_line(t)} [{t['status']}]" + (f" · {t['pr_url']}" if t["pr_url"] else ""))
+        out.append(f"{_line(t, store)} [{t['status']}]" + (f" · {t['pr_url']}" if t["pr_url"] else ""))
     for tid, q in qs:
         out.append(f"• {tid} asks: {short(q, 100)}")
     if not waiting and not qs:
@@ -58,7 +70,7 @@ def render_digest(store: Store, now: dt.datetime | None = None,
     prs_open = store.by_status("pr_open", "shipping")
     out.append(f"\n🔀 PRs open ({len(prs_open)})")
     for t in prs_open:
-        out.append(f"{_line(t)} · {t['pr_url'] or 'shipping…'} · {prs.describe(_fp(t))}")
+        out.append(f"{_line(t, store)} · {t['pr_url'] or 'shipping…'} · {prs.describe(_fp(t))}")
     if not prs_open:
         out.append("• none")
 
@@ -71,20 +83,20 @@ def render_digest(store: Store, now: dt.datetime | None = None,
     dw = store.by_status("deploy_wait")
     if dw:
         out.append(f"\n⏸ Waiting for a deploy slot ({len(dw)})")
-        out += [f"{_line(t)} → {store.kv_get('waiting_target:' + t['id']) or '?'}" for t in dw]
+        out += [f"{_line(t, store)} → {store.kv_get('waiting_target:' + t['id']) or '?'}" for t in dw]
 
     queued = store.queue()
     out.append(f"\n📥 Queued ({len(queued)})")
-    out += [f"{_line(t)} (p{t['priority']})" for t in queued] or ["• empty"]
+    out += [f"{_line(t, store)} (p{t['priority']})" for t in queued] or ["• empty"]
 
     interrupted = store.by_status("interrupted")
     if interrupted:
         out.append(f"\n⚠️ Interrupted ({len(interrupted)}) — /resume ID")
-        out += [_line(t) for t in interrupted]
+        out += [_line(t, store) for t in interrupted]
     errors = store.by_status("error")
     if errors:
         out.append(f"\n❌ Errored ({len(errors)})")
-        out += [_line(t) for t in errors]
+        out += [_line(t, store) for t in errors]
 
     out.append(f"\n💸 Usage today: ${store.day_cost(today):.2f} · {store.turns_between(start, end)} turns")
     return "\n".join(out)
@@ -102,14 +114,14 @@ def render_standup(store: Store, now: dt.datetime | None = None,
     if touched:
         for t in touched:
             tag = "done" if t["id"] in done_y else t["status"]
-            out.append(f"{_line(t)} — {tag}" + (f" · {t['pr_url']}" if t["pr_url"] else ""))
+            out.append(f"{_line(t, store)} — {tag}" + (f" · {t['pr_url']}" if t["pr_url"] else ""))
     else:
         out.append("• nothing recorded")
 
     out.append("\nToday / open")
     openish = [t for t in store.open_tasks() if t["status"] not in ("done", "skipped")]
     if openish:
-        out += [f"{_line(t)} — {t['status']}" + (f" · {prs.describe(_fp(t))}" if t["status"] == "pr_open" else "")
+        out += [f"{_line(t, store)} — {t['status']}" + (f" · {prs.describe(_fp(t))}" if t["status"] == "pr_open" else "")
                 for t in openish[:15]]
     else:
         out.append("• nothing open")
@@ -118,6 +130,6 @@ def render_standup(store: Store, now: dt.datetime | None = None,
     qs = list(open_questions)
     if blockers or qs:
         out.append("\nBlockers")
-        out += [f"{_line(t)} — {t['status']}" for t in blockers]
+        out += [f"{_line(t, store)} — {t['status']}" for t in blockers]
         out += [f"• {tid} asks: {short(q, 100)}" for tid, q in qs]
     return "\n".join(out)

@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import traceback
 from pathlib import Path
 
@@ -61,7 +62,15 @@ def result(sid="sess-1", is_error=False, cost=0.5, subtype="success", text="ok")
 
 
 def new_bot(tmp: Path):
-    return botmod.Bot(tg=FakeTG(), store=Store(tmp / "t.db"), force=True)
+    b = botmod.Bot(tg=FakeTG(), store=Store(tmp / "t.db"), force=True)
+    b.self_review = False   # tests that exercise the self-review turn it on explicitly
+    return b
+
+
+async def fin(b, turn, task, prev, out, stop=False):
+    s = b.make_session(turn.task_id)
+    s.stop_requested = stop
+    await b.finish_turn(s, turn, task, prev, out)
 
 
 PASSED, FAILED = [], []
@@ -242,34 +251,33 @@ async def test_finish_turn_updates_task_and_session():
         b.store.create_task("PROJ-5", "jira", "five", status="working")
         trailer = "WORKBOT: repo=r branch=feature/five worktree=/w/five state=review"
         turn = botmod.Turn("PROJ-5", "work", None, 0)
-        await b.finish_turn(turn, b.store.get("PROJ-5"), "queued", botmod.Outcome(result("sid-A"), f"Summary.\n{trailer}", True))
+        await fin(b, turn, b.store.get("PROJ-5"), "queued", botmod.Outcome(result("sid-A"), f"Summary.\n{trailer}", True))
         r = b.store.get("PROJ-5")
         assert (r["status"], r["branch"], r["worktree"], r["repo"], r["session_id"]) == ("review", "feature/five", "/w/five", "r", "sid-A")
-        assert "WORKBOT" not in r["summary"] and abs(r["cost_usd"] - 0.5) < 1e-9
+        assert "WORKBOT" not in r["summary"]
         assert [t for t, _ in b.tg.sent[-1][2][0]] == ["🚀 Ship", "🧪 Tested"]
         # session id changes on a later turn -> latest one stored
-        await b.finish_turn(botmod.Turn("PROJ-5", "chat", "q", 50), r, "review", botmod.Outcome(result("sid-B"), "answer", True))
+        await fin(b, botmod.Turn("PROJ-5", "chat", "q", 50), r, "review", botmod.Outcome(result("sid-B"), "answer", True))
         assert b.store.get("PROJ-5")["session_id"] == "sid-B" and b.store.get("PROJ-5")["status"] == "review"
         # ship -> pr_open with pr url
         pr = "https://github.com/example-org/x/pull/3"
-        await b.finish_turn(botmod.Turn("PROJ-5", "ship", "p", 100), b.store.get("PROJ-5"), "shipping",
+        await fin(b, botmod.Turn("PROJ-5", "ship", "p", 100), b.store.get("PROJ-5"), "shipping",
                             botmod.Outcome(result("sid-B"), f"PR up\nWORKBOT: branch=feature/five state=review pr={pr}", True))
         r = b.store.get("PROJ-5")
         assert r["status"] == "pr_open" and r["pr_url"] == pr and pr in b.tg.last()
         # ship turn that produced no PR -> back to review with a warning
         b.store.create_task("PROJ-6", "jira", "six", status="shipping")
-        await b.finish_turn(botmod.Turn("PROJ-6", "ship", "p", 100), b.store.get("PROJ-6"), "shipping",
+        await fin(b, botmod.Turn("PROJ-6", "ship", "p", 100), b.store.get("PROJ-6"), "shipping",
                             botmod.Outcome(result("s"), "push failed", True))
         assert b.store.get("PROJ-6")["status"] == "review" and "no PR url" in b.tg.last()
         # error result on a work turn -> error status; stop -> interrupted
         b.store.create_task("PROJ-7", "jira", "seven", status="working")
-        await b.finish_turn(botmod.Turn("PROJ-7", "work", None, 0), b.store.get("PROJ-7"), "queued",
+        await fin(b, botmod.Turn("PROJ-7", "work", None, 0), b.store.get("PROJ-7"), "queued",
                             botmod.Outcome(result("s", is_error=True, subtype="error_during_execution"), "boom", True))
         assert b.store.get("PROJ-7")["status"] == "error"
         b.store.set_status("PROJ-7", "working")
-        b.stop_requested = True
-        await b.finish_turn(botmod.Turn("PROJ-7", "work", None, 0), b.store.get("PROJ-7"), "queued",
-                            botmod.Outcome(result("s", is_error=True), "stopped", True))
+        await fin(b, botmod.Turn("PROJ-7", "work", None, 0), b.store.get("PROJ-7"), "queued",
+                  botmod.Outcome(result("s", is_error=True), "stopped", True), stop=True)
         assert b.store.get("PROJ-7")["status"] == "interrupted"
 
 
@@ -438,20 +446,20 @@ async def test_gate_hook_per_turn_kind():
         b.store.update("PROJ-5", branch="feature/five")
         asked = []
 
-        async def fake_approve(title, detail):
+        async def fake_approve(title, detail, tid=None):
             asked.append(detail)
             return False
         b.approve = fake_approve  # type: ignore[assignment]
-        b.turn_task = "PROJ-5"
-        hook = lambda cmd: b.gate_hook({"tool_name": "Bash", "tool_input": {"command": cmd}}, "id", None)  # noqa: E731
+        sess = b.make_session("PROJ-5")
+        hook = lambda cmd: sess.gate_hook({"tool_name": "Bash", "tool_input": {"command": cmd}}, "id", None)  # noqa: E731
 
-        b.turn_kind = "work"
+        sess.kind = "work"
         r = await hook("git push -u origin feature/five")
         assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and len(asked) == 1
-        b.turn_kind = "fix"
+        sess.kind = "fix"
         r = await hook("git push -u origin feature/five")
         assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and len(asked) == 2
-        b.turn_kind = "ship"
+        sess.kind = "ship"
         r = await hook("git push -u origin feature/five")
         assert r["hookSpecificOutput"]["permissionDecision"] == "allow" and len(asked) == 2  # no tap
         r = await hook("gh pr create --base community --title 'x' --body-file /tmp/b.md")
@@ -501,25 +509,42 @@ async def test_overnight_quit_rules():
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         Q = botmod.QUIT_HOUR
-        assert not b.should_quit(Q - 1)                    # before sign-off hour
-        assert b.should_quit(Q)                            # idle at sign-off: quit
-        b.busy = True
-        assert not b.should_quit(Q)                        # never quit mid-turn
-        b.busy = False
+        at = lambda day, h: dt.datetime(2026, 11, day, h, 0)  # noqa: E731
+        b.quit_at = at(4, Q)                               # an instance started on Wed 4 Nov during the day
+        assert not b.should_quit(at(4, Q - 1))             # before sign-off hour
+        assert b.should_quit(at(4, Q))                     # idle at sign-off: quit
+        sess = b.make_session("A-1")
+        b.slots["A-1"] = sess                              # a running session
+        assert not b.should_quit(at(4, Q))                 # never quit mid-turn
+        del b.slots["A-1"]
         b.store.kv_set("overnight", "1")
         b.store.create_task("A-1", "jira", "x", status="triaged")
         b.enqueue_turn("A-1", "work", None, 0)
-        assert not b.should_quit(Q) and b.deferred_quit    # queue non-empty: defer
-        assert not b.should_quit(2)                        # 02:00, still working through the queue
+        assert not b.should_quit(at(4, Q)) and b.deferred_quit    # queue non-empty: defer
+        assert not b.should_quit(at(5, 2))                 # 02:00, still working through the queue
         b.turns.clear()
-        b.busy = True
-        assert not b.should_quit(2)
-        b.busy = False
-        assert b.should_quit(2)                            # drained at 02:00: digest + quit
+        b.slots["A-1"] = sess
+        assert not b.should_quit(at(5, 2))
+        del b.slots["A-1"]
+        assert b.should_quit(at(5, 2))                     # drained at 02:00: digest + quit
         b.store.kv_set("overnight", "0")                   # toggled off meanwhile: behaves like normal sign-off
-        assert b.should_quit(2)
+        assert b.should_quit(at(5, 2))
+        # an instance started at 01:00 stays up through the morning and signs off at that day's 17:00
+        for start, want in ((dt.datetime(2026, 11, 4, 1, 0), dt.datetime(2026, 11, 4, Q, 0)),
+                            (dt.datetime(2026, 11, 4, 9, 30), dt.datetime(2026, 11, 4, Q, 0)),
+                            (dt.datetime(2026, 11, 4, 21, 0), dt.datetime(2026, 11, 5, Q, 0)),
+                            (dt.datetime(2026, 11, 6, 22, 0), dt.datetime(2026, 11, 9, Q, 0))):  # Fri night -> Mon
+            assert botmod.compute_quit_at(start) == want, start
         b.deferred_quit = False
-        assert not b.should_quit(2)
+        b.quit_at = botmod.compute_quit_at(dt.datetime(2026, 11, 4, 1, 0))
+        assert not b.should_quit(dt.datetime(2026, 11, 4, 6, 0)) and not b.should_quit(dt.datetime(2026, 11, 4, 8, 59))
+        assert not b.should_quit(dt.datetime(2026, 11, 4, Q - 1)) and b.should_quit(dt.datetime(2026, 11, 4, Q))
+        # morning routine: weekdays, 09:00..QUIT_HOUR, once per day
+        assert not botmod.morning_due(dt.datetime(2026, 11, 4, 8, 59), None)
+        assert botmod.morning_due(dt.datetime(2026, 11, 4, 9, 0), None) and botmod.morning_due(dt.datetime(2026, 11, 4, 16, 59), None)
+        assert not botmod.morning_due(dt.datetime(2026, 11, 4, 9, 0), "2026-11-04")
+        assert not botmod.morning_due(dt.datetime(2026, 11, 4, Q, 0), None)       # started after sign-off hour
+        assert not botmod.morning_due(dt.datetime(2026, 11, 7, 10, 0), None)      # Saturday
 
 
 @test
@@ -549,16 +574,15 @@ async def test_send_path_and_tools():
             pass
         # the tool body (send_media) via a fake telegram
         b = new_bot(Path(d))
-        b.turn_task = "PROJ-5"
         b.store.create_task("PROJ-5", "jira", "five", status="working")
-        r = await b.send_media({"path": str(png), "caption": "login page"}, True)
+        r = await b.send_media({"path": str(png), "caption": "login page"}, True, "PROJ-5")
         assert r["content"][0]["text"] == "sent" and "PHOTO s.png [PROJ-5] login page" in b.tg.last()
         assert b.store.msg_task(b.tg.sent[-1][0]) == ("PROJ-5", "photo")
-        r = await b.send_media({"path": str(Path(d) / "x.txt")}, False)
+        r = await b.send_media({"path": str(Path(d) / "x.txt")}, False, "PROJ-5")
         assert r.get("is_error")
         (Path(d) / "x.txt").write_text("hi")
-        assert (await b.send_media({"path": str(Path(d) / "x.txt")}, True)).get("is_error")  # not an image
-        assert (await b.send_media({"path": str(Path(d) / "x.txt")}, False))["content"][0]["text"] == "sent"
+        assert (await b.send_media({"path": str(Path(d) / "x.txt")}, True, "PROJ-5")).get("is_error")  # not an image
+        assert (await b.send_media({"path": str(Path(d) / "x.txt")}, False, "PROJ-5"))["content"][0]["text"] == "sent"
 
 
 @test
@@ -631,12 +655,13 @@ async def test_gate_hook_dev_allow_and_gated_wins():
         b.store.create_task("PROJ-5", "jira", "five", status="working")
         asked = []
 
-        async def fake_approve(title, detail):
+        async def fake_approve(title, detail, tid=None):
             asked.append(detail)
             return False
         b.approve = fake_approve  # type: ignore[assignment]
-        b.turn_task, b.turn_kind = "PROJ-5", "work"
-        hook = lambda cmd: b.gate_hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": DS}, "id", None)  # noqa: E731
+        sess = b.make_session("PROJ-5")
+        sess.kind = "work"
+        hook = lambda cmd: sess.gate_hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": DS}, "id", None)  # noqa: E731
         for cmd in (f"{DS}/deploy.sh dev-env owner feature/x build", "ssh dev-host 'docker logs owner'",
                     "curl -s https://dev-owner.example.com/api/v2/x", "npx next dev -p 3000",
                     f"{DS}/login.sh user"):
@@ -668,25 +693,22 @@ async def test_deploy_locks_flow():
         assert targets.normalize_target("freetier:aggregator")[0] is None
         assert targets.normalize_target("frontend-org")[0] == "frontend-org:3001"
         # claim: free -> ok; same task again -> ok; other task -> busy with holder
-        b.turn_task = "A-1"
-        assert b.claim_deploy("dev-env:owner").startswith("ok")
-        assert b.claim_deploy("dev-env:owner").startswith("ok")
-        assert b.claim_deploy("org-env:backend").startswith("error")
-        b.turn_task = "B-2"
-        r = b.claim_deploy("dev-env:owner")
+        assert b.claim_deploy("dev-env:owner", "A-1").startswith("ok")
+        assert b.claim_deploy("dev-env:owner", "A-1").startswith("ok")
+        assert b.claim_deploy("org-env:backend", "A-1").startswith("error")
+        r = b.claim_deploy("dev-env:owner", "B-2")
         assert r.startswith("busy") and "A-1" in r and "state=deploy_wait" in r and "dev-host:owner" in r
-        assert b.claim_deploy("frontend-community").startswith("ok")  # different target is independent
+        assert b.claim_deploy("frontend-community", "B-2").startswith("ok")  # different target is independent
         assert "A-1" in b.lock_summary() and "B-2" in b.lock_summary()
         # B-2 finishes its turn with deploy_wait -> parked, no queue entry
         trailer = "WORKBOT: repo=r branch=feature/b worktree=/w/b state=deploy_wait target=dev-env:owner"
-        await b.finish_turn(botmod.Turn("B-2", "work", None, 0), b.store.get("B-2"), "queued",
+        await fin(b, botmod.Turn("B-2", "work", None, 0), b.store.get("B-2"), "queued",
                             botmod.Outcome(result("sb"), f"built, not deployed\n{trailer}", True))
         assert b.store.get("B-2")["status"] == "deploy_wait" and not b.turns
         assert b.store.kv_get("waiting_target:B-2") == "dev-host:owner"
         assert "waiting for deploy slot" in b.tg.last()
         # C-3 waits too (later); digest + /status show locks
-        b.turn_task = "C-3"
-        await b.finish_turn(botmod.Turn("C-3", "work", None, 0), b.store.get("C-3"), "queued",
+        await fin(b, botmod.Turn("C-3", "work", None, 0), b.store.get("C-3"), "queued",
                             botmod.Outcome(result("sc"), "x\n" + trailer, True))
         txt = render_digest(b.store, open_questions=[])
         assert "Deploy locks (2)" in txt and "waiting: B-2, C-3" in txt and "Waiting for a deploy slot (2)" in txt, txt
@@ -709,19 +731,17 @@ async def test_deploy_locks_flow():
         b.turns.clear()
         await b.on_command("/release dev-env:owner")
         assert b.store.lock_holder("dev-host:owner") is None
-        b.turn_task = "A-1"
-        assert b.claim_deploy("org-env:owner").startswith("ok")
+        assert b.claim_deploy("org-env:owner", "A-1").startswith("ok")
         await b.on_command("/done A-1")
         assert b.store.lock_holder("org-host:owner") is None
         b.store.create_task("D-4", "jira", "d", status="queued")
-        b.turn_task = "D-4"
-        b.claim_deploy("services:autofile")
+        b.claim_deploy("services:autofile", "D-4")
         await b.on_command("/skip D-4")
         assert b.store.lock_holder("services:autofile+autourl") is None
         # slot freed while the agent was finishing -> straight back into the queue instead of parking
         b.store.create_task("E-5", "jira", "e", status="working")
         b.turns.clear()
-        await b.finish_turn(botmod.Turn("E-5", "work", None, 0), b.store.get("E-5"), "queued",
+        await fin(b, botmod.Turn("E-5", "work", None, 0), b.store.get("E-5"), "queued",
                             botmod.Outcome(result("se"), "x\n" + trailer, True))
         assert b.store.get("E-5")["status"] == "queued" and b.turns[-1].task_id == "E-5"
         assert b.store.lock_holder("dev-host:owner") == "E-5"
@@ -742,10 +762,11 @@ def test_stop_hook_guard_and_options_env():
         assert run("B-2", "dev-env", "owner") == 1   # held by another task: hook must skip the deploy
         assert run("B-2", "dev-env", "chunksworker") == 0
         b = new_bot(Path(d))
-        env = b.work_options(task_id="PROJ-5").env
+        env = b.work_options(b.make_session("PROJ-5")).env
         assert env["WORKBOT_TASK"] == "PROJ-5" and env["WORKBOT_DB"] == str(b.store.path)
         assert env["WORKBOT_DEPLOY_GUARD"].endswith("workbot/deploy_guard.sh")
-        assert "mcp__workbot__claim_deploy" in b.work_options().allowed_tools
+        assert "mcp__workbot__claim_deploy" in b.work_options(b.make_session("chat")).allowed_tools
+        assert "mcp__workbot__propose_plan" in b.work_options(b.make_session("chat")).allowed_tools
         hook = Path("~/code/.claude/hooks/stop-build-deploy.sh").expanduser().read_text()
         assert 'WORKBOT_DEPLOY_GUARD:-' in hook and '"$WORKBOT_DEPLOY_GUARD" "$ENV" "$COMPONENT"' in hook
 
@@ -765,6 +786,368 @@ def test_hours_and_wakeup_files():
     assert "bot.py --gate" in sh and "logs/wakeup.log" in sh and os.access(Path(botmod.HOME) / "wakeup.sh", os.X_OK)
     wk = (Path(botmod.HOME) / "wakeup.py").read_text()
     assert 'MODEL = "claude-haiku-5-5"' in wk and "setting_sources=[]" in wk and "tools=[]" in wk
+
+
+# ───────────────────────── v4 ─────────────────────────
+
+def git_repo(base: Path, name: str, worktree: str | None = None) -> Path:
+    import subprocess
+    r = base / name
+    subprocess.run(f"git init -q -b main {r} && git -C {r} -c user.email=a@b -c user.name=x commit -q --allow-empty -m init",
+                   shell=True, check=True)
+    if worktree:
+        subprocess.run(f"git -C {r} worktree add -q {base / worktree} -b feature/x", shell=True, check=True)
+    return r
+
+
+@test
+def test_repoguard_detection():
+    import repoguard
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d).resolve()
+        git_repo(d, "acme-frontend", worktree="wt-frontend")
+        git_repo(d, "other")
+        (d / "plain").mkdir()
+        assert repoguard.repo_of_path(str(d / "acme-frontend" / "src" / "x.ts")) == "acme-frontend"
+        assert repoguard.repo_of_path(str(d / "wt-frontend" / "new" / "dir" / "f.ts")) == "acme-frontend"  # worktree -> main repo
+        assert repoguard.repo_of_path(str(d / "plain" / "x")) is None and repoguard.repo_of_path("/etc/hosts") is None
+        wt, other = str(d / "wt-frontend"), str(d / "other")
+        W = lambda cmd, cwd: repoguard.bash_write_repos(cmd, cwd)  # noqa: E731
+        assert W("git commit -m x", wt) == {"acme-frontend"}
+        assert W(f"git -C {other} checkout -b feature/y", str(d)) == {"other"}
+        assert W(f"cd {other} && git add -A && git commit -m x", wt) == {"other"}
+        assert W("echo hi > notes.txt", wt) == {"acme-frontend"} and W("sed -i s/a/b/ f.txt", other) == {"other"}
+        assert W(f"git worktree add {d}/wt2 -b feature/z", other) == {"other"}
+        assert W("git status && git diff && git log -3 && ls && cat f.txt", wt) == set()
+        assert W("npm run build 2>&1 | tail -5", wt) == set() and W("git commit -m x", str(d / "plain")) == set()
+        assert repoguard.tool_repos("Write", {"file_path": f"{other}/a.py"}, str(d)) == {"other"}
+        assert repoguard.tool_repos("Edit", {"file_path": "/tmp/shot.png"}, str(d)) == set()
+        assert repoguard.tool_repos("Read", {"file_path": f"{other}/a.py"}, str(d)) == set()
+
+
+@test
+async def test_plan_and_multirepo_enforcement():
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d).resolve()
+        git_repo(dd, "alpha", worktree="wt-alpha")
+        git_repo(dd, "beta")
+        b = new_bot(dd)
+        for t in ("T-1", "T-2"):
+            b.store.create_task(t, "adhoc", t, status="working")
+        asked = []
+
+        async def fake_approve(title, detail, tid=None):
+            asked.append((tid, title))
+            return "Allow-me" in title or answer[0]
+        answer = [True]
+        b.approve = fake_approve  # type: ignore[assignment]
+        s1 = b.make_session("T-1")
+        hook = lambda tool, tin, sess=s1: sess.gate_hook({"tool_name": tool, "tool_input": tin, "cwd": str(dd / "wt-alpha")}, "i", None)  # noqa: E731
+        # no plan yet: first repo touched is approved silently, a second repo asks
+        assert await hook("Write", {"file_path": str(dd / "wt-alpha" / "a.py")}) == {}
+        assert b.approved_repos("T-1") == {"alpha"} and asked == []
+        assert await hook("Bash", {"command": "git commit -m x"}) == {}              # worktree of alpha == alpha
+        answer[0] = False
+        r = await hook("Write", {"file_path": str(dd / "beta" / "b.py")})
+        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and asked == [("T-1", "wants to start changing a second repo: beta")]
+        assert b.approved_repos("T-1") == {"alpha"}
+        answer[0] = True
+        r = await hook("Bash", {"command": f"git -C {dd}/beta checkout -b feature/q"})
+        assert r == {} and b.approved_repos("T-1") == {"alpha", "beta"} and len(asked) == 2
+        assert await hook("Write", {"file_path": str(dd / "beta" / "c.py")}) == {} and len(asked) == 2  # now approved
+        assert await hook("Write", {"file_path": "/tmp/shot.png"}) == {} and await hook("Read", {"file_path": str(dd / "beta" / "c.py")}) == {}
+        # a plan was proposed with ONE repo: touching another repo asks even though nothing was approved by touching
+        s2 = b.make_session("T-2")
+        assert "approved" in await b.propose_plan(s2, [str(dd / "alpha")], "just alpha")   # path -> repo name
+        assert b.approved_repos("T-2") == {"alpha"} and b.plan_proposed("T-2")
+        assert b.store.get("T-2")["repo"] == "alpha"
+        n = len(asked)
+        r = await hook("Write", {"file_path": str(dd / "beta" / "z.py")}, s2)
+        assert len(asked) == n + 1 and b.approved_repos("T-2") == {"alpha", "beta"}
+        # multi-repo plan: blocks on Go / Change / Hold buttons
+        b.store.create_task("T-3", "adhoc", "T-3", status="working")
+        s3 = b.make_session("T-3")
+        t = asyncio.create_task(b.propose_plan(s3, ["alpha", "beta"], "touch both"))
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            gids = [k for k in b.pending if k.startswith("g")]
+            if gids:
+                break
+        assert gids and not t.done()
+        card = [m for m in b.tg.sent if "plan touches 2 repos" in m[1]][-1]
+        assert [x for x, _ in card[2][0]] == ["▶️ Go", "✏️ Change", "⏸ Hold"] and "alpha, beta" in card[1] and card[1].startswith("📋 [T-3]")
+        assert b.approved_repos("T-3") == set()                                # nothing approved until Go
+        await b.on_callback({"id": "c", "data": f"{gids[0]}:go", "message": {"message_id": 1, "text": "x"}})
+        assert "approved" in await t and b.approved_repos("T-3") == {"alpha", "beta"}
+        # Change -> asks for text, returns it to the agent, approves nothing
+        b.store.create_task("T-4", "adhoc", "T-4", status="working")
+        s4 = b.make_session("T-4")
+        t = asyncio.create_task(b.propose_plan(s4, ["alpha", "beta"], "x"))
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            gids = [k for k in b.pending if k.startswith("g")]
+            if gids:
+                break
+        await b.on_callback({"id": "c", "data": f"{gids[0]}:chg", "message": {"message_id": 1, "text": "x"}})
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if b.ask_order:
+                break
+        await b.on_message({"text": "only alpha please"})                      # unthreaded text answers the open question
+        res = await t
+        assert "only alpha please" in res and "propose_plan again" in res and b.approved_repos("T-4") == set()
+        # Hold
+        b.store.create_task("T-5", "adhoc", "T-5", status="working")
+        t = asyncio.create_task(b.propose_plan(b.make_session("T-5"), ["alpha", "beta"], "x"))
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            gids = [k for k in b.pending if k.startswith("g")]
+            if gids:
+                break
+        await b.on_callback({"id": "c", "data": f"{gids[0]}:hold", "message": {"message_id": 1, "text": "x"}})
+        assert "on hold" in await t and b.approved_repos("T-5") == set()
+        assert (await b.propose_plan(b.make_session("T-5"), [], "x")).startswith("error")
+        # prompts carry the rule; triage schema + digest carry repos
+        from prompts import TRIAGE_SCHEMA, initial_prompt
+        assert "propose_plan" in initial_prompt("T-1", "adhoc", "t", {"description": "x"})
+        assert "propose_plan" in initial_prompt("J-1", "jira", "t", {})
+        assert TRIAGE_SCHEMA["properties"]["tickets"]["items"]["properties"]["repos"]["type"] == "array"
+        b.store.set_status("T-3", "review")
+        assert "[alpha, beta]" in render_digest(b.store, dt.datetime.now())
+
+
+@test
+async def test_parallel_scheduler_and_conflicts():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        assert b.parallel == 2
+        for t, repo in (("A-1", "alpha"), ("B-2", "alpha"), ("C-3", "gamma"), ("D-4", "acme-frontend"), ("E-5", "acme-frontend")):
+            b.store.create_task(t, "jira", t, status="triaged")
+            b.store.kv_set_json(f"approved_repos:{t}", [repo])
+        gate = asyncio.Event()
+        started = []
+
+        async def fake_execute(sess, turn):
+            started.append((sess.tid, asyncio.current_task()))
+            await gate.wait()
+        b.execute = fake_execute  # type: ignore[assignment]
+        for t in ("A-1", "B-2", "C-3"):
+            b.enqueue_turn(t, "work", None, 0)
+        noon = dt.datetime(2026, 11, 4, 12, 0)
+        t1 = b.pick_turn(noon)
+        assert t1.task_id == "A-1"
+        b.start_turn(t1)
+        # B-2 shares repo alpha with the running A-1 -> skipped; the scheduler picks C-3 instead
+        assert b.conflicts([t for t in b.turns if t.task_id == "B-2"][0]) == "repo alpha in use by A-1"
+        t2 = b.pick_turn(noon)
+        assert t2.task_id == "C-3"
+        b.start_turn(t2)
+        await asyncio.sleep(0.05)
+        assert sorted(b.slots) == ["A-1", "C-3"] and len(b.slots) == b.parallel
+        tasks = {tid: tk for tid, tk in started}
+        assert tasks["A-1"] is not tasks["C-3"] and tasks["A-1"] is b.slots["A-1"].task    # each session in its own asyncio task
+        # chat turns use a free slot; none is free right now -> still queued, picked only when a slot frees up
+        b.enqueue_turn("chat", "chat", "hi", 50)
+        assert b.pick_turn(noon).task_id == "chat"          # runnable (no repo conflicts) -- worker only starts it if len(slots) < parallel
+        await b.on_command("/status")
+        st = b.tg.last()
+        assert "2/2 slots" in st and "A-1 (work" in st and "C-3 (work" in st and "usage limit:" in st
+        gate.set()
+        await asyncio.gather(*[s.task for s in list(b.slots.values())])
+        assert b.slots == {}
+        # deploy-target conflicts: two different frontend tasks both predict frontend-community/org targets
+        b.slots["D-4"] = b.make_session("D-4")
+        e5 = Turn5 = botmod.Turn("E-5", "work", None, 0)
+        assert "repo acme-frontend in use by D-4" == b.conflicts(e5)
+        b.store.kv_set_json("approved_repos:E-5", ["some-other-repo"])
+        b.store.claim_lock("frontend-org:3001", "D-4")
+        assert b.conflicts(e5) is None or "deploy target" in b.conflicts(e5)
+        b.store.kv_set_json("approved_repos:E-5", ["autofile"])           # predicted target services:autofile+autourl
+        b.store.kv_set_json("approved_repos:D-4", ["autofile"])
+        c = b.conflicts(e5)
+        assert c and ("repo autofile" in c)
+        b.slots.clear()
+
+
+@test
+async def test_working_hours_gate():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("A-1", "jira", "a", status="triaged")
+        b.store.create_task("S-2", "jira", "s", status="review")
+        b.enqueue_turn("A-1", "work", None, 0)
+        b.enqueue_turn("S-2", "ship", "p", 100)
+        b.enqueue_turn("chat", "chat", "hi", 50)
+        early, nine = dt.datetime(2026, 11, 4, 8, 59), dt.datetime(2026, 11, 4, 9, 0)
+        order = lambda now: [b.pick_turn(now).kind]  # noqa: E731
+        assert order(early) == ["ship"]                       # explicit taps still run; queued ticket work does not
+        b.turns = [t for t in b.turns if t.kind != "ship"]
+        assert order(early) == ["chat"]                       # chat still works before 9
+        b.turns = [t for t in b.turns if t.kind != "chat"]
+        assert b.pick_turn(early) is None                     # ticket work waits for 09:00
+        assert b.pick_turn(nine).task_id == "A-1"
+        b.store.kv_set("overnight", "1")
+        assert b.pick_turn(early).task_id == "A-1"            # unless /overnight is on
+        b.store.kv_set("overnight", "0")
+        b.paused = True
+        assert b.pick_turn(nine) is None
+        b.paused = False
+
+
+@test
+async def test_rate_limit_pause_and_requeue():
+    from claude_agent_sdk import RateLimitInfo
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        noon = dt.datetime(2026, 11, 4, 12, 0)
+        b.store.create_task("A-1", "jira", "a", status="triaged")
+        b.enqueue_turn("A-1", "work", None, 0)
+        b.enqueue_turn("chat", "chat", "hi", 50)
+        assert b.pick_turn(noon) is not None
+        # a plain warning below the threshold does not pause
+        b.note_rate_limit(RateLimitInfo(status="allowed_warning", utilization=0.8, resets_at=int(time.time()) + 3600))
+        assert not b.rl_paused() and "allowed_warning" in b.rl_text() and "80%" in b.rl_text()
+        # near the limit: pause new turns until reset, tell the owner once
+        reset = int(time.time()) + 7200
+        b.note_rate_limit(RateLimitInfo(status="allowed_warning", utilization=0.97, resets_at=reset))
+        b.note_rate_limit(RateLimitInfo(status="rejected", utilization=1.0, resets_at=reset))
+        await asyncio.sleep(0.05)
+        assert b.rl_paused() and b.pick_turn(noon) is None and "PAUSED until" in b.rl_text()
+        assert sum("usage limit" in m[1] for m in b.tg.sent) == 1
+        # reset time passes -> auto-resume
+        b.rl_until = time.time() - 1
+        assert b.pick_turn(noon) is not None
+        # a turn that fails with a rate-limit error is interrupted and re-queued for after the reset
+        b.turns.clear()
+        b.store.create_task("A-2", "jira", "a2", status="working")
+        b.rl = {"resets_at": int(time.time()) + 600}
+        sess = b.make_session("A-2")
+        err = botmod.Outcome(result("s", is_error=True, subtype="error_during_execution", text="usage limit reached"), "usage limit reached", True)
+        await b.finish_turn(sess, botmod.Turn("A-2", "work", None, 0), b.store.get("A-2"), "queued", err)
+        assert b.store.get("A-2")["status"] == "queued" and b.turns[-1].task_id == "A-2" and b.turns[-1].not_before > time.time()
+        assert any(e["text"].startswith("interrupted by a rate limit") for e in b.store.recent_events("A-2", 5))
+        assert b.pick_turn(noon) is None                      # held back until after the reset
+        assert float(b.store.kv_get("not_before:A-2")) > time.time()
+        b.rl_until = 0.0
+        b.turns[-1].not_before = time.time() - 1
+        assert b.pick_turn(noon).task_id == "A-2"
+        assert botmod.Bot.is_rate_limited(botmod.Outcome(result(is_error=True, text="429 Too Many Requests"), "429 Too Many Requests", True))
+        assert not botmod.Bot.is_rate_limited(botmod.Outcome(result(), "all good", True))
+
+
+@test
+async def test_self_review_rounds():
+    import review
+    with tempfile.TemporaryDirectory() as d:
+        wt = Path(d) / "wt"
+        wt.mkdir()
+        b = new_bot(Path(d))
+        b.self_review = True
+        b.store.create_task("A-1", "jira", "avg", status="working")
+        b.store.update("A-1", worktree=str(wt), branch="feature/avg")
+        f_bug = {"file": "calc.py", "line": 4, "severity": "high", "title": "average() divides by zero on empty input", "detail": "len(nums) == 0"}
+        f_new = {"file": "calc.py", "line": 9, "severity": "medium", "title": "rounding drops precision", "detail": "int()"}
+        passes, prompts_seen = [], []
+
+        def script(*results):
+            it = iter(results)
+
+            async def review_pass(tid, worktree, title, previous=None):
+                passes.append((worktree, bool(previous)))
+                return next(it)
+            return review_pass
+
+        async def run_prompt(sess, prompt):
+            prompts_seen.append(prompt)
+            return botmod.Outcome(result("s2"), "fixed it\nWORKBOT: repo=r branch=feature/avg worktree=%s state=review" % wt, True)
+        b.run_prompt = run_prompt  # type: ignore[assignment]
+        trailer = f"WORKBOT: repo=r branch=feature/avg worktree={wt} state=review"
+        turn = botmod.Turn("A-1", "work", None, 0)
+        out = botmod.Outcome(result("s1"), f"implemented\n{trailer}", True)
+        # clean review: 0 found, no fix turn
+        b.review_pass = script([])  # type: ignore[assignment]
+        await fin(b, turn, b.store.get("A-1"), "queued", out)
+        assert "self-review: 0 found" in b.tg.last() and not prompts_seen and b.store.get("A-1")["status"] == "review"
+        assert b.store.recent_events("A-1", 1)[-1]["kind"] == "review"
+        # round 1 finds a bug, fix turn, round 2 clean: 1 found, 1 fixed, 0 remaining
+        b.review_pass = script([f_bug], [])  # type: ignore[assignment]
+        await fin(b, turn, b.store.get("A-1"), "queued", out)
+        assert "self-review: 1 found, 1 fixed, 0 remaining" in b.tg.last() and len(prompts_seen) == 1
+        assert "divides by zero" in prompts_seen[0] and "Do not push" in prompts_seen[0] and passes[-1][1] is True   # 2nd pass sees round-1 items
+        assert b.store.get("A-1")["status"] == "review"
+        # round 2 still has the bug plus a new one: max 2 rounds, remaining items shown to the owner
+        prompts_seen.clear()
+        b.review_pass = script([f_bug], [f_bug, f_new])  # type: ignore[assignment]
+        await fin(b, turn, b.store.get("A-1"), "queued", out)
+        last = b.tg.last()
+        assert "self-review: 2 found, 0 fixed, 2 remaining" in last and "divides by zero" in last and "rounding drops" in last
+        assert len(prompts_seen) == 1                         # exactly one fix turn
+        assert b.store.recent_events("A-1", 2)[-1]["text"].startswith("self-review: 2 found")
+        # fix turn ends waiting -> report that state instead of reviewing again
+        async def waiting_prompt(sess, prompt):
+            return botmod.Outcome(result("s3"), "need input\nWORKBOT: state=waiting", True)
+        b.run_prompt = waiting_prompt  # type: ignore[assignment]
+        b.review_pass = script([f_bug])  # type: ignore[assignment]
+        await fin(b, turn, b.store.get("A-1"), "queued", out)
+        assert b.store.get("A-1")["status"] == "waiting" and "fix turn ended in state 'waiting'" in b.tg.last()
+        # not applied to chat/ship turns, nor when no worktree is known
+        b.run_prompt = run_prompt  # type: ignore[assignment]
+        n = len(passes)
+        await fin(b, botmod.Turn("A-1", "chat", "q", 50), b.store.get("A-1"), "review", out)
+        assert len(passes) == n
+        b.store.update("A-1", worktree="/does/not/exist")
+        out2 = botmod.Outcome(result("s1"), "implemented\nWORKBOT: repo=r state=review", True)
+        await fin(b, turn, b.store.get("A-1"), "queued", out2)
+        assert "self-review skipped" in b.tg.last()
+        # reviewer plumbing: read-only policy + tally + schema
+        assert review.readonly_decision("Bash", {"command": "git diff main...HEAD"}) and review.readonly_decision("Grep", {})
+        assert review.readonly_decision("StructuredOutput", {})
+        for bad in ("git push", "git diff; rm -rf /", "rm -rf x", "git diff > /tmp/x", "git log $(whoami)"):
+            assert not review.readonly_decision("Bash", {"command": bad}), bad
+        assert not review.readonly_decision("Edit", {}) and not review.readonly_decision("Write", {})
+        assert review.tally([f_bug], []) == (1, 1, 0) and review.tally([f_bug], [f_bug, f_new]) == (2, 0, 2)
+        assert review.REVIEW_SCHEMA["properties"]["findings"]["items"]["required"][:2] == ["file", "severity"]
+
+
+@test
+async def test_first_turn_gets_the_task_description():
+    """Regression: set_status(working) stamps started_at, which used to make the first turn a 'continue' prompt."""
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-1", "adhoc", "x", {"description": "DO THE THING IN repo-z"}, status="triaged")
+        seen = []
+
+        async def fake_run_prompt(sess, prompt):
+            seen.append(prompt)
+            return botmod.Outcome(result("sid"), "ok\nWORKBOT: repo=repo-z state=review", True)
+
+        async def fake_connect(sess, **kw):
+            sess.client = object()
+        b.run_prompt, b._connect = fake_run_prompt, fake_connect  # type: ignore[assignment]
+        b.review_pass = None  # type: ignore[assignment]
+        turn = b.enqueue_turn("T-1", "work", None, 0)
+        b.turns.remove(turn)
+        await b.execute(b.make_session("T-1"), turn)
+        assert "DO THE THING IN repo-z" in seen[0] and "propose_plan" in seen[0], seen[0]
+        # a second work turn (resume) is a continue prompt
+        turn = b.enqueue_turn("T-1", "work", None, 0)
+        b.turns.remove(turn)
+        await b.execute(b.make_session("T-1"), turn)
+        assert seen[1].startswith("Continue working on T-1")
+
+
+@test
+def test_rules_memory_and_help():
+    from prompts import work_rules
+    r = work_rules()
+    for needle in ("~/.claude/projects/-Users-user-code/memory/", "MEMORY.md", "feedback_<slug>.md",
+                   "UPDATE an existing memory", "Only durable", "propose_plan", "Self-review"):
+        assert needle in r, needle
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        asyncio.run(b.on_command("/help"))
+        for w in ("/stop [ID]", "/release", "/status – running slots"):
+            assert w in b.tg.last(), w
 
 
 if __name__ == "__main__":

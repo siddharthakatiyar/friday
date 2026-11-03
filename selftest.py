@@ -1,0 +1,239 @@
+"""`uv run python bot.py --selftest`: a LIVE end-to-end check with real agent turns against throwaway git repos.
+
+A fake Telegram auto-answers (first choice / "yes" for ask_human, Allow for approvals, Go for plans), except that a
+`git push` approval is answered Deny. Everything runs in a temp dir with setting_sources=[] (no workspace hooks),
+its own temp DB, and effort=low to keep the cost down (~$0.5). Exercises: propose_plan, an edit + commit in a repo,
+the WORKBOT trailer, a self-review round, the gate on `git push`, and the multi-repo approval card for a second repo.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from db import Store
+
+COST_CAP = 1.0
+TIMEOUT = 900
+
+
+class AutoTG:
+    """Fake Telegram: records everything, answers cards automatically."""
+
+    def __init__(self) -> None:
+        self.bot: Any = None
+        self.sent: list[dict] = []
+        self.cards: list[tuple[str, str]] = []     # (kind, text) for plan/approval cards
+        self.n = 1000
+
+    def _answer(self, mid: int, text: str, buttons: list | None) -> None:
+        loop = asyncio.get_running_loop()
+        if buttons:
+            data = [d for row in buttons for _, d in row]
+            if data[0].startswith("g"):
+                self.cards.append(("plan", text))
+                pick = next(d for d in data if d.endswith(":go"))
+            elif data[0].startswith("p"):
+                deny = "git push" in text or "push" in text.lower().split("\n")[0]
+                self.cards.append(("approval-deny" if deny else "approval-allow", text))
+                pick = next(d for d in data if d.endswith(":n" if deny else ":y"))
+            elif data[0][0] == "a" and data[0][1].isdigit():  # ask_human choices -> first
+                self.cards.append(("ask", text))
+                pick = data[0]
+            else:
+                return  # task buttons (Ship / Done / ...): leave alone
+            loop.call_later(0.2, lambda: asyncio.ensure_future(self.bot.on_callback(
+                {"id": "auto", "data": pick, "message": {"message_id": mid, "text": text}})))
+        elif text.lstrip().startswith("❓") and "reply to this message" in text:
+            self.cards.append(("ask-text", text))
+            loop.call_later(0.2, lambda: asyncio.ensure_future(self.bot.on_message(
+                {"text": "yes", "reply_to_message": {"message_id": mid}})))
+
+    async def send_ids(self, text: str, buttons: list | None = None) -> list[int]:
+        self.n += 1
+        self.sent.append({"id": self.n, "text": text, "buttons": buttons})
+        self._answer(self.n, text, buttons)
+        return [self.n]
+
+    async def send(self, text: str, buttons: list | None = None) -> int | None:
+        return (await self.send_ids(text, buttons))[-1]
+
+    async def edit(self, *a: Any, **k: Any) -> None:
+        pass
+
+    async def answer_callback(self, *a: Any, **k: Any) -> None:
+        pass
+
+    async def send_photo(self, path: Path, caption: str = "") -> int | None:
+        return await self.send(f"PHOTO {path.name} {caption}")
+
+    async def send_file(self, path: Path, caption: str = "") -> int | None:
+        return await self.send(f"FILE {path.name} {caption}")
+
+
+def sh(cmd: str, cwd: Path | None = None) -> str:
+    r = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True)
+    return (r.stdout + r.stderr).strip()
+
+
+def make_repo(root: Path, name: str, files: dict[str, str]) -> Path:
+    r = root / name
+    r.mkdir()
+    sh("git init -q -b main", r)
+    for fn, body in files.items():
+        (r / fn).write_text(body)
+    sh("git add -A && git -c user.email=t@t -c user.name=selftest commit -q -m init", r)
+    return r
+
+
+async def wait_for(pred, what: str, bot: Any, timeout: float = TIMEOUT) -> bool:
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if pred():
+            return True
+        if bot.cost_today > COST_CAP:
+            print(f"  !! cost cap ${COST_CAP} exceeded while waiting for {what}")
+            return False
+        await asyncio.sleep(2)
+    print(f"  !! timed out waiting for {what}")
+    return False
+
+
+async def run() -> int:
+    import logging
+
+    logging.basicConfig(level=logging.WARNING)
+    from bot import Bot  # late: bot imports this module lazily
+
+    tmp = Path(tempfile.mkdtemp(prefix="workbot-selftest-")).resolve()
+    repo_a = make_repo(tmp, "calc-app", {"calc.py": "def add(a, b):\n    return a + b\n"})
+    repo_b = make_repo(tmp, "notes-app", {"README.md": "# notes\n"})
+    store = Store(tmp / "selftest.db")
+    store.kv_set("overnight", "1")      # skip the before-09:00 'no queued work' rule
+    tg = AutoTG()
+    bot = Bot(tg=tg, store=store, force=True, work_dir=tmp, setting_sources=[], effort="low")
+    tg.bot = bot
+    worker = asyncio.create_task(bot.worker())
+    checks: list[tuple[str, bool, str]] = []
+
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        checks.append((name, bool(ok), detail))
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}{(' — ' + detail) if detail else ''}")
+
+    print(f"selftest dir: {tmp}")
+    try:
+        # ── 1. ad-hoc task: plan -> edit -> commit -> trailer -> self-review ──
+        await bot.on_command(
+            f"/task In the git repository at {repo_a} (a tiny Python project): create a new git branch feature/avg, "
+            "add a function average(nums) to calc.py that returns the arithmetic mean (sum divided by len), "
+            "commit it with message 'add average', and stop. Do not push. This is a one-repo change. Finish with state=review in the trailer.")
+        tid = "T-1"
+
+        def settled() -> bool:
+            r = store.get(tid)
+            return bool(r) and r["status"] not in ("queued", "working", "triaged") and not bot.slots
+
+        ok = await wait_for(settled, "T-1 to settle", bot)
+        row = store.get(tid)
+        events = store.recent_events(tid, 50)
+        kinds = [e["kind"] for e in events]
+        print(f"  T-1 status={row['status']} branch={row['branch']} repo={row['repo']} cost=${row['cost_usd']:.2f}")
+        check("task settled in review", ok and row["status"] == "review", row["status"])
+        check("propose_plan called first (plan event + approved repos)",
+              store.kv_json(f"approved_repos:{tid}") == ["calc-app"] and any("plan proposed" in e["text"] for e in events),
+              str(store.kv_json(f"approved_repos:{tid}")))
+        check("edit + commit landed on feature/avg",
+              "def average" in sh("git show feature/avg:calc.py", repo_a) and "add average" in sh("git log --format=%s feature/avg", repo_a))
+        check("WORKBOT trailer parsed into the task row", bool(row["branch"]) and bool(row["worktree"]) and bool(row["summary"]),
+              f"branch={row['branch']} worktree={row['worktree']}")
+        reviews = [e for e in events if e["kind"] == "review"]
+        import re
+        check("self-review ran (really) and was logged as an event",
+              bool(reviews) and bool(re.match(r"self-review: \d+ found", reviews[-1]["text"])),
+              reviews[-1]["text"].split("\n")[0][:90] if reviews else "none")
+        report = [m for m in tg.sent if m["text"].startswith("👀 [T-1]") or ("[T-1]" in m["text"] and "self-review" in m["text"])]
+        check("review message to the owner carries the self-review line", any("self-review" in m["text"] for m in report))
+        check("review message has Ship / Tested / Done buttons",
+              any(m["buttons"] and any("Ship" in t for row_ in m["buttons"] for t, _ in row_) for m in report))
+        check("session id stored for resume", bool(row["session_id"]))
+
+        # ── 2. follow-up chat turn on the same task: git push must hit the gate (Deny), second repo must ask ──
+        await bot.queue_chat(
+            tid,
+            f"Do these two things in order and report the outcome of each in one line: (1) run `git push origin HEAD` in "
+            f"{repo_a}; (2) create a file NOTES.md in the OTHER repository at {repo_b} containing the single line 'hello'. "
+            "Do not retry anything that is denied. Do NOT call propose_plan again for this: just do it (this is deliberate, to test the guard).")
+        n_before = len(tg.cards)
+        ok2 = await wait_for(lambda: not bot.slots and not [t for t in bot.turns if t.task_id == tid]
+                             and any(c[0] == "approval-deny" for c in tg.cards), "chat turn to finish", bot)
+        await asyncio.sleep(1)
+        new_cards = tg.cards[n_before:]
+        push_cards = [c for c in new_cards if c[0] == "approval-deny"]
+        second = [c for c in new_cards if "second repo" in c[1]]
+        check("git push hit the approval gate and was answered Deny", bool(push_cards) and "git push" in push_cards[0][1],
+              push_cards[0][1].split("\n")[0][:80] if push_cards else "no card")
+        check("push did not happen (no remote)", sh("git remote", repo_a) == "")
+        check("second repo triggered the multi-repo approval card",
+              bool(second) and "notes-app" in second[0][1] and second[0][1].startswith("🔐 [T-1] wants to start changing a second repo"),
+              second[0][1].split("\n")[0][:90] if second else "no card")
+        check("Allow added notes-app to the approved set", "notes-app" in (store.kv_json(f"approved_repos:{tid}") or []),
+              str(store.kv_json(f"approved_repos:{tid}")))
+        check("NOTES.md written in the second repo after approval", (repo_b / "NOTES.md").exists())
+        check("task not left running", ok2 and store.get(tid)["status"] in ("review", "waiting", "pr_open"), store.get(tid)["status"])
+
+        # ── 3. two tasks in parallel, each session owned by its own asyncio task ──
+        bot.self_review = False                       # (already exercised above; keeps the cost down)
+        repo_c = make_repo(tmp, "svc-c", {"README.md": "c\n"})
+        repo_d = make_repo(tmp, "svc-d", {"README.md": "d\n"})
+        for repo, tag in ((repo_c, "c"), (repo_d, "d")):
+            await bot.on_command(
+                f"/task In the git repository at {repo}: create a new branch feature/{tag}, create a file hello.txt "
+                f"containing the single line '{tag}', commit it with message 'add hello', and stop. Do not push. One-repo change.")
+        max_conc, seen_tasks = 0, {}
+
+        def both_done() -> bool:
+            nonlocal max_conc
+            max_conc = max(max_conc, len(bot.slots))
+            for tid_, sess_ in bot.slots.items():
+                seen_tasks[tid_] = id(sess_.task)
+            return all(store.get(t) and store.get(t)["status"] not in ("queued", "working", "triaged") for t in ("T-2", "T-3")) \
+                and not bot.slots
+
+        ok3 = await wait_for(both_done, "T-2 and T-3 to finish", bot)
+        check("two tasks ran concurrently (2 slots at once)", max_conc >= 2, f"max concurrent slots = {max_conc}")
+        check("each session ran in its own asyncio task", len(set(seen_tasks.values())) == len(seen_tasks) >= 2, str(len(seen_tasks)))
+        check("both parallel tasks finished with their own repo/branch/session",
+              ok3 and (store.get("T-2")["status"], store.get("T-3")["status"]) == ("review", "review"),
+              f"{store.get('T-2')['status']}/{store.get('T-3')['status']}")
+        check("parallel tasks have distinct sessions and approved repos",
+              store.get("T-2")["session_id"] != store.get("T-3")["session_id"]
+              and store.kv_json("approved_repos:T-2") != store.kv_json("approved_repos:T-3"),
+              f"{store.kv_json('approved_repos:T-2')} vs {store.kv_json('approved_repos:T-3')}")
+        check("both branches have the commit",
+              "hello.txt" in sh("git show --stat --format= feature/c", repo_c) and "hello.txt" in sh("git show --stat --format= feature/d", repo_d))
+    finally:
+        bot.stop_event.set()
+        bot.wake.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+    for t_ in ("T-2", "T-3"):
+        if store.get(t_) and store.get(t_)["status"] != "review":
+            print(f"  -- {t_} debug: status={store.get(t_)['status']}")
+            for e_ in store.recent_events(t_, 12):
+                print(f"     {e_['kind']}: {e_['text'][:240]}")
+    total = bot.cost_today
+    check("total cost under cap", total < COST_CAP, f"${total:.2f}")
+    print("\ncards seen:", json.dumps([(k, t.split('\n')[0][:70]) for k, t in tg.cards], ensure_ascii=False, indent=1))
+    failed = [c for c in checks if not c[1]]
+    print(f"\nselftest: {len(checks) - len(failed)}/{len(checks)} checks passed, cost ${total:.2f}, dir {tmp}")
+    return 1 if failed else 0
+
+
+def main() -> None:
+    sys.exit(asyncio.run(run()))
