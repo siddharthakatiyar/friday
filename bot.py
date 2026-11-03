@@ -2141,6 +2141,12 @@ class Bot:
         """Standup recap + Jira triage, once per day (09:00 on weekdays, or at startup if started later)."""
         self.store.kv_set("morning_date", dt.date.today().isoformat())
         self.store.kv_set("recap_date", dt.date.today().isoformat())
+        if os.environ.get("WORKBOT_OPEN_SLACK", "1") == "1":
+            # start the workday the normal way: open the Slack app (no API, no workspace app install)
+            try:
+                subprocess.Popen(["open", "-g", "-a", "Slack"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                log.exception("opening Slack failed")
         try:
             hk_line = await self.morning_housekeeping()
             await self.tg.send(render_standup(self.store, open_questions=self.open_questions()) + "\n\n" + hk_line)
