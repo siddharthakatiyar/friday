@@ -1,0 +1,79 @@
+"""Paths, env, constants shared by all workbot modules. Importing this has no side effects
+beyond reading .env and creating state/ + logs/ (no logging handlers, no network)."""
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+
+HOME = Path(__file__).resolve().parent
+STATE_DIR = HOME / "state"
+LOG_DIR = HOME / "logs"
+STATE_DIR.mkdir(exist_ok=True)
+LOG_DIR.mkdir(exist_ok=True)
+
+
+def load_env() -> None:
+    env_file = HOME / ".env"
+    if env_file.exists():
+        for line in env_file.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+
+
+load_env()
+
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+CHAT_ID = int(os.environ.get("TELEGRAM_CHAT_ID", "0") or 0)
+WORK_DIR = Path(os.environ.get("WORKBOT_CWD", "~/code")).expanduser()
+QUIT_HOUR = int(os.environ.get("WORKBOT_QUIT_HOUR", "17"))
+MODEL = "claude-sonnet-5-5"
+EFFORT = "high"
+JQL = os.environ.get(
+    "WORKBOT_JQL",
+    # the "BE/FE - OWNER" column on the board (status id 10000)
+    "status = 10000 ORDER BY priority DESC, updated DESC",
+)
+ASK_TIMEOUT = 4 * 3600
+PERM_TIMEOUT = 2 * 3600
+PR_POLL_SECONDS = 600
+DB_PATH = STATE_DIR / "workbot.db"
+
+# priorities (higher runs first)
+PRIO_SHIP = 100
+PRIO_FIX = 90
+PRIO_CHAT = 50
+PRIO_NORMAL = 0
+
+COAUTHOR = "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
+PR_FOOTER = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+
+_logging_ready = False
+
+
+def setup_logging() -> None:
+    """Called from bot.main() only, so importing modules (tests) never touches logs/."""
+    global _logging_ready
+    if _logging_ready:
+        return
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[logging.FileHandler(LOG_DIR / "workbot.log"), logging.StreamHandler()],
+    )
+    # httpx logs full request URLs at INFO, and the bot token is part of the URL.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    _logging_ready = True
+
+
+# Silence these even if something imports us without calling setup_logging().
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+def short(text: object, n: int = 80) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[: n - 1] + "…"
