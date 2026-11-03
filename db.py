@@ -57,6 +57,22 @@ CREATE TABLE IF NOT EXISTS deploy_locks (
     task_id TEXT NOT NULL,
     since TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS seen_prs (
+    pr_key TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    first_seen TEXT NOT NULL,
+    task_id TEXT,
+    PRIMARY KEY (pr_key, head_sha)
+);
+CREATE TABLE IF NOT EXISTS error_sigs (
+    sig TEXT PRIMARY KEY,
+    target TEXT NOT NULL,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 1,
+    sample TEXT NOT NULL DEFAULT '',
+    notified INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS msg_map (
     message_id INTEGER PRIMARY KEY,
     task_id TEXT NOT NULL,
@@ -210,6 +226,35 @@ class Store:
             return None
         r = self.db.execute("SELECT task_id, kind FROM msg_map WHERE message_id=?", (message_id,)).fetchone()
         return (r["task_id"], r["kind"]) if r else None
+
+    # ── PR pre-review bookkeeping ──
+    def pr_seen(self, pr_key: str, head_sha: str) -> bool:
+        return self.db.execute("SELECT 1 FROM seen_prs WHERE pr_key=? AND head_sha=?", (pr_key, head_sha)).fetchone() is not None
+
+    def pr_mark(self, pr_key: str, head_sha: str, task_id: str | None = None) -> None:
+        self.db.execute("INSERT OR IGNORE INTO seen_prs(pr_key,head_sha,first_seen,task_id) VALUES(?,?,?,?)",
+                        (pr_key, head_sha, now_str(), task_id))
+
+    # ── error signatures (dev log watcher) ──
+    def sig_upsert(self, sig: str, target: str, sample: str, count: int = 1) -> bool:
+        """Record a sighting; True if the signature is new."""
+        r = self.db.execute("SELECT sig FROM error_sigs WHERE sig=?", (sig,)).fetchone()
+        if r:
+            self.db.execute("UPDATE error_sigs SET last_seen=?, count=count+? WHERE sig=?", (now_str(), count, sig))
+            return False
+        ts = now_str()
+        self.db.execute("INSERT INTO error_sigs(sig,target,first_seen,last_seen,count,sample) VALUES(?,?,?,?,?,?)",
+                        (sig, target, ts, ts, count, sample[:600]))
+        return True
+
+    def sig_get(self, sig: str) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM error_sigs WHERE sig=?", (sig,)).fetchone()
+
+    def sig_mark_notified(self, sig: str) -> None:
+        self.db.execute("UPDATE error_sigs SET notified=1 WHERE sig=?", (sig,))
+
+    def sigs_since(self, start: str) -> list[sqlite3.Row]:
+        return self.db.execute("SELECT * FROM error_sigs WHERE first_seen >= ? ORDER BY first_seen", (start,)).fetchall()
 
     # ── deploy locks ──
     def claim_lock(self, target: str, task_id: str) -> tuple[bool, str, str]:

@@ -48,10 +48,16 @@ from claude_agent_sdk import (
 )
 
 import devpolicy
+import logwatch
+import morning
+import porting
+import prreview
 import prs
+import readonly
 import repoguard
 import review
 import targets
+import voice
 from config import (
     ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
     PARALLEL, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, TOKEN, WORK_DIR,
@@ -74,6 +80,9 @@ ICON = {
     "triaged": "🔎", "queued": "📥", "working": "🚧", "waiting": "⏳", "review": "👀", "shipping": "🚀",
     "pr_open": "🔀", "done": "✅", "skipped": "⏭", "error": "❌", "interrupted": "⚠️", "deploy_wait": "⏸",
 }
+MAX_LOG_NOTIFS_PER_DAY = 10
+PRIO_REVIEW = prreview.PRIO_REVIEW
+PRIO_RESEARCH = prreview.PRIO_RESEARCH
 SEND_ROOTS_EXTRA = ("/tmp",)
 MAX_SEND_BYTES = 10 * 1024 * 1024
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
@@ -232,6 +241,12 @@ class Bot:
         self.quit_at = compute_quit_at(self.started_at)
         self.cost_today = self.store.day_cost()
         self.pr_failures: dict[str, int] = {}
+        self.bg: set[asyncio.Task] = set()
+        self.ro_env: dict[str, str] = {}            # extra env for read-only research sessions (selftest: fake gh on PATH)
+        self.gh_review_requests = prreview.list_review_requests   # injectable for tests/selftest
+        self.gh_token = prreview.token_for
+        self.fetch_logs = logwatch.fetch_logs
+        self.transcribe = voice.transcribe
         self.stop_event = asyncio.Event()
         self.rules = work_rules()
 
@@ -812,6 +827,9 @@ class Bot:
         if tid != "chat" and (task is None or (task["status"] in CLOSED and turn.kind == "work")):
             return
         sess.kind, sess.turn, sess.stop_requested = turn.kind, turn, False
+        if turn.kind in ("prreview", "draft", "investigate"):
+            await self.run_readonly_turn(sess, turn, task)
+            return
         prev = task["status"] if task else None
         fresh = bool(task) and not (task["session_id"] or task["started_at"])
         try:
@@ -1033,7 +1051,7 @@ class Bot:
     # ── queue + scheduler ──
     def enqueue_turn(self, tid: str, kind: str, prompt: str | None, priority: int, not_before: float = 0.0) -> Turn:
         t = Turn(tid, kind, prompt, priority, next(self.seq), not_before)
-        if kind in ("work", "fix"):
+        if kind in ("work", "fix", "prreview"):
             self.store.set_status(tid, "queued", priority=priority)
             self.store.kv_set_json(f"pending:{tid}", {"kind": kind, "prompt": prompt})
         elif kind == "ship":
@@ -1088,6 +1106,8 @@ class Bot:
             return True
         if self.paused or not self.home_ok():
             return False
+        if t.kind == "prreview" and not (self.working_hours(now) or self.overnight):
+            return False          # PR pre-reviews only during working hours
         if t.kind == "work" and now.hour < START_HOUR and not self.overnight:
             return False          # before working hours: queued ticket work waits (ship/fix are explicit taps)
         return True
@@ -1218,9 +1238,11 @@ class Bot:
                     [[("▶️ Start", f"t:{v['key']}:go"), ("⏭ Skip", f"t:{v['key']}:skip")]], kind="triage",
                 )
             else:
-                blocked.append(f"• {title}\n   {v.get('question') or v['reason']}")
+                blocked.append((v["key"], title, v.get("question") or v["reason"]))
         if blocked:
-            await self.tg.send("🟡 Need you first (reply /work KEY + context to start one anyway):\n\n" + "\n".join(blocked))
+            await self.tg.send(f"🟡 {len(blocked)} ticket(s) need you first. 📝 Draft = I research the code and draft a spec + questions for the reporter; or /work KEY + context to start one anyway.")
+            for key, title, why in blocked:   # one card per ticket so the buttons fit
+                await self.say(key, f"🟡 {title}\n{why}", [[("📝 Draft", f"t:{key}:draft"), ("⏭ Skip", f"t:{key}:skip")]], kind="triage")
 
     def position(self, t: Turn) -> int:
         return [x for x in self.ordered_turns() if x.kind != "chat"].index(t) + 1
@@ -1409,6 +1431,9 @@ class Bot:
         return "chat", "chat"
 
     async def on_message(self, msg: dict) -> None:
+        if msg.get("voice") or msg.get("audio"):
+            self.spawn(self.on_voice(msg))      # transcription runs in a thread; don't hold up polling
+            return
         text = (msg.get("text") or "").strip()
         if not text:
             return
@@ -1452,6 +1477,9 @@ class Bot:
             if action == "go":
                 await mark("▶️ queued")
                 await self.enqueue(key)
+            elif action == "draft":
+                await mark("📝 drafting", edit=False)
+                await self.start_draft(key)
             else:
                 if self.store.get(key) is None:
                     self.store.create_task(key, "jira", "", {}, status="skipped")
@@ -1485,6 +1513,25 @@ class Bot:
             elif action == "skip":
                 await self.skip_task(tid)
                 await mark("⏭ skipped")
+            elif action == "dismiss":
+                d = self.store.details(tid)
+                if tid.startswith("RV-") and d.get("pr_key"):
+                    self.store.kv_set(f"prrev_dismissed:{d['pr_key']}", "1")
+                self.store.set_status(tid, "skipped") if self.store.get(tid) else None
+                await mark("🙈 dismissed (no further auto-reviews of that PR)" if tid.startswith("RV-") else "🙈 dismissed")
+            elif action == "rereview":
+                row = self.store.get(tid)
+                if row is None or tid in self.slots or any(t.task_id == tid for t in self.turns):
+                    await mark("already queued/running", edit=False)
+                else:
+                    self.enqueue_turn(tid, "prreview", None, PRIO_REVIEW)
+                    await mark("🔁 queued", edit=False)
+            elif action == "startspec":
+                await mark("▶️ starting with this spec")
+                await self.start_with_spec(tid)
+            elif action == "fixit":
+                await mark("▶️ task created")
+                await self.fix_from_investigation(tid)
             elif action == "ignore":
                 self.store.add_event(tid, "note", "PR feedback ignored")
                 await mark("🙈 ignored")
@@ -1494,6 +1541,15 @@ class Bot:
                 await self.say(tid, "💬 reply to this message with your follow-up (it goes to this task's session).", kind="hint")
             else:
                 await mark("unknown action", edit=False)
+            return
+        if data.startswith("lg:"):
+            _, sig, _ = data.split(":", 2)
+            await mark("🔍 investigating", edit=False)
+            await self.start_investigation(sig)
+            return
+        if data.startswith("hk:"):
+            label = await self.housekeeping_callback(data)
+            await mark(f"→ {label}")
             return
         pid, _, val = data.partition(":")
         fut = self.pending.get(pid)
@@ -1541,14 +1597,14 @@ class Bot:
             await self.tg.send(
                 "workbot commands\n"
                 "/task <desc> – new ad-hoc task (queued right away)\n/tasks – open tasks + buttons\n"
-                "/focus ID – plain messages go to this task\n/resume ID [extra] – continue a task's session\n"
+                "/focus ID – plain messages go to this task\n/port ID community|enterprise – port a finished task to the other edition\n/logs – new dev error signatures today\n/resume ID [extra] – continue a task's session\n"
                 "/done ID – close a task\n/log ID – last events\n"
                 "/status – running slots, queue, locks, usage limit\n/digest – summary now\n/overnight – keep working past sign-off until the queue drains\n"
                 "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work KEY [context] – queue a ticket\n/skip KEY – drop a ticket\n"
                 "/queue – show queue\n"
                 "/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – reset the scratch chat session\n/quit – shut down\n\n"
-                "Reply to any [TASK] message to talk to that task's session. Plain text goes to my open question, "
-                "else the focused task, else a scratch chat."
+                "Reply to any [TASK] message to talk to that task's session. Plain text (or a voice note, transcribed locally) goes to my open question, "
+                "else the focused task, else a scratch chat. Private drafts I send: PR pre-reviews (RV-n), spec drafts (📝), error investigations (🔍); I never post anywhere for you."
             )
         elif cmd == "/status":
             counts: dict[str, int] = {}
@@ -1598,6 +1654,11 @@ class Bot:
         elif cmd == "/resume" and arg:
             tid, _, extra = arg.partition(" ")
             await self.resume_task(tid.upper(), extra.strip())
+        elif cmd == "/port":
+            parts = arg.split()
+            await self.port_task(parts[0].upper() if parts else "", parts[1] if len(parts) > 1 else "")
+        elif cmd == "/logs":
+            await self.logs_command()
         elif cmd == "/digest":
             await self.send_digest()
         elif cmd == "/overnight":
@@ -1679,6 +1740,389 @@ class Bot:
                 except Exception:
                     log.exception("handling update failed")
 
+    # ═════════ stage B: private drafts (PR pre-reviews, spec drafts, error investigations), voice, port, housekeeping ═════════
+    def spawn(self, coro) -> "asyncio.Task":
+        t = asyncio.create_task(coro)
+        self.bg.add(t)
+        t.add_done_callback(self.bg.discard)
+        return t
+
+    async def readonly_query(self, tid: str, prompt: str, schema: dict, opts: ClaudeAgentOptions) -> tuple[dict | None, bool]:
+        """One-shot read-only research session with structured output. Returns (output, rate_limited)."""
+        result = None
+        try:
+            async def go():
+                nonlocal result
+                async for m in query(prompt=prompt, options=opts):
+                    if isinstance(m, RateLimitEvent):
+                        self.note_rate_limit(m.rate_limit_info)
+                    elif isinstance(m, ResultMessage):
+                        result = m
+            await asyncio.wait_for(go(), 900)
+        except Exception as e:
+            log.warning("readonly session failed: %s", type(e).__name__)
+            return None, False
+        if result is not None:
+            self.add_cost(tid, result.total_cost_usd or 0)
+        if result is None or result.is_error:
+            limited = result is not None and self.is_rate_limited(Outcome(result, result.result or "", True))
+            return None, limited
+        out = result.structured_output
+        return (out if isinstance(out, dict) else None), False
+
+    def ro_options(self, cwd: str, allowed: list[str], hook, setting_sources: list[str], env: dict | None = None) -> ClaudeAgentOptions:
+        shell = any(x.startswith("Bash") for x in allowed)
+        return ClaudeAgentOptions(
+            cwd=cwd, setting_sources=setting_sources, tools=["Read", "Grep", "Glob"] + (["Bash"] if shell else []),
+            allowed_tools=allowed, permission_mode="dontAsk",
+            hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[hook], timeout=30, on_failure="block")]},
+            model=MODEL, effort=self.effort, max_turns=40, env={**self.ro_env, **(env or {})},
+            stderr=lambda line: log.debug("cli: %s", line),
+        )
+
+    async def run_readonly_turn(self, sess: "Session", turn: Turn, task) -> None:
+        """prreview | draft | investigate: private one-shot research, result sent to the owner as a draft."""
+        tid, kind = turn.task_id, turn.kind
+        d = self.store.details(tid)
+        sess.kind, sess.turn, sess.busy = kind, turn, True
+        try:
+            if kind == "prreview":
+                self.store.set_status(tid, "working", priority=0)
+                tok = await self.gh_token(d.get("account", ""))
+                if not tok:
+                    raise RuntimeError(f"no gh token for {d.get('account')}")
+                local = WORK_DIR / d.get("repo", "").split("/")[-1]
+                (STATE_DIR / "tmp").mkdir(exist_ok=True)
+                opts = self.ro_options(str(local if local.is_dir() else STATE_DIR / "tmp"), readonly.PRREVIEW_ALLOWED,
+                                       readonly.prreview_hook, [], {"GH_TOKEN": tok, "GH_PROMPT_DISABLED": "1"})
+                schema, prompt = readonly.PRREVIEW_SCHEMA, readonly.PRREVIEW_PROMPT.format(
+                    url=d["url"], title=d.get("title", ""), author=d.get("author", "?"))
+            elif kind == "draft":
+                self.store.merge_details(tid, drafting=True)
+                opts = self.ro_options(str(self.work_dir), readonly.RESEARCH_ALLOWED, readonly.research_hook, list(self.setting_sources))
+                schema, prompt = readonly.SPEC_SCHEMA, readonly.SPEC_PROMPT.format(
+                    key=tid, title=task["title"], why=d.get("question") or d.get("reason") or "unclear scope",
+                    details=json.dumps({k: d.get(k) for k in ("description", "comments", "type", "priority", "labels", "reason", "question")}, indent=1)[:6000])
+            else:  # investigate
+                self.store.set_status(tid, "working", priority=0)
+                opts = self.ro_options(str(self.work_dir), readonly.RESEARCH_ALLOWED, readonly.research_hook, list(self.setting_sources))
+                schema, prompt = readonly.INVESTIGATE_SCHEMA, readonly.INVESTIGATE_PROMPT.format(
+                    target=d.get("target", "?"), sig=d.get("norm", ""), count=d.get("count", 1), sample=d.get("sample", "")[:2500])
+            opts.output_format = {"type": "json_schema", "schema": schema}
+            out, limited = await self.readonly_query(tid, prompt, schema, opts)
+            if limited:
+                r = self.rl.get("resets_at") if self.rl else None
+                until = float(r) if r and float(r) > time.time() else time.time() + 900
+                self.rl_until = max(self.rl_until, until)
+                self.enqueue_turn(tid, kind, turn.prompt, turn.priority, not_before=until)
+                await self.say(tid, f"⏳ rate limited: {kind} re-queued for after {dt.datetime.fromtimestamp(until):%H:%M}", kind="status")
+                return
+            if out is None:
+                raise RuntimeError("the research session returned no structured result")
+            if kind == "prreview":
+                text = readonly.format_prreview(tid, d, out)
+                self.store.update(tid, summary=text[:4000])
+                self.store.set_status(tid, "done")
+                self.store.add_event(tid, "review", f"PR pre-review: {len(out.get('findings') or [])} finding(s) for {d.get('pr_key')} @ {d.get('head_sha', '')[:8]}")
+                await self.say(tid, text, [[("🙈 Dismiss", f"k:{tid}:dismiss"), ("🔁 Re-review", f"k:{tid}:rereview")]], kind="prreview")
+            elif kind == "draft":
+                text = readonly.format_spec(tid, task["title"], out)
+                self.store.merge_details(tid, spec=out.get("spec", ""), spec_questions=out.get("questions", []),
+                                         repos=out.get("repos") or d.get("repos") or [], drafting=False)
+                self.store.add_event(tid, "note", "draft spec produced (read-only research)")
+                await self.say(tid, text, [[("▶️ Start with this spec", f"k:{tid}:startspec"), ("⏭ Skip", f"k:{tid}:skip")]], kind="draft")
+            else:
+                text = readonly.format_investigation(tid, d, out)
+                self.store.merge_details(tid, investigation=out)
+                self.store.set_status(tid, "done")
+                self.store.add_event(tid, "note", f"investigation: {short(out.get('likely_cause', ''), 200)}")
+                await self.say(tid, text, [[("▶️ Fix it", f"k:{tid}:fixit"), ("⏭ Dismiss", f"k:{tid}:dismiss")]], kind="investigation")
+        except Exception as e:
+            log.warning("%s turn for %s failed: %s", kind, tid, type(e).__name__)
+            if kind == "draft":
+                self.store.merge_details(tid, drafting=False)
+            else:
+                self.store.set_status(tid, "done")
+            self.store.add_event(tid, "error", f"{kind} failed: {type(e).__name__}: {short(e, 200)}")
+            await self.say(tid, f"⚠️ {kind} failed: {type(e).__name__}: {short(e, 160)}", kind="status")
+        finally:
+            sess.busy, sess.turn = False, None
+
+    # ── PR pre-reviews (private drafts; nothing is ever posted) ──
+    def working_hours(self, now: dt.datetime | None = None) -> bool:
+        now = now or dt.datetime.now()
+        return now.weekday() < 5 and START_HOUR <= now.hour < QUIT_HOUR
+
+    async def queue_pr_review(self, p: dict) -> str:
+        key = f"{p['repo']}#{p['number']}"
+        rid = self.store.kv_get(f"prrev:{key}")
+        details = {"url": p["url"], "repo": p["repo"], "number": p["number"], "title": p["title"], "author": p["author"],
+                   "head_sha": p["head_sha"], "account": p["account"], "pr_key": key}
+        if rid and self.store.get(rid):
+            self.store.merge_details(rid, **details)
+            row = self.store.get(rid)
+            if row["status"] in ("queued", "working"):
+                return rid
+            self.store.update(rid, title=p["title"])
+        else:
+            n = int(self.store.kv_get("rv_seq", "0") or 0) + 1
+            self.store.kv_set("rv_seq", str(n))
+            rid = f"RV-{n}"
+            self.store.create_task(rid, "review", p["title"], details, status="triaged")
+            self.store.kv_set(f"prrev:{key}", rid)
+        self.store.add_event(rid, "note", f"queued pre-review of {key} @ {p['head_sha'][:8]}")
+        self.enqueue_turn(rid, "prreview", None, PRIO_REVIEW)
+        return rid
+
+    async def check_review_requests(self) -> list[str]:
+        """New PR or new head SHA where the owner is a requested reviewer -> queue a private pre-review."""
+        queued, seen_urls = [], set()
+        for acct in prreview.ACCOUNTS:
+            try:
+                prs_ = await self.gh_review_requests(acct)
+            except Exception as e:
+                log.warning("review-request listing failed for %s: %s", acct, type(e).__name__)
+                continue
+            for p in prs_:
+                if p["url"] in seen_urls:
+                    continue
+                seen_urls.add(p["url"])
+                key = f"{p['repo']}#{p['number']}"
+                if self.store.kv_get(f"prrev_dismissed:{key}") or self.store.pr_seen(key, p["head_sha"]):
+                    continue
+                self.store.pr_mark(key, p["head_sha"])
+                queued.append(await self.queue_pr_review(p))
+        return queued
+
+    async def prreview_watcher(self) -> None:
+        await asyncio.sleep(40)
+        while True:
+            try:
+                if self.working_hours():
+                    await self.check_review_requests()
+            except Exception:
+                log.exception("review-request watcher failed")
+            await asyncio.sleep(900)
+
+    # ── 🟡 tickets: draft a spec ──
+    async def start_draft(self, key: str) -> None:
+        row = self.store.get(key)
+        if row is None:
+            self.store.create_task(key, "jira", "", {}, status="triaged")
+        elif self.store.details(key).get("drafting") or any(t.task_id == key and t.kind == "draft" for t in self.turns) \
+                or (key in self.slots):
+            await self.say(key, "📝 already drafting…", kind="status")
+            return
+        self.enqueue_turn(key, "draft", None, PRIO_RESEARCH)
+        await self.say(key, "📝 drafting a spec: read-only research over the codebase, results as a draft for you…", kind="status")
+
+    async def start_with_spec(self, key: str) -> None:
+        d = self.store.details(key)
+        spec = d.get("spec") or ""
+        if not spec:
+            await self.say(key, "no draft spec stored for this ticket", kind="status")
+            return
+        qs = "\n".join(f"- {q}" for q in d.get("spec_questions") or [])
+        self.store.merge_details(key, extra_context=(
+            "Draft spec from a read-only research pass, approved by Owner as the starting point (the questions below "
+            f"for the reporter are still unanswered; make the least risky assumption or ask_human):\n{spec}\nOpen questions:\n{qs}"))
+        await self.enqueue(key)
+
+    # ── dev error-log watcher ──
+    async def check_logs(self) -> list[str]:
+        """Scan the owner's dev containers; notify (batched, capped at 10/day) only about NEW signatures."""
+        new: list[tuple[str, str, dict]] = []
+        for t in logwatch.owner_targets():
+            try:
+                text = await self.fetch_logs(t)
+            except Exception as e:
+                day = dt.date.today().isoformat()
+                if self.store.kv_get(f"logfail:{t['label']}") != day:
+                    self.store.kv_set(f"logfail:{t['label']}", day)
+                    await self.tg.send(f"🪵 can't read logs for {t['label']} ({type(e).__name__}); will keep trying quietly today")
+                log.warning("log fetch %s failed: %s", t["label"], type(e).__name__)
+                continue
+            for sig, info in logwatch.scan(text).items():
+                if self.store.sig_upsert(sig, t["label"], info["sample"], info["count"]):
+                    new.append((t["label"], sig, info))
+        if not new:
+            return []
+        day_key = f"logs_notified:{dt.date.today().isoformat()}"
+        used = int(self.store.kv_get(day_key, "0") or 0)
+        room = max(0, MAX_LOG_NOTIFS_PER_DAY - used)
+        batch, suppressed = new[:room], len(new) - len(new[:room])
+        if batch:
+            lines = [f"🪵 {len(batch)} new error signature(s) on your dev containers"]
+            for label, sig, info in batch:
+                lines.append(f"• {sig} [{label}] ×{info['count']}: {short(info['norm'], 150)}")
+            if suppressed:
+                lines.append(f"(+{suppressed} more not shown: daily cap of {MAX_LOG_NOTIFS_PER_DAY} reached; /logs lists them)")
+            self.store.kv_set(day_key, str(used + len(batch)))
+            for _, sig, _ in batch:
+                self.store.sig_mark_notified(sig)
+            await self.say("LOGS", "\n".join(lines),
+                           [[(f"🔍 {sig[:6]} · {short(info['norm'], 28)}", f"lg:{sig}:inv")] for _, sig, info in batch], kind="logs")
+        return [s for _, s, _ in batch]
+
+    async def log_watcher(self) -> None:
+        await asyncio.sleep(60)
+        while True:
+            try:
+                if self.working_hours():
+                    await self.check_logs()
+            except Exception:
+                log.exception("log watcher failed")
+            await asyncio.sleep(900)
+
+    async def start_investigation(self, sig: str) -> None:
+        row = self.store.sig_get(sig)
+        if row is None:
+            await self.tg.send(f"unknown signature {sig}")
+            return
+        existing = self.store.kv_get(f"inv:{sig}")
+        if existing and self.store.get(existing) and self.store.get(existing)["status"] in ("queued", "working"):
+            await self.say(existing, "🔍 already investigating", kind="status")
+            return
+        n = int(self.store.kv_get("lg_seq", "0") or 0) + 1
+        self.store.kv_set("lg_seq", str(n))
+        lid = f"LG-{n}"
+        self.store.create_task(lid, "logs", f"{row['target']}: {short(row['sample'], 60)}",
+                               {"sig": sig, "target": row["target"], "norm": logwatch.signature(row["sample"])[1],
+                                "sample": row["sample"], "count": row["count"]}, status="triaged")
+        self.store.kv_set(f"inv:{sig}", lid)
+        self.enqueue_turn(lid, "investigate", None, PRIO_RESEARCH)
+        await self.say(lid, f"🔍 investigating {sig} (read-only analysis, nothing is changed)…", kind="status")
+
+    async def fix_from_investigation(self, lid: str) -> None:
+        d = self.store.details(lid)
+        inv = d.get("investigation") or {}
+        if not inv:
+            await self.say(lid, "no investigation stored", kind="status")
+            return
+        desc = (f"Fix a dev error seen on {d.get('target')} (signature {d.get('sig')}).\nSample log line: {d.get('sample', '')[:400]}\n"
+                f"Likely cause: {inv.get('likely_cause')}\nEvidence: {'; '.join(inv.get('evidence') or [])}\n"
+                f"Proposed fix: {inv.get('proposed_fix')}\nRepo: {inv.get('repo')} (confidence {inv.get('confidence')}). "
+                "Verify the diagnosis in the code before changing anything.")
+        tid = self.store.next_adhoc_id()
+        self.store.create_task(tid, "adhoc", short(f"fix {d.get('target')}: {inv.get('likely_cause', '')}", 80),
+                               {"description": desc, "from_logs": lid, "repos": [inv.get("repo")] if inv.get("repo") else []}, status="triaged")
+        t = self.enqueue_turn(tid, "work", None, PRIO_NORMAL)
+        await self.say(tid, f"📥 created from {lid} and queued (position {self.position(t)})", kind="status")
+
+    async def logs_command(self) -> None:
+        start = dt.datetime.combine(dt.date.today(), dt.time.min).isoformat(sep=" ", timespec="seconds")
+        rows = self.store.sigs_since(start)
+        if not rows:
+            await self.tg.send("🪵 no new error signatures today")
+            return
+        await self.say("LOGS", "🪵 new error signatures today\n" + "\n".join(
+            f"• {r['sig']} [{r['target']}] ×{r['count']}{'' if r['notified'] else ' (not notified: cap)'}: {short(r['sample'], 110)}"
+            for r in rows[:25]),
+            [[(f"🔍 {r['sig'][:6]}", f"lg:{r['sig']}:inv")] for r in rows[:10]], kind="logs")
+
+    # ── /port ──
+    async def port_task(self, src_id: str, edition_arg: str) -> None:
+        src = self.store.get(src_id)
+        edition = porting.EDITIONS.get(edition_arg.lower())
+        if src is None or edition is None:
+            await self.tg.send("usage: /port <TASK-ID> community|enterprise")
+            return
+        summary = await asyncio.to_thread(porting.diff_summary, src["worktree"])
+        tid = self.store.next_adhoc_id()
+        self.store.create_task(tid, "adhoc", short(f"port {src_id} to {edition}: {src['title']}", 80),
+                               {"description": porting.build_prompt(src, edition, summary), "ported_from": src_id,
+                                "edition": edition, "repos": [src["repo"]] if src["repo"] else []}, status="triaged")
+        self.store.add_event(src_id, "note", f"ported to {edition} as {tid}")
+        t = self.enqueue_turn(tid, "work", None, PRIO_NORMAL)
+        await self.say(tid, f"📥 port of {src_id} to {edition} queued (position {self.position(t)}); fresh worktree off the {edition} base, normal plan/deploy/review flow", kind="status")
+
+    # ── voice notes (transcribed locally; audio is deleted right after) ──
+    async def on_voice(self, msg: dict) -> None:
+        media = msg.get("voice") or msg.get("audio") or {}
+        file_id = media.get("file_id")
+        if not file_id:
+            return
+        dest = STATE_DIR / "tmp" / f"voice-{msg.get('message_id', 0)}-{int(time.time())}.ogg"
+        try:
+            got = await self.tg.download_file(file_id, dest)
+            if not got:
+                await self.tg.send("🎙 couldn't download that voice note (too big, or Telegram refused)")
+                return
+            try:
+                text = await asyncio.to_thread(self.transcribe, got)
+            except Exception as e:
+                log.warning("transcription failed: %s", type(e).__name__)
+                await self.tg.send(f"🎙 couldn't transcribe that ({type(e).__name__}: {short(e, 120)})")
+                return
+        finally:
+            try:
+                dest.unlink(missing_ok=True)       # the audio never outlives this call
+            except OSError:
+                pass
+        if not text:
+            await self.tg.send("🎙 heard nothing")
+            return
+        await self.tg.send(f"🎙 heard: {text}")
+        synthetic = {"text": text, "reply_to_message": msg.get("reply_to_message"), "chat": msg.get("chat"), "from": msg.get("from")}
+        await self.on_message(synthetic)
+
+    # ── morning housekeeping ──
+    async def morning_housekeeping(self) -> str:
+        """fetch (only), stale-worktree cleanup, leftover dev servers. Sends cards; returns a one-line summary."""
+        parts = []
+        try:
+            paths = await asyncio.to_thread(morning.repos_with_tasks, self.store, self.work_dir)
+            ok, failed = await morning.fetch_repos(paths)
+            parts.append(f"fetched {ok}/{len(paths)} repos" + (f" (failed: {', '.join(failed)})" if failed else ""))
+            safe, needs = await asyncio.to_thread(morning.scan_worktrees, self.store, self.work_dir)
+            removed = 0
+            for tid, wt in safe:
+                good, out = await asyncio.to_thread(morning.remove_worktree, wt, False)
+                if good:
+                    removed += 1
+                    self.store.add_event(tid, "note", f"worktree {wt.name} removed (clean, pushed/merged)")
+                else:
+                    needs.append((tid, wt, f"remove failed: {out}"))
+            parts.append(f"{removed} stale worktree(s) removed")
+            if needs:
+                self.store.kv_set_json("hk_worktrees", [str(w) for _, w, _ in needs])
+                await self.tg.send("🧹 worktrees of finished tasks that I did NOT remove automatically:\n" + "\n".join(
+                    f"• {tid} {wt} — {why}" for tid, wt, why in needs),
+                    [[("🧹 Remove all (force)", "hk:rm"), ("Keep", "hk:keep")]])
+                parts.append(f"{len(needs)} worktree(s) need your call")
+            held = {lk["target"] for lk in self.store.locks()}
+            busy = set().union(*[self.repos_of(t) for t in self.slots]) if self.slots else set()
+            for s in await asyncio.to_thread(morning.leftover_dev_servers, held, busy):
+                await self.tg.send(f"🖥 leftover `next dev` on :{s['port']} (pid {s['pid']}, cwd {s['cwd']}) not held by any task or lock. Stop it?",
+                                   [[(f"🛑 Stop :{s['port']}", f"hk:stop:{s['port']}:{s['pid']}"), ("Keep", "hk:keep")]])
+                parts.append(f"dev server on :{s['port']} needs your call")
+        except Exception as e:
+            log.exception("morning housekeeping failed")
+            parts.append(f"housekeeping error ({type(e).__name__})")
+        return "🧹 housekeeping: " + "; ".join(parts)
+
+    async def housekeeping_callback(self, data: str) -> str:
+        if data == "hk:keep":
+            return "kept"
+        if data == "hk:rm":
+            paths = self.store.kv_json("hk_worktrees", []) or []
+            self.store.kv_set("hk_worktrees", None)
+            n = 0
+            for p in paths:
+                wt = Path(p)
+                if self.work_dir.resolve() in wt.resolve().parents:
+                    ok, _ = await asyncio.to_thread(morning.remove_worktree, wt, True)
+                    n += ok
+            return f"removed {n}/{len(paths)}"
+        if data.startswith("hk:stop:"):
+            _, _, port, pid = data.split(":")
+            cur = await asyncio.to_thread(morning.leftover_dev_servers, set(), set())
+            if any(s["pid"] == int(pid) and s["port"] == int(port) for s in cur):
+                os.kill(int(pid), 15)
+                return f"stopped :{port}"
+            return "no longer running"
+        return "?"
+
     # ── lifecycle ──
     def should_quit(self, now: dt.datetime) -> bool:
         """Sign-off rule (pure; tested): not before this instance's quit_at (QUIT_HOUR today, or the next weekday's
@@ -1698,7 +2142,8 @@ class Bot:
         self.store.kv_set("morning_date", dt.date.today().isoformat())
         self.store.kv_set("recap_date", dt.date.today().isoformat())
         try:
-            await self.tg.send(render_standup(self.store, open_questions=self.open_questions()))
+            hk_line = await self.morning_housekeeping()
+            await self.tg.send(render_standup(self.store, open_questions=self.open_questions()) + "\n\n" + hk_line)
             await self.triage(announce_empty=True)
         except Exception:
             log.exception("morning routine failed")
@@ -1731,6 +2176,12 @@ class Bot:
     async def recover(self) -> None:
         """Startup: working/shipping leftovers -> interrupted (+ Resume button); restore the persisted queue."""
         for t in self.store.by_status("working", "shipping"):
+            if t["source"] == "review":                # private one-shot research: just run it again
+                self.enqueue_turn(t["id"], "prreview", None, PRIO_REVIEW)
+                continue
+            if t["source"] == "logs":                  # investigations are tap-triggered: the owner can tap again
+                self.store.set_status(t["id"], "done")
+                continue
             self.store.kv_set(f"interrupted_from:{t['id']}", t["status"])
             self.store.set_status(t["id"], "interrupted")
             self.store.add_event(t["id"], "note", f"interrupted by restart (was {t['status']})")
@@ -1749,7 +2200,7 @@ class Bot:
         await self.tg.send(f"🤖 workbot up ({dt.datetime.now():%a %H:%M}). /help for commands.")
         await self.recover()
         worker = asyncio.create_task(self.worker())
-        tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher())]
+        tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(), self.prreview_watcher(), self.log_watcher())]
         await self.stop_event.wait()
         for t in tasks:
             t.cancel()

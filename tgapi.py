@@ -89,6 +89,30 @@ class Telegram:
         )
         return r["message_id"] if r else None
 
+    async def download_file(self, file_id: str, dest: Path, max_bytes: int = 20 * 1024 * 1024) -> Path | None:
+        """getFile + download to `dest` (Bot API limit 20MB). The file URL embeds the token: never logged."""
+        info = await self.call("getFile", file_id=file_id)
+        if not info or not info.get("file_path"):
+            return None
+        if info.get("file_size", 0) > max_bytes:
+            return None
+        try:
+            async with self.http.stream("GET", f"https://api.telegram.org/file/bot{self.base.rsplit('/bot', 1)[1]}/{info['file_path']}") as r:
+                if r.status_code != 200:
+                    return None
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                n = 0
+                with dest.open("wb") as fh:
+                    async for chunk in r.aiter_bytes():
+                        n += len(chunk)
+                        if n > max_bytes:
+                            return None
+                        fh.write(chunk)
+            return dest
+        except (httpx.HTTPError, OSError) as e:
+            log.warning("telegram download error: %s", type(e).__name__)   # never str(e): may embed the URL
+            return None
+
     async def edit(self, message_id: int, text: str) -> None:
         await self.call("editMessageText", chat_id=self.chat_id, message_id=message_id, text=text[:4000])
 

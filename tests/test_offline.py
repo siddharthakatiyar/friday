@@ -1150,6 +1150,381 @@ def test_rules_memory_and_help():
             assert w in b.tg.last(), w
 
 
+# ───────────────────────── v4 stage B ─────────────────────────
+
+class FakeVoiceTG(FakeTG):
+    def __init__(self, src: Path | None = None):
+        super().__init__()
+        self.src = src
+
+    async def download_file(self, file_id, dest, max_bytes=0):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(self.src.read_bytes() if self.src else b"")
+        return dest
+
+
+def write_wav(path: Path, secs: float = 0.5, rate: int = 22050) -> None:
+    import math
+    import struct
+    import wave
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"".join(struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * i / rate))) for i in range(int(rate * secs))))
+
+
+@test
+def test_voice_decode_both_paths():
+    import numpy as np
+    import voice
+    with tempfile.TemporaryDirectory() as d:
+        wav = Path(d) / "a.wav"
+        write_wav(wav)
+        a = voice.decode_pyav(wav)
+        assert a.dtype == np.float32 and a.ndim == 1 and abs(len(a) - 8000) < 200 and 0.1 < float(abs(a).max()) < 1.0
+        b = voice.decode_audio(wav, prefer_ffmpeg=False)
+        assert np.allclose(a, b)
+        import shutil
+        if shutil.which("ffmpeg"):
+            c = voice.decode_ffmpeg(wav)
+            assert abs(len(c) - len(a)) < 200 and c.dtype == np.float32
+        assert voice.transcribe.__doc__ and "mlx-community" in voice.MODEL
+
+
+@test
+async def test_voice_message_flow():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "in.ogg"
+        src.write_bytes(b"fake-audio")
+        b = botmod.Bot(tg=FakeVoiceTG(src), store=Store(Path(d) / "t.db"), force=True)
+        b.store.create_task("PROJ-9", "jira", "nine", status="review")
+        mid = await b.say("PROJ-9", "report", kind="report")
+        seen_paths = []
+
+        def fake_transcribe(path):
+            seen_paths.append(path)
+            assert path.exists() and path.read_bytes() == b"fake-audio"
+            return "also rename the helper"
+        b.transcribe = fake_transcribe
+        await b.on_message({"message_id": 5, "voice": {"file_id": "F1", "duration": 3}, "reply_to_message": {"message_id": mid}})
+        await asyncio.gather(*list(b.bg))
+        assert any(m[1] == "🎙 heard: also rename the helper" for m in b.tg.sent)
+        t = b.turns[-1]
+        assert (t.task_id, t.kind, t.prompt) == ("PROJ-9", "chat", "also rename the helper")   # threaded like typed text
+        assert seen_paths and not seen_paths[0].exists()                                    # audio deleted afterwards
+        # transcription failure: still deleted, user told, nothing queued
+        n = len(b.turns)
+
+        def boom(path):
+            seen_paths.append(path)
+            raise RuntimeError("model missing")
+        b.transcribe = boom
+        await b.on_message({"message_id": 6, "audio": {"file_id": "F2"}})
+        await asyncio.gather(*list(b.bg))
+        assert not seen_paths[-1].exists() and len(b.turns) == n and "couldn't transcribe" in b.tg.last()
+        b.transcribe = lambda p: ""
+        await b.on_message({"message_id": 7, "voice": {"file_id": "F3"}})
+        await asyncio.gather(*list(b.bg))
+        assert "heard nothing" in b.tg.last()
+
+
+@test
+async def test_pr_prereview_flow():
+    import readonly
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        pr1 = {"url": "https://github.com/example-org/api/pull/7", "repo": "example-org/api", "number": 7, "title": "Add cache",
+               "author": "bob", "head_sha": "a" * 40}
+        calls = []
+
+        async def lister(acct):
+            calls.append(acct)
+            return [dict(pr1, account=acct)] if acct == "example-user" else [dict(pr1, account=acct)]
+        b.gh_review_requests = lister
+        q = await b.check_review_requests()
+        assert calls == ["example-user-work", "example-user"] and q == ["RV-1"]       # same PR on both accounts -> once
+        t = b.turns[-1]
+        assert (t.task_id, t.kind, t.priority) == ("RV-1", "prreview", -10)
+        assert b.store.pr_seen("example-org/api#7", "a" * 40) and b.store.get("RV-1")["source"] == "review"
+        assert await b.check_review_requests() == []                                    # same head sha: nothing new
+        pr1["head_sha"] = "b" * 40
+        b.turns.clear()
+        b.store.set_status("RV-1", "done")
+        assert await b.check_review_requests() == ["RV-1"] and b.turns[-1].kind == "prreview"   # new commits: same task re-queued
+        assert b.store.details("RV-1")["head_sha"] == "b" * 40
+        # only during working hours (or overnight)
+        wk, night = dt.datetime(2026, 11, 4, 10, 0), dt.datetime(2026, 11, 4, 22, 0)
+        assert b.turn_allowed(b.turns[-1], wk) and not b.turn_allowed(b.turns[-1], night)
+        b.store.kv_set("overnight", "1")
+        assert b.turn_allowed(b.turns[-1], night)
+        # dismiss -> never auto-reviewed again
+        b.turns.clear()
+        await b.on_callback({"id": "c", "data": "k:RV-1:dismiss", "message": {"message_id": 1, "text": "x"}})
+        pr1["head_sha"] = "c" * 40
+        assert await b.check_review_requests() == []
+        # the draft: ranked findings with file:line + ready-to-paste text, Dismiss / Re-review buttons, nothing posted
+        b.store.create_task("RV-9", "review", "Add cache", dict(pr1, pr_key="example-org/api#7", account="example-user-work"), status="queued")
+        turn = botmod.Turn("RV-9", "prreview", None, -10)
+
+        async def fake_ro(tid, prompt, schema, opts):
+            assert "gh pr diff https://github.com/example-org/api/pull/7" in prompt and opts.env.get("GH_TOKEN") == "tok-example-user-work"
+            assert opts.permission_mode == "dontAsk" and opts.setting_sources == [] and "Edit" not in opts.tools and "Write" not in opts.tools
+            return {"summary": "Adds a cache.", "findings": [
+                {"file": "b.py", "line": 3, "severity": "low", "title": "nit", "comment": "small thing"},
+                {"file": "a.py", "line": 10, "severity": "high", "title": "stale cache", "comment": "Entries never expire; add a TTL."}]}, False
+
+        async def tok(acct):
+            return f"tok-{acct}"
+        b.readonly_query, b.gh_token = fake_ro, tok
+        sess = b.make_session("RV-9")
+        b.slots["RV-9"] = sess
+        await b.execute(sess, turn)
+        msg = [m for m in b.tg.sent if "PR review draft" in m[1]][-1]
+        assert "private, nothing is posted" in msg[1] and "a.py:10" in msg[1] and "ready to paste: Entries never expire" in msg[1]
+        assert msg[1].index("a.py:10") < msg[1].index("b.py:3")                       # ranked: high before low
+        assert [t_ for t_, _ in msg[2][0]] == ["🙈 Dismiss", "🔁 Re-review"]
+        assert b.store.get("RV-9")["status"] == "done"
+        # read-only hook + GATED_* keep `gh pr review/comment` out
+        ok = lambda c: readonly.prreview_allows("Bash", {"command": c})  # noqa: E731
+        assert ok("gh pr diff https://github.com/o/r/pull/1") and ok("gh pr view 12 --json title,body") and readonly.prreview_allows("Read", {})
+        for bad in ("gh pr review 1 --approve", "gh pr comment 1 -b x", "gh api repos/o/r/pulls/1/reviews -X POST", "gh pr diff 1; rm -rf /",
+                    "gh pr diff 1 --web", "gh pr checkout 1", "curl https://x", "gh pr merge 1"):
+            assert not ok(bad), bad
+        for gated in ("gh pr review 1 --approve", "gh pr comment 1 -b x", "gh api repos/o/r/pulls/1/reviews -X POST"):
+            assert needs_gate("Bash", {"command": gated}, "work") and needs_gate("Bash", {"command": gated}, "ship")
+        assert not readonly.research_allows("Bash", {"command": "ls"}) and not readonly.research_allows("Edit", {})
+
+
+@test
+async def test_triage_cards_and_spec_draft():
+    import json as _json
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+
+        async def fake_list():
+            return [{"key": "PROJ-1"}, {"key": "PROJ-2"}, {"key": "PROJ-3"}]
+
+        async def fake_details(keys):
+            return {k: {"key": k, "summary": f"ticket {k}", "description": "d", "comments": []} for k in keys}
+
+        class FakeResult:
+            subtype, is_error, total_cost_usd, structured_output = "success", False, 0.0, {"tickets": [
+                {"key": "PROJ-1", "ready": True, "reason": "clear", "repos": ["alpha", "beta"], "size": "S"},
+                {"key": "PROJ-2", "ready": False, "reason": "vague", "question": "which endpoint?", "repos": ["alpha"]},
+                {"key": "PROJ-3", "ready": False, "reason": "no acceptance", "repos": []}]}
+
+        async def fake_query(prompt, options):
+            r = FakeResult()
+            r.__class__ = type("R", (ResultMessage,), {})
+            yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
+                                session_id="s", total_cost_usd=0.0, result="", structured_output=FakeResult.structured_output)
+        botmod.list_open_tickets, botmod.ticket_details, botmod.query = fake_list, fake_details, fake_query
+        await b.triage()
+        cards = [m for m in b.tg.sent if m[1].startswith("[PROJ-") and "🟡" in m[1][:14]]
+        assert len(cards) == 2 and all(m[2] and m[2][0][0][0] == "📝 Draft" for m in cards)       # one card per 🟡 ticket
+        assert [d_ for _, d_ in cards[0][2][0]] == ["t:PROJ-2:draft", "t:PROJ-2:skip"]
+        green = [m for m in b.tg.sent if m[1].startswith("[PROJ-1] 🟢")][0]
+        assert "repos: alpha, beta" in green[1] and "multi-repo" in green[1]
+        # 📝 Draft -> read-only research turn (low priority) -> spec + questions with Start / Skip
+        await b.on_callback({"id": "c", "data": "t:PROJ-2:draft", "message": {"message_id": 1, "text": "x"}})
+        t = b.turns[-1]
+        assert (t.task_id, t.kind, t.priority) == ("PROJ-2", "draft", 20) and b.store.get("PROJ-2")["status"] == "triaged"
+        b.turns.remove(t)
+
+        async def fake_ro(tid, prompt, schema, opts):
+            assert opts.permission_mode == "dontAsk" and set(opts.allowed_tools) == {"Read", "Grep", "Glob"} and opts.setting_sources == ["user", "project", "local"]
+            assert "which endpoint?" in prompt
+            return {"spec": "Add GET /x in alpha/routes.ts returning 200.", "repos": ["alpha"], "questions": ["Which auth scope?", "Paginated?"]}, False
+        b.readonly_query = fake_ro
+        sess = b.make_session("PROJ-2")
+        b.slots["PROJ-2"] = sess
+        await b.execute(sess, t)
+        card = [m for m in b.tg.sent if "draft spec for" in m[1]][-1]
+        assert "Which auth scope?" in card[1] and "ready to paste" in card[1]
+        assert [x for x, _ in card[2][0]] == ["▶️ Start with this spec", "⏭ Skip"]
+        await b.on_callback({"id": "c", "data": "k:PROJ-2:startspec", "message": {"message_id": 2, "text": "x"}})
+        assert b.store.get("PROJ-2")["status"] == "queued"
+        assert "GET /x in alpha/routes.ts" in b.store.details("PROJ-2")["extra_context"]
+        from prompts import initial_prompt
+        assert "GET /x in alpha/routes.ts" in initial_prompt("PROJ-2", "jira", "t", b.store.details("PROJ-2"))
+
+
+@test
+async def test_log_watcher():
+    import logwatch
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        tg = logwatch.owner_targets()
+        labels = [t["label"] for t in tg]
+        assert "org-env:owner" in labels and not any(l.endswith(":backend") for l in labels)
+        for t in tg:
+            import devpolicy
+            assert devpolicy.dev_allowed("Bash", {"command": logwatch.build_command(t)}), t
+            assert "--no-log-prefix" in logwatch.build_command(t) and "--since" in logwatch.build_command(t)
+        # signatures: ids/timestamps/numbers stripped, so the same error dedupes
+        a = logwatch.signature('2026-11-04T01:22:33.123Z {"level":"error","msg":"Failed to fetch user 64f0c2a1b3d4e5f6a7b8c9d0 after 3 retries","reqId":"d2719b5e-1c4a-4d9b-9a52-0f1e2d3c4b5a"}')
+        c = logwatch.signature('2026-11-04T09:00:00.001Z {"level":"error","msg":"Failed to fetch user 5e0c2a1b3d4e5f6a7b8c9d11 after 9 retries","reqId":"aaaaaaaa-1c4a-4d9b-9a52-0f1e2d3c4b5a"}')
+        assert a[0] == c[0]
+        assert logwatch.extract_errors("INFO started\nerrors: 0\nERROR boom 1\nTypeError: x is undefined\n") == ["ERROR boom 1", "TypeError: x is undefined"]
+        texts = ["ERROR db connection refused 10.0.0.1:5432\nERROR cannot parse id 12345\n", "ERROR db connection refused 10.0.0.2:5432\n"]
+
+        async def fake_fetch(t):
+            return texts[0] if t["label"] == "org-env:owner" else texts[1]
+        b.fetch_logs = fake_fetch
+        new = await b.check_logs()
+        assert len(new) == 2                                   # org-env: 2 signatures; dev-env's db error normalises to the same one
+        msg = [m for m in b.tg.sent if "new error signature" in m[1]][-1]
+        assert len(msg[2]) == 2 and all(row[0][1].startswith("lg:") and row[0][0].startswith("🔍") for row in msg[2])
+        n_msgs = len(b.tg.sent)
+        assert await b.check_logs() == [] and len(b.tg.sent) == n_msgs   # nothing new: silent
+        # cap: 10 notified signatures per day, extra ones are recorded but not announced
+        texts[0] = "\n".join(f"ERROR unique failure kind_{chr(97 + i)}{chr(97 + i)}{chr(97 + i)} happened" for i in range(14))
+        new = await b.check_logs()
+        assert len(new) == 8                                   # 2 already used today, room for 8
+        assert "(+6 more not shown" in [m for m in b.tg.sent if "new error signature" in m[1]][-1][1]
+        assert int(b.store.kv_get(f"logs_notified:{dt.date.today().isoformat()}")) == 10
+        # investigate only on tap; result has Fix it; Fix it creates a normal task
+        sig = new[0]
+        assert not [t for t in b.turns if t.kind == "investigate"]
+        await b.on_callback({"id": "c", "data": f"lg:{sig}:inv", "message": {"message_id": 1, "text": "x"}})
+        t = b.turns[-1]
+        assert (t.kind, t.task_id) == ("investigate", "LG-1")
+        b.turns.remove(t)
+
+        async def fake_ro(tid, prompt, schema, opts):
+            assert set(opts.allowed_tools) == {"Read", "Grep", "Glob"}
+            return {"likely_cause": "missing await in repo.ts", "evidence": ["src/repo.ts:42"], "proposed_fix": "await the call", "repo": "dev-backend-v2", "confidence": "medium"}, False
+        b.readonly_query = fake_ro
+        sess = b.make_session("LG-1")
+        b.slots["LG-1"] = sess
+        await b.execute(sess, t)
+        card = [m for m in b.tg.sent if "missing await" in m[1]][-1]
+        assert [x for x, _ in card[2][0]] == ["▶️ Fix it", "⏭ Dismiss"]
+        await b.on_callback({"id": "c", "data": "k:LG-1:fixit", "message": {"message_id": 1, "text": "x"}})
+        t2 = b.store.get("T-1")
+        assert t2["source"] == "adhoc" and "missing await in repo.ts" in b.store.details("T-1")["description"] and b.turns[-1].task_id == "T-1"
+        # unreadable host: one quiet notice per day
+        async def bad_fetch(t):
+            raise RuntimeError("ssh: connection refused")
+        b.fetch_logs = bad_fetch
+        await b.check_logs()
+        await b.check_logs()
+        assert sum("can't read logs for org-env:owner" in m[1] for m in b.tg.sent) == 1
+
+
+@test
+async def test_port_command():
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d).resolve()
+        repo = git_repo(dd, "acme-frontend", worktree="wt-fe")
+        import subprocess
+        (dd / "wt-fe" / "f.ts").write_text("export const x = 1\n")
+        subprocess.run(f"git -C {dd}/wt-fe add -A && git -C {dd}/wt-fe -c user.email=a@b -c user.name=x commit -q -m feat", shell=True, check=True)
+        b = new_bot(dd)
+        b.store.create_task("PROJ-5", "jira", "Add widget", status="done")
+        b.store.update("PROJ-5", repo="acme-frontend", branch="feature/x", worktree=str(dd / "wt-fe"), pr_url="https://github.com/o/r/pull/3", summary="did it")
+        await b.on_command("/port PROJ-5 enterprise")
+        t = b.store.get("T-1")
+        desc = b.store.details("T-1")["description"]
+        assert t["source"] == "adhoc" and b.store.details("T-1")["ported_from"] == "PROJ-5" and b.turns[-1].task_id == "T-1"
+        for needle in ("feature/x", str(dd / "wt-fe"), "f.ts", "origin/edition/enterprise", ":3001", "origin/community", ":3000", "DIFFERENT file layouts",
+                       "FRESH git worktree", "propose_plan"):
+            assert needle in desc, needle
+        await b.on_command("/port PROJ-5 community")
+        assert "port of PROJ-5 to community" in b.tg.last() and "Port task PROJ-5" in b.store.details("T-2")["description"]
+        await b.on_command("/port PROJ-5 nonsense")
+        assert "usage: /port" in b.tg.last()
+
+
+@test
+async def test_morning_housekeeping():
+    import subprocess
+    import morning
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d).resolve()
+
+        def sh(c, cwd=None):
+            subprocess.run(c, shell=True, check=True, cwd=cwd, capture_output=True)
+        ident = "-c user.email=a@b -c user.name=x"
+        sh(f"git init -q --bare -b main {dd}/origin.git")
+        sh(f"git clone -q {dd}/origin.git {dd}/svc && git -C {dd}/svc {ident} commit -q --allow-empty -m init && git -C {dd}/svc push -q origin main")
+        # someone else pushes to origin: our `git fetch` must pick it up without touching the checkout
+        sh(f"git clone -q {dd}/origin.git {dd}/other && git -C {dd}/other {ident} commit -q --allow-empty -m upstream && git -C {dd}/other push -q origin main")
+        head_before = subprocess.run(f"git -C {dd}/svc rev-parse HEAD", shell=True, capture_output=True, text=True).stdout
+        # worktrees: A clean+pushed (auto-remove), B dirty, C unpushed commit
+        for n in "abc":
+            sh(f"git -C {dd}/svc worktree add -q {dd}/wt-{n} -b feature/{n}")
+        sh(f"git -C {dd}/wt-a push -q origin feature/a")
+        (dd / "wt-b" / "dirty.txt").write_text("x")
+        sh(f"git -C {dd}/wt-c {ident} commit -q --allow-empty -m local-only")
+        b = botmod.Bot(tg=FakeTG(), store=Store(dd / "t.db"), force=True)
+        for n in "abc":
+            b.store.create_task(f"J-{n}", "jira", f"task {n}", status="done")
+            b.store.update(f"J-{n}", repo="svc", worktree=str(dd / f"wt-{n}"))
+        b.work_dir = dd
+        safe, needs = morning.scan_worktrees(b.store, dd)
+        assert [x for x, _ in safe] == ["J-a"] and sorted(x for x, _, _ in needs) == ["J-b", "J-c"]
+        why = {x: w for x, _, w in needs}
+        assert "uncommitted" in why["J-b"] and "unpushed" in why["J-c"]
+        morning.leftover_dev_servers = lambda held, busy: [{"port": 3001, "pid": 99999999, "cwd": "/x/wt"}]
+        line = await b.morning_housekeeping()
+        assert "fetched 1/1 repos" in line and "1 stale worktree(s) removed" in line and "2 worktree(s) need your call" in line and ":3001 needs your call" in line
+        assert not (dd / "wt-a").exists() and (dd / "wt-b").exists() and (dd / "wt-c").exists()
+        card = [m for m in b.tg.sent if "did NOT remove" in m[1]][0]
+        assert "J-b" in card[1] and "J-c" in card[1] and [x for x, _ in card[2][0]] == ["🧹 Remove all (force)", "Keep"]
+        assert any("leftover `next dev` on :3001" in m[1] and m[2][0][0][1] == "hk:stop:3001:99999999" for m in b.tg.sent)  # asks first
+        assert subprocess.run(f"git -C {dd}/svc rev-parse HEAD", shell=True, capture_output=True, text=True).stdout == head_before   # fetch only
+        assert subprocess.run(f"git -C {dd}/svc rev-parse origin/main", shell=True, capture_output=True, text=True).stdout != head_before
+        await b.on_callback({"id": "c", "data": "hk:keep", "message": {"message_id": 1, "text": "x"}})
+        assert (dd / "wt-b").exists()
+        await b.on_callback({"id": "c", "data": "hk:rm", "message": {"message_id": 1, "text": "x"}})
+        assert not (dd / "wt-b").exists() and not (dd / "wt-c").exists()
+        # the standup message carries the one-line summary, before triage
+        order = []
+
+        async def fake_triage(announce_empty=True):
+            order.append("triage")
+        b.triage = fake_triage
+        b.morning_housekeeping = lambda: asyncio.sleep(0, "🧹 housekeeping: all quiet")  # type: ignore[assignment]
+        await b.morning_routine()
+        standup = [m for m in b.tg.sent if "Standup draft" in m[1]][-1]
+        assert standup[1].rstrip().endswith("🧹 housekeeping: all quiet") and order == ["triage"]
+
+
+@test
+def test_readme_and_env_example():
+    root = Path(botmod.HOME)
+    readme = (root / "README.md").read_text()
+    envex = (root / ".env.example").read_text()
+    for needle in ("BotFather", "TELEGRAM_BOT_TOKEN", "com.workbot.wakeup.plist", "pmset", "twg", "/port", "/release", "deploy lock",
+                   "multi-repo", "propose_plan", "tests/test_offline.py", "--selftest", "mlx-whisper"):
+        assert needle.lower() in readme.lower(), needle
+    for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "HOME_GATEWAY_MACS", "WORKBOT_PARALLEL", "WORKBOT_QUIT_HOUR", "WORKBOT_START_HOUR"):
+        assert k in envex and k in readme
+    # no real secrets anywhere in the documentation files
+    real = {}
+    envfile = root / ".env"
+    if envfile.exists():
+        for line in envfile.read_text().splitlines():
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                real[k.strip()] = v.strip()
+    for k, v in real.items():
+        for macs in (v.split(",") if k == "HOME_GATEWAY_MACS" else [v]):
+            if len(macs.strip()) >= 6:
+                assert macs.strip() not in readme + envex, f"{k} leaked into docs"
+
+
+@test
+async def test_help_lists_stage_b_commands():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        await b.on_command("/help")
+        for w in ("/port", "/logs", "voice note", "pre-reviews", "never post"):
+            assert w in b.tg.last(), w
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)
