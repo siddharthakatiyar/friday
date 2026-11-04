@@ -66,7 +66,7 @@ import teammate
 import voice
 from config import (
     ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
-    PARALLEL, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, TOKEN, WORK_DIR,
+    PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, TOKEN, WORK_DIR,
     setup_logging, short,
 )
 from db import CLOSED, NO_RETRIAGE, Store
@@ -197,6 +197,11 @@ def morning_due(now: dt.datetime, done_date: str | None) -> bool:
     return now.weekday() < 5 and START_HOUR <= now.hour < QUIT_HOUR and done_date != now.date().isoformat()
 
 
+def digest_due(now: dt.datetime, done_date: str | None) -> bool:
+    """Always-on mode: the evening digest goes out once on weekdays, in the hour starting at QUIT_HOUR (without quitting)."""
+    return now.weekday() < 5 and now.hour == QUIT_HOUR and done_date != now.date().isoformat()
+
+
 class Session:
     """One running task's agent session. It owns its ClaudeSDKClient, which is connected, queried and
     disconnected only from this session's own asyncio task (anyio cancel scopes are task-bound). Every
@@ -242,6 +247,7 @@ class Bot:
         self.tg = tg or Telegram(TOKEN, CHAT_ID)
         self.store = store or Store(DB_PATH)
         self.force = force
+        self.always_on = ALWAYS_ON                  # 24x7 (WORKBOT_ALWAYS_ON=0 restores the 09:00-17:00 behaviour)
         self.work_dir = Path(work_dir) if work_dir else WORK_DIR
         self.setting_sources = ["user", "project", "local"] if setting_sources is None else setting_sources
         self.effort = effort or EFFORT
@@ -291,7 +297,7 @@ class Bot:
 
     @property
     def overnight(self) -> bool:
-        return self.store.kv_get("overnight") == "1"
+        return self.always_on or self.store.kv_get("overnight") == "1"
 
     @property
     def focus(self) -> str | None:
@@ -1766,6 +1772,10 @@ class Bot:
         elif cmd == "/digest":
             await self.send_digest()
         elif cmd == "/overnight":
+            if self.always_on:
+                await self.tg.send("🌙 I'm running 24x7 right now (WORKBOT_ALWAYS_ON), so overnight mode is permanently on. "
+                                   f"I'll still send the standup at {START_HOUR}:00 and the digest at {QUIT_HOUR}:00 on weekdays.")
+                return
             on = not self.overnight
             self.set_overnight(on)
             if on:
@@ -2046,7 +2056,7 @@ class Bot:
         await asyncio.sleep(40)
         while True:
             try:
-                if self.working_hours():
+                if self.working_hours() or self.always_on:
                     await self.check_review_requests()
             except Exception:
                 log.exception("review-request watcher failed")
@@ -2116,7 +2126,7 @@ class Bot:
         await asyncio.sleep(60)
         while True:
             try:
-                if self.working_hours():
+                if self.working_hours() or self.always_on:
                     await self.check_logs()
             except Exception:
                 log.exception("log watcher failed")
@@ -2367,6 +2377,8 @@ class Bot:
     def should_quit(self, now: dt.datetime) -> bool:
         """Sign-off rule (pure; tested): not before this instance's quit_at (QUIT_HOUR today, or the next weekday's
         for an instance started outside working hours). Overnight defers quitting while work remains."""
+        if self.always_on:
+            return False
         if not (now >= self.quit_at or self.deferred_quit):
             return False
         asks = bool(self.ask_order) or self.team.active
@@ -2411,6 +2423,9 @@ class Bot:
             if morning_due(now, self.store.kv_get("morning_date")):
                 asyncio.create_task(self.morning_routine())
                 self.store.kv_set("morning_date", now.date().isoformat())   # claim it now: ticks are 30s apart
+            if self.always_on and digest_due(now, self.store.kv_get("digest_date")):
+                self.store.kv_set("digest_date", now.date().isoformat())   # claim it first: ticks are 30s apart
+                await self.send_digest()
             if self.should_quit(now):
                 await self.send_digest()
                 await self.tg.send(f"🌙 I'm signing off for the day. I spent ${self.cost_today:.2f} today.")
@@ -2479,6 +2494,9 @@ def main() -> None:
     force = "--force" in sys.argv
     if not force and not at_home():
         log.info("not on home network; exiting")
+        if ALWAYS_ON:           # launchd KeepAlive restarts only a non-zero exit: wait a minute, then let it retry
+            time.sleep(60)
+            sys.exit(3)
         return
     lock = open(STATE_DIR / "workbot.lock", "w")
     try:

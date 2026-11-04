@@ -15,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ["TELEGRAM_BOT_TOKEN"] = "TEST-TOKEN-NOT-REAL"   # set before importing config (setdefault semantics)
 os.environ["TELEGRAM_CHAT_ID"] = "1"
+os.environ["WORKBOT_ALWAYS_ON"] = "0"   # the pre-existing tests describe the 09:00-17:00 behaviour; always-on tests set b.always_on explicitly
 
 from claude_agent_sdk import ResultMessage  # noqa: E402
 
@@ -787,7 +788,8 @@ def test_hours_and_wakeup_files():
         assert botmod.QUIT_HOUR == 17
     main = plistlib.loads((Path(botmod.HOME) / "com.workbot.plist").read_bytes())
     wake = plistlib.loads((Path(botmod.HOME) / "com.workbot.wakeup.plist").read_bytes())
-    for plist, hh, mm in ((main, 9, 0), (wake, 7, 0)):
+    assert "StartCalendarInterval" not in main            # the main plist is always-on now (see test_always_on_config_and_launchd_plist)
+    for plist, hh, mm in ((wake, 7, 0),):
         iv = plist["StartCalendarInterval"]
         assert sorted(x["Weekday"] for x in iv) == [1, 2, 3, 4, 5]
         assert all((x["Hour"], x["Minute"]) == (hh, mm) for x in iv)
@@ -2289,6 +2291,109 @@ def test_voice_and_user_facing_templates_sound_like_one_teammate():
                 "Want me to take it?", "I need your OK before I do this"):
         assert new in src, new
     assert "Telegram" in prompts.team_rules() and "no markdown" in prompts.team_rules()
+
+
+# ───────────────────────── always-on (WORKBOT_ALWAYS_ON) ─────────────────────────
+
+@test
+async def test_always_on_scheduler_signoff_and_reports():
+    SAT_3AM, WED_9, WED_17, WED_1659 = (dt.datetime(2026, 11, 7, 3, 0), dt.datetime(2026, 11, 4, 9, 0),
+                                       dt.datetime(2026, 11, 4, 17, 0), dt.datetime(2026, 11, 4, 16, 59))
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        assert b.always_on is False and not b.overnight          # this test file runs with WORKBOT_ALWAYS_ON=0
+        for tid in ("A-1", "A-2", "A-3"):
+            b.store.create_task(tid, "jira", tid, status="triaged")
+        kinds = [("A-1", "work"), ("A-2", "ship"), ("A-3", "fix")]
+        # ---- old behaviour (ALWAYS_ON=0), exactly as before ----
+        Turn = botmod.Turn
+        assert not b.turn_allowed(Turn("A-1", "work", None, 0), SAT_3AM)   # before 09:00: held
+        assert b.turn_allowed(Turn("A-2", "ship", None, 100), SAT_3AM) and b.turn_allowed(Turn("A-3", "fix", None, 90), SAT_3AM)
+        assert not b.turn_allowed(Turn("RV-1", "prreview", None, 10), SAT_3AM)                          # weekend/night: no pre-reviews
+        b.quit_at = WED_17
+        assert b.should_quit(dt.datetime(2026, 11, 4, 17, 1))                                           # signs off at 17:00
+        # ---- always on ----
+        b.always_on = True
+        assert b.overnight and b.working_hours(SAT_3AM) is False
+        for tid, kind in kinds + [("RV-1", "prreview"), ("A-1", "chat")]:
+            assert b.turn_allowed(Turn(tid, kind, None, 0), SAT_3AM), kind                              # any kind, 03:00 on a Saturday
+        b.enqueue_turn("A-1", "work", None, 0)
+        assert b.pick_turn(SAT_3AM).task_id == "A-1" and b.wait_reason("A-1") is None
+        for now in (dt.datetime(2026, 11, 4, 17, 1), dt.datetime(2026, 11, 4, 23, 0), dt.datetime(2026, 11, 8, 17, 0), dt.datetime(2026, 11, 5, 9, 0)):
+            assert not b.should_quit(now), now                                                          # never signs off, even idle
+        b.deferred_quit = True
+        assert not b.should_quit(WED_17)
+        # the WFH gate still applies (FORCE_OFF keeps working; force=True here stands in for FORCE_ON)
+        b.force = False
+        os.environ["HOME_GATEWAY_MACS"] = ""
+        real_home = botmod.HOME
+        botmod.HOME = Path(d)
+        try:
+            (Path(d) / "FORCE_OFF").write_text("")
+            assert not b.home_ok() and not b.turn_allowed(Turn("A-1", "work", None, 0), SAT_3AM) and b.turn_allowed(Turn("A-1", "chat", None, 0), SAT_3AM)
+            (Path(d) / "FORCE_OFF").unlink()
+            (Path(d) / "FORCE_ON").write_text("")
+            assert b.home_ok() and b.turn_allowed(Turn("A-1", "work", None, 0), SAT_3AM)
+        finally:
+            botmod.HOME = real_home
+            b.force = True
+        # /overnight just says it is always on
+        await b.on_command("/overnight")
+        assert "24x7" in b.tg.last() and b.store.kv_get("overnight") is None
+        # teammate: snapshot and set_overnight tool agree
+        assert "never (running 24x7)" in teammate.render_snapshot(b, WED_17)
+        assert "24x7" in await b.team.tools["set_overnight"]({"on": False}) and b.store.kv_get("overnight") is None
+        # reports keep their schedule: morning once at 09:00 on weekdays, digest once at 17:00 on weekdays
+        assert botmod.morning_due(WED_9, None) and not botmod.morning_due(WED_9, "2026-11-04") and not botmod.morning_due(SAT_3AM, None)
+        assert not botmod.morning_due(dt.datetime(2026, 11, 4, 8, 59), None)
+        dd = botmod.digest_due
+        assert dd(WED_17, None) and dd(dt.datetime(2026, 11, 4, 17, 30), None)
+        assert not dd(WED_17, "2026-11-04") and not dd(WED_1659, None) and not dd(dt.datetime(2026, 11, 4, 18, 0), None)
+        assert not dd(dt.datetime(2026, 11, 7, 17, 0), None) and dd(dt.datetime(2026, 11, 5, 17, 0), "2026-11-04")
+        # the housekeeping loop sends the digest once and keeps running
+        real_dt = botmod.dt
+        class FakeDT:
+            datetime = type("D", (real_dt.datetime,), {"now": classmethod(lambda cls, tz=None: WED_17)})
+            date, time, timedelta = real_dt.date, real_dt.time, real_dt.timedelta
+        botmod.dt = FakeDT
+        try:
+            b.store.kv_set("morning_date", "2026-11-04")
+            task = asyncio.create_task(b.housekeeping())
+            await asyncio.sleep(0.3)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            n = [m for m in b.tg.sent if "Digest" in m[1]]
+            assert len(n) == 1 and b.store.kv_get("digest_date") == "2026-11-04" and not b.stop_event.is_set()
+            b.store.kv_set("digest_date", "2026-11-04")
+            assert not botmod.digest_due(WED_17, b.store.kv_get("digest_date"))   # a second pass in the same hour would not repeat it
+        finally:
+            botmod.dt = real_dt
+        # ALWAYS_ON=0 again: old digest-and-quit at 17:00, overnight is a toggle again
+        b.always_on, b.stop_event, b.deferred_quit = False, asyncio.Event(), False
+        b.quit_at = WED_17
+        assert b.should_quit(dt.datetime(2026, 11, 4, 17, 1)) and not b.turn_allowed(Turn("A-1", "work", None, 0), SAT_3AM)
+        await b.on_command("/overnight")
+        assert b.overnight and "lid" in b.tg.last().lower()
+
+
+@test
+def test_always_on_config_and_launchd_plist():
+    import plistlib
+    import subprocess
+    root = Path(botmod.HOME)
+    for val, want in ((None, "True"), ("1", "True"), ("0", "False")):
+        env = {k: v for k, v in os.environ.items() if k != "WORKBOT_ALWAYS_ON"}
+        if val is not None:
+            env["WORKBOT_ALWAYS_ON"] = val
+        out = subprocess.run([sys.executable, "-c", "import config; print(config.ALWAYS_ON)"], cwd=root, env=env, capture_output=True, text=True)
+        assert out.stdout.strip() == want, (val, out.stdout, out.stderr)
+    plist = plistlib.loads((root / "com.workbot.plist").read_bytes())
+    assert plist["RunAtLoad"] is True and plist["KeepAlive"] == {"SuccessfulExit": False} and plist["ThrottleInterval"] == 30
+    assert "StartCalendarInterval" not in plist and plist["ProgramArguments"] == [str(root / "run.sh")]
+    run_sh = (root / "run.sh").read_text()
+    assert "exec /usr/bin/caffeinate" in run_sh and "bot.py" in run_sh and os.access(root / "run.sh", os.X_OK)
+    for doc in ("README.md", ".env.example"):
+        assert "WORKBOT_ALWAYS_ON" in (root / doc).read_text(), doc
 
 
 if __name__ == "__main__":

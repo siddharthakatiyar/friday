@@ -28,6 +28,7 @@ load_env()
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = int(os.environ.get("TELEGRAM_CHAT_ID", "0") or 0)
 WORK_DIR = Path(os.environ.get("WORKBOT_CWD", "~/code")).expanduser()
+ALWAYS_ON = os.environ.get("WORKBOT_ALWAYS_ON", "1").strip() != "0"   # 24x7: never signs off, any turn at any hour (0 = old hours)
 QUIT_HOUR = int(os.environ.get("WORKBOT_QUIT_HOUR", "17"))
 START_HOUR = int(os.environ.get("WORKBOT_START_HOUR", "9"))      # no queued ticket work before this (unless /overnight)
 PARALLEL = max(1, int(os.environ.get("WORKBOT_PARALLEL", "2")))   # concurrent task sessions

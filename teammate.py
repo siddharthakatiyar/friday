@@ -236,7 +236,7 @@ def render_snapshot(bot: Any, now: dt.datetime | None = None) -> str:
     L = [f'<workbot_state as_of="{now:%a %d %b %Y %H:%M}">']
     wh = bot.working_hours(now)
     L.append(f"Now: {now:%A %d %b %H:%M}. Working hours {START_HOUR:02d}:00-{QUIT_HOUR:02d}:00 Mon-Fri: "
-             f"{'inside' if wh else 'outside'}. Bot signs off {bot.quit_at:%a %H:%M}. On the home network: "
+             f"{'inside' if wh else 'outside'}. Bot signs off {"never (running 24x7)" if bot.always_on else f"{bot.quit_at:%a %H:%M}"}. On the home network: "
              f"{'yes' if bot.home_ok() else 'NO (new work is on hold)'}.")
     L.append(f"Mode: {'PAUSED (no new work starts)' if bot.paused else 'running'} | overnight: "
              f"{'on' if bot.overnight else 'off'} | usage limit: {bot.rl_text()} | spent today: ${bot.cost_today:.2f} | "
@@ -454,6 +454,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         return "resumed: queued work starts again."
 
     async def set_overnight(a: dict) -> str:
+        if bot.always_on:
+            return "already on: the bot runs 24x7 (WORKBOT_ALWAYS_ON), so overnight mode is permanently on."
         on = bool(a.get("on"))
         bot.set_overnight(on)
         return ("overnight is ON: I keep working past sign-off until the queue drains. The laptop must stay on power with the lid open."

@@ -72,6 +72,7 @@ and is resumed across restarts from a stored session id. The agent ends every tu
    | `HOME_GATEWAY_MACS` | yes | MAC(s) of your home router; the WFH gate (`bot.py --gate`) |
    | `WORKBOT_CWD` | no | workspace root (default `~/code`) |
    | `WORKBOT_QUIT_HOUR` / `WORKBOT_START_HOUR` | no | sign-off 17 / morning routine 9 |
+   | `WORKBOT_ALWAYS_ON` | no | `1` (default): runs 24x7, never signs off, any turn kind starts at any hour/day (like a permanent `/overnight`), standup/triage still at 09:00 and the digest at 17:00 on weekdays (once a day, no quit). `0`: old 09:00-17:00 hours, digest-and-quit at 17:00 |
    | `WORKBOT_PARALLEL` | no | concurrent task sessions (default 2) |
    | `WORKBOT_JQL` | no | Jira query for triage |
    | `WORKBOT_WHISPER_MODEL` | no | local voice model (default `mlx-community/whisper-large-v3-turbo`) |
@@ -85,17 +86,19 @@ and is resumed across restarts from a stored session id. The agent ends every tu
 8. **Run**: `./run.sh` (wraps `caffeinate -i uv run --frozen python bot.py`). Flags: `--gate` (print whether the WFH gate
    passes), `--force` (skip it), `--selftest` (live end-to-end check, see Tests).
 
-### launchd (start at 09:00, wake-up ping at 07:00)
+### launchd (always on: starts at load, restarts after a crash; wake-up ping at 07:00)
+
+`com.workbot.plist` has `RunAtLoad`, `KeepAlive` with `SuccessfulExit=false` (restart after a crash or non-zero exit; a clean `/quit` stays stopped) and `ThrottleInterval` 30. The old 09:00 calendar starts are gone: the single-instance flock would make them no-ops anyway. With `WORKBOT_ALWAYS_ON=0` restore them if you want the 09:00-17:00 routine.
 
 ```
-cp com.workbot.plist ~/Library/LaunchAgents/            # 09:00 Mon-Fri -> run.sh
+cp com.workbot.plist ~/Library/LaunchAgents/            # starts at load, KeepAlive -> run.sh
 cp com.workbot.wakeup.plist ~/Library/LaunchAgents/     # 07:00 Mon-Fri -> wakeup.sh (one tiny Haiku message so the usage window starts at 7)
 launchctl load ~/Library/LaunchAgents/com.workbot.plist
 launchctl load ~/Library/LaunchAgents/com.workbot.wakeup.plist
 ```
 
 Edit the absolute paths in both plists first. launchd only fires while the Mac is awake; to wake it for the 7:00 ping and
-the 9:00 start, optionally: `sudo pmset repeat wakeorpoweron MTWRF 06:58:00`. Logs: `logs/workbot.log`, `logs/wakeup.log`.
+the 9:00 routine, optionally: `sudo pmset repeat wakeorpoweron MTWRF 06:58:00`. Logs: `logs/workbot.log`, `logs/wakeup.log`.
 
 ## Commands
 
