@@ -1684,6 +1684,20 @@ async def test_attached_oneoff_startup_step_and_resume_fallback():
         assert botmod.Bot.resume_failed(botmod.Outcome(result(is_error=True, text="context window exceeded"), "context window exceeded", False))
 
 
+@test
+def test_turn_cost_is_delta_of_cumulative_total():
+    # ResultMessage.total_cost_usd is cumulative per CLI process (measured live: 0.000249 -> 0.000667 -> 0.000745)
+    with tempfile.TemporaryDirectory() as td:
+        b = make_bot(td) if "make_bot" in globals() else None
+        s = b.make_session("C-1") if b else botmod.Session.__new__(botmod.Session)
+        s.cost_seen, s.last_turn_cost = 0.0, 0.0
+        deltas = [round(s.turn_cost(t), 6) for t in (0.000249, 0.000667, 0.000745)]
+        assert deltas == [0.000249, 0.000418, 0.000078], deltas
+        assert round(s.last_turn_cost, 6) == 0.000078
+        assert round(s.turn_cost(0.0005), 6) == 0.0005        # lower total = new CLI process -> counts from zero
+        assert s.turn_cost(None) == 0.0
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

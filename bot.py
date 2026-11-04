@@ -198,8 +198,19 @@ class Session:
         self.last_activity = ""
         self.last_activity_at = 0.0
         self.permission_mode: str | None = None      # reported by the CLI's init message
+        # ResultMessage.total_cost_usd is cumulative for the CLI process, not per turn: track the last
+        # total seen on this client and book only the difference.
+        self.cost_seen = 0.0
+        self.last_turn_cost = 0.0
         self.task: asyncio.Task | None = None
         self.mcp = bot._build_mcp(self)
+
+    def turn_cost(self, total: float | None) -> float:
+        total = total or 0.0
+        delta = total - self.cost_seen if total >= self.cost_seen else total   # lower total = new CLI process
+        self.cost_seen = total
+        self.last_turn_cost = delta
+        return delta
 
     async def can_use_tool(self, name: str, inp: dict, ctx: ToolPermissionContext):
         return await self.bot.can_use_tool(self, name, inp, ctx)
@@ -767,7 +778,7 @@ class Bot:
                     self.note_rate_limit(m.rate_limit_info)
                 elif isinstance(m, ResultMessage):
                     result = m
-                    self.add_cost(sess.tid, m.total_cost_usd or 0)
+                    self.add_cost(sess.tid, sess.turn_cost(m.total_cost_usd))
         except Exception as e:
             log.exception("turn failed")
             final_text = f"turn crashed: {type(e).__name__}: {short(e, 300)}"
@@ -1030,7 +1041,8 @@ class Bot:
             why = (result.subtype if result else "crash") + (f" {result.errors}" if result and result.errors else "")
             head = f"⚠️ [{tid}] stopped: {short(why, 200)}"
         else:
-            cost = f", ${result.total_cost_usd:.2f}" if result.total_cost_usd else ""
+            turn_usd = sess.last_turn_cost if sess is not None else (result.total_cost_usd or 0)
+            cost = f", ${turn_usd:.2f}" if turn_usd else ""
             head = f"{ICON.get(status or '', '✅')} [{tid}] {result.num_turns} steps{cost} · {status or 'reply'}"
         btns = self.task_buttons(tid, status) if status and tid != "chat" else None
         await self.say(tid, f"{head}\n\n{text[:3500]}", btns, kind=kind)
