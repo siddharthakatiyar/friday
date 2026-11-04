@@ -89,7 +89,7 @@ the 9:00 start, optionally: `sudo pmset repeat wakeorpoweron MTWRF 06:58:00`. Lo
 ## Commands
 
 `/task <desc>` new ad-hoc task · `/tasks` open tasks with buttons · `/focus ID` · `/resume ID [extra]` · `/done ID` ·
-`/log ID` · `/port ID community|enterprise` · `/status` (slots, queue, locks, usage limit) · `/digest` ·
+`/log ID` · `/attach ID <session-uuid>` (bind an existing Claude Code session; repos pre-approved from its cwds) · `/port ID community|enterprise` · `/status` (slots, queue, locks, usage limit) · `/digest` ·
 `/overnight` (keep working past sign-off until the queue drains) · `/triage` · `/work KEY [context]` · `/skip KEY` ·
 `/queue` · `/release TARGET` (free a deploy slot) · `/logs` (new dev error signatures today) · `/stop [ID]` ·
 `/pause`, `/resume` · `/new` (reset scratch chat) · `/quit`. Voice notes work like typed messages.
@@ -100,6 +100,11 @@ the 9:00 start, optionally: `sudo pmset repeat wakeorpoweron MTWRF 06:58:00`. Lo
   (httpx loggers are silenced; exception text from httpx is never logged).
 - **Hard approval gate** (`gate.py`, a PreToolUse hook): `git push/merge`, `gh pr create/merge/close/comment/review/...`, `gh api`,
   Jira/Slack/GitHub/Notion/etc. write tools, `twg` writes always page you with a 🔐 card, whatever the permission mode.
+- **Bypass mode**: task sessions (work, chat, ship, fix, port) run with `permission_mode="bypassPermissions"`, so nothing but the gate
+  screens tool calls. The PreToolUse hook still runs and its deny/allow is honoured (proved in `--selftest`: a denied `git push` never reaches a
+  real remote). On top of GATED_*, anything prod-like that is not on the dev allow-list becomes a 🔐 card (`devpolicy.prod_catch`): prod/freetier
+  deploys, the shared `backend`, `down`, ssh to non-dev hosts, curl to non-dev acme hosts, `rm -rf` outside temp/worktrees, docker stop/rm,
+  psql/redis-cli, prod-named config files. Read-only sessions (reviews, drafts, investigations) stay `dontAsk` plus a deny-by-default hook.
 - **Ship exception**: only inside a 🚀 Ship turn, a plain non-force `git push` of the task branch and `gh pr create` are auto-allowed.
   Force pushes, deletes, `gh pr merge`, and everything else stay gated; compound commands need every gated part allowed.
   Fix turns get no exception. Merging is never automatic.

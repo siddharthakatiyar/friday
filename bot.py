@@ -39,6 +39,7 @@ from claude_agent_sdk import (
     PermissionResultDeny,
     RateLimitEvent,
     ResultMessage,
+    SystemMessage,
     TextBlock,
     ToolPermissionContext,
     ToolUseBlock,
@@ -47,6 +48,7 @@ from claude_agent_sdk import (
     tool,
 )
 
+import attach
 import devpolicy
 import logwatch
 import morning
@@ -195,6 +197,7 @@ class Session:
         self.stop_requested = False
         self.last_activity = ""
         self.last_activity_at = 0.0
+        self.permission_mode: str | None = None      # reported by the CLI's init message
         self.task: asyncio.Task | None = None
         self.mcp = bot._build_mcp(self)
 
@@ -217,7 +220,7 @@ class Bot:
         self.work_dir = Path(work_dir) if work_dir else WORK_DIR
         self.setting_sources = ["user", "project", "local"] if setting_sources is None else setting_sources
         self.effort = effort or EFFORT
-        self.permission_mode = "auto"
+        self.permission_mode = "bypassPermissions"   # owner: "we only use dangerously skip permissions"; gate_hook is the safety net
         self.self_review = True
         self.parallel = PARALLEL
         self.turns: list[Turn] = []                 # in-memory work list (rebuilt from the DB at startup)
@@ -234,6 +237,7 @@ class Bot:
         self.chat_repos: set[str] = set()
         self.paused = False
         self.deferred_quit = False
+        self.seen_permission_modes: set[str | None] = set()   # CLI-reported modes of task sessions (selftest proof)
         self.rl: dict = {}                          # last RateLimitInfo
         self.rl_until = 0.0                         # epoch: no new turns before this
         self.rl_notified = 0.0
@@ -247,6 +251,7 @@ class Bot:
         self.gh_token = prreview.token_for
         self.fetch_logs = logwatch.fetch_logs
         self.transcribe = voice.transcribe
+        self.projects_root: Path | None = None      # ~/.claude/projects (overridable for tests)
         self.stop_event = asyncio.Event()
         self.rules = work_rules()
 
@@ -647,6 +652,14 @@ class Bot:
         if devpolicy.dev_allowed(name, tin, inp.get("cwd")):
             # explicit allow-list: dev deploys + dev smoke tests never page (GATED_* was checked first)
             return self._allow("Dev deploy/test command on the workbot auto-allow list.")
+        # bypassPermissions: no classifier screens anything any more, so prod-like things come to you as a card
+        why = await asyncio.to_thread(devpolicy.prod_catch, name, tin, inp.get("cwd"))
+        if why:
+            ok = await self.approve(f"looks prod-like: {why}", describe_tool(name, tin), tid)
+            return {"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "allow" if ok else "deny",
+                "permissionDecisionReason": "Approved by Owner via Telegram." if ok else
+                    f"Denied by Owner ({why}). Do not retry; use the dev equivalents or ask_human."}}
         return {}
 
     # ── agent sessions: each running task owns one Session/ClaudeSDKClient, connected, queried and
@@ -655,20 +668,22 @@ class Bot:
         return Session(self, tid)
 
     def work_options(self, sess: "Session", resume: str | None = None, session_id: str | None = None) -> ClaudeAgentOptions:
+        bypass = self.permission_mode == "bypassPermissions"
         return ClaudeAgentOptions(
             env={"WORKBOT_TASK": sess.tid, "WORKBOT_DB": str(self.store.path),
                  "WORKBOT_DEPLOY_GUARD": str(HOME / "deploy_guard.sh")},  # honoured by stop-build-deploy.sh
             cwd=str(self.work_dir),
             setting_sources=list(self.setting_sources),  # CLAUDE.md, memory, skills, deploy hooks
-            permission_mode=self.permission_mode,        # same as interactive; gate_hook adds hard stops
-            can_use_tool=sess.can_use_tool,
+            permission_mode=self.permission_mode,
+            # Under bypassPermissions the CLI never consults can_use_tool or allowed_tools (the SDK warns that they are
+            # shadowed), so they are dropped there; the PreToolUse gate hook is what still screens every call.
+            can_use_tool=None if bypass else sess.can_use_tool,
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[sess.gate_hook],
                                               timeout=PERM_TIMEOUT + 120, on_failure="block")]},
             mcp_servers={"workbot": sess.mcp},
-            allowed_tools=["mcp__workbot__ask_human", "mcp__workbot__notify",
-                           "mcp__workbot__send_photo", "mcp__workbot__send_file",
-                           "mcp__workbot__claim_deploy", "mcp__workbot__deploy_status",
-                           "mcp__workbot__propose_plan"],
+            allowed_tools=[] if bypass else [
+                "mcp__workbot__ask_human", "mcp__workbot__notify", "mcp__workbot__send_photo", "mcp__workbot__send_file",
+                "mcp__workbot__claim_deploy", "mcp__workbot__deploy_status", "mcp__workbot__propose_plan"],
             system_prompt={"type": "preset", "preset": "claude_code", "append": self.rules},
             model=MODEL,
             effort=self.effort,
@@ -776,6 +791,9 @@ class Bot:
                             saw = True
                             sess.last_activity = short(describe_tool(b.name, b.input))
                             sess.last_activity_at = time.time()
+                elif isinstance(m, SystemMessage) and m.subtype == "init":
+                    sess.permission_mode = (m.data or {}).get("permissionMode")   # what the CLI really runs in
+                    self.seen_permission_modes.add(sess.permission_mode)
                 elif isinstance(m, RateLimitEvent):
                     self.note_rate_limit(m.rate_limit_info)
                 elif isinstance(m, ResultMessage):
@@ -799,7 +817,7 @@ class Bot:
         if not out.result.is_error:
             return False
         blob = f"{out.result.subtype} {out.result.errors or ''} {out.text}"
-        return bool(re.search(r"session|conversation|resume|not found", blob, re.I))
+        return bool(re.search(r"session|conversation|resume|not found|too long|context (window|length|limit)|compact|exceed", blob, re.I))
 
     async def ensure_details(self, task) -> None:
         d = self.store.details(task["id"])
@@ -1597,7 +1615,7 @@ class Bot:
             await self.tg.send(
                 "workbot commands\n"
                 "/task <desc> – new ad-hoc task (queued right away)\n/tasks – open tasks + buttons\n"
-                "/focus ID – plain messages go to this task\n/port ID community|enterprise – port a finished task to the other edition\n/logs – new dev error signatures today\n/resume ID [extra] – continue a task's session\n"
+                "/focus ID – plain messages go to this task\n/attach ID <session-uuid> – bind an existing Claude Code session to a task\n/port ID community|enterprise – port a finished task to the other edition\n/logs – new dev error signatures today\n/resume ID [extra] – continue a task's session\n"
                 "/done ID – close a task\n/log ID – last events\n"
                 "/status – running slots, queue, locks, usage limit\n/digest – summary now\n/overnight – keep working past sign-off until the queue drains\n"
                 "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work KEY [context] – queue a ticket\n/skip KEY – drop a ticket\n"
@@ -1654,6 +1672,9 @@ class Bot:
         elif cmd == "/resume" and arg:
             tid, _, extra = arg.partition(" ")
             await self.resume_task(tid.upper(), extra.strip())
+        elif cmd == "/attach":
+            parts = arg.split()
+            await self.attach_session(parts[0] if parts else "", parts[1] if len(parts) > 1 else "")
         elif cmd == "/port":
             parts = arg.split()
             await self.port_task(parts[0].upper() if parts else "", parts[1] if len(parts) > 1 else "")
@@ -2123,6 +2144,68 @@ class Bot:
             return "no longer running"
         return "?"
 
+    # ── /attach: bind an existing Claude Code session to a task ──
+    async def attach_session(self, tid: str, sid: str) -> None:
+        tid, sid = tid.strip().upper(), sid.strip().lower()
+        if not tid or not attach.UUID.match(sid):
+            await self.tg.send("usage: /attach <TASK-ID> <session-uuid>")
+            return
+        f = attach.session_file(self.work_dir, sid, self.projects_root)
+        if not f.is_file():
+            await self.tg.send(f"no session file at {f}\n(the session must belong to the bot's cwd project: {self.work_dir})")
+            return
+        row = self.store.get(tid)
+        if row is None:
+            if not re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", tid):
+                await self.tg.send(f"unknown task {tid}")
+                return
+            row = self.store.create_task(tid, "jira", "", {}, status="triaged")
+        if tid in self.slots or any(t.task_id == tid and t.kind != "chat" for t in self.turns):
+            await self.say(tid, "that task is running or queued; /stop it first", kind="status")
+            return
+        busy = await asyncio.to_thread(attach.in_use, f, sid)
+        if busy:
+            await self.say(tid, f"not attaching: that session is in use ({busy}). Close it first.", kind="status")
+            return
+        info = await asyncio.to_thread(attach.scan_session, f, self.work_dir)
+        fields: dict[str, Any] = {"session_id": sid}
+        if not row["summary"] and info["summary"]:
+            fields["summary"] = info["summary"]          # so a failed resume can fall back to a summary-seeded session
+        self.store.update(tid, **fields)
+        self.add_approved(tid, info["repos"])           # the work is already under way: pre-approve for the multi-repo gate
+        self.store.kv_set(f"plan_proposed:{tid}", "1")
+        self.store.set_status(tid, "waiting", priority=0)
+        last = dt.datetime.fromisoformat(info["last_ts"].replace("Z", "+00:00")).astimezone() if info["last_ts"] else \
+            dt.datetime.fromtimestamp(f.stat().st_mtime)
+        self.store.add_event(tid, "note", f"attached Claude session {sid} ({info['size'] // 1024} KB); approved repos: {', '.join(info['repos']) or 'none'}")
+        big = info["context_tokens"] and info["context_tokens"] > 150_000
+        await self.say(
+            tid,
+            f"📎 attached session {sid[:8]}… ({info['size'] / 1e6:.1f} MB, {info['lines']} lines)\n"
+            f"last activity: {last:%a %d %b %H:%M}\n"
+            f"approved repos ({len(info['repos'])}): {', '.join(info['repos']) or '(none found)'}\n"
+            + (f"⚠️ context is about {info['context_tokens'] // 1000}k tokens; resuming may compact it (if the resume fails I fall back to a fresh session seeded from the last summary)\n" if big else "")
+            + "status: waiting (nothing starts until you tap Resume)",
+            [[("▶️ Resume", f"k:{tid}:resume"), ("💬 Follow-up", f"k:{tid}:hint"), ("✅ Done", f"k:{tid}:done")]], kind="status")
+
+    ATTACHED_ONEOFF = {"PROJ-1557": "b11bf38f-52c8-4cd2-93e6-47d5d1190503"}
+
+    async def ensure_attached_repos(self) -> None:
+        """One-off, idempotent startup step: a session attached by hand (session_id set) with no approved repos gets
+        them derived from the session's cwd values. Approved repos live in kv key `approved_repos:<task id>`."""
+        for tid, sid in self.ATTACHED_ONEOFF.items():
+            row = self.store.get(tid)
+            f = attach.session_file(self.work_dir, sid, self.projects_root)
+            if row is None or row["session_id"] != sid or self.approved_repos(tid) or not f.is_file():
+                continue
+            info = await asyncio.to_thread(attach.scan_session, f, self.work_dir)
+            self.add_approved(tid, info["repos"])
+            self.store.kv_set(f"plan_proposed:{tid}", "1")
+            if not row["summary"] and info["summary"]:
+                self.store.update(tid, summary=info["summary"])
+            self.store.add_event(tid, "note", f"approved repos derived from attached session: {', '.join(info['repos'])}")
+            log.info("derived %d approved repos for %s from its attached session", len(info["repos"]), tid)
+
     # ── lifecycle ──
     def should_quit(self, now: dt.datetime) -> bool:
         """Sign-off rule (pure; tested): not before this instance's quit_at (QUIT_HOUR today, or the next weekday's
@@ -2205,6 +2288,10 @@ class Bot:
             log.info("imported %d task(s) from state.json", n)
         await self.tg.send(f"🤖 workbot up ({dt.datetime.now():%a %H:%M}). /help for commands.")
         await self.recover()
+        try:
+            await self.ensure_attached_repos()
+        except Exception:
+            log.exception("attached-session repo derivation failed")
         worker = asyncio.create_task(self.worker())
         tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(), self.prreview_watcher(), self.log_watcher())]
         await self.stop_event.wait()

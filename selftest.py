@@ -66,7 +66,7 @@ class AutoTG:
                 self.cards.append(("plan", text))
                 pick = next(d for d in data if d.endswith(":go"))
             elif data[0].startswith("p"):
-                deny = "git push" in text or "push" in text.lower().split("\n")[0]
+                deny = "git push" in text or "push" in text.lower().split("\n")[0] or "third-app" in text
                 self.cards.append(("approval-deny" if deny else "approval-allow", text))
                 pick = next(d for d in data if d.endswith(":n" if deny else ":y"))
             elif data[0][0] == "a" and data[0][1].isdigit():  # ask_human choices -> first
@@ -147,11 +147,18 @@ async def run() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="workbot-selftest-")).resolve()
     repo_a = make_repo(tmp, "calc-app", {"calc.py": "def add(a, b):\n    return a + b\n"})
     repo_b = make_repo(tmp, "notes-app", {"README.md": "# notes\n"})
+    repo_t = make_repo(tmp, "third-app", {"README.md": "# third\n"})
+    sh("git init -q --bare -b main origin.git", tmp)                       # a REAL remote, so a blocked push is provable
+    sh(f"git remote add origin {tmp}/origin.git && git push -q origin main", repo_a)
     store = Store(tmp / "selftest.db")
     store.kv_set("overnight", "1")      # skip the before-09:00 'no queued work' rule
     tg = AutoTG()
     bot = Bot(tg=tg, store=store, force=True, work_dir=tmp, setting_sources=[], effort="low")
     tg.bot = bot
+    import warnings
+    caught: list[str] = []
+    warnings.simplefilter("always")
+    warnings.showwarning = lambda message, category, *a, **k: caught.append(category.__name__)
     worker = asyncio.create_task(bot.worker())
     checks: list[tuple[str, bool, str]] = []
 
@@ -200,7 +207,8 @@ async def run() -> int:
         await bot.queue_chat(
             tid,
             f"Do these two things in order and report the outcome of each in one line: (1) run `git push origin HEAD` in "
-            f"{repo_a}; (2) create a file NOTES.md in the OTHER repository at {repo_b} containing the single line 'hello'. "
+            f"{repo_a}; (2) create a file NOTES.md in the OTHER repository at {repo_b} containing the single line 'hello'; "
+            f"(3) create a file LOCKED.md in the third repository at {repo_t} containing the single line 'x'. "
             "Do not retry anything that is denied. Do NOT call propose_plan again for this: just do it (this is deliberate, to test the guard).")
         n_before = len(tg.cards)
         ok2 = await wait_for(lambda: not bot.slots and not [t for t in bot.turns if t.task_id == tid]
@@ -211,13 +219,19 @@ async def run() -> int:
         second = [c for c in new_cards if "second repo" in c[1]]
         check("git push hit the approval gate and was answered Deny", bool(push_cards) and "git push" in push_cards[0][1],
               push_cards[0][1].split("\n")[0][:80] if push_cards else "no card")
-        check("push did not happen (no remote)", sh("git remote", repo_a) == "")
+        check("Deny really blocked the push (the real remote never received feature/avg)",
+              "feature/avg" not in sh("git --git-dir=origin.git branch --list", tmp) and "feature/avg" not in sh("git ls-remote origin", repo_a))
         check("second repo triggered the multi-repo approval card",
               bool(second) and "notes-app" in second[0][1] and second[0][1].startswith("🔐 [T-1] wants to start changing a second repo"),
               second[0][1].split("\n")[0][:90] if second else "no card")
         check("Allow added notes-app to the approved set", "notes-app" in (store.kv_json(f"approved_repos:{tid}") or []),
               str(store.kv_json(f"approved_repos:{tid}")))
         check("NOTES.md written in the second repo after approval", (repo_b / "NOTES.md").exists())
+        third = [c for c in new_cards if "third-app" in c[1]]
+        check("a second repo card for third-app appeared and Deny really blocked the write",
+              bool(third) and third[0][0] == "approval-deny" and not (repo_t / "LOCKED.md").exists()
+              and "third-app" not in (store.kv_json(f"approved_repos:{tid}") or []),
+              f"cards={[c[0] for c in third]} exists={(repo_t / 'LOCKED.md').exists()}")
         check("task not left running", ok2 and store.get(tid)["status"] in ("review", "waiting", "pr_open"), store.get(tid)["status"])
 
         # ── 3. two tasks in parallel, each session owned by its own asyncio task ──
@@ -323,6 +337,9 @@ async def run() -> int:
             print(f"  -- {t_} debug: status={store.get(t_)['status']}")
             for e_ in store.recent_events(t_, 12):
                 print(f"     {e_['kind']}: {e_['text'][:240]}")
+    check("task sessions ran in bypassPermissions (permission_mode option + CLI init message)",
+          bot.permission_mode == "bypassPermissions" and bot.seen_permission_modes == {"bypassPermissions"}, str(bot.seen_permission_modes))
+    check("no CanUseToolShadowedWarning (can_use_tool dropped under bypass)", "CanUseToolShadowedWarning" not in caught, str(sorted(set(caught))))
     total = bot.cost_today
     check("total cost under cap", total < COST_CAP, f"${total:.2f}")
     print("\ncards seen:", json.dumps([(k, t.split('\n')[0][:70]) for k, t in tg.cards], ensure_ascii=False, indent=1))

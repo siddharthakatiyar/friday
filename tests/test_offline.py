@@ -656,7 +656,7 @@ async def test_gate_hook_dev_allow_and_gated_wins():
         asked = []
 
         async def fake_approve(title, detail, tid=None):
-            asked.append(detail)
+            asked.append(title + ' ' + detail)
             return False
         b.approve = fake_approve  # type: ignore[assignment]
         sess = b.make_session("PROJ-5")
@@ -673,10 +673,13 @@ async def test_gate_hook_dev_allow_and_gated_wins():
         assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and len(asked) == 1
         r = await hook(f"{DS}/deploy.sh dev-env owner main && gh pr merge 3")
         assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and len(asked) == 2
-        # prod / shared backend: not explicitly allowed, not gated either -> {} (left to auto mode)
-        for cmd in (f"{DS}/deploy.sh org-env backend", f"{DS}/deploy.sh freetier free-scans main", "ssh org-backend-host ls"):
-            assert await hook(cmd) == {}, cmd
-        assert len(asked) == 2
+        # prod / shared backend: not on the allow list; under bypassPermissions they now come to the owner as a card
+        for i, cmd in enumerate((f"{DS}/deploy.sh org-env backend", f"{DS}/deploy.sh freetier free-scans main", "ssh org-backend-host ls")):
+            r = await hook(cmd)
+            assert r["hookSpecificOutput"]["permissionDecision"] == "deny", cmd      # (fake approve answers Deny)
+            assert len(asked) == 3 + i and "looks prod-like" in asked[-1], cmd
+        assert await hook("ls -la") == {} and await hook("npm run build") == {}      # everything else passes (that is bypass)
+        assert len(asked) == 5
 
 
 # ───────────────────────── v3: deploy locks ─────────────────────────
@@ -765,8 +768,12 @@ def test_stop_hook_guard_and_options_env():
         env = b.work_options(b.make_session("PROJ-5")).env
         assert env["WORKBOT_TASK"] == "PROJ-5" and env["WORKBOT_DB"] == str(b.store.path)
         assert env["WORKBOT_DEPLOY_GUARD"].endswith("workbot/deploy_guard.sh")
-        assert "mcp__workbot__claim_deploy" in b.work_options(b.make_session("chat")).allowed_tools
-        assert "mcp__workbot__propose_plan" in b.work_options(b.make_session("chat")).allowed_tools
+        o = b.work_options(b.make_session("chat"))
+        assert o.permission_mode == "bypassPermissions" and o.can_use_tool is None and o.allowed_tools == []   # shadowed under bypass
+        assert o.hooks["PreToolUse"][0].hooks, "the gate hook must stay installed"
+        b.permission_mode = "auto"
+        o = b.work_options(b.make_session("chat"))
+        assert o.can_use_tool is not None and "mcp__workbot__propose_plan" in o.allowed_tools and "mcp__workbot__claim_deploy" in o.allowed_tools
         hook = Path("~/code/.claude/hooks/stop-build-deploy.sh").expanduser().read_text()
         assert 'WORKBOT_DEPLOY_GUARD:-' in hook and '"$WORKBOT_DEPLOY_GUARD" "$ENV" "$COMPONENT"' in hook
 
@@ -1523,6 +1530,202 @@ async def test_help_lists_stage_b_commands():
         await b.on_command("/help")
         for w in ("/port", "/logs", "voice note", "pre-reviews", "never post"):
             assert w in b.tg.last(), w
+
+
+# ───────────────────────── bypass mode: the prod-catch ─────────────────────────
+
+@test
+async def test_bypass_prod_catch_decisions():
+    import devpolicy
+    wt = "/Users/user/code/.worktrees/x"
+    P = lambda c, cwd=wt: devpolicy.prod_catch("Bash", {"command": c}, cwd)  # noqa: E731
+    tmpd = tempfile.gettempdir()
+    catch = [
+        f"{DS}/deploy.sh freetier free-scans main", f"{DS}/deploy.sh dev-env backend", f"{DS}/deploy.sh org-env backend main",
+        f"{DS}/deploy.sh dev-env owner main down", f"{DS}/deploy.sh org-env chunksworker", f"{DS}/deploy.sh dev-env owner main && {DS}/deploy.sh freetier x",
+        "ssh freetier ls", "ssh org-backend-host 'docker ps'", "ssh dev-host 'docker stop owner'", "ssh org-host 'cat ~/enterprise/.env'", "scp x freetier:/tmp",
+        "curl https://api.example.com/x", "curl -s https://api-scans.example.com/health", "wget https://radar.example.com",
+        "rm -rf /", "rm -rf ~", "rm -rf ~/code/acme-frontend", "rm -rf $HOME/x", "rm -rf *", "cd /Users/user/code/acme-frontend && rm -rf src",
+        "rm -rf /Users/user/code/.worktrees",
+        "docker stop x", "docker rm -f x", "docker compose down", "docker system prune -af", "docker compose -f x.yml rm -sf", "docker kill abc",
+        "psql -h db -c 'select 1'", "redis-cli -h x flushall", f"{DS}/redis.sh cache-user keys '*'", "docker exec pg psql -U x", "pg_dump mydb",
+        "sed -i s/a/b/ config/prod.yaml", "cp x.yaml dev-backend-v2-org/config/org-ap-south-1-prod.yaml", "echo x > config/production.env", "tee .env.production < x",
+        "echo $(psql -c 'select 1')",
+    ]
+    ok = [
+        "ls", "git status", "git commit -m 'productivity'", "npm run build", "rm -rf node_modules .next", "rm -rf dist", f"rm -rf {tmpd}/foo", "rm -rf /tmp/foo",
+        "rm -rf /Users/user/code/.worktrees/old-wt", "rm file.txt", "docker ps", "docker logs x", "docker compose up -d", "docker build .",
+        "curl https://registry.npmjs.org/x", "curl https://api.github.com/repos/o/r", "sed -i s/a/b/ src/product.ts", "cp a b", "echo hi > notes.txt",
+        f"{DS}/deploy.sh dev-env owner main build", "ssh dev-host 'docker logs owner'", "curl https://dev-owner.example.com/api/v2/x", "npx next dev -p 3001",
+        "echo production-ready", "grep -r prod src",
+    ]
+    assert not [c for c in catch if not P(c)], [c for c in catch if not P(c)]
+    assert not [(c, P(c)) for c in ok if P(c)], [(c, P(c)) for c in ok if P(c)]
+    for path in ("/x/config/prod.yaml", "/x/org-ap-south-1-prod.yaml", "/x/.env.production", "/x/config/production.json"):
+        for tool in ("Edit", "Write", "MultiEdit"):
+            assert devpolicy.prod_catch(tool, {"file_path": path}), (tool, path)
+    for path in ("/x/src/product.ts", "/x/docs/production-notes.md", "/x/config/dev.yaml", "/x/README.md"):
+        assert devpolicy.prod_catch("Write", {"file_path": path}) is None, path
+    assert devpolicy.prod_catch("Read", {"file_path": "/x/config/prod.yaml"}) is None   # reading is fine
+    # end to end through the gate hook: a card, Deny blocks, Allow passes; GATED_* still wins and still asks
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("A-1", "jira", "a", status="working")
+        answers, seen = [False], []
+
+        async def fake_approve(title, detail, tid=None):
+            seen.append((tid, title, detail))
+            return answers[0]
+        b.approve = fake_approve  # type: ignore[assignment]
+        sess = b.make_session("A-1")
+        hook = lambda tool, tin: sess.gate_hook({"tool_name": tool, "tool_input": tin, "cwd": wt}, "i", None)  # noqa: E731
+        r = await hook("Bash", {"command": f"{DS}/deploy.sh freetier free-scans main"})
+        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and seen[-1][0] == "A-1" and seen[-1][1].startswith("looks prod-like:")
+        answers[0] = True
+        r = await hook("Edit", {"file_path": "/x/config/prod.yaml"})
+        assert r["hookSpecificOutput"]["permissionDecision"] == "allow" and "prod-named config" in seen[-1][1]
+        n = len(seen)
+        assert await hook("Bash", {"command": "ls"}) == {} and (await hook("Bash", {"command": f"{DS}/deploy.sh dev-env owner main build"}))["hookSpecificOutput"]["permissionDecision"] == "allow"
+        assert len(seen) == n                                                  # no card for ordinary or dev-allowed calls
+        r = await hook("Bash", {"command": "git push origin main"})            # GATED_* is unchanged
+        assert seen[-1][1] == "outward-facing action" and r["hookSpecificOutput"]["permissionDecision"] == "allow"
+        assert (await hook("mcp__plugin_slack_slack__send_message", {}))["hookSpecificOutput"]["permissionDecision"] == "allow" and "outward" in seen[-1][1]
+
+
+# ───────────────────────── /attach ─────────────────────────
+
+SID = "b11bf38f-52c8-4cd2-93e6-47d5d1190503"
+
+
+def make_session_file(root: Path, work: Path) -> Path:
+    import attach
+    f = attach.session_file(work, SID, root)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    cwds = [work, work / ".worktrees", work / "deploy-scripts" / "config", work / ".worktrees" / "alpha-feat", work / "beta" / "src",
+            work / ".worktrees" / "gone-repo-old-branch", Path("/tmp"), work / "plain-dir"]
+    lines = []
+    for i, c in enumerate(cwds):
+        lines.append(json.dumps({"type": "user", "cwd": str(c), "timestamp": f"2026-11-03T10:0{i}:00.000Z", "message": {"role": "user", "content": "hi"}}))
+    lines.append(json.dumps({"type": "assistant", "cwd": str(work / "beta"), "timestamp": "2026-11-03T15:31:58.692Z",
+                             "message": {"content": [{"type": "text", "text": "Work is mostly done; PROJ-1557 remaining: rollout."}],
+                                         "usage": {"input_tokens": 5, "cache_read_input_tokens": 300000, "cache_creation_input_tokens": 100}}}))
+    lines.append(json.dumps({"type": "assistant", "cwd": str(work / "beta"), "timestamp": "2026-11-03T15:32:00.000Z",
+                             "message": {"content": [{"type": "text", "text": "API Error: Connection lost"}], "usage": {"input_tokens": 0}}}))
+    f.write_text("\n".join(lines) + "\n")
+    return f
+
+
+@test
+async def test_attach_session():
+    import attach
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d).resolve()
+        work, proj = dd / "code", dd / "projects"
+        work.mkdir()
+        git_repo(work, "alpha", worktree=None)
+        import subprocess
+        subprocess.run(f"mkdir -p {work}/.worktrees {work}/deploy-scripts/config {work}/plain-dir && git -C {work}/alpha worktree add -q {work}/.worktrees/alpha-feat -b feat", shell=True, check=True)
+        git_repo(work, "beta")
+        make_session_file(proj, work)
+        # derivation: worktree -> main repo; bare .worktrees, workspace root, deploy-scripts/config, plain dirs, outside paths are skipped;
+        # a deleted worktree dir is mapped by its `<repo>-<slug>` name
+        info = attach.scan_session(attach.session_file(work, SID, proj), work)
+        assert info["repos"] == ["alpha", "beta"], info["repos"]
+        assert info["summary"].startswith("Work is mostly done") and info["context_tokens"] == 300105 and info["last_ts"] == "2026-11-03T15:32:00.000Z"
+        assert attach.project_dir(Path("/Users/user/code"), Path("/R")).name == "-Users-user-code"
+        b = new_bot(dd)
+        b.work_dir, b.projects_root = work, proj
+        b.store.create_task("PROJ-1557", "jira", "acme-logs rollout", status="triaged")
+        await b.on_command("/attach PROJ-1557 not-a-uuid")
+        assert "usage: /attach" in b.tg.last()
+        await b.on_command(f"/attach PROJ-1557 {'0' * 8}-0000-0000-0000-{'0' * 12}")
+        assert "no session file" in b.tg.last()
+        orig = attach.in_use
+        attach.in_use = lambda path, sid: "open by pid 123"
+        await b.on_command(f"/attach PROJ-1557 {SID}")
+        assert "in use" in b.tg.last() and b.store.get("PROJ-1557")["session_id"] is None
+        attach.in_use = lambda path, sid: None
+        await b.on_command(f"/attach PROJ-1557 {SID}")
+        attach.in_use = orig
+        r = b.store.get("PROJ-1557")
+        assert r["session_id"] == SID and r["status"] == "waiting" and not b.turns             # waiting, not auto-started
+        assert b.approved_repos("PROJ-1557") == {"alpha", "beta"} and b.plan_proposed("PROJ-1557")
+        assert b.store.kv_json("approved_repos:PROJ-1557") == ["alpha", "beta"]                  # where they are stored
+        assert r["summary"].startswith("Work is mostly done")                                  # seed for a failed resume
+        msg = [m for m in b.tg.sent if "attached session" in m[1]][-1]
+        assert "alpha, beta" in msg[1] and "last activity:" in msg[1] and "300k tokens" in msg[1] and "waiting" in msg[1]
+        assert msg[2][0][0] == ("▶️ Resume", "k:PROJ-1557:resume")
+        assert any("attached Claude session" in e["text"] for e in b.store.recent_events("PROJ-1557", 5))
+        # the multi-repo gate honours the pre-approval: alpha is silent, an unlisted repo asks
+        git_repo(work, "gamma")
+        asked = []
+
+        async def fake_approve(title, detail, tid=None):
+            asked.append(title)
+            return True
+        b.approve = fake_approve  # type: ignore[assignment]
+        sess = b.make_session("PROJ-1557")
+        hook = lambda path: sess.gate_hook({"tool_name": "Write", "tool_input": {"file_path": path}, "cwd": str(work)}, "i", None)  # noqa: E731
+        assert await hook(str(work / "alpha" / "a.py")) == {} and not asked
+        await hook(str(work / "gamma" / "g.py"))
+        assert asked == ["wants to start changing a second repo: gamma"]
+        # ▶️ Resume queues a continue turn on the attached session (not a fresh 'initial' prompt)
+        await b.on_callback({"id": "c", "data": "k:PROJ-1557:resume", "message": {"message_id": 1, "text": "x"}})
+        assert b.turns[-1].task_id == "PROJ-1557" and b.turns[-1].prompt.startswith("Continue working on PROJ-1557")
+        assert b.store.get("PROJ-1557")["session_id"] == SID
+        # refuses a running task; unknown non-ticket ids
+        b.slots["PROJ-1557"] = sess
+        await b.on_command(f"/attach PROJ-1557 {SID}")
+        assert "running or queued" in b.tg.last()
+        b.slots.clear()
+        await b.on_command(f"/attach nope {SID}")
+        assert "unknown task" in b.tg.last()
+
+
+@test
+async def test_attached_oneoff_startup_step_and_resume_fallback():
+    import attach
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d).resolve()
+        work, proj = dd / "code", dd / "projects"
+        work.mkdir()
+        git_repo(work, "alpha")
+        git_repo(work, "beta")
+        make_session_file(proj, work)
+        b = new_bot(dd)
+        b.work_dir, b.projects_root = work, proj
+        # manually attached by the owner: session_id set, status waiting, no approved repos yet
+        b.store.create_task("PROJ-1557", "jira", "logs", status="waiting")
+        b.store.update("PROJ-1557", session_id=SID)
+        await b.ensure_attached_repos()
+        assert b.approved_repos("PROJ-1557") == {"alpha", "beta"} and b.store.get("PROJ-1557")["summary"].startswith("Work is mostly done")
+        ev = len(b.store.recent_events("PROJ-1557", 50))
+        b.store.kv_set_json("approved_repos:PROJ-1557", ["alpha"])                 # idempotent: never overwrites existing approvals
+        await b.ensure_attached_repos()
+        assert b.approved_repos("PROJ-1557") == {"alpha"} and len(b.store.recent_events("PROJ-1557", 50)) == ev
+        b.store.create_task("PROJ-9", "jira", "other", status="waiting")             # other tasks / other sessions: untouched
+        await b.ensure_attached_repos()
+        assert b.approved_repos("PROJ-9") == set()
+        # a big session whose resume fails (connect error, or a 'prompt too long' error result) falls back to a summary-seeded session
+        calls, prompts = [], []
+
+        async def fake_connect(sess, **kw):
+            calls.append(kw)
+            if "resume" in kw:
+                raise RuntimeError("could not load session")
+            sess.client = object()
+
+        async def fake_run(sess, prompt):
+            prompts.append(prompt)
+            return botmod.Outcome(result("new-sid"), "ok\nWORKBOT: state=review", True)
+        b.permission_mode = "bypassPermissions"
+        b._connect, b.run_prompt = fake_connect, fake_run  # type: ignore[assignment]
+        turn = botmod.Turn("PROJ-1557", "work", botmod.continue_prompt("PROJ-1557"), 0)
+        await b.execute(b.make_session("PROJ-1557"), turn)
+        assert "resume" in calls[0] and "session_id" in calls[1]
+        assert "Work is mostly done" in prompts[0] and "Continue working on PROJ-1557" in prompts[0]      # seeded with the stored summary
+        assert botmod.Bot.resume_failed(botmod.Outcome(result(is_error=True, subtype="error_during_execution", text="Prompt is too long"), "Prompt is too long", False))
+        assert botmod.Bot.resume_failed(botmod.Outcome(result(is_error=True, text="context window exceeded"), "context window exceeded", False))
 
 
 if __name__ == "__main__":
