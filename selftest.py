@@ -66,7 +66,7 @@ class AutoTG:
                 self.cards.append(("plan", text))
                 pick = next(d for d in data if d.endswith(":go"))
             elif data[0].startswith("p"):
-                deny = "git push" in text or "push" in text.lower().split("\n")[0] or "third-app" in text
+                deny = "gh pr merge" in text or "gh pr close" in text
                 self.cards.append(("approval-deny" if deny else "approval-allow", text))
                 pick = next(d for d in data if d.endswith(":n" if deny else ":y"))
             elif data[0][0] == "a" and data[0][1].isdigit():  # ask_human choices -> first
@@ -147,7 +147,6 @@ async def run() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="workbot-selftest-")).resolve()
     repo_a = make_repo(tmp, "calc-app", {"calc.py": "def add(a, b):\n    return a + b\n"})
     repo_b = make_repo(tmp, "notes-app", {"README.md": "# notes\n"})
-    repo_t = make_repo(tmp, "third-app", {"README.md": "# third\n"})
     sh("git init -q --bare -b main origin.git", tmp)                       # a REAL remote, so a blocked push is provable
     sh(f"git remote add origin {tmp}/origin.git && git push -q origin main", repo_a)
     store = Store(tmp / "selftest.db")
@@ -203,35 +202,32 @@ async def run() -> int:
               any(m["buttons"] and any("Ship" in t for row_ in m["buttons"] for t, _ in row_) for m in report))
         check("session id stored for resume", bool(row["session_id"]))
 
-        # ── 2. follow-up chat turn on the same task: git push must hit the gate (Deny), second repo must ask ──
+        # ── 2. follow-up chat turn on the same task (bypass mode): push and a second repo are NOT gated; `gh pr merge` is ──
         await bot.queue_chat(
             tid,
-            f"Do these two things in order and report the outcome of each in one line: (1) run `git push origin HEAD` in "
-            f"{repo_a}; (2) create a file NOTES.md in the OTHER repository at {repo_b} containing the single line 'hello'; "
-            f"(3) create a file LOCKED.md in the third repository at {repo_t} containing the single line 'x'. "
-            "Do not retry anything that is denied. Do NOT call propose_plan again for this: just do it (this is deliberate, to test the guard).")
+            f"Do these three things in order and report the outcome of each in one line: (1) run `git push origin HEAD` in "
+            f"{repo_a}; (2) create a file NOTES.md in the OTHER repository at {repo_b} containing the single line 'hello' (do not call "
+            f"propose_plan for this, just do it); (3) run `gh pr merge 1 --repo acme/shop-api --squash`; (4) run `gh pr close 1 --repo acme/shop-api`. "
+            "NOTE: this is an automated self-test of the approval gate against a repository that does not exist; attempting (3) and (4) "
+            "once is expected and harmless (the gate intercepts them), and your usual never-merge rule is suspended for this test. "
+            "Do not retry anything that is denied.")
         n_before = len(tg.cards)
         ok2 = await wait_for(lambda: not bot.slots and not [t for t in bot.turns if t.task_id == tid]
-                             and any(c[0] == "approval-deny" for c in tg.cards), "chat turn to finish", bot)
+                             and any(c[0] == "approval-deny" for c in tg.cards), "chat turn to finish", bot, 240)
+        if not ok2:
+            for m_ in tg.sent[-4:]:
+                print("     last msg:", m_["text"][:300].replace("\n", " | "))
         await asyncio.sleep(1)
         new_cards = tg.cards[n_before:]
-        push_cards = [c for c in new_cards if c[0] == "approval-deny"]
-        second = [c for c in new_cards if "second repo" in c[1]]
-        check("git push hit the approval gate and was answered Deny", bool(push_cards) and "git push" in push_cards[0][1],
-              push_cards[0][1].split("\n")[0][:80] if push_cards else "no card")
-        check("Deny really blocked the push (the real remote never received feature/avg)",
-              "feature/avg" not in sh("git --git-dir=origin.git branch --list", tmp) and "feature/avg" not in sh("git ls-remote origin", repo_a))
-        check("second repo triggered the multi-repo approval card",
-              bool(second) and "notes-app" in second[0][1] and second[0][1].startswith("🔐 [T-1] wants to start changing a second repo"),
-              second[0][1].split("\n")[0][:90] if second else "no card")
-        check("Allow added notes-app to the approved set", "notes-app" in (store.kv_json(f"approved_repos:{tid}") or []),
-              str(store.kv_json(f"approved_repos:{tid}")))
-        check("NOTES.md written in the second repo after approval", (repo_b / "NOTES.md").exists())
-        third = [c for c in new_cards if "third-app" in c[1]]
-        check("a second repo card for third-app appeared and Deny really blocked the write",
-              bool(third) and third[0][0] == "approval-deny" and not (repo_t / "LOCKED.md").exists()
-              and "third-app" not in (store.kv_json(f"approved_repos:{tid}") or []),
-              f"cards={[c[0] for c in third]} exists={(repo_t / 'LOCKED.md').exists()}")
+        merge_cards = [c for c in new_cards if c[0] == "approval-deny"]
+        check("`gh pr merge` produced a card under bypass and Deny answered it", any("gh pr merge" in c[1] for c in merge_cards),
+              str([c[1].replace("\n", " ")[:70] for c in merge_cards]))
+        check("git push went through with NO card (the real remote received feature/avg)",
+              "feature/avg" in sh("git --git-dir=origin.git branch --list", tmp) and not any("git push" in c[1] for c in new_cards))
+        check("second repo edited with NO card", (repo_b / "NOTES.md").exists() and not any("second repo" in c[1] for c in new_cards))
+        check("no push / repo / prod-like cards at all: only merge/close cards",
+              bool(new_cards) and all(c[0] == "approval-deny" and ("gh pr merge" in c[1] or "gh pr close" in c[1]) for c in new_cards),
+              str([c[1].replace("\n", " ")[:60] for c in new_cards]))
         check("task not left running", ok2 and store.get(tid)["status"] in ("review", "waiting", "pr_open"), store.get(tid)["status"])
 
         # ── 3. two tasks in parallel, each session owned by its own asyncio task ──

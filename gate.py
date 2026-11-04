@@ -1,11 +1,11 @@
-"""Hard approval gate: which tool calls always need a 🔐 tap, and the narrow exception for ship turns.
+"""Approval gate, deliberately narrow (the owner runs in bypass mode and does not want to be asked about routine things).
 
-Policy:
-  * Everything matching GATED_BASH / GATED_TOOL needs a tap on any turn...
-  * ...except during a *ship* turn (the owner tapped 🚀 Ship), where a plain non-force `git push` of the
-    task branch and `gh pr create` are auto-allowed. Force pushes, deletes, `gh pr merge`, `gh api`, and
-    every other gated command still need a tap, even in a ship turn. Fix turns get no exception.
-  * A compound command is only auto-allowed if *every* gated segment in it is an allowed ship action.
+A 🔐 card is only for:
+  * `gh pr create` outside a ship turn (inside a 🚀 Ship turn a plain `gh pr create` is auto-allowed),
+  * `gh pr merge` and `gh pr close`,
+  * actions that post as the owner: `gh pr comment|review`, `gh issue create|comment|close|edit`, `twg` Jira write verbs,
+    and Slack/Atlassian/GitHub/Linear/Notion MCP write tools.
+Everything else (git push incl. force, git merge, gh api/release/repo, ...) is not gated.
 """
 from __future__ import annotations
 
@@ -15,14 +15,14 @@ import shlex
 # Outward-facing actions that always need a tap on Telegram, regardless of permission mode/allow rules.
 GATED_BASH = re.compile(
     r"""(?:^|[\s;&|(`$])(?:
-        git(?:\s+-[cC]\s+\S+)*\s+(?:push|merge)\b
-      | gh\s+(?:pr\s+(?:create|merge|close|comment|review|edit|ready|reopen)|issue\s+(?:create|comment|close|edit|reopen)|release|repo\s+(?:create|delete|edit|fork)|api)\b
+        gh\s+pr\s+(?:create|merge|close|comment|review)\b
+      | gh\s+issue\s+(?:create|comment|close|edit)\b
       | twg\b[^\n;&|]*\b(?:create|transition|comment|update|edit|delete|archive|assign|link|bulk-\w+|clone|share|publish|send|upload)\b
     )""",
     re.X | re.I,
 )
 GATED_TOOL = re.compile(
-    r"^mcp__.*(?:slack|atlassian|jira|confluence|linear|notion|github|stripe|gmail|google).*"
+    r"^mcp__.*(?:slack|atlassian|jira|confluence|linear|notion|github).*"
     r"(?:send|post|create|update|delete|transition|comment|edit|add|publish|merge|share|write)",
     re.I,
 )

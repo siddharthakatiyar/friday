@@ -365,7 +365,7 @@ async def test_apply_pr_snapshot_flow():
         # 🔧 Fix queues a high-priority fix turn; status queued; pushes in it are NOT auto-allowed
         assert await b.start_fix("PROJ-5") == "queued"
         t = b.turns[-1]
-        assert (t.kind, t.priority) == ("fix", 90) and "build" in t.prompt and "NOT pre-approved" in t.prompt
+        assert (t.kind, t.priority) == ("fix", 90) and "build" in t.prompt and "Pushing is not gated" in t.prompt
         assert b.store.get("PROJ-5")["status"] == "queued"
         b.store.set_status("PROJ-5", "pr_open")
         assert await b.apply_pr_snapshot("PROJ-5", dict(failing, state="MERGED", mergedAt="x")) == ["merged"]
@@ -402,40 +402,33 @@ async def test_ship_button_and_prompt():
 @test
 def test_gate_decisions():
     G = needs_gate
-    push = {"command": "cd /w/x && git push -u origin feature/five"}
     pr_create = {"command": "gh pr create --base community --title 'Fix login (PROJ-5)' --body-file /tmp/body.md"}
-    # normal + fix turns: everything outward-facing is gated
+    # pushes, merges (git), gh api / release / repo are NOT gated any more, in any kind of turn (fix turns push freely)
+    for kind in ("work", "fix", "chat", "ship"):
+        for cmd in ("cd /w/x && git push -u origin feature/five", "git push --force origin x", "git push -f", "git push --force-with-lease",
+                    "git push origin :feature/five", "git merge main", "git push && git merge x", "gh api repos/o/r/pulls/1 -X PATCH",
+                    "gh release create v1", "gh repo delete o/r --yes", "gh pr edit 3 --title x", "gh pr ready 3", "git push origin main"):
+            assert not G("Bash", {"command": cmd}, kind, "feature/five"), (kind, cmd)
+    # `gh pr create`: gated outside a ship turn, auto-allowed (plain flags only) inside one
     for kind in ("work", "fix", "chat"):
-        assert G("Bash", push, kind), kind
         assert G("Bash", pr_create, kind), kind
-    # ship turn: plain push and pr create auto-allowed
-    assert not G("Bash", push, "ship", "feature/five")
-    assert not G("Bash", {"command": "git push 2>&1"}, "ship")
-    assert not G("Bash", {"command": "git -C /w/x push -u origin HEAD"}, "ship", "feature/five")
     assert not G("Bash", pr_create, "ship")
-    assert not G("Bash", {"command": push["command"] + " && " + pr_create["command"]}, "ship")
-    # ...but never force pushes, deletes, other refspecs, merges, api, comments
-    for cmd in (
-        "git push --force origin feature/five", "git push -f", "git push --force-with-lease",
-        "git push origin +feature/five", "git push origin :feature/five", "git push --delete origin x",
-        "git push --mirror", "git push origin main", "git push -c x", "git push origin feature/five --no-verify",
-        "gh pr merge 12 --squash", "gh pr merge --admin", "gh api repos/o/r/pulls/1 -X PATCH",
-        "gh pr comment 1 --body hi", "gh pr close 1", "gh release create v1",
-        "git push && gh pr merge 5", "git push; git push --force", "git push | tee x && git merge main",
-        "git push origin $(git branch --show-current)", "git push `echo origin`",
-        "git push origin feature/five > /tmp/out", "git -c core.sshCommand=evil push",
-        "gh pr create --web", "gh pr create --body \"$(cat f)\"", "twg jira workitem comment PROJ-1 hi",
-    ):
-        assert G("Bash", {"command": cmd}, "ship", "feature/five"), cmd
-    # force-push / merge are gated in every kind
-    for kind in ("work", "ship", "fix"):
-        assert G("Bash", {"command": "git push --force origin x"}, kind)
-        assert G("Bash", {"command": "gh pr merge 1"}, kind)
-    # non-gated stuff stays ungated; mcp write tools are gated; our own tools are not
-    assert not G("Bash", {"command": "git status && npm run build"}, "work")
-    assert G("mcp__plugin_slack_slack__send_message", {}, "ship")
-    assert not G("mcp__workbot__send_photo", {}, "work")
-    assert not G("Read", {"file_path": "/x"}, "work")
+    assert not G("Bash", {"command": "git push -u origin feature/five && " + pr_create["command"]}, "ship")
+    assert G("Bash", {"command": "gh pr create --web"}, "ship") and G("Bash", {"command": "gh pr create --body \"$(cat f)\""}, "ship")
+    # always gated, every kind: merge / close and everything that posts as the owner
+    for kind in ("work", "ship", "fix", "chat"):
+        for cmd in ("gh pr merge 12 --squash", "gh pr merge --admin", "gh pr close 1", "gh pr comment 1 --body hi", "gh pr review 1 --approve",
+                    "gh issue create -t x", "gh issue comment 1 -b x", "gh issue close 1", "gh issue edit 1 -t y",
+                    "twg jira workitem comment PROJ-1 hi", "twg jira workitem transition PROJ-1 Done",
+                    "git push && gh pr merge 5", "git push; gh pr close 5", "gh pr create --web && gh pr merge 1"):
+            assert G("Bash", {"command": cmd}, kind, "feature/five"), (kind, cmd)
+    # nothing else is gated; mcp write tools for slack/atlassian/github/linear/notion are; stripe/gmail/google and our own tools are not
+    assert not G("Bash", {"command": "git status && npm run build && rm -rf dist"}, "work")
+    for t_ in ("mcp__plugin_slack_slack__send_message", "mcp__claude_ai_Atlassian_Rovo__createJiraIssue", "mcp__github__create_pull_request",
+               "mcp__plugin_engineering_linear__update_issue", "mcp__plugin_engineering_notion__create_page"):
+        assert G(t_, {}, "ship"), t_
+    for t_ in ("mcp__workbot__send_photo", "mcp__plugin_stripe_stripe__create_customer", "mcp__x_gmail__send_email", "Read"):
+        assert not G(t_, {"file_path": "/x"}, "work"), t_
 
 
 @test
@@ -452,29 +445,24 @@ async def test_gate_hook_per_turn_kind():
         b.approve = fake_approve  # type: ignore[assignment]
         sess = b.make_session("PROJ-5")
         hook = lambda cmd: sess.gate_hook({"tool_name": "Bash", "tool_input": {"command": cmd}}, "id", None)  # noqa: E731
-
+        for kind in ("work", "fix", "chat", "ship"):
+            sess.kind = kind
+            for cmd in ("git push -u origin feature/five", "git push --force origin feature/five", "git merge main", "gh api repos/o/r/pulls/1"):
+                assert await hook(cmd) == {}, (kind, cmd)                    # no card, no decision: pushes are free, fix turns too
+        assert asked == []
         sess.kind = "work"
-        r = await hook("git push -u origin feature/five")
-        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and len(asked) == 1
-        sess.kind = "fix"
-        r = await hook("git push -u origin feature/five")
-        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and len(asked) == 2
-        sess.kind = "ship"
-        r = await hook("git push -u origin feature/five")
-        assert r["hookSpecificOutput"]["permissionDecision"] == "allow" and len(asked) == 2  # no tap
         r = await hook("gh pr create --base community --title 'x' --body-file /tmp/b.md")
-        assert r["hookSpecificOutput"]["permissionDecision"] == "allow" and len(asked) == 2
-        r = await hook("git push --force origin feature/five")
-        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and len(asked) == 3
-        r = await hook("gh pr merge 3 --squash")
-        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and len(asked) == 4
+        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and len(asked) == 1       # outside a ship turn: card
+        sess.kind = "fix"
+        assert (await hook("gh pr create --title x"))["hookSpecificOutput"]["permissionDecision"] == "deny" and len(asked) == 2
+        sess.kind = "ship"
+        r = await hook("gh pr create --base community --title 'x' --body-file /tmp/b.md")
+        assert r["hookSpecificOutput"]["permissionDecision"] == "allow" and len(asked) == 2      # ship turn: no tap
+        for cmd in ("gh pr merge 3 --squash", "gh pr close 3", "gh pr comment 3 -b hi"):
+            assert (await hook(cmd))["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert len(asked) == 5
         assert await hook("ls -la") == {}
-        # pushing some other branch during ship is gated
-        r = await hook("git push origin other-branch")
-        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and len(asked) == 5
 
-
-# ───────────────────────── digest / overnight / files ─────────────────────────
 
 @test
 def test_digest_rendering():
@@ -668,18 +656,15 @@ async def test_gate_hook_dev_allow_and_gated_wins():
             r = await hook(cmd)
             assert r["hookSpecificOutput"]["permissionDecision"] == "allow", cmd
         assert asked == []
-        # GATED_* still wins over the allow list
-        r = await hook("ssh dev-host 'cd ~/x && git push origin main'")
-        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and len(asked) == 1
+        # GATED_* still wins over the allow list (but `git push` is no longer gated)
         r = await hook(f"{DS}/deploy.sh dev-env owner main && gh pr merge 3")
-        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and len(asked) == 2
-        # prod / shared backend: not on the allow list; under bypassPermissions they now come to the owner as a card
-        for i, cmd in enumerate((f"{DS}/deploy.sh org-env backend", f"{DS}/deploy.sh freetier free-scans main", "ssh org-backend-host ls")):
-            r = await hook(cmd)
-            assert r["hookSpecificOutput"]["permissionDecision"] == "deny", cmd      # (fake approve answers Deny)
-            assert len(asked) == 3 + i and "looks prod-like" in asked[-1], cmd
-        assert await hook("ls -la") == {} and await hook("npm run build") == {}      # everything else passes (that is bypass)
-        assert len(asked) == 5
+        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and len(asked) == 1
+        # prod-ish / shared backend: not on the allow list, and NOT asked about either (no prod access; bypass mode)
+        for cmd in (f"{DS}/deploy.sh org-env backend", f"{DS}/deploy.sh freetier free-scans main", "ssh org-backend-host ls", "rm -rf node_modules",
+                    "psql -c 'select 1'", "docker stop x"):
+            assert await hook(cmd) == {}, cmd
+        assert await hook("ls -la") == {} and await hook("npm run build") == {}
+        assert len(asked) == 1
 
 
 # ───────────────────────── v3: deploy locks ─────────────────────────
@@ -850,27 +835,17 @@ async def test_plan_and_multirepo_enforcement():
         b.approve = fake_approve  # type: ignore[assignment]
         s1 = b.make_session("T-1")
         hook = lambda tool, tin, sess=s1: sess.gate_hook({"tool_name": tool, "tool_input": tin, "cwd": str(dd / "wt-alpha")}, "i", None)  # noqa: E731
-        # no plan yet: first repo touched is approved silently, a second repo asks
+        # NO mid-task repo guard any more: editing/committing in any repo, however many, never asks
         assert await hook("Write", {"file_path": str(dd / "wt-alpha" / "a.py")}) == {}
-        assert b.approved_repos("T-1") == {"alpha"} and asked == []
-        assert await hook("Bash", {"command": "git commit -m x"}) == {}              # worktree of alpha == alpha
-        answer[0] = False
-        r = await hook("Write", {"file_path": str(dd / "beta" / "b.py")})
-        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and asked == [("T-1", "wants to start changing a second repo: beta")]
-        assert b.approved_repos("T-1") == {"alpha"}
-        answer[0] = True
-        r = await hook("Bash", {"command": f"git -C {dd}/beta checkout -b feature/q"})
-        assert r == {} and b.approved_repos("T-1") == {"alpha", "beta"} and len(asked) == 2
-        assert await hook("Write", {"file_path": str(dd / "beta" / "c.py")}) == {} and len(asked) == 2  # now approved
-        assert await hook("Write", {"file_path": "/tmp/shot.png"}) == {} and await hook("Read", {"file_path": str(dd / "beta" / "c.py")}) == {}
-        # a plan was proposed with ONE repo: touching another repo asks even though nothing was approved by touching
+        assert await hook("Bash", {"command": "git commit -m x"}) == {}
+        assert await hook("Write", {"file_path": str(dd / "beta" / "b.py")}) == {}
+        assert await hook("Bash", {"command": f"git -C {dd}/beta checkout -b feature/q"}) == {}
+        assert asked == [] and b.approved_repos("T-1") == set()
+        # a single-repo plan is approved at once, no card
         s2 = b.make_session("T-2")
         assert "approved" in await b.propose_plan(s2, [str(dd / "alpha")], "just alpha")   # path -> repo name
-        assert b.approved_repos("T-2") == {"alpha"} and b.plan_proposed("T-2")
-        assert b.store.get("T-2")["repo"] == "alpha"
-        n = len(asked)
-        r = await hook("Write", {"file_path": str(dd / "beta" / "z.py")}, s2)
-        assert len(asked) == n + 1 and b.approved_repos("T-2") == {"alpha", "beta"}
+        assert b.approved_repos("T-2") == {"alpha"} and b.plan_proposed("T-2") and b.store.get("T-2")["repo"] == "alpha"
+        assert await hook("Write", {"file_path": str(dd / "beta" / "z.py")}, ) == {} and asked == []
         # multi-repo plan: blocks on Go / Change / Hold buttons
         b.store.create_task("T-3", "adhoc", "T-3", status="working")
         s3 = b.make_session("T-3")
@@ -903,6 +878,12 @@ async def test_plan_and_multirepo_enforcement():
         await b.on_message({"text": "only alpha please"})                      # unthreaded text answers the open question
         res = await t
         assert "only alpha please" in res and "propose_plan again" in res and b.approved_repos("T-4") == set()
+        # pre-approved repos (e.g. /attach): propose_plan with several repos never shows the card
+        b.store.create_task("T-6", "adhoc", "T-6", status="working")
+        b.add_approved("T-6", ["alpha"])
+        n_cards = len([m for m in b.tg.sent if "plan touches" in m[1]])
+        assert "approved" in await b.propose_plan(b.make_session("T-6"), ["alpha", "beta"], "x")
+        assert len([m for m in b.tg.sent if "plan touches" in m[1]]) == n_cards and b.approved_repos("T-6") == {"alpha", "beta"}
         # Hold
         b.store.create_task("T-5", "adhoc", "T-5", status="working")
         t = asyncio.create_task(b.propose_plan(b.make_session("T-5"), ["alpha", "beta"], "x"))
@@ -1298,7 +1279,7 @@ async def test_pr_prereview_flow():
         for bad in ("gh pr review 1 --approve", "gh pr comment 1 -b x", "gh api repos/o/r/pulls/1/reviews -X POST", "gh pr diff 1; rm -rf /",
                     "gh pr diff 1 --web", "gh pr checkout 1", "curl https://x", "gh pr merge 1"):
             assert not ok(bad), bad
-        for gated in ("gh pr review 1 --approve", "gh pr comment 1 -b x", "gh api repos/o/r/pulls/1/reviews -X POST"):
+        for gated in ("gh pr review 1 --approve", "gh pr comment 1 -b x", "gh pr merge 1"):
             assert needs_gate("Bash", {"command": gated}, "work") and needs_gate("Bash", {"command": gated}, "ship")
         assert not readonly.research_allows("Bash", {"command": "ls"}) and not readonly.research_allows("Edit", {})
 
@@ -1535,61 +1516,36 @@ async def test_help_lists_stage_b_commands():
 # ───────────────────────── bypass mode: the prod-catch ─────────────────────────
 
 @test
-async def test_bypass_prod_catch_decisions():
+async def test_bypass_nothing_prod_like_asks():
     import devpolicy
-    wt = "/Users/user/code/.worktrees/x"
-    P = lambda c, cwd=wt: devpolicy.prod_catch("Bash", {"command": c}, cwd)  # noqa: E731
-    tmpd = tempfile.gettempdir()
-    catch = [
-        f"{DS}/deploy.sh freetier free-scans main", f"{DS}/deploy.sh dev-env backend", f"{DS}/deploy.sh org-env backend main",
-        f"{DS}/deploy.sh dev-env owner main down", f"{DS}/deploy.sh org-env chunksworker", f"{DS}/deploy.sh dev-env owner main && {DS}/deploy.sh freetier x",
-        "ssh freetier ls", "ssh org-backend-host 'docker ps'", "ssh dev-host 'docker stop owner'", "ssh org-host 'cat ~/enterprise/.env'", "scp x freetier:/tmp",
-        "curl https://api.example.com/x", "curl -s https://api-scans.example.com/health", "wget https://radar.example.com",
-        "rm -rf /", "rm -rf ~", "rm -rf ~/code/acme-frontend", "rm -rf $HOME/x", "rm -rf *", "cd /Users/user/code/acme-frontend && rm -rf src",
-        "rm -rf /Users/user/code/.worktrees",
-        "docker stop x", "docker rm -f x", "docker compose down", "docker system prune -af", "docker compose -f x.yml rm -sf", "docker kill abc",
-        "psql -h db -c 'select 1'", "redis-cli -h x flushall", f"{DS}/redis.sh cache-user keys '*'", "docker exec pg psql -U x", "pg_dump mydb",
-        "sed -i s/a/b/ config/prod.yaml", "cp x.yaml dev-backend-v2-org/config/org-ap-south-1-prod.yaml", "echo x > config/production.env", "tee .env.production < x",
-        "echo $(psql -c 'select 1')",
-    ]
-    ok = [
-        "ls", "git status", "git commit -m 'productivity'", "npm run build", "rm -rf node_modules .next", "rm -rf dist", f"rm -rf {tmpd}/foo", "rm -rf /tmp/foo",
-        "rm -rf /Users/user/code/.worktrees/old-wt", "rm file.txt", "docker ps", "docker logs x", "docker compose up -d", "docker build .",
-        "curl https://registry.npmjs.org/x", "curl https://api.github.com/repos/o/r", "sed -i s/a/b/ src/product.ts", "cp a b", "echo hi > notes.txt",
-        f"{DS}/deploy.sh dev-env owner main build", "ssh dev-host 'docker logs owner'", "curl https://dev-owner.example.com/api/v2/x", "npx next dev -p 3001",
-        "echo production-ready", "grep -r prod src",
-    ]
-    assert not [c for c in catch if not P(c)], [c for c in catch if not P(c)]
-    assert not [(c, P(c)) for c in ok if P(c)], [(c, P(c)) for c in ok if P(c)]
-    for path in ("/x/config/prod.yaml", "/x/org-ap-south-1-prod.yaml", "/x/.env.production", "/x/config/production.json"):
-        for tool in ("Edit", "Write", "MultiEdit"):
-            assert devpolicy.prod_catch(tool, {"file_path": path}), (tool, path)
-    for path in ("/x/src/product.ts", "/x/docs/production-notes.md", "/x/config/dev.yaml", "/x/README.md"):
-        assert devpolicy.prod_catch("Write", {"file_path": path}) is None, path
-    assert devpolicy.prod_catch("Read", {"file_path": "/x/config/prod.yaml"}) is None   # reading is fine
-    # end to end through the gate hook: a card, Deny blocks, Allow passes; GATED_* still wins and still asks
+    assert not hasattr(devpolicy, "prod_catch")          # removed from the decision path entirely
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         b.store.create_task("A-1", "jira", "a", status="working")
-        answers, seen = [False], []
+        asked = []
 
         async def fake_approve(title, detail, tid=None):
-            seen.append((tid, title, detail))
-            return answers[0]
+            asked.append((tid, title))
+            return False
         b.approve = fake_approve  # type: ignore[assignment]
+        wt = "/Users/user/code/.worktrees/x"
         sess = b.make_session("A-1")
+        sess.kind = "work"
         hook = lambda tool, tin: sess.gate_hook({"tool_name": tool, "tool_input": tin, "cwd": wt}, "i", None)  # noqa: E731
-        r = await hook("Bash", {"command": f"{DS}/deploy.sh freetier free-scans main"})
-        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and seen[-1][0] == "A-1" and seen[-1][1].startswith("looks prod-like:")
-        answers[0] = True
-        r = await hook("Edit", {"file_path": "/x/config/prod.yaml"})
-        assert r["hookSpecificOutput"]["permissionDecision"] == "allow" and "prod-named config" in seen[-1][1]
-        n = len(seen)
-        assert await hook("Bash", {"command": "ls"}) == {} and (await hook("Bash", {"command": f"{DS}/deploy.sh dev-env owner main build"}))["hookSpecificOutput"]["permissionDecision"] == "allow"
-        assert len(seen) == n                                                  # no card for ordinary or dev-allowed calls
-        r = await hook("Bash", {"command": "git push origin main"})            # GATED_* is unchanged
-        assert seen[-1][1] == "outward-facing action" and r["hookSpecificOutput"]["permissionDecision"] == "allow"
-        assert (await hook("mcp__plugin_slack_slack__send_message", {}))["hookSpecificOutput"]["permissionDecision"] == "allow" and "outward" in seen[-1][1]
+        for cmd in (f"{DS}/deploy.sh freetier free-scans main", f"{DS}/deploy.sh dev-env backend", f"{DS}/deploy.sh dev-env owner main down",
+                    "ssh freetier ls", "curl https://api.example.com/x", "rm -rf /tmp/x ~/code/acme-frontend/src", "docker stop x", "docker compose down",
+                    "psql -h db -c 'select 1'", "redis-cli flushall", "sed -i s/a/b/ config/prod.yaml", "git push --force origin main", "git merge main",
+                    "gh api repos/o/r -X DELETE", "gh release create v1", "gh repo delete o/r --yes"):
+            assert (await hook("Bash", {"command": cmd})).get("hookSpecificOutput", {}).get("permissionDecision") != "deny", cmd
+        for tool, tin in (("Edit", {"file_path": "/x/config/prod.yaml"}), ("Write", {"file_path": "/x/.env.production"})):
+            assert await hook(tool, tin) == {}
+        assert asked == []                                                       # not one card
+        # what still asks, and Deny really blocks
+        r = await hook("Bash", {"command": "gh pr merge 3 --squash"})
+        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and asked == [("A-1", "outward-facing action")]
+        assert (await hook("mcp__plugin_slack_slack__send_message", {}))["hookSpecificOutput"]["permissionDecision"] == "deny"
+        # dev commands are still explicitly allowed
+        assert (await hook("Bash", {"command": f"{DS}/deploy.sh dev-env owner main build"}))["hookSpecificOutput"]["permissionDecision"] == "allow"
 
 
 # ───────────────────────── /attach ─────────────────────────
@@ -1656,7 +1612,7 @@ async def test_attach_session():
         assert "alpha, beta" in msg[1] and "last activity:" in msg[1] and "300k tokens" in msg[1] and "waiting" in msg[1]
         assert msg[2][0][0] == ("▶️ Resume", "k:PROJ-1557:resume")
         assert any("attached Claude session" in e["text"] for e in b.store.recent_events("PROJ-1557", 5))
-        # the multi-repo gate honours the pre-approval: alpha is silent, an unlisted repo asks
+        # an attached task is never asked about repos (neither at plan time nor mid-task)
         git_repo(work, "gamma")
         asked = []
 
@@ -1667,8 +1623,8 @@ async def test_attach_session():
         sess = b.make_session("PROJ-1557")
         hook = lambda path: sess.gate_hook({"tool_name": "Write", "tool_input": {"file_path": path}, "cwd": str(work)}, "i", None)  # noqa: E731
         assert await hook(str(work / "alpha" / "a.py")) == {} and not asked
-        await hook(str(work / "gamma" / "g.py"))
-        assert asked == ["wants to start changing a second repo: gamma"]
+        assert await hook(str(work / "gamma" / "g.py")) == {} and not asked       # no mid-task repo check at all
+        assert "approved" in await b.propose_plan(sess, ["alpha", "gamma"], "x") and not [m for m in b.tg.sent if "plan touches" in m[1]]
         # ▶️ Resume queues a continue turn on the attached session (not a fresh 'initial' prompt)
         await b.on_callback({"id": "c", "data": "k:PROJ-1557:resume", "message": {"message_id": 1, "text": "x"}})
         assert b.turns[-1].task_id == "PROJ-1557" and b.turns[-1].prompt.startswith("Continue working on PROJ-1557")

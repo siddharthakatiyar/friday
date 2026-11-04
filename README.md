@@ -98,21 +98,15 @@ the 9:00 start, optionally: `sudo pmset repeat wakeorpoweron MTWRF 06:58:00`. Lo
 
 - **Chat allowlist**: only `TELEGRAM_CHAT_ID`, both for messages and button taps. The bot token is never logged
   (httpx loggers are silenced; exception text from httpx is never logged).
-- **Hard approval gate** (`gate.py`, a PreToolUse hook): `git push/merge`, `gh pr create/merge/close/comment/review/...`, `gh api`,
-  Jira/Slack/GitHub/Notion/etc. write tools, `twg` writes always page you with a 🔐 card, whatever the permission mode.
-- **Bypass mode**: task sessions (work, chat, ship, fix, port) run with `permission_mode="bypassPermissions"`, so nothing but the gate
-  screens tool calls. The PreToolUse hook still runs and its deny/allow is honoured (proved in `--selftest`: a denied `git push` never reaches a
-  real remote). On top of GATED_*, anything prod-like that is not on the dev allow-list becomes a 🔐 card (`devpolicy.prod_catch`): prod/freetier
-  deploys, the shared `backend`, `down`, ssh to non-dev hosts, curl to non-dev acme hosts, `rm -rf` outside temp/worktrees, docker stop/rm,
-  psql/redis-cli, prod-named config files. Read-only sessions (reviews, drafts, investigations) stay `dontAsk` plus a deny-by-default hook.
-- **Ship exception**: only inside a 🚀 Ship turn, a plain non-force `git push` of the task branch and `gh pr create` are auto-allowed.
-  Force pushes, deletes, `gh pr merge`, and everything else stay gated; compound commands need every gated part allowed.
-  Fix turns get no exception. Merging is never automatic.
-- **Dev auto-allow list** (`devpolicy.py`): dev deploys (`deploy.sh` on the dev envs, never `backend`, on org-env only `owner`, never `down`),
-  `login.sh`, ssh to the dev host aliases (screened), curl to the dev APIs and localhost:3000/3001, `next dev` on 3000/3001 with matching backend,
-  headless screenshots. Built from the deploy config; GATED_* is checked first and always wins; prod is never auto-allowed.
-- **Multi-repo rule** (`repoguard.py`): editing or writing in a git repo outside the task's approved set pages you
-  ("wants to start changing a second repo"); a worktree counts as its main repo.
+- **Narrow approval gate** (`gate.py`, a PreToolUse hook; the owner runs in bypass mode and does not want to be asked about routine things):
+  a 🔐 card appears only for `gh pr create` outside a ship turn, `gh pr merge` / `gh pr close`, and anything that posts as you
+  (`gh pr comment|review`, `gh issue create|comment|close|edit`, `twg` Jira writes, Slack/Atlassian/GitHub/Linear/Notion MCP write tools).
+  `git push` (including force), `git merge`, `gh api` and the rest are not gated. Merging is never automatic.
+- **Bypass mode**: task sessions run with `permission_mode="bypassPermissions"`; the PreToolUse hook still runs and its deny is honoured (proved
+  in `--selftest` with `gh pr merge`). Read-only sessions (reviews, drafts, investigations) stay `dontAsk` plus a deny-by-default hook.
+- **Dev auto-allow list** (`devpolicy.py`): dev deploys, `login.sh`, ssh to the dev hosts, curl to the dev APIs, `next dev` on 3000/3001, headless
+  screenshots are explicitly allowed (built from the deploy config). There is no prod-like catch: there is no prod access.
+- **Multi-repo plan gate**: a NEW task whose `propose_plan` lists more than one repo asks for ▶️ Go / ✏️ Change / ⏸ Hold. Tasks attached with `/attach` or with approved repos are never asked, and there is no mid-task repo check.
 - **Deploy lock**: one task per deploy target (`host:service`, or `frontend-<edition>:<port>`) until you tap 🚀 Ship / 🧪 Tested / ✅ Done
   or `/release`; the project Stop hook honours it via `WORKBOT_DEPLOY_GUARD`. Waiting tasks are re-queued on release.
 - **Private drafts only**: PR pre-reviews, spec drafts and investigations run in read-only sessions (Read/Grep/Glob and `gh pr diff|view`),

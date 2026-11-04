@@ -488,6 +488,9 @@ class Bot:
         names = sorted({Path(str(r).strip().rstrip("/")).name for r in repos if str(r).strip()})
         if not names:
             return "error: list at least one repo (directory name under ~/code)"
+        if self.approved_repos(tid):          # /attach'ed or otherwise pre-approved: never asks
+            self.add_approved(tid, names)
+            return f"approved: you may change {', '.join(sorted(self.approved_repos(tid)))}. Go ahead."
         busy_msg = await self.wait_repos_free(sess, names)
         if busy_msg:
             return busy_msg
@@ -538,29 +541,6 @@ class Bot:
                 return ("busy: another task is still working in the same repo. Change nothing; end the turn with a "
                         "short summary and the trailer state=waiting, the owner will re-run you.")
             await asyncio.sleep(5)
-
-    async def repo_guard(self, sess: "Session", name: str, tin: dict, cwd: str | None) -> dict | None:
-        """Gate hook step: a deny decision if the call changes a repo outside the task's approved set
-        and the owner says no; None to carry on."""
-        touched = await asyncio.to_thread(repoguard.tool_repos, name, tin, cwd or str(self.work_dir))
-        for r in sorted(touched):
-            approved = self.approved_repos(sess.tid)
-            if r in approved:
-                continue
-            if not approved and not self.plan_proposed(sess.tid):
-                self.add_approved(sess.tid, [r])      # no plan yet: the first repo touched is the single repo
-                continue
-            ok = await self.approve(
-                f"wants to start changing a second repo: {r}",
-                f"{describe_tool(name, tin)}\n\napproved so far: {', '.join(sorted(approved)) or '-'}", sess.tid)
-            if ok:
-                self.add_approved(sess.tid, [r])
-            else:
-                return {"hookSpecificOutput": {
-                    "hookEventName": "PreToolUse", "permissionDecision": "deny",
-                    "permissionDecisionReason": f"Owner did not approve changing {r}. Stay within the approved "
-                                                f"repos ({', '.join(sorted(approved)) or 'none'}) or ask_human."}}
-        return None
 
     # ── human-in-the-loop primitives ──
     async def ask(self, text: str, choices: list[str] | None = None, tid: str = "chat") -> str:
@@ -646,20 +626,9 @@ class Bot:
                         "Denied by Owner. Do not retry; summarise and stop, or ask_human.",
                 }
             }
-        deny = await self.repo_guard(sess, name, tin, inp.get("cwd"))   # multi-repo approval rule
-        if deny is not None:
-            return deny
         if devpolicy.dev_allowed(name, tin, inp.get("cwd")):
             # explicit allow-list: dev deploys + dev smoke tests never page (GATED_* was checked first)
             return self._allow("Dev deploy/test command on the workbot auto-allow list.")
-        # bypassPermissions: no classifier screens anything any more, so prod-like things come to you as a card
-        why = await asyncio.to_thread(devpolicy.prod_catch, name, tin, inp.get("cwd"))
-        if why:
-            ok = await self.approve(f"looks prod-like: {why}", describe_tool(name, tin), tid)
-            return {"hookSpecificOutput": {
-                "hookEventName": "PreToolUse", "permissionDecision": "allow" if ok else "deny",
-                "permissionDecisionReason": "Approved by Owner via Telegram." if ok else
-                    f"Denied by Owner ({why}). Do not retry; use the dev equivalents or ask_human."}}
         return {}
 
     # ── agent sessions: each running task owns one Session/ClaudeSDKClient, connected, queried and
