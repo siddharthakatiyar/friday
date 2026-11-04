@@ -113,6 +113,10 @@ class Telegram:
             log.warning("telegram download error: %s", type(e).__name__)   # never str(e): may embed the URL
             return None
 
+    async def typing(self) -> None:
+        """Show "typing…" in the chat (Telegram keeps it for ~5 s; callers refresh it every ~4 s)."""
+        await self.call("sendChatAction", chat_id=self.chat_id, action="typing")
+
     async def edit(self, message_id: int, text: str) -> None:
         await self.call("editMessageText", chat_id=self.chat_id, message_id=message_id, text=text[:4000])
 

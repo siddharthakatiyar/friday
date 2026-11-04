@@ -8,6 +8,12 @@ PRs, and drafts things for you. **It never posts anywhere as you**: every output
 
 ## What it does
 
+- **A teammate you just talk to.** Text or voice, English / Hindi / Hinglish, no commands needed: "what are you working on?",
+  "answer the pending question: use Go", "start T-2, keep it small", "pause everything", "T-1 ko bolo README bhi update kare".
+  Every unthreaded message goes to one persistent agent session (the *teammate*, `teammate.py`) that behaves like a junior engineer
+  on the team: it sees a fresh snapshot of tasks, running work, queue, deploy locks, pending questions and approval cards on every
+  message, steers the work bot through a `team` tool set, and can read code, PRs and dev logs itself (read-only). It never edits code:
+  it creates or messages tasks. Photos you send are saved under `state/tmp/inbox/` (deleted after 7 days) and handed over by path.
 - **Tasks.** Jira tickets (read-only via the `twg` CLI) and `/task` ad-hoc tasks live in a SQLite DB. Each task has its own
   Claude session, resumed across days. Up to `WORKBOT_PARALLEL` (default 2) tasks run at once, never in the same repo or
   on the same deploy target.
@@ -34,6 +40,7 @@ PRs, and drafts things for you. **It never posts anywhere as you**: every output
 ```
 Telegram (long poll) -> bot.py
    |-- db.py        SQLite (WAL): tasks, events, kv, msg_map, deploy_locks, seen_prs, error_sigs
+   |-- teammate.py  the conversational teammate: snapshot + `team` MCP tools (wrap existing Bot methods) + read-only guard
    |-- scheduler    PARALLEL slots; each running task = one Session = one asyncio task owning its ClaudeSDKClient
    |                (connect/query/disconnect in the same task: anyio cancel scopes are task-bound)
    |-- gate.py / devpolicy.py / repoguard.py     PreToolUse safety hooks (see below)
@@ -42,9 +49,13 @@ Telegram (long poll) -> bot.py
    |-- morning.py, porting.py, voice.py, digest.py, targets.py, trailer.py, prompts.py, jira.py, tgapi.py, config.py
 ```
 
-Reply routing: every message the bot sends about a task is tagged `[TASK-ID]` and recorded in `msg_map`. A reply to such a
-message goes to that task's session; plain text goes to an open question, else the focused task (`/focus`), else a
-scratch chat. The agent ends every turn with a machine-readable trailer
+Reply routing: every message the bot sends about a task is recorded in `msg_map` (message id -> task); routing is by message id, so
+the task id is just a quiet `— T-1` footer line (the useful words come first in a phone notification). A reply to such a message
+goes straight to that task's session; a reply to a question's own message answers it; **everything else (plain text, voice,
+photos, replies to the teammate's own messages or to approval cards) goes to the teammate**, who sees the pending questions and
+cards in its snapshot and resolves them with `answer_question` / `decide_card`. The teammate runs outside the parallel task slots
+(always responsive, one turn at a time, messages sent while it thinks are queued and batched), shows "typing…" while it works,
+and is resumed across restarts from a stored session id. The agent ends every turn with a machine-readable trailer
 (`WORKBOT: repo=.. branch=.. worktree=.. state=review|waiting|blocked|done|deploy_wait pr=.. target=..`).
 
 ## Setup
@@ -88,11 +99,11 @@ the 9:00 start, optionally: `sudo pmset repeat wakeorpoweron MTWRF 06:58:00`. Lo
 
 ## Commands
 
-`/task <desc>` new ad-hoc task · `/tasks` open tasks with buttons · `/focus ID` · `/resume ID [extra]` · `/done ID` ·
+You do not need them: just talk to the bot (commands are shortcuts). `/task <desc>` new ad-hoc task · `/tasks` open tasks with buttons · `/focus ID` · `/resume ID [extra]` · `/done ID` ·
 `/log ID` · `/attach ID <session-uuid>` (bind an existing Claude Code session; repos pre-approved from its cwds) · `/port ID community|enterprise` · `/status` (slots, queue, locks, usage limit) · `/digest` ·
 `/overnight` (keep working past sign-off until the queue drains) · `/triage` · `/work KEY [context]` · `/skip KEY` ·
 `/queue` · `/release TARGET` (free a deploy slot) · `/logs` (new dev error signatures today) · `/stop [ID]` ·
-`/pause`, `/resume` · `/new` (reset scratch chat) · `/quit`. Voice notes work like typed messages.
+`/pause`, `/resume` · `/new` (start the teammate chat over; tasks are untouched) · `/quit`. Voice notes work like typed messages.
 
 ## Safety model
 
@@ -111,12 +122,14 @@ the 9:00 start, optionally: `sudo pmset repeat wakeorpoweron MTWRF 06:58:00`. Lo
   or `/release`; the project Stop hook honours it via `WORKBOT_DEPLOY_GUARD`. Waiting tasks are re-queued on release.
 - **Private drafts only**: PR pre-reviews, spec drafts and investigations run in read-only sessions (Read/Grep/Glob and `gh pr diff|view`),
   `dontAsk` permissions plus a deny-by-default hook. Nothing is posted anywhere as you.
+- **The teammate is read-only**: tools are Read/Grep/Glob and Bash, and a PreToolUse hook (`teammate.team_decision`) allows only read-only git, `gh pr view|diff|checks|list`, curl to the dev APIs, ssh to the dev hosts for logs and plain readers (cat/ls/grep/jq...);
+  no redirections or substitutions, no Edit/Write, no secret-like files, no other MCP tools. Anything else (push, merge, comment, deploy) is denied; the narrow approval gate still runs after it. Code changes only happen in task sessions, through `create_task` / `message_task`.
 - **Local voice**: audio is decoded and transcribed on this Mac and deleted immediately.
 - WFH gate (home router MAC), single-instance flock, `/overnight` pauses when you leave the home network.
 
 ## Files
 
-`bot.py` bot + scheduler · `config.py` · `db.py` · `gate.py` · `devpolicy.py` · `repoguard.py` · `targets.py` · `review.py` ·
+`bot.py` bot + scheduler · `teammate.py` conversational teammate · `config.py` · `db.py` · `gate.py` · `devpolicy.py` · `repoguard.py` · `targets.py` · `review.py` ·
 `readonly.py` · `prs.py` · `prreview.py` · `logwatch.py` · `morning.py` · `porting.py` · `voice.py` · `digest.py` · `prompts.py` ·
 `trailer.py` · `jira.py` · `tgapi.py` · `deploy_guard.{sh,py}` · `wakeup.{sh,py}` · `selftest.py` · `run.sh` ·
 `com.workbot.plist`, `com.workbot.wakeup.plist` · `tests/test_offline.py` · `.env.example` · `state/` (DB, lock, temp audio; git-ignored) · `logs/`.
@@ -125,6 +138,7 @@ the 9:00 start, optionally: `sudo pmset repeat wakeorpoweron MTWRF 06:58:00`. Lo
 
 - `uv run python tests/test_offline.py` : offline (no network, no agent sessions): DB, routing, gate and dev-allow tables, PR fingerprints,
   parallel scheduler, self-review rounds, rate limits, plan/repo enforcement, drafts, log watcher, voice, housekeeping, docs.
+- `uv run python bot.py --selftest-team` : a REAL teammate session (about $0.1, temp DB, `setting_sources=[]`, fake Telegram, no task agents) with two fake tasks and one pending question; five natural messages (including Hinglish) and assertions on the tool calls (`answer_question`, `start_task`, `pause`, `message_task`, no state change for a status question).
 - `uv run python bot.py --selftest` : live end-to-end with REAL agent turns (about $0.5), a fake Telegram that auto-answers, and throwaway git
   repos under the temp dir (`setting_sources=[]`, own DB). Covers plan, edit, trailer, self-review, the push gate (denied), the second-repo card, two
   parallel tasks, local voice transcription of a generated clip, and a PR pre-review against a fake `gh`. It also downloads the voice model.

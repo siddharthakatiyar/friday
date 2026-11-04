@@ -123,3 +123,20 @@ def leftover_dev_servers(held_targets: set[str], busy_repos: set[str]) -> list[d
             cwd = next((ln[1:] for ln in c.stdout.splitlines() if ln.startswith("n")), "?")
             out.append({"port": port, "pid": pid, "cwd": cwd})
     return out
+
+
+def purge_inbox(inbox: Path, days: int = 7, now: float | None = None) -> int:
+    """Delete attachments (photos he sent) older than `days` from state/tmp/inbox. Returns how many were removed."""
+    import time
+    cutoff = (now or time.time()) - days * 86400
+    n = 0
+    if not inbox.is_dir():
+        return 0
+    for f in inbox.iterdir():
+        try:
+            if f.is_file() and f.stat().st_mtime < cutoff:
+                f.unlink()
+                n += 1
+        except OSError:
+            pass
+    return n

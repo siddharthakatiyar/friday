@@ -4,6 +4,7 @@ laptop, and talks to you over Telegram (long polling: no inbound ports).
 
 Run:  uv run bot.py            normal (gate-checked, morning routine at 09:00 weekdays)
       uv run bot.py --selftest live end-to-end check: real agent turns, fake Telegram, temp repos
+      uv run bot.py --selftest-team  live check of the conversational teammate (5 natural messages, temp DB)
       uv run bot.py --gate     print whether the WFH gate passes, exit 0/1
       uv run bot.py --force    skip the WFH gate for this run
 
@@ -14,6 +15,8 @@ digest (deterministic digests), prompts (agent prompts).
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import datetime as dt
 import fcntl
 import itertools
@@ -59,6 +62,7 @@ import readonly
 import repoguard
 import review
 import targets
+import teammate
 import voice
 from config import (
     ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
@@ -82,6 +86,12 @@ ICON = {
     "triaged": "🔎", "queued": "📥", "working": "🚧", "waiting": "⏳", "review": "👀", "shipping": "🚀",
     "pr_open": "🔀", "done": "✅", "skipped": "⏭", "error": "❌", "interrupted": "⚠️", "deploy_wait": "⏸",
 }
+REPORT_LEAD = {
+    "review": "👀 This is ready for you to look at", "waiting": "⏳ I need your input", "pr_open": "🔀 PR is open",
+    "done": "✅ All done", "deploy_wait": "⏸ Built, waiting for a dev slot", "queued": "📥 Back in line",
+    "error": "❌ I ran into an error", "interrupted": "⚠️ I got interrupted", "shipping": "🚀 Shipping", "working": "🚧 Still working",
+}
+TITLE_PHRASE = {"outward-facing action": "it acts as you outside this laptop (a post, a merge or a PR)"}
 MAX_LOG_NOTIFS_PER_DAY = 10
 PRIO_REVIEW = prreview.PRIO_REVIEW
 PRIO_RESEARCH = prreview.PRIO_RESEARCH
@@ -90,6 +100,10 @@ MAX_SEND_BYTES = 10 * 1024 * 1024
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 DENY_SUFFIX = {".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3", ".env"}
 DENY_PARTS = {".ssh", ".aws", ".git", ".gnupg"}
+VOICE_ECHO_MAX = 100                    # echo "🎙 heard: ..." only for transcripts up to this long; longer ones are just acted on
+INBOX_DIR = STATE_DIR / "tmp" / "inbox"  # photos / images he sends (deleted after INBOX_KEEP_DAYS in morning housekeeping)
+INBOX_KEEP_DAYS = 7
+NO_TAG = {teammate.TEAM_ID, "chat", "LOGS"}   # pseudo task ids: their messages carry no trailing task tag
 
 
 # ───────────────────────────── WFH gate ─────────────────────────────
@@ -188,7 +202,7 @@ class Session:
     disconnected only from this session's own asyncio task (anyio cancel scopes are task-bound). Every
     callback the SDK invokes (gate hook, can_use_tool, MCP tools) is bound to this session's task id."""
 
-    def __init__(self, bot: "Bot", tid: str):
+    def __init__(self, bot: "Bot", tid: str, mcp: Any = None):
         self.bot, self.tid = bot, tid
         self.kind = "work"                       # kind of the turn currently running
         self.turn: Turn | None = None
@@ -203,7 +217,7 @@ class Session:
         self.cost_seen = 0.0
         self.last_turn_cost = 0.0
         self.task: asyncio.Task | None = None
-        self.mcp = bot._build_mcp(self)
+        self.mcp = mcp if mcp is not None else bot._build_mcp(self)
 
     def turn_cost(self, total: float | None) -> float:
         total = total or 0.0
@@ -265,6 +279,11 @@ class Bot:
         self.projects_root: Path | None = None      # ~/.claude/projects (overridable for tests)
         self.stop_event = asyncio.Event()
         self.rules = work_rules()
+        self.card_info: dict[str, tuple[str, str, str]] = {}   # open approval/plan card id -> (task id, kind, text)
+        self.card_text: dict[str, tuple[int | None, str]] = {}  # ask/card id -> (telegram message id, text), to edit when resolved in chat
+        self._capture: contextvars.ContextVar = contextvars.ContextVar("workbot_capture", default=None)
+        self.inbox_dir = INBOX_DIR                  # photos he sends (tests/selftest point this at a temp dir)
+        self.team = teammate.Teammate(self)         # the conversational teammate (started by run())
 
     # ── convenience ──
     def home_ok(self) -> bool:
@@ -284,19 +303,42 @@ class Bot:
 
     def add_cost(self, tid: str | None, usd: float) -> None:
         self.cost_today = self.store.add_day_cost(usd)
-        if tid and tid != "chat":
+        if tid and tid not in NO_TAG:
             self.store.add_cost(tid, usd)
 
     async def say(self, task_id: str, text: str, buttons: list[list[tuple[str, str]]] | None = None,
                   kind: str = "msg") -> int | None:
-        """Send a message about a task, tagged [TASK-ID], and remember message_id -> task for reply routing."""
-        tag = f"[{task_id}]"
-        if tag not in text[:100]:
-            text = f"{tag} {text}"
+        """Send a message about a task and remember message_id -> task for reply routing (the routing is by message id,
+        not by text). The task id goes at the END as a quiet '— T-1' line so the first words of the message, which is all a
+        phone notification shows, are the actual news. Inside a teammate tool call plain status lines are captured and
+        handed back to the teammate (who words them itself) instead of being sent twice."""
+        buf = self._capture.get()
+        if buf is not None and kind == "status" and not buttons:
+            buf.append(text)
+            return None
+        if task_id not in NO_TAG and f"— {task_id}" not in text[-40:]:
+            text = f"{text}\n— {task_id}"
         ids = await self.tg.send_ids(text, buttons)
         for i in ids:
             self.store.map_msg(i, task_id, kind)
         return ids[-1] if ids else None
+
+    async def reply(self, text: str, buttons: list[list[tuple[str, str]]] | None = None) -> int | None:
+        """tg.send for answers to an explicit request; captured instead when running inside a teammate tool call."""
+        buf = self._capture.get()
+        if buf is not None and not buttons:
+            buf.append(text)
+            return None
+        return await self.tg.send(text, buttons)
+
+    @contextlib.contextmanager
+    def capture_output(self):
+        buf: list[str] = []
+        tok = self._capture.set(buf)
+        try:
+            yield buf
+        finally:
+            self._capture.reset(tok)
 
     def task_buttons(self, tid: str, status: str) -> list[list[tuple[str, str]]] | None:
         if status == "review":
@@ -331,7 +373,7 @@ class Bot:
             },
         )
         async def ask_human(args: dict) -> dict:
-            answer = await bot.ask(f"❓ [{sess.tid}] {args['question']}", args.get("choices") or None, sess.tid)
+            answer = await bot.ask(f"❓ {args['question']}", args.get("choices") or None, sess.tid)
             return {"content": [{"type": "text", "text": answer}]}
 
         @tool(
@@ -416,7 +458,7 @@ class Bot:
                 raise ValueError("send_photo needs a png/jpg/gif/webp; use send_file for other types")
         except ValueError as e:
             return {"content": [{"type": "text", "text": f"not sent: {e}"}], "is_error": True}
-        cap = f"[{tid}] {args.get('caption', '')}".strip()
+        cap = args.get("caption", "").strip() if tid in NO_TAG else f"{args.get('caption', '')} — {tid}".strip(" —")
         mid = await (self.tg.send_photo(p, cap) if as_photo else self.tg.send_file(p, cap))
         if not mid:
             return {"content": [{"type": "text", "text": "not sent: telegram upload failed"}], "is_error": True}
@@ -455,7 +497,7 @@ class Bot:
         self.store.kv_set(f"waiting_target:{w['id']}", None)
         self.store.add_event(w["id"], "note", f"deploy slot {target} handed over{(' (' + why + ')') if why else ''}")
         self.enqueue_turn(w["id"], "work", continue_prompt(w["id"], "deploy slot is free, deploy and test now"), PRIO_NORMAL)
-        await self.say(w["id"], f"🔓 deploy slot {target} is free: re-queued to deploy and test", kind="status")
+        await self.say(w["id"], f"🔓 Dev slot {target} is free now, so I've put this back in line to deploy and test.", kind="status")
 
     async def release_task(self, tid: str, why: str) -> list[str]:
         """Release every deploy lock held by a task (Ship / Tested / Done / skip / merged)."""
@@ -514,23 +556,27 @@ class Bot:
         gid = f"g{next(self.ids)}"
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self.pending[gid] = fut
-        text = (f"📋 [{tid}] plan touches {len(names)} repos: {', '.join(names)}\n\n{summary[:1500]}\n\n"
-                "▶️ Go to start · ✏️ Change to reword it · ⏸ Hold to stop")
-        await self.say(tid, text, [[("▶️ Go", f"{gid}:go"), ("✏️ Change", f"{gid}:chg"), ("⏸ Hold", f"{gid}:hold")]],
-                       kind="plan")
+        self.card_info[gid] = (tid, "plan", f"plan touches {len(names)} repos ({', '.join(names)}): {short(summary, 200)}")
+        text = (f"📋 My plan touches {len(names)} repos: {', '.join(names)}.\n\n{summary[:1500]}\n\n"
+                "Shall I go ahead? ▶️ Go to start · ✏️ Change to rework it · ⏸ Hold to stop")
+        mid = await self.say(tid, text, [[("▶️ Go", f"{gid}:go"), ("✏️ Change", f"{gid}:chg"), ("⏸ Hold", f"{gid}:hold")]],
+                             kind="plan")
+        self.card_text[gid] = (mid, text)
         try:
             val = await asyncio.wait_for(fut, ASK_TIMEOUT)
         except asyncio.TimeoutError:
             val = "hold"
         finally:
             self.pending.pop(gid, None)
+            self.card_info.pop(gid, None)
+            self.card_text.pop(gid, None)
         if val == "go":
             self.add_approved(tid, names)
             if tid != "chat":
                 self.store.add_event(tid, "approval", f"multi-repo plan approved: {', '.join(names)}")
             return f"approved: you may change {', '.join(names)}. Go ahead."
         if val == "chg":
-            ans = await self.ask(f"✏️ [{tid}] what should change in the plan (repos / approach)?", None, tid)
+            ans = await self.ask("✏️ What should I change in the plan (repos or approach)?", None, tid)
             return (f"Owner wants the plan changed: {ans}\nAdjust it and call propose_plan again; "
                     "do not change anything until a plan is approved.")
         return ("Owner put this task on hold. Change nothing. End the turn now with a one-line summary and "
@@ -547,7 +593,7 @@ class Bot:
             if not warned:
                 warned = True
                 who = "; ".join(f"{t} in {', '.join(r)}" for t, r in clash.items())
-                await self.say(sess.tid, f"⏳ waiting: parallel tasks can't share a repo ({who})", kind="status")
+                await self.say(sess.tid, f"⏳ I'm holding off: two tasks can't work in the same repo at once ({who}). I'll go as soon as it lets go.", kind="status")
             if time.time() > deadline:
                 return ("busy: another task is still working in the same repo. Change nothing; end the turn with a "
                         "short summary and the trailer state=waiting, the owner will re-run you.")
@@ -559,12 +605,13 @@ class Bot:
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self.pending[qid] = fut
         self.ask_order.append(qid)
-        self.ask_info[qid] = (tid, re.sub(r"^❓\s*\[[^\]]*\]\s*", "", text))
+        self.ask_info[qid] = (tid, re.sub(r"^[❓✏️]*\s*(?:\[[^\]]*\]\s*)?", "", text))
         buttons = [[(c[:60], f"{qid}:{i}")] for i, c in enumerate(choices)] if choices else None
         if choices:
             self.ask_choices[qid] = choices
-        mid = await self.say(tid, text + "\n\n↩️ reply to this message" + (" or tap a choice" if choices else ""),
-                             buttons, kind="ask")
+        card = text + "\n\n↩️ " + ("tap a choice, " if choices else "") + "reply to this message, or just tell me in chat"
+        mid = await self.say(tid, card, buttons, kind="ask")
+        self.card_text[qid] = (mid, card)
         if mid:
             self.ask_msgs[mid] = qid
         if tid != "chat":
@@ -576,6 +623,7 @@ class Bot:
                     "and summarise where you left off.)")
         finally:
             self.pending.pop(qid, None)
+            self.card_text.pop(qid, None)
             self.ask_choices.pop(qid, None)
             self.ask_info.pop(qid, None)
             if qid in self.ask_order:
@@ -587,20 +635,57 @@ class Bot:
         pid = f"p{next(self.ids)}"
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self.pending[pid] = fut
-        text = f"🔐 [{tid}] {title}\n\n{detail[:1500]}"
+        self.card_info[pid] = (tid, "approval", f"{title}: {short(detail, 200)}")
+        text = f"🔐 I need your OK before I do this: {TITLE_PHRASE.get(title, title)}\n\n{detail[:1500]}"
         mid = await self.say(tid, text, [[("✅ Allow", f"{pid}:y"), ("❌ Deny", f"{pid}:n")]], kind="approval")
+        self.card_text[pid] = (mid, text)
         ok = False
         try:
             ok = bool(await asyncio.wait_for(fut, PERM_TIMEOUT))
             return ok
         except asyncio.TimeoutError:
             if mid:
-                await self.tg.edit(mid, text + "\n\n⌛ no answer → denied")
+                await self.tg.edit(mid, text + "\n\n⌛ No answer, so I said no.")
             return False
         finally:
             self.pending.pop(pid, None)
+            self.card_info.pop(pid, None)
+            self.card_text.pop(pid, None)
             if tid != "chat":
                 self.store.add_event(tid, "approval", f"{'allowed' if ok else 'denied'}: {short(title + ' ' + detail, 200)}")
+
+    async def _mark_card(self, cid: str, label: str) -> None:
+        mid, orig = self.card_text.get(cid, (None, ""))
+        if mid:
+            try:
+                await self.tg.edit(mid, f"{orig}\n\n{label}")
+            except Exception as e:
+                log.debug("card edit failed: %s", type(e).__name__)
+
+    async def resolve_ask(self, qid: str, text: str, via: str = "chat") -> str | None:
+        """Answer a pending ask_human question; returns the asking task id, or None if it is not open (any more)."""
+        fut = self.pending.get(qid)
+        if fut is None or fut.done() or qid not in self.ask_info:
+            return None
+        tid = self.ask_info[qid][0]
+        if tid != "chat":
+            self.store.add_event(tid, "answer", short(text, 300))
+        if via == "chat":
+            await self._mark_card(qid, f"→ answered in chat: {short(text, 100)}")
+        if not fut.done():
+            fut.set_result(text)
+        return tid
+
+    async def resolve_card(self, cid: str, allow: bool) -> str | None:
+        """Decide a pending approval (p…) or multi-repo plan (g…) card; returns the task id, or None if not open."""
+        fut = self.pending.get(cid)
+        if fut is None or fut.done() or cid not in self.card_info:
+            return None
+        tid = self.card_info[cid][0]
+        await self._mark_card(cid, "✅ allowed in chat" if allow else "❌ denied in chat")
+        if not fut.done():
+            fut.set_result(("go" if allow else "hold") if cid.startswith("g") else bool(allow))
+        return tid
 
     async def can_use_tool(self, sess: "Session", name: str, inp: dict, ctx: ToolPermissionContext):
         if name.startswith("mcp__workbot__"):
@@ -729,8 +814,8 @@ class Bot:
             if self.rl_notified != self.rl_until:
                 self.rl_notified = self.rl_until
                 asyncio.get_running_loop().create_task(self.tg.send(
-                    f"⏳ usage limit ({info.status}{f' {info.utilization:.0%}' if info.utilization else ''}): pausing new "
-                    f"turns until {dt.datetime.fromtimestamp(self.rl_until):%a %H:%M}, then resuming automatically."))
+                    f"⏳ I've hit my usage limit{f' ({info.utilization:.0%})' if info.utilization else ''}, so I'm pausing "
+                    f"new work until {dt.datetime.fromtimestamp(self.rl_until):%a %H:%M} and will pick it up again on my own."))
         elif info.status == "allowed" and self.rl_until and time.time() >= self.rl_until:
             self.rl_until = 0.0
 
@@ -771,6 +856,10 @@ class Bot:
                             saw = True
                             sess.last_activity = short(describe_tool(b.name, b.input))
                             sess.last_activity_at = time.time()
+                            calls = getattr(sess, "calls", None)
+                            if calls is not None:
+                                calls.append((b.name, b.input))
+                                del calls[:-200]
                 elif isinstance(m, SystemMessage) and m.subtype == "init":
                     sess.permission_mode = (m.data or {}).get("permissionMode")   # what the CLI really runs in
                     self.seen_permission_modes.add(sess.permission_mode)
@@ -844,7 +933,7 @@ class Bot:
                     await self.ensure_details(task)
                     task = self.store.get(tid)
                 if turn.kind == "work" and not task["session_id"]:
-                    await self.say(tid, f"🚧 Starting: {short(task['title'], 90)}", kind="status")
+                    await self.say(tid, f"🚧 Starting on this now: {short(task['title'], 90)}", kind="status")
             prompt = self.default_prompt(task, turn, fresh) if task else (turn.prompt or "")
             mode = await self.ensure_session(sess, task)
             seed = seed_context(task, self.store.details(tid), self.store.recent_events(tid, 10)) if (
@@ -867,7 +956,7 @@ class Bot:
             if task:
                 self.store.set_status(tid, "error")
                 self.store.add_event(tid, "error", f"{type(e).__name__}: {short(e, 300)}")
-            await self.say(tid, f"⚠️ turn setup failed: {type(e).__name__}: {short(e, 200)}",
+            await self.say(tid, f"⚠️ I couldn't get this started ({type(e).__name__}: {short(e, 200)}). Tap Resume to try again.",
                            self.task_buttons(tid, "error") if task else None)
         finally:
             sess.turn = None
@@ -883,7 +972,7 @@ class Bot:
             self.store.set_status(tid, "interrupted")
             self.store.add_event(tid, "note", f"interrupted by a rate limit; re-queued for after {when}")
         self.enqueue_turn(tid, turn.kind, turn.prompt, turn.priority, not_before=until)
-        await self.say(tid, f"⏳ rate limited: {tid} is re-queued and resumes after {when}", kind="status")
+        await self.say(tid, f"⏳ I've hit my usage limit, so I've parked this and will carry on after {when}.", kind="status")
 
     async def record_outcome(self, sess: "Session", turn: Turn, task, prev: str | None, out: Outcome) -> tuple[str, str, bool]:
         """Parse the trailer, update the task row, decide the new status. Returns (status, text, ok)."""
@@ -938,19 +1027,19 @@ class Bot:
         if status == "queued":
             self.store.handoff_lock(wait_target, tid)
             self.enqueue_turn(tid, "work", continue_prompt(tid, "deploy slot is free, deploy and test now"), PRIO_NORMAL)
-            cleaned += f"\n\n🔓 {wait_target} became free meanwhile: re-queued to deploy and test."
+            cleaned += f"\n\n🔓 The dev slot {wait_target} freed up meanwhile, so I'm going straight back to deploy and test."
         elif status == "deploy_wait":
             self.store.kv_set(f"waiting_target:{tid}", wait_target)
-            cleaned += (f"\n\n⏸ waiting for deploy slot {wait_target} (held by {self.store.lock_holder(wait_target)}); "
-                        "it re-queues automatically when that is released (🚀 Ship / 🧪 Tested / ✅ Done, or /release).")
+            cleaned += (f"\n\n⏸ I'm waiting for deploy slot {wait_target} (held by {self.store.lock_holder(wait_target)}): "
+                        "it's built but not deployed yet. I'll deploy as soon as that task is shipped, tested or released.")
         if state == "blocked":
             self.store.add_event(tid, "note", "agent reported blocked")
         extra = ""
         if turn.kind == "ship":
             if status == "pr_open":
-                extra = f"\n\n🔀 PR: {pr or row['pr_url']}\nI'll watch CI + reviews every {PR_POLL_SECONDS // 60} min."
+                extra = f"\n\n🔀 The PR is up: {pr or row['pr_url']}\nI'll keep an eye on CI and reviews (checking every {PR_POLL_SECONDS // 60} min)."
             elif ok and not sess.stop_requested:
-                extra = "\n\n⚠️ no PR url in the trailer; tap 🚀 Ship again or check manually."
+                extra = "\n\n⚠️ I couldn't confirm a PR link from my own summary. Check GitHub, or tap 🚀 Ship again."
         return status, cleaned + extra, ok
 
     async def finish_turn(self, sess: "Session", turn: Turn, task, prev: str | None, out: Outcome) -> None:
@@ -1005,7 +1094,7 @@ class Bot:
 
         def done(status: str, line: str, out_: Outcome, body: str) -> tuple[str, str, Outcome]:
             self.store.add_event(tid, "review", line)
-            return status, f"{body}\n\n🔎 {line}", out_
+            return status, f"{body}\n\n🔎 I had my own diff reviewed: {line}", out_
 
         if not wt or not Path(wt).is_dir():
             return done("review", "self-review skipped (no worktree path in the trailer)", out, text)
@@ -1014,7 +1103,7 @@ class Bot:
             return done("review", "self-review could not run (review session failed)", out, text)
         if not f1:
             return done("review", "self-review: 0 found", out, text)
-        await self.say(tid, f"🔎 self-review round 1 found {len(f1)} issue(s); asking the task session to fix them…", kind="status")
+        await self.say(tid, f"🔎 My self-review found {len(f1)} issue(s) in my own change; I'm fixing them before I bother you.", kind="status")
         fixed_out = await self.run_prompt(sess, review.fix_prompt(f1, 1))
         if self.is_rate_limited(fixed_out):
             return done("review", f"self-review: {len(f1)} found, fix turn hit a rate limit; items:\n{review.format_findings(f1)}",
@@ -1036,14 +1125,15 @@ class Bot:
     async def report(self, sess: "Session | None", tid: str, result: ResultMessage | None, text: str,
                      status: str | None, kind: str) -> None:
         if sess is not None and sess.stop_requested:
-            head = f"🛑 [{tid}] stopped"
+            head = "🛑 I stopped, as you asked."
         elif result is None or result.is_error:
             why = (result.subtype if result else "crash") + (f" {result.errors}" if result and result.errors else "")
-            head = f"⚠️ [{tid}] stopped: {short(why, 200)}"
+            head = f"⚠️ I had to stop: {short(why, 200)}"
         else:
             turn_usd = sess.last_turn_cost if sess is not None else (result.total_cost_usd or 0)
             cost = f", ${turn_usd:.2f}" if turn_usd else ""
-            head = f"{ICON.get(status or '', '✅')} [{tid}] {result.num_turns} steps{cost} · {status or 'reply'}"
+            lead = REPORT_LEAD.get(status or "", "✅ Update")
+            head = f"{lead} ({result.num_turns} steps{cost})"
         btns = self.task_buttons(tid, status) if status and tid != "chat" else None
         await self.say(tid, f"{head}\n\n{text[:3500]}", btns, kind=kind)
 
@@ -1182,7 +1272,7 @@ class Bot:
         try:
             issues = await list_open_tickets()
         except Exception as e:
-            await self.tg.send(f"⚠️ triage: couldn't read Jira ({short(e, 200)})")
+            await self.tg.send(f"⚠️ I couldn't read Jira just now ({short(e, 200)}).")
             return
         fresh = []
         for i in issues:
@@ -1192,9 +1282,9 @@ class Bot:
         self.store.kv_set("triage_date", dt.date.today().isoformat())
         if not fresh:
             if announce_empty:
-                await self.tg.send(f"☀️ {len(issues)} open tickets, nothing new to triage. /work KEY to pick one anyway.")
+                await self.tg.send(f"☀️ You have {len(issues)} open tickets and none are new, so there's nothing for me to triage. Tell me a ticket key if you want me to take one anyway.")
             return
-        await self.tg.send(f"☀️ Triaging {len(fresh)} ticket(s)…")
+        await self.tg.send(f"☀️ Looking at {len(fresh)} new ticket(s) now…")
         details = await ticket_details(fresh)
         result = None
         try:
@@ -1210,13 +1300,13 @@ class Bot:
                     result = m
         except Exception as e:
             log.exception("triage query failed")
-            await self.tg.send(f"⚠️ triage failed: {short(e, 200)}")
+            await self.tg.send(f"⚠️ I couldn't finish triaging: {short(e, 200)}")
             return
         verdicts = ((result.structured_output or {}).get("tickets") if result else None) or []
         if result:
             self.add_cost(None, result.total_cost_usd or 0)
         if not verdicts:
-            await self.tg.send(f"⚠️ triage returned nothing usable ({result.subtype if result else 'no result'})")
+            await self.tg.send(f"⚠️ Triage came back with nothing I could use ({result.subtype if result else 'no result'}).")
             return
         blocked = []
         for v in verdicts:
@@ -1231,17 +1321,18 @@ class Bot:
             if v["ready"]:
                 await self.say(
                     v["key"],
-                    f"🟢 {title}\nsize {v.get('size', '?')} · {v['reason']}\nrepos: {', '.join(v.get('repos') or []) or '?'}"
-                    + (" (multi-repo: I'll ask before starting)" if len(v.get('repos') or []) > 1 else "")
-                    + f"\nplan: {v.get('plan', '-')}",
+                    f"🟢 I looked at {title}. It's clear enough to start: {v['reason']}\n"
+                    f"Size {v.get('size', '?')} · repos: {', '.join(v.get('repos') or []) or '?'}"
+                    + (" (multi-repo, so I'll ask you before I start)" if len(v.get('repos') or []) > 1 else "")
+                    + f"\nMy plan: {v.get('plan', '-')}\n\nWant me to take it?",
                     [[("▶️ Start", f"t:{v['key']}:go"), ("⏭ Skip", f"t:{v['key']}:skip")]], kind="triage",
                 )
             else:
                 blocked.append((v["key"], title, v.get("question") or v["reason"]))
         if blocked:
-            await self.tg.send(f"🟡 {len(blocked)} ticket(s) need you first. 📝 Draft = I research the code and draft a spec + questions for the reporter; or /work KEY + context to start one anyway.")
+            await self.tg.send(f"🟡 {len(blocked)} ticket(s) I wouldn't start without you. I can read the code and draft a spec plus questions for the reporter (📝 Draft), or you can give me context and I'll start one anyway.")
             for key, title, why in blocked:   # one card per ticket so the buttons fit
-                await self.say(key, f"🟡 {title}\n{why}", [[("📝 Draft", f"t:{key}:draft"), ("⏭ Skip", f"t:{key}:skip")]], kind="triage")
+                await self.say(key, f"🟡 I looked at {title}. I'd hold off: {why}\n\nShall I draft a spec first?", [[("📝 Draft", f"t:{key}:draft"), ("⏭ Skip", f"t:{key}:skip")]], kind="triage")
 
     def position(self, t: Turn) -> int:
         return [x for x in self.ordered_turns() if x.kind != "chat"].index(t) + 1
@@ -1250,7 +1341,7 @@ class Bot:
         key = key.upper()
         row = self.store.get(key)
         if row and row["status"] in ("queued", "working", "shipping"):
-            await self.tg.send(f"{key} is already {row['status']}")
+            await self.reply(f"{key} is already {row['status']}.")
             return
         if row is None:
             row = self.store.create_task(key, "jira", "", {"extra_context": context} if context else {}, status="triaged")
@@ -1258,33 +1349,33 @@ class Bot:
             self.store.merge_details(key, extra_context=context)
         prompt = continue_prompt(key, context) if (row["session_id"] or row["started_at"]) else None
         t = self.enqueue_turn(key, "work", prompt, PRIO_NORMAL)
-        await self.say(key, f"📥 queued (position {self.position(t)})", kind="status")
+        await self.say(key, f"📥 Queued: number {self.position(t)} in line.", kind="status")
 
     async def resume_task(self, tid: str, extra: str = "") -> None:
         row = self.store.get(tid)
         if row is None:
-            await self.tg.send(f"unknown task {tid}")
+            await self.reply(f"I don't have a task called {tid}.")
         elif row["status"] in ("queued", "working", "shipping"):
-            await self.say(tid, f"already {row['status']}", kind="status")
+            await self.say(tid, f"This one is already {row['status']}.", kind="status")
         else:
             t = self.enqueue_turn(tid, "work", continue_prompt(tid, extra), PRIO_NORMAL)
-            await self.say(tid, f"▶️ queued to resume (position {self.position(t)})", kind="status")
+            await self.say(tid, f"▶️ Picking this back up: number {self.position(t)} in line.", kind="status")
 
     async def done_task(self, tid: str) -> bool:
         row = self.store.get(tid)
         if row is None:
-            await self.tg.send(f"unknown task {tid}")
+            await self.reply(f"I don't have a task called {tid}.")
             return False
         sess = self.slots.get(tid)
         if sess and sess.turn and sess.turn.kind != "chat":
-            await self.say(tid, "busy right now; /stop first", kind="status")
+            await self.say(tid, "I'm still working on this one, so tell me to stop it first.", kind="status")
             return False
         self.turns = [t for t in self.turns if t.task_id != tid or t.kind == "chat"]
         self.store.kv_set(f"pending:{tid}", None)
         self.store.set_status(tid, "done", priority=0)
         self.store.add_event(tid, "note", "marked done")
         await self.release_task(tid, "done")
-        await self.say(tid, "✅ marked done", kind="status")
+        await self.say(tid, "✅ Closed it.", kind="status")
         return True
 
     async def skip_task(self, key: str) -> None:
@@ -1296,19 +1387,21 @@ class Bot:
             self.store.kv_set(f"pending:{key}", None)
         await self.release_task(key, "skipped")
 
-    async def release_command(self, arg: str) -> None:
+    async def release_lock(self, arg: str) -> str:
+        """Free a deploy slot by hand; returns what to tell the owner."""
         if not arg:
-            await self.tg.send("usage: /release <target>\nlocks:\n" + (self.lock_summary() or "none held"))
-            return
+            return "Which deploy slot? Held right now:\n" + (self.lock_summary() or "none")
         target = targets.normalize_target(arg.split()[0])[0] or arg.split()[0]
         holder = self.store.lock_holder(target)
         if holder is None:
-            await self.tg.send(f"no lock on {target}\nlocks:\n" + (self.lock_summary() or "none held"))
-            return
+            return f"Nobody holds {target}. Held right now:\n" + (self.lock_summary() or "none")
         self.store.release_lock(target)
         self.store.add_event(holder, "note", f"deploy slot {target} released manually")
-        await self.tg.send(f"🔓 released {target} (was held by {holder})")
         await self.handoff_target(target, "manual release")
+        return f"🔓 Freed {target} (it was held by {holder})."
+
+    async def release_command(self, arg: str) -> None:
+        await self.reply(await self.release_lock(arg))
 
     async def start_ship(self, tid: str) -> str:
         row = self.store.get(tid)
@@ -1320,7 +1413,7 @@ class Bot:
         self.store.add_event(tid, "note", "🚀 Ship tapped: push + PR authorised for this turn only")
         await self.release_task(tid, "shipped")
         t = self.enqueue_turn(tid, "ship", ship_prompt(row), PRIO_SHIP)
-        await self.say(tid, f"🚀 shipping: push + open PR (position {self.position(t)})", kind="status")
+        await self.say(tid, f"🚀 On it: pushing the branch and opening the PR (number {self.position(t)} in line).", kind="status")
         return "shipping"
 
     async def start_fix(self, tid: str) -> str:
@@ -1332,7 +1425,7 @@ class Bot:
         feedback = self.store.kv_get(f"pr_feedback:{tid}") or "(no stored details: read the PR yourself with gh pr view / gh pr checks)"
         self.store.add_event(tid, "note", "🔧 Fix tapped")
         t = self.enqueue_turn(tid, "fix", fix_prompt(row, feedback), PRIO_FIX)
-        await self.say(tid, f"🔧 fix queued at high priority (position {self.position(t)})", kind="status")
+        await self.say(tid, f"🔧 I'll fix this next (number {self.position(t)} in line).", kind="status")
         return "queued"
 
     # ── PR watcher (no LLM) ──
@@ -1355,7 +1448,7 @@ class Bot:
                 n = self.pr_failures[t["id"]] = self.pr_failures.get(t["id"], 0) + 1
                 log.warning("pr fetch %s failed (%d): %s", t["id"], n, short(e, 160))
                 if n == 6:
-                    await self.say(t["id"], f"⚠️ can't read PR {t['pr_url']} (gh failing for ~1h)", kind="pr")
+                    await self.say(t["id"], f"⚠️ I haven't been able to read {t['pr_url']} for about an hour (gh keeps failing).", kind="pr")
                 continue
             self.pr_failures.pop(t["id"], None)
             await self.apply_pr_snapshot(t["id"], view, inline)
@@ -1377,24 +1470,24 @@ class Bot:
             self.store.set_status(tid, "done")
             self.store.add_event(tid, "pr", "merged")
             await self.release_task(tid, "merged")
-            await self.say(tid, f"🎉 PR merged: {url}\nmarked done.", kind="pr")
+            await self.say(tid, f"🎉 It's merged: {url}\nI've marked the task done.", kind="pr")
         elif "closed" in ev:
             self.store.set_status(tid, "review")
             self.store.add_event(tid, "pr", "closed without merge")
-            await self.say(tid, f"🚫 PR closed without merging: {url}\nback to review.",
+            await self.say(tid, f"🚫 Someone closed the PR without merging: {url}\nI've put the task back in review.",
                            self.task_buttons(tid, "review"), kind="pr")
         elif "ci_failed" in ev or "review_feedback" in ev:
             self.store.kv_set(f"pr_feedback:{tid}", d["feedback"])
             self.store.add_event(tid, "pr", short(d["feedback"], 500))
-            head = "❌ CI failed" if "ci_failed" in ev else "💬 review feedback"
+            head = "❌ CI is failing" if "ci_failed" in ev else "💬 There's review feedback"
             if "ci_failed" in ev and "review_feedback" in ev:
-                head = "❌ CI failed + 💬 review feedback"
-            await self.say(tid, f"{head} on {url}\n\n{d['feedback'][:3000]}",
+                head = "❌ CI is failing and 💬 there's review feedback"
+            await self.say(tid, f"{head} on {url}\n\n{d['feedback'][:3000]}\n\nWant me to fix it?",
                            [[("🔧 Fix", f"k:{tid}:fix"), ("🙈 Ignore", f"k:{tid}:ignore")]], kind="pr")
         elif "green" in ev:
             self.store.add_event(tid, "pr", "all checks green")
             dec = f" · review: {new['decision'].lower().replace('_', ' ')}" if new["decision"] else ""
-            await self.say(tid, f"✅ all checks green on {url}{dec}", kind="pr")
+            await self.say(tid, f"✅ All checks are green on {url}{dec}.", kind="pr")
         return ev
 
     # ── digests ──
@@ -1410,7 +1503,10 @@ class Bot:
 
     # ── Telegram input ──
     def route(self, reply_to: int | None) -> tuple[str, str]:
-        """Decide where a plain-text message goes: ('ask', qid) | ('approval', tid) | ('task', tid) | ('chat', 'chat')."""
+        """Where a plain-text message goes: ('ask', qid) a reply to an open question's own message |
+        ('task', tid) a threaded reply to a task's message | ('team', 'TEAM') everything else: the teammate, who sees the
+        pending questions and cards in its state snapshot and answers them itself (no "oldest question gets the text"
+        guessing, and /focus no longer hijacks plain text)."""
         if reply_to:
             qid = self.ask_msgs.get(reply_to)
             if qid and qid in self.pending and not self.pending[qid].done():
@@ -1419,19 +1515,24 @@ class Bot:
             if m:
                 tid, mk = m
                 if mk == "approval":
-                    return "approval", tid
-                if tid == "chat" or self.store.get(tid):
-                    return ("chat", "chat") if tid == "chat" else ("task", tid)
-        for qid in self.ask_order:
-            if qid in self.pending and not self.pending[qid].done():
-                return "ask", qid
-        if self.focus:
-            return "task", self.focus
-        return "chat", "chat"
+                    return "team", teammate.TEAM_ID        # "yes, allow it" -> decide_card, with the card in the snapshot
+                if tid not in NO_TAG and self.store.get(tid):
+                    return "task", tid
+        return "team", teammate.TEAM_ID
+
+    @staticmethod
+    def quote_of(msg: dict) -> str | None:
+        """The text of the message he is replying to (Telegram includes it), for the teammate's context."""
+        q = msg.get("reply_to_message") or {}
+        t = (q.get("text") or q.get("caption") or "").strip()
+        return short(t, 400) if t else None
 
     async def on_message(self, msg: dict) -> None:
         if msg.get("voice") or msg.get("audio"):
             self.spawn(self.on_voice(msg))      # transcription runs in a thread; don't hold up polling
+            return
+        if msg.get("photo") or (msg.get("document") or {}).get("mime_type", "").startswith("image/"):
+            self.spawn(self.on_photo(msg))
             return
         text = (msg.get("text") or "").strip()
         if not text:
@@ -1439,26 +1540,28 @@ class Bot:
         if text.startswith("/"):
             await self.on_command(text)
             return
+        await self.deliver_text(text, msg, via=msg.get("_via", "text"))
+
+    async def deliver_text(self, text: str, msg: dict, via: str = "text", path: str | None = None) -> None:
+        """Route one piece of input (typed, transcribed or captioned) by thread, as on_message documents."""
         reply_to = (msg.get("reply_to_message") or {}).get("message_id")
         kind, target = self.route(reply_to)
+        shown = f"{text}\n\n(attached image: {path}; look at it with the Read tool)" if path else text
         if kind == "ask":
-            tid = self.ask_info.get(target, ("chat", ""))[0]
-            if tid != "chat":
-                self.store.add_event(tid, "answer", short(text, 300))
-            self.pending[target].set_result(text)
-        elif kind == "approval":
-            await self.say(target, "that's a 🔐 approval: tap ✅ Allow / ❌ Deny on it", kind="status")
+            await self.resolve_ask(target, shown, via="reply")
+        elif kind == "task":
+            await self.queue_chat(target, shown)
         else:
-            await self.queue_chat(target, text)
+            self.team.submit(text, via=via, quote=self.quote_of(msg), path=path)
 
     async def queue_chat(self, tid: str, text: str) -> None:
         if tid != "chat":
             self.store.add_event(tid, "answer", f"(chat) {short(text, 300)}")
         self.enqueue_turn(tid, "chat", text, PRIO_CHAT)
         if tid in self.slots:
-            await self.say(tid, "⏳ queued: I'll pass that on right after this turn (/stop to interrupt)", kind="status")
+            await self.say(tid, "⏳ Got it. I'll pass that on as soon as this step finishes (say stop if you'd rather interrupt).", kind="status")
         elif len(self.slots) >= self.parallel:
-            await self.say(tid, f"⏳ all {self.parallel} slots busy ({', '.join(self.slots)}); queued as the next turn for {tid}", kind="status")
+            await self.say(tid, f"⏳ Got it. All {self.parallel} of my workers are busy ({', '.join(self.slots)}), so I'll pass that on as soon as one frees up.", kind="status")
 
     async def on_callback(self, cb: dict) -> None:
         data = cb.get("data", "")
@@ -1537,7 +1640,7 @@ class Bot:
             elif action == "hint":
                 self.store.kv_set("focus", tid)
                 await mark("💬 reply to the next message", edit=False)
-                await self.say(tid, "💬 reply to this message with your follow-up (it goes to this task's session).", kind="hint")
+                await self.say(tid, "💬 Reply to this message with what you want me to do next on this task.", kind="hint")
             else:
                 await mark("unknown action", edit=False)
             return
@@ -1579,14 +1682,14 @@ class Bot:
     def tasks_text(self) -> tuple[str, list[list[tuple[str, str]]] | None]:
         rows = self.store.open_tasks()
         if not rows:
-            return "no open tasks. /task <description> to create one, /triage for Jira.", None
+            return "I have nothing open right now. Tell me what to work on, or /triage to check Jira.", None
         shown = rows[:12]
         lines = [f"{ICON.get(r['status'], '•')} {r['id']} · {r['status']} · {short(r['title'] or '(no title yet)', 50)}" for r in shown]
         if len(rows) > len(shown):
             lines.append(f"… and {len(rows) - len(shown)} more")
         btns = [[(f"🎯 {r['id']}", f"k:{r['id']}:focus"), (f"▶️ {r['id']}", f"k:{r['id']}:resume"),
                  (f"✅ {r['id']}", f"k:{r['id']}:done")] for r in shown]
-        return "tasks (focus: " + (self.focus or "-") + ")\n" + "\n".join(lines), btns
+        return "Here's what I have open (focus: " + (self.focus or "-") + ")\n" + "\n".join(lines), btns
 
     async def on_command(self, text: str) -> None:
         cmd, _, arg = text.partition(" ")
@@ -1594,16 +1697,17 @@ class Bot:
         arg = arg.strip()
         if cmd in ("/start", "/help"):
             await self.tg.send(
-                "workbot commands\n"
+                "Just talk to me normally, by text or voice, like you would to a teammate on Slack (English, Hindi or Hinglish). "
+                "Ask what I'm doing, tell me to start, ship, pause or stop something, answer my questions, send a screenshot. "
+                "Reply to one of my task messages to talk to that task directly. The commands below are only shortcuts.\n\n"
                 "/task <desc> – new ad-hoc task (queued right away)\n/tasks – open tasks + buttons\n"
-                "/focus ID – plain messages go to this task\n/attach ID <session-uuid> – bind an existing Claude Code session to a task\n/port ID community|enterprise – port a finished task to the other edition\n/logs – new dev error signatures today\n/resume ID [extra] – continue a task's session\n"
+                "/focus ID – note which task you mean by \"it\"\n/attach ID <session-uuid> – bind an existing Claude Code session to a task\n/port ID community|enterprise – port a finished task to the other edition\n/logs – new dev error signatures today\n/resume ID [extra] – continue a task's session\n"
                 "/done ID – close a task\n/log ID – last events\n"
-                "/status – running slots, queue, locks, usage limit\n/digest – summary now\n/overnight – keep working past sign-off until the queue drains\n"
+                "/status – what's running, queued, locked, usage limit\n/digest – summary now\n/overnight – keep working past sign-off until the queue drains\n"
                 "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work KEY [context] – queue a ticket\n/skip KEY – drop a ticket\n"
                 "/queue – show queue\n"
-                "/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – reset the scratch chat session\n/quit – shut down\n\n"
-                "Reply to any [TASK] message to talk to that task's session. Plain text (or a voice note, transcribed locally) goes to my open question, "
-                "else the focused task, else a scratch chat. Private drafts I send: PR pre-reviews (RV-n), spec drafts (📝), error investigations (🔍); I never post anywhere for you."
+                "/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – start our chat over (tasks are untouched)\n/quit – shut down\n\n"
+                "Private drafts I send: PR pre-reviews (RV-n), spec drafts (📝), error investigations (🔍). I never post anywhere for you; voice notes are transcribed locally."
             )
         elif cmd == "/status":
             counts: dict[str, int] = {}
@@ -1618,7 +1722,8 @@ class Bot:
                 f"focus: {self.focus or '-'}\nqueue: {', '.join(f'{t.task_id}({t.kind})' for t in self.ordered_turns()) or 'empty'}\n"
                 f"tasks: {', '.join(f'{k} {v}' for k, v in sorted(counts.items()) if k not in CLOSED) or 'none open'}\n"
                 f"locks: {self.lock_summary().replace(chr(10), '; ') or 'none'}\n"
-                f"open questions: {len(self.ask_order)}\n"
+                f"open questions: {len(self.ask_order)} · teammate: {'thinking' if self.team.turn_active else 'idle'}"
+                f"{f' ({len(self.team.pending)} waiting)' if self.team.pending else ''}\n"
                 f"usage limit: {self.rl_text()}\n"
                 f"paused: {self.paused} · home: {self.home_ok()} · overnight: {self.overnight} · "
                 f"signs off: {self.quit_at:%a %H:%M} · spent today: ${self.cost_today:.2f}"
@@ -1630,26 +1735,23 @@ class Bot:
             if not arg:
                 await self.tg.send("usage: /task <description>")
                 return
-            tid = self.store.next_adhoc_id()
-            self.store.create_task(tid, "adhoc", short(arg.splitlines()[0], 80), {"description": arg}, status="triaged")
-            t = self.enqueue_turn(tid, "work", None, PRIO_NORMAL)
-            await self.say(tid, f"📥 created and queued (position {self.position(t)}): {short(arg, 120)}", kind="status")
+            await self.new_adhoc_task(arg)
         elif cmd == "/focus":
             tid = arg.split()[0].upper() if arg else ""
             if tid and self.store.get(tid):
                 self.store.kv_set("focus", tid)
-                await self.say(tid, f"🎯 focus set: plain messages now go to {tid}", kind="status")
+                await self.say(tid, f"🎯 Noted: when you say \"it\" I'll assume {tid}.", kind="status")
             elif not arg:
                 self.store.kv_set("focus", None)
-                await self.tg.send("focus cleared")
+                await self.tg.send("Focus cleared.")
             else:
-                await self.tg.send(f"unknown task {tid}")
+                await self.tg.send(f"I don't have a task called {tid}.")
         elif cmd == "/done" and arg:
             await self.done_task(arg.split()[0].upper())
         elif cmd == "/log" and arg:
             tid = arg.split()[0].upper()
             ev = self.store.recent_events(tid, 10)
-            await self.say(tid, "log\n" + ("\n".join(f"{e['ts'][5:16]} {e['kind']}: {short(e['text'], 200)}" for e in ev) or "(no events)"), kind="status")
+            await self.say(tid, "Recent activity\n" + ("\n".join(f"{e['ts'][5:16]} {e['kind']}: {short(e['text'], 200)}" for e in ev) or "(no events)"), kind="status")
         elif cmd == "/resume" and arg:
             tid, _, extra = arg.partition(" ")
             await self.resume_task(tid.upper(), extra.strip())
@@ -1665,16 +1767,16 @@ class Bot:
             await self.send_digest()
         elif cmd == "/overnight":
             on = not self.overnight
-            self.store.kv_set("overnight", "1" if on else "0")
+            self.set_overnight(on)
             if on:
                 await self.tg.send(
-                    "🌙 overnight ON. I won't sign off at "
-                    f"{QUIT_HOUR}:00 while the queue is non-empty or a turn is running; when it drains I'll send the digest and quit.\n\n"
-                    "Keep the laptop on power with the lid OPEN (caffeinate -i stops idle sleep but not lid-close sleep). "
+                    "🌙 Overnight is on. I won't sign off at "
+                    f"{QUIT_HOUR}:00 while there's work queued or running; when it drains I'll send the digest and quit.\n\n"
+                    "Please keep the laptop on power with the lid OPEN (caffeinate -i stops idle sleep but not lid-close sleep). "
                     "If it leaves the home network I pause new work. Interrupted runs get a ▶️ Resume on the next start.")
             else:
-                await self.tg.send("☀️ overnight OFF: normal sign-off at "
-                                   f"{QUIT_HOUR}:00.")
+                await self.tg.send("☀️ Overnight is off: I'll sign off at "
+                                   f"{QUIT_HOUR}:00 as usual.")
         elif cmd == "/triage":
             asyncio.create_task(self.triage())
         elif cmd == "/work" and arg:
@@ -1683,7 +1785,7 @@ class Bot:
         elif cmd == "/skip" and arg:
             key = arg.split()[0].upper()
             await self.skip_task(key)
-            await self.tg.send(f"⏭ {key} skipped")
+            await self.tg.send(f"⏭ Skipped {key}.")
         elif cmd == "/release":
             await self.release_command(arg)
         elif cmd == "/queue":
@@ -1692,33 +1794,77 @@ class Bot:
             await self.tg.send("queue: " + ("\n" + "\n".join(q) if q else "empty"))
         elif cmd == "/stop":
             want = arg.split()[0].upper() if arg else None
-            live = [o for o in self.slots.values() if o.client and (o.busy or o.turn) and (want is None or o.tid == want)]
-            if not live:
-                await self.tg.send("nothing running" if not want else f"{want} isn't running")
-            for o in live:
-                o.stop_requested = True
-                await o.client.interrupt()
-                await self.tg.send(f"🛑 interrupt sent to {o.tid}")
+            hit = await self.stop_sessions(want)
+            if not hit:
+                await self.tg.send("Nothing is running." if not want else f"{want} isn't running.")
+            for tid in hit:
+                await self.tg.send(f"🛑 Told {tid} to stop.")
         elif cmd == "/pause":
-            self.paused = True
-            await self.tg.send("⏸ paused: I'll finish the current turn but won't start new work")
+            await self.set_paused(True)
+            await self.tg.send("⏸ Paused: I'll finish what I'm doing but won't start anything new.")
         elif cmd == "/resume":
-            self.paused = False
-            self.wake.set()
-            await self.tg.send("▶️ resumed")
+            await self.set_paused(False)
+            await self.tg.send("▶️ Back to it.")
         elif cmd == "/new":
-            if "chat" in self.slots:
-                await self.tg.send("scratch chat is busy; /stop chat first")
-            else:
-                self.chat_session_id = None
-                self.chat_repos = set()
-                await self.tg.send("🧹 scratch chat session reset (task sessions are untouched)")
+            self.chat_session_id = None
+            self.chat_repos = set()
+            self.team.reset()
+            await self.tg.send("🧹 Fresh start: I've forgotten our chat history (tasks and their sessions are untouched).")
         elif cmd == "/quit":
-            await self.tg.send("👋 shutting down")
+            await self.tg.send("👋 Shutting down. Talk soon.")
             self.stop_event.set()
             self.wake.set()
         else:
-            await self.tg.send("unknown command — /help")
+            await self.tg.send("I don't know that shortcut. Just tell me what you need, or see /help.")
+
+    # ── small actions shared by commands and the teammate's tools ──
+    async def new_adhoc_task(self, desc: str, repo_hint: str = "") -> str:
+        """Create + queue an ad-hoc task (the /task command and the teammate's create_task). Returns its id."""
+        tid = self.store.next_adhoc_id()
+        full = desc + (f"\n\nRepo hint from Owner: {repo_hint}" if repo_hint else "")
+        self.store.create_task(tid, "adhoc", short(desc.splitlines()[0], 80), {"description": full}, status="triaged")
+        t = self.enqueue_turn(tid, "work", None, PRIO_NORMAL)
+        await self.say(tid, f"📥 Got it, I've queued this (number {self.position(t)} in line): {short(desc, 120)}", kind="status")
+        return tid
+
+    async def stop_sessions(self, want: str | None = None) -> list[str]:
+        """Interrupt running task sessions (one, or all when want is None); returns the task ids interrupted."""
+        live = [o for o in self.slots.values() if o.client and (o.busy or o.turn) and (want is None or o.tid == want)]
+        for o in live:
+            o.stop_requested = True
+            await o.client.interrupt()
+        return [o.tid for o in live]
+
+    async def set_paused(self, on: bool) -> None:
+        self.paused = on
+        if not on:
+            self.wake.set()
+
+    def set_overnight(self, on: bool) -> None:
+        self.store.kv_set("overnight", "1" if on else "0")
+
+    def wait_reason(self, tid: str) -> str | None:
+        """Why a queued task is not running yet (None if nothing holds it back or it is not queued)."""
+        t = next((x for x in self.ordered_turns() if x.task_id == tid and x.kind != "chat"), None)
+        if t is None:
+            return None
+        now = dt.datetime.now()
+        if self.rl_paused():
+            return f"usage limit until {dt.datetime.fromtimestamp(self.rl_until):%a %H:%M}"
+        if self.paused:
+            return "I'm paused"
+        if t.not_before and t.not_before > time.time():
+            return f"parked until {dt.datetime.fromtimestamp(t.not_before):%H:%M}"
+        if not self.home_ok():
+            return "off the home network"
+        if t.kind == "work" and now.hour < START_HOUR and not self.overnight:
+            return f"before working hours ({START_HOUR}:00)"
+        c = self.conflicts(t)
+        if c:
+            return c
+        if tid not in self.slots and len(self.slots) >= self.parallel:
+            return f"all {self.parallel} workers busy ({', '.join(self.slots)})"
+        return None
 
     async def poll(self) -> None:
         # skip anything sent while the bot was offline
@@ -1744,7 +1890,7 @@ class Bot:
 
     # ═════════ stage B: private drafts (PR pre-reviews, spec drafts, error investigations), voice, port, housekeeping ═════════
     def spawn(self, coro) -> "asyncio.Task":
-        t = asyncio.create_task(coro)
+        t = asyncio.create_task(coro, context=contextvars.Context())   # clean context: never inherit a teammate tool's output capture
         self.bg.add(t)
         t.add_done_callback(self.bg.discard)
         return t
@@ -1817,7 +1963,7 @@ class Bot:
                 until = float(r) if r and float(r) > time.time() else time.time() + 900
                 self.rl_until = max(self.rl_until, until)
                 self.enqueue_turn(tid, kind, turn.prompt, turn.priority, not_before=until)
-                await self.say(tid, f"⏳ rate limited: {kind} re-queued for after {dt.datetime.fromtimestamp(until):%H:%M}", kind="status")
+                await self.say(tid, f"⏳ I've hit my usage limit, so I'll redo this {kind} after {dt.datetime.fromtimestamp(until):%H:%M}.", kind="status")
                 return
             if out is None:
                 raise RuntimeError("the research session returned no structured result")
@@ -1846,7 +1992,7 @@ class Bot:
             else:
                 self.store.set_status(tid, "done")
             self.store.add_event(tid, "error", f"{kind} failed: {type(e).__name__}: {short(e, 200)}")
-            await self.say(tid, f"⚠️ {kind} failed: {type(e).__name__}: {short(e, 160)}", kind="status")
+            await self.say(tid, f"⚠️ I couldn't finish that {kind}: {type(e).__name__}: {short(e, 160)}", kind="status")
         finally:
             sess.busy, sess.turn = False, None
 
@@ -1913,16 +2059,16 @@ class Bot:
             self.store.create_task(key, "jira", "", {}, status="triaged")
         elif self.store.details(key).get("drafting") or any(t.task_id == key and t.kind == "draft" for t in self.turns) \
                 or (key in self.slots):
-            await self.say(key, "📝 already drafting…", kind="status")
+            await self.say(key, "📝 I'm already drafting that one.", kind="status")
             return
         self.enqueue_turn(key, "draft", None, PRIO_RESEARCH)
-        await self.say(key, "📝 drafting a spec: read-only research over the codebase, results as a draft for you…", kind="status")
+        await self.say(key, "📝 I'm reading the code to draft a spec for this (read-only, nothing is changed). I'll send it when it's ready.", kind="status")
 
     async def start_with_spec(self, key: str) -> None:
         d = self.store.details(key)
         spec = d.get("spec") or ""
         if not spec:
-            await self.say(key, "no draft spec stored for this ticket", kind="status")
+            await self.say(key, "I don't have a draft spec stored for this ticket.", kind="status")
             return
         qs = "\n".join(f"- {q}" for q in d.get("spec_questions") or [])
         self.store.merge_details(key, extra_context=(
@@ -1941,7 +2087,7 @@ class Bot:
                 day = dt.date.today().isoformat()
                 if self.store.kv_get(f"logfail:{t['label']}") != day:
                     self.store.kv_set(f"logfail:{t['label']}", day)
-                    await self.tg.send(f"🪵 can't read logs for {t['label']} ({type(e).__name__}); will keep trying quietly today")
+                    await self.tg.send(f"🪵 I can't read logs for {t['label']} ({type(e).__name__}); I'll keep trying quietly today.")
                 log.warning("log fetch %s failed: %s", t["label"], type(e).__name__)
                 continue
             for sig, info in logwatch.scan(text).items():
@@ -1954,11 +2100,11 @@ class Bot:
         room = max(0, MAX_LOG_NOTIFS_PER_DAY - used)
         batch, suppressed = new[:room], len(new) - len(new[:room])
         if batch:
-            lines = [f"🪵 {len(batch)} new error signature(s) on your dev containers"]
+            lines = [f"🪵 I spotted {len(batch)} new error signature(s) on your dev containers:"]
             for label, sig, info in batch:
                 lines.append(f"• {sig} [{label}] ×{info['count']}: {short(info['norm'], 150)}")
             if suppressed:
-                lines.append(f"(+{suppressed} more not shown: daily cap of {MAX_LOG_NOTIFS_PER_DAY} reached; /logs lists them)")
+                lines.append(f"(+{suppressed} more not shown: I only ping {MAX_LOG_NOTIFS_PER_DAY} a day; /logs lists them all)")
             self.store.kv_set(day_key, str(used + len(batch)))
             for _, sig, _ in batch:
                 self.store.sig_mark_notified(sig)
@@ -1979,11 +2125,11 @@ class Bot:
     async def start_investigation(self, sig: str) -> None:
         row = self.store.sig_get(sig)
         if row is None:
-            await self.tg.send(f"unknown signature {sig}")
+            await self.tg.send(f"I don't recognise the error signature {sig}.")
             return
         existing = self.store.kv_get(f"inv:{sig}")
         if existing and self.store.get(existing) and self.store.get(existing)["status"] in ("queued", "working"):
-            await self.say(existing, "🔍 already investigating", kind="status")
+            await self.say(existing, "🔍 I'm already looking into that one.", kind="status")
             return
         n = int(self.store.kv_get("lg_seq", "0") or 0) + 1
         self.store.kv_set("lg_seq", str(n))
@@ -1993,13 +2139,13 @@ class Bot:
                                 "sample": row["sample"], "count": row["count"]}, status="triaged")
         self.store.kv_set(f"inv:{sig}", lid)
         self.enqueue_turn(lid, "investigate", None, PRIO_RESEARCH)
-        await self.say(lid, f"🔍 investigating {sig} (read-only analysis, nothing is changed)…", kind="status")
+        await self.say(lid, f"🔍 Looking into {sig} now (read-only, nothing is changed).", kind="status")
 
     async def fix_from_investigation(self, lid: str) -> None:
         d = self.store.details(lid)
         inv = d.get("investigation") or {}
         if not inv:
-            await self.say(lid, "no investigation stored", kind="status")
+            await self.say(lid, "I don't have an investigation stored for this.", kind="status")
             return
         desc = (f"Fix a dev error seen on {d.get('target')} (signature {d.get('sig')}).\nSample log line: {d.get('sample', '')[:400]}\n"
                 f"Likely cause: {inv.get('likely_cause')}\nEvidence: {'; '.join(inv.get('evidence') or [])}\n"
@@ -2009,15 +2155,15 @@ class Bot:
         self.store.create_task(tid, "adhoc", short(f"fix {d.get('target')}: {inv.get('likely_cause', '')}", 80),
                                {"description": desc, "from_logs": lid, "repos": [inv.get("repo")] if inv.get("repo") else []}, status="triaged")
         t = self.enqueue_turn(tid, "work", None, PRIO_NORMAL)
-        await self.say(tid, f"📥 created from {lid} and queued (position {self.position(t)})", kind="status")
+        await self.say(tid, f"📥 I've made a task from that investigation and queued it (number {self.position(t)} in line).", kind="status")
 
     async def logs_command(self) -> None:
         start = dt.datetime.combine(dt.date.today(), dt.time.min).isoformat(sep=" ", timespec="seconds")
         rows = self.store.sigs_since(start)
         if not rows:
-            await self.tg.send("🪵 no new error signatures today")
+            await self.tg.send("🪵 No new error signatures today.")
             return
-        await self.say("LOGS", "🪵 new error signatures today\n" + "\n".join(
+        await self.say("LOGS", "🪵 New error signatures today:\n" + "\n".join(
             f"• {r['sig']} [{r['target']}] ×{r['count']}{'' if r['notified'] else ' (not notified: cap)'}: {short(r['sample'], 110)}"
             for r in rows[:25]),
             [[(f"🔍 {r['sig'][:6]}", f"lg:{r['sig']}:inv")] for r in rows[:10]], kind="logs")
@@ -2027,7 +2173,7 @@ class Bot:
         src = self.store.get(src_id)
         edition = porting.EDITIONS.get(edition_arg.lower())
         if src is None or edition is None:
-            await self.tg.send("usage: /port <TASK-ID> community|enterprise")
+            await self.reply("usage: /port <TASK-ID> community|enterprise")
             return
         summary = await asyncio.to_thread(porting.diff_summary, src["worktree"])
         tid = self.store.next_adhoc_id()
@@ -2036,7 +2182,7 @@ class Bot:
                                 "edition": edition, "repos": [src["repo"]] if src["repo"] else []}, status="triaged")
         self.store.add_event(src_id, "note", f"ported to {edition} as {tid}")
         t = self.enqueue_turn(tid, "work", None, PRIO_NORMAL)
-        await self.say(tid, f"📥 port of {src_id} to {edition} queued (position {self.position(t)}); fresh worktree off the {edition} base, normal plan/deploy/review flow", kind="status")
+        await self.say(tid, f"📥 Porting {src_id} to {edition}: a new task with a fresh worktree off that edition's base and the usual plan, deploy and review (number {self.position(t)} in line).", kind="status")
 
     # ── voice notes (transcribed locally; audio is deleted right after) ──
     async def on_voice(self, msg: dict) -> None:
@@ -2044,17 +2190,20 @@ class Bot:
         file_id = media.get("file_id")
         if not file_id:
             return
+        ping = getattr(self.tg, "typing", None)
+        if ping:
+            await ping()                        # transcription takes a few seconds: show I'm on it
         dest = STATE_DIR / "tmp" / f"voice-{msg.get('message_id', 0)}-{int(time.time())}.ogg"
         try:
             got = await self.tg.download_file(file_id, dest)
             if not got:
-                await self.tg.send("🎙 couldn't download that voice note (too big, or Telegram refused)")
+                await self.tg.send("🎙 I couldn't download that voice note (too big, or Telegram refused).")
                 return
             try:
                 text = await asyncio.to_thread(self.transcribe, got)
             except Exception as e:
                 log.warning("transcription failed: %s", type(e).__name__)
-                await self.tg.send(f"🎙 couldn't transcribe that ({type(e).__name__}: {short(e, 120)})")
+                await self.tg.send(f"🎙 I couldn't transcribe that voice note ({type(e).__name__}: {short(e, 120)}). Could you type it or send it again?")
                 return
         finally:
             try:
@@ -2062,11 +2211,35 @@ class Bot:
             except OSError:
                 pass
         if not text:
-            await self.tg.send("🎙 heard nothing")
+            await self.tg.send("🎙 I heard nothing in that voice note.")
             return
-        await self.tg.send(f"🎙 heard: {text}")
-        synthetic = {"text": text, "reply_to_message": msg.get("reply_to_message"), "chat": msg.get("chat"), "from": msg.get("from")}
+        if len(text) <= VOICE_ECHO_MAX:             # short commands: show what I heard so a mishearing is caught; long ones just get acted on
+            await self.tg.send(f"🎙 heard: {text}")
+        synthetic = {"text": text, "reply_to_message": msg.get("reply_to_message"), "chat": msg.get("chat"),
+                     "from": msg.get("from"), "_via": "voice"}
         await self.on_message(synthetic)
+
+    # ── photos / images: saved under state/tmp/inbox and handed over by path ──
+    async def on_photo(self, msg: dict) -> None:
+        doc = msg.get("document") or {}
+        if msg.get("photo"):
+            file_id, ext = max(msg["photo"], key=lambda p_: p_.get("file_size", 0) or p_.get("width", 0) or 0).get("file_id"), ".jpg"
+        else:
+            file_id = doc.get("file_id")
+            ext = Path(doc.get("file_name") or "").suffix.lower()
+            ext = ext if ext in IMAGE_EXT else ".png"
+        if not file_id:
+            return
+        ping = getattr(self.tg, "typing", None)
+        if ping:
+            await ping()
+        dest = self.inbox_dir / f"img-{msg.get('message_id', 0)}-{int(time.time())}{ext}"
+        got = await self.tg.download_file(file_id, dest)
+        if not got:
+            await self.tg.send("📷 I couldn't download that picture (too big, or Telegram refused). Could you send it again?")
+            return
+        caption = (msg.get("caption") or "").strip()
+        await self.deliver_text(caption or "(no caption)", msg, via="photo", path=str(got))
 
     # ── morning housekeeping ──
     async def morning_housekeeping(self) -> str:
@@ -2086,22 +2259,25 @@ class Bot:
                 else:
                     needs.append((tid, wt, f"remove failed: {out}"))
             parts.append(f"{removed} stale worktree(s) removed")
+            old = await asyncio.to_thread(morning.purge_inbox, self.inbox_dir, INBOX_KEEP_DAYS)
+            if old:
+                parts.append(f"{old} old attachment(s) deleted")
             if needs:
                 self.store.kv_set_json("hk_worktrees", [str(w) for _, w, _ in needs])
-                await self.tg.send("🧹 worktrees of finished tasks that I did NOT remove automatically:\n" + "\n".join(
+                await self.tg.send("🧹 I tidied up what was safe, but these worktrees of finished tasks I did NOT remove automatically:\n" + "\n".join(
                     f"• {tid} {wt} — {why}" for tid, wt, why in needs),
                     [[("🧹 Remove all (force)", "hk:rm"), ("Keep", "hk:keep")]])
                 parts.append(f"{len(needs)} worktree(s) need your call")
             held = {lk["target"] for lk in self.store.locks()}
             busy = set().union(*[self.repos_of(t) for t in self.slots]) if self.slots else set()
             for s in await asyncio.to_thread(morning.leftover_dev_servers, held, busy):
-                await self.tg.send(f"🖥 leftover `next dev` on :{s['port']} (pid {s['pid']}, cwd {s['cwd']}) not held by any task or lock. Stop it?",
+                await self.tg.send(f"🖥 There's a leftover `next dev` on :{s['port']} (pid {s['pid']}, cwd {s['cwd']}) that no task or lock owns. Want me to stop it?",
                                    [[(f"🛑 Stop :{s['port']}", f"hk:stop:{s['port']}:{s['pid']}"), ("Keep", "hk:keep")]])
                 parts.append(f"dev server on :{s['port']} needs your call")
         except Exception as e:
             log.exception("morning housekeeping failed")
             parts.append(f"housekeeping error ({type(e).__name__})")
-        return "🧹 housekeeping: " + "; ".join(parts)
+        return "🧹 Housekeeping: " + "; ".join(parts)
 
     async def housekeeping_callback(self, data: str) -> str:
         if data == "hk:keep":
@@ -2129,24 +2305,24 @@ class Bot:
     async def attach_session(self, tid: str, sid: str) -> None:
         tid, sid = tid.strip().upper(), sid.strip().lower()
         if not tid or not attach.UUID.match(sid):
-            await self.tg.send("usage: /attach <TASK-ID> <session-uuid>")
+            await self.reply("usage: /attach <TASK-ID> <session-uuid>")
             return
         f = attach.session_file(self.work_dir, sid, self.projects_root)
         if not f.is_file():
-            await self.tg.send(f"no session file at {f}\n(the session must belong to the bot's cwd project: {self.work_dir})")
+            await self.reply(f"no session file at {f} (I can't attach it)\n(the session must belong to my working project: {self.work_dir})")
             return
         row = self.store.get(tid)
         if row is None:
             if not re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", tid):
-                await self.tg.send(f"unknown task {tid}")
+                await self.reply(f"unknown task {tid}: I can only attach to a ticket key or an existing task.")
                 return
             row = self.store.create_task(tid, "jira", "", {}, status="triaged")
         if tid in self.slots or any(t.task_id == tid and t.kind != "chat" for t in self.turns):
-            await self.say(tid, "that task is running or queued; /stop it first", kind="status")
+            await self.say(tid, "That task is running or queued right now, so stop it first.", kind="status")
             return
         busy = await asyncio.to_thread(attach.in_use, f, sid)
         if busy:
-            await self.say(tid, f"not attaching: that session is in use ({busy}). Close it first.", kind="status")
+            await self.say(tid, f"I'm not attaching it: that session is in use ({busy}). Close it first and I'll try again.", kind="status")
             return
         info = await asyncio.to_thread(attach.scan_session, f, self.work_dir)
         fields: dict[str, Any] = {"session_id": sid}
@@ -2162,11 +2338,11 @@ class Bot:
         big = info["context_tokens"] and info["context_tokens"] > 150_000
         await self.say(
             tid,
-            f"📎 attached session {sid[:8]}… ({info['size'] / 1e6:.1f} MB, {info['lines']} lines)\n"
-            f"last activity: {last:%a %d %b %H:%M}\n"
-            f"approved repos ({len(info['repos'])}): {', '.join(info['repos']) or '(none found)'}\n"
-            + (f"⚠️ context is about {info['context_tokens'] // 1000}k tokens; resuming may compact it (if the resume fails I fall back to a fresh session seeded from the last summary)\n" if big else "")
-            + "status: waiting (nothing starts until you tap Resume)",
+            f"📎 I've attached session {sid[:8]}… ({info['size'] / 1e6:.1f} MB, {info['lines']} lines)\n"
+            f"Last activity: {last:%a %d %b %H:%M}\n"
+            f"Repos I'm allowed to change ({len(info['repos'])}): {', '.join(info['repos']) or '(none found)'}\n"
+            + (f"⚠️ context is about {info['context_tokens'] // 1000}k tokens; resuming may compact it (if the resume fails I'll start fresh from the last summary)\n" if big else "")
+            + "It's waiting: nothing starts until you tap Resume.",
             [[("▶️ Resume", f"k:{tid}:resume"), ("💬 Follow-up", f"k:{tid}:hint"), ("✅ Done", f"k:{tid}:done")]], kind="status")
 
     ATTACHED_ONEOFF = {"PROJ-1557": "b11bf38f-52c8-4cd2-93e6-47d5d1190503"}
@@ -2193,7 +2369,7 @@ class Bot:
         for an instance started outside working hours). Overnight defers quitting while work remains."""
         if not (now >= self.quit_at or self.deferred_quit):
             return False
-        asks = bool(self.ask_order)
+        asks = bool(self.ask_order) or self.team.active
         if self.overnight:
             if self.busy or self.slots or self.has_pending_work() or asks:
                 self.deferred_quit = True
@@ -2230,14 +2406,14 @@ class Bot:
             if was_home and not home:
                 log.info("left home network: pausing new work")
                 if self.overnight and (self.has_pending_work() or self.busy):
-                    await self.tg.send("📡 left the home network: pausing new work until I'm back (overnight run on hold)")
+                    await self.tg.send("📡 I've left the home network, so I'm holding new work until I'm back (the overnight run is on hold).")
             was_home = home
             if morning_due(now, self.store.kv_get("morning_date")):
                 asyncio.create_task(self.morning_routine())
                 self.store.kv_set("morning_date", now.date().isoformat())   # claim it now: ticks are 30s apart
             if self.should_quit(now):
                 await self.send_digest()
-                await self.tg.send(f"🌙 signing off. Spent today: ${self.cost_today:.2f}")
+                await self.tg.send(f"🌙 I'm signing off for the day. I spent ${self.cost_today:.2f} today.")
                 if self.overnight:
                     self.store.kv_set("overnight", "0")
                 self.stop_event.set()
@@ -2258,23 +2434,24 @@ class Bot:
             btns = [[("▶️ Resume", f"k:{t['id']}:resume"), ("✅ Done", f"k:{t['id']}:done")]]
             if t["status"] == "shipping":
                 btns[0].insert(1, ("🚀 Ship again", f"k:{t['id']}:ship"))
-            await self.say(t["id"], f"⚠️ interrupted by a restart (was {t['status']}): {short(t['title'], 80)}", btns, kind="status")
+            await self.say(t["id"], f"⚠️ A restart interrupted me while this was {t['status']}: {short(t['title'], 80)}. Want me to pick it back up?", btns, kind="status")
         n = self.restore_queue()
         if n:
-            await self.tg.send(f"📥 restored {n} queued task(s) from the last run")
+            await self.tg.send(f"📥 I'm back, and I've restored the {n} task(s) I had queued.")
 
     async def run(self) -> None:
         n = self.store.import_state_json(STATE_DIR / "state.json")
         if n:
             log.info("imported %d task(s) from state.json", n)
-        await self.tg.send(f"🤖 workbot up ({dt.datetime.now():%a %H:%M}). /help for commands.")
+        await self.tg.send(f"👋 I'm online ({dt.datetime.now():%a %H:%M}). Just talk to me, by text or voice, like you would on Slack; /help lists the shortcuts.")
         await self.recover()
         try:
             await self.ensure_attached_repos()
         except Exception:
             log.exception("attached-session repo derivation failed")
         worker = asyncio.create_task(self.worker())
-        tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(), self.prreview_watcher(), self.log_watcher())]
+        tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(), self.prreview_watcher(),
+                                                  self.log_watcher(), self.team.run())]
         await self.stop_event.wait()
         for t in tasks:
             t.cancel()
@@ -2289,6 +2466,10 @@ def main() -> None:
     if "--selftest" in sys.argv:   # live end-to-end test with a fake Telegram and throwaway repos
         import selftest
         selftest.main()
+        return
+    if "--selftest-team" in sys.argv:   # live check of the conversational teammate (real agent turns, temp DB, fake Telegram)
+        import selftest
+        selftest.main(team=True)
         return
     setup_logging()
     if "--gate" in sys.argv:

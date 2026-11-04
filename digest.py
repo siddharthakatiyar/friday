@@ -51,11 +51,11 @@ def render_digest(store: Store, now: dt.datetime | None = None,
     now = now or dt.datetime.now()
     today = now.date()
     start, end = _day_bounds(today)
-    out = [f"📋 Digest — {now:%a %d %b %H:%M}"]
+    out = [f"📋 Digest — here's where things stand, {now:%a %d %b %H:%M}"]
 
     done = store.done_between(start, end)
     out.append(f"\n✅ Done today ({len(done)})")
-    out += [_line(t, store) for t in done] or ["• nothing yet"]
+    out += [_line(t, store) for t in done] or ["• nothing yet, I'm working on it"]
 
     waiting = store.by_status("review", "waiting")
     qs = list(open_questions)
@@ -91,7 +91,7 @@ def render_digest(store: Store, now: dt.datetime | None = None,
 
     interrupted = store.by_status("interrupted")
     if interrupted:
-        out.append(f"\n⚠️ Interrupted ({len(interrupted)}) — /resume ID")
+        out.append(f"\n⚠️ Interrupted ({len(interrupted)}) — say the word and I'll resume them")
         out += [_line(t, store) for t in interrupted]
     errors = store.by_status("error")
     if errors:
@@ -110,7 +110,7 @@ def render_standup(store: Store, now: dt.datetime | None = None,
     start, end = _day_bounds(y)
     touched = store.touched_between(start, end)
     done_y = {t["id"] for t in store.done_between(start, end)}
-    out = [f"☀️ Standup draft — {now:%a %d %b}", f"\nYesterday ({y:%a %d %b})"]
+    out = [f"☀️ Morning! Standup draft — {now:%a %d %b}", f"\nYesterday ({y:%a %d %b})"]
     if touched:
         for t in touched:
             tag = "done" if t["id"] in done_y else t["status"]

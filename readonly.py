@@ -96,11 +96,11 @@ def rank(findings: list[dict]) -> list[dict]:
 
 def format_prreview(rid: str, d: dict, out: dict) -> str:
     fs = rank(out.get("findings") or [])
-    lines = [f"🔎 [{rid}] PR review draft (private, nothing is posted)",
-             f"{d.get('repo', '?')}#{d.get('number', '?')} — {d.get('title', '')}", d.get("url", ""), "",
+    lines = [f"🔎 Here's my PR review draft for {d.get('repo', '?')}#{d.get('number', '?')} (private: nothing is posted, paste what you like)",
+             f"{d.get('title', '')}", d.get("url", ""), "",
              out.get("summary", "").strip(), ""]
     if not fs:
-        lines.append("No correctness problems found.")
+        lines.append("I didn't find any correctness problems.")
     for i, f in enumerate(fs, 1):
         loc = f"{f.get('file', '?')}" + (f":{f['line']}" if f.get("line") else "")
         lines += [f"{i}. [{f.get('severity')}] {loc} — {f.get('title')}", f"   ready to paste: {f.get('comment', '').strip()}", ""]
@@ -137,8 +137,8 @@ invent requirements: if something is unknowable from code, make it a question.""
 
 def format_spec(key: str, title: str, out: dict) -> str:
     qs = "\n".join(f"{i}. {q}" for i, q in enumerate(out.get("questions") or [], 1)) or "(none)"
-    return (f"📝 [{key}] draft spec for: {title}\nrepos: {', '.join(out.get('repos') or []) or '?'}\n\n{out.get('spec', '').strip()}"
-            f"\n\n❓ Questions for the reporter (ready to paste):\n{qs}")
+    return (f"📝 Here's my draft spec for {key}: {title}\nRepos: {', '.join(out.get('repos') or []) or '?'}\n\n{out.get('spec', '').strip()}"
+            f"\n\n❓ Questions I'd put to the reporter (ready to paste):\n{qs}\n\nWant me to start with this spec?")
 
 
 # ───────────── error investigation ─────────────
@@ -170,5 +170,5 @@ change where), `repo` (directory name under ~/code) and `confidence`. If you can
 
 def format_investigation(lid: str, d: dict, out: dict) -> str:
     ev = "\n".join(f"  - {e}" for e in out.get("evidence") or []) or "  (none)"
-    return (f"🔍 [{lid}] {d.get('target', '')}: {d.get('sig', '')}\nconfidence: {out.get('confidence')} · repo: {out.get('repo')}\n\n"
-            f"Likely cause: {out.get('likely_cause', '').strip()}\n\nEvidence:\n{ev}\n\nProposed fix: {out.get('proposed_fix', '').strip()}")
+    return (f"🔍 I looked into {d.get('sig', '')} on {d.get('target', '')} (confidence: {out.get('confidence')}, repo: {out.get('repo')})\n\n"
+            f"Likely cause: {out.get('likely_cause', '').strip()}\n\nEvidence:\n{ev}\n\nProposed fix: {out.get('proposed_fix', '').strip()}\n\nWant me to fix it?")

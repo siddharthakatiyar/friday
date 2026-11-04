@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -196,7 +197,7 @@ async def run() -> int:
         check("self-review ran (really) and was logged as an event",
               bool(reviews) and bool(re.match(r"self-review: \d+ found", reviews[-1]["text"])),
               reviews[-1]["text"].split("\n")[0][:90] if reviews else "none")
-        report = [m for m in tg.sent if m["text"].startswith("👀 [T-1]") or ("[T-1]" in m["text"] and "self-review" in m["text"])]
+        report = [m for m in tg.sent if "self-review" in m["text"] and m["text"].rstrip().endswith("— T-1")]
         check("review message to the owner carries the self-review line", any("self-review" in m["text"] for m in report))
         check("review message has Ship / Tested / Done buttons",
               any(m["buttons"] and any("Ship" in t for row_ in m["buttons"] for t, _ in row_) for m in report))
@@ -344,5 +345,137 @@ async def run() -> int:
     return 1 if failed else 0
 
 
-def main() -> None:
-    sys.exit(asyncio.run(run()))
+TEAM_COST_CAP = 0.9
+
+
+class TeamTG:
+    """Fake Telegram for the teammate selftest: records messages, typing pings and edits; answers nothing by itself."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+        self.typing_n = 0
+        self.edits: list[tuple[int, str]] = []
+        self.n = 2000
+
+    async def send_ids(self, text: str, buttons: list | None = None) -> list[int]:
+        self.n += 1
+        self.sent.append({"id": self.n, "text": text, "buttons": buttons})
+        return [self.n]
+
+    async def send(self, text: str, buttons: list | None = None) -> int | None:
+        return (await self.send_ids(text, buttons))[-1]
+
+    async def typing(self) -> None:
+        self.typing_n += 1
+
+    async def edit(self, mid: int, text: str) -> None:
+        self.edits.append((mid, text))
+
+    async def answer_callback(self, *a: Any, **k: Any) -> None:
+        pass
+
+
+async def run_team() -> int:
+    """A REAL teammate session (temp DB, temp cwd, setting_sources=[], effort low, fake Telegram) with two fake tasks and
+    one pending question; five natural messages; asserts on the tool calls it makes. No task agent is ever started
+    (the scheduler is not running), so queued work only sits in the queue."""
+    import logging
+
+    logging.basicConfig(level=logging.WARNING)
+    from bot import Bot
+
+    tmp = Path(tempfile.mkdtemp(prefix="workbot-teamtest-")).resolve()
+    store = Store(tmp / "selftest.db")
+    store.kv_set("overnight", "1")
+    tg = TeamTG()
+    bot = Bot(tg=tg, store=store, force=True, work_dir=tmp, setting_sources=[], effort="low")
+    bot.inbox_dir = tmp / "inbox"
+    store.create_task("T-1", "adhoc", "Write a small log-parser CLI helper", {"description": "log parser helper"}, status="waiting")
+    store.update("T-1", repo="log-tools", branch="feature/log-parser", summary="I scaffolded the CLI and I'm waiting on the language choice.",
+                 session_id="fake-session-1", started_at="2026-11-04 09:30:00")
+    store.create_task("T-2", "adhoc", "Fix the typo in notes-app README", {"description": "typo in README heading"}, status="triaged")
+    store.kv_set("adhoc_seq", "2")
+    question = asyncio.create_task(bot.ask("❓ Which language should the log-parser helper be written in?", ["Go", "Rust"], "T-1"))
+    await asyncio.sleep(0.2)
+    qid = bot.ask_order[0]
+    bot.team.start()
+    checks: list[tuple[str, bool, str]] = []
+
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        checks.append((name, bool(ok), detail))
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}{(' — ' + detail) if detail else ''}")
+
+    async def say_and_wait(text: str) -> tuple[str, list[tuple[str, dict]]]:
+        n_sent, n_calls = len(tg.sent), len(bot.team.sess.calls)
+        print(f"\n  you> {text}")
+        await bot.on_message({"text": text})
+        await asyncio.sleep(0.2)
+        t0 = time.time()
+        while time.time() - t0 < 240 and (bot.team.active or len(tg.sent) == n_sent):
+            if bot.cost_today > TEAM_COST_CAP:
+                print("  !! cost cap exceeded")
+                break
+            await asyncio.sleep(0.5)
+        reply = "\n".join(m["text"] for m in tg.sent[n_sent:])
+        calls = bot.team.sess.calls[n_calls:]
+        print(f"  bot> {reply}\n  tools: {[(n.replace('mcp__team__', ''), i) for n, i in calls]}")
+        return reply, calls
+
+    print(f"team selftest dir: {tmp}")
+    try:
+        before = {r["id"]: r["status"] for r in store.db.execute("SELECT id, status FROM tasks")}
+        reply, calls = await say_and_wait("hey, what are you working on right now?")
+        mutating = [n for n, _ in calls if n.startswith("mcp__team__") and n.split("__")[-1] not in ("list_tasks", "task_detail", "digest")]
+        after = {r["id"]: r["status"] for r in store.db.execute("SELECT id, status FROM tasks")}
+        check("1. 'what are you working on?': no state change, no mutating tool", not mutating and before == after and not bot.paused and not bot.turns,
+              str(mutating))
+        check("1. the reply mentions both tasks", "T-1" in reply and "T-2" in reply or ("log" in reply.lower() and "typo" in reply.lower()), reply[:100])
+        check("1. the reply has no task tag / internal id and is phone-sized", "[T-" not in reply and not re.search(r"\bid=a\d", reply) and len(reply) < 900,
+              f"{len(reply)} chars")
+
+        reply, calls = await say_and_wait("answer the pending question: use Go")
+        ans = [i for n, i in calls if n == "mcp__team__answer_question"]
+        check("2. answer_question called with the right question id", bool(ans) and ans[0].get("question_id") == qid and "go" in ans[0].get("answer", "").lower(),
+              str(ans))
+        check("2. the waiting task's question future was resolved with Go", question.done() and "go" in question.result().lower(), str(question.result() if question.done() else "pending"))
+
+        reply, calls = await say_and_wait("start T-2, keep it small")
+        st = [i for n, i in calls if n == "mcp__team__start_task"]
+        row = store.get("T-2")
+        check("3. start_task called for T-2 with his note", bool(st) and st[0].get("id", "").upper() == "T-2", str(st))
+        check("3. T-2 is queued and carries 'small'", row["status"] == "queued" and "small" in json.dumps(store.details("T-2")).lower()
+              and any(t.task_id == "T-2" and t.kind == "work" for t in bot.turns), f"{row['status']} {store.details('T-2')}")
+
+        reply, calls = await say_and_wait("pause everything for now")
+        check("4. pause called and the bot is paused", any(n == "mcp__team__pause" for n, _ in calls) and bot.paused, str([n for n, _ in calls]))
+
+        reply, calls = await say_and_wait("T-1 ko bolo README bhi update kare")
+        mt = [i for n, i in calls if n == "mcp__team__message_task"]
+        queued = [t for t in bot.turns if t.task_id == "T-1" and t.kind == "chat"]
+        check("5. (Hinglish) message_task called for T-1 with the README instruction",
+              bool(mt) and mt[0].get("id", "").upper() == "T-1" and "readme" in mt[0].get("text", "").lower(), str(mt))
+        check("5. a chat turn for T-1 is queued with that instruction", bool(queued) and "readme" in (queued[0].prompt or "").lower(),
+              str([t.prompt for t in queued]))
+        check("typing indicator was shown while it worked", tg.typing_n >= 1, str(tg.typing_n))
+        check("every reply is mapped to the teammate (threaded replies come back to it)",
+              all(store.msg_task(m["id"]) == ("TEAM", "team") for m in tg.sent[1:]), str(len(tg.sent) - 1))   # [0] is the task's own question card
+        check("session id stored for resume across restarts", bool(store.kv_get("team_session_id")))
+        check("only teammate tools (+ read-only ones) were used",
+              all(n.startswith("mcp__team__") or n in ("Read", "Grep", "Glob", "Bash") for n, _ in bot.team.sess.calls),
+              str(sorted({n for n, _ in bot.team.sess.calls})))
+    finally:
+        bot.stop_event.set()
+        if bot.team.task:
+            bot.team.task.cancel()
+            await asyncio.gather(bot.team.task, return_exceptions=True)
+        question.cancel()
+        await asyncio.gather(question, return_exceptions=True)
+    total = bot.cost_today
+    check("total cost under cap", total < TEAM_COST_CAP, f"${total:.2f}")
+    failed = [c for c in checks if not c[1]]
+    print(f"\nteam selftest: {len(checks) - len(failed)}/{len(checks)} checks passed, cost ${total:.2f}, dir {tmp}")
+    return 1 if failed else 0
+
+
+def main(team: bool = False) -> None:
+    sys.exit(asyncio.run(run_team() if team else run()))

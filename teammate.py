@@ -1,0 +1,810 @@
+"""The conversational teammate: one persistent agent session that is the default handler for every message that is
+not a threaded reply to a task. It runs OUTSIDE the parallel task slots (always responsive, one turn at a time,
+messages arriving meanwhile are queued and batched into the next turn).
+
+  * snapshot   render_snapshot(): compact, fresh state block injected into each turn's user message (not the
+               system prompt, so the prompt cache stays stable)
+  * tools      an in-process MCP server `team` whose tools only wrap EXISTING Bot methods
+  * guard      team_hook(): read-only Bash allow-list + secret-file denies, then the normal approval gate
+  * Teammate   the loop task that owns the ClaudeSDKClient (connect/query/disconnect all happen in that one
+               asyncio task: anyio cancel scopes are task-bound), the typing indicator and reply delivery
+"""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import logging
+import re
+import shlex
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from claude_agent_sdk import (
+    ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, create_sdk_mcp_server, tool,
+)
+
+import devpolicy
+import gate
+import prreview
+import prs
+from config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
+from prompts import team_rules
+
+log = logging.getLogger("workbot")
+
+TEAM_ID = "TEAM"
+SESSION_KV = "team_session_id"
+IDLE_SECONDS = 1800          # disconnect the CLI process after this long without a message (resumed on the next one)
+TURN_TIMEOUT = 900
+RL_POLL = 5.0                # how often a held message re-checks whether the usage limit has lifted
+TYPING_EVERY = 4.0           # Telegram's typing action lasts ~5s
+SNAPSHOT_MAX = 7000
+TEAM_TOOLS = (
+    "list_tasks", "task_detail", "start_task", "create_task", "message_task", "answer_question", "decide_card",
+    "ship", "mark_tested", "mark_done", "skip", "stop", "pause", "resume", "set_overnight", "triage_now", "digest",
+    "port", "attach", "release_lock", "focus", "resume_task", "fix_pr",
+)
+
+# ───────────────────────────── guard: what the teammate may run ─────────────────────────────
+
+SECRET_SUFFIX = {".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3", ".env"}
+SECRET_PARTS = {".ssh", ".aws", ".gnupg"}
+SECRET_NAMES = {".claude.json", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "credentials", "credentials.json", "id_rsa",
+                "id_ed25519", "id_ecdsa", "api-testing.json"}
+SAFE_READERS = {"cat", "ls", "head", "tail", "grep", "egrep", "rg", "wc", "sort", "uniq", "cut", "tr", "jq", "date", "pwd",
+                "echo", "printf", "which", "stat", "file", "du", "df", "basename", "dirname", "realpath", "tree", "diff",
+                "nl", "column", "uptime", "true", "cd"}
+GIT_READ = {"status", "log", "diff", "show", "rev-parse", "rev-list", "ls-files", "ls-remote", "ls-tree", "cat-file",
+            "blame", "shortlog", "describe", "merge-base", "grep", "reflog", "name-rev", "diff-tree", "show-ref"}
+GIT_BRANCH_BAD = {"-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy", "--set-upstream-to", "-u",
+                  "--unset-upstream", "--edit-description", "-f", "--force"}
+GH_READ = {("pr", "view"), ("pr", "list"), ("pr", "diff"), ("pr", "checks"), ("pr", "status"), ("issue", "view"),
+           ("issue", "list"), ("issue", "status"), ("run", "view"), ("run", "list"), ("repo", "view"),
+           ("release", "view"), ("release", "list"), ("auth", "status"), ("workflow", "list"), ("workflow", "view")}
+GH_API_BAD = {"-X", "--method", "-f", "--raw-field", "-F", "--field", "--input", "graphql"}
+SSH_REMOTE_OK = re.compile(
+    r"^\s*(?:docker\s+compose\s+(?:-f\s+\S+\s+)?(?:logs|ps)\b|docker\s+(?:logs|ps)\b|tail\b|head\b|cat\b|ls\b|grep\b|"
+    r"wc\b|jq\b|sort\b|uniq\b|cut\b|tr\b|date\b|uptime\b|df\b|free\b|journalctl\b)")
+SSH_REMOTE_BAD = re.compile(r"\b(restart|up|build|rebuild|exec|run|cp|rm|mv|tee|kill|start|stop)\b|>")
+_SAFE_REDIR = re.compile(r"\s*\d?>\s*/dev/null|\s2>&1")
+
+
+def _git_ok(toks: list[str]) -> bool:
+    i = 1
+    if len(toks) > 2 and toks[1] == "-C":
+        i = 3
+    if len(toks) <= i:
+        return False
+    sub, rest = toks[i], toks[i + 1:]
+    if any(a.startswith("--output") or a in ("--ext-diff", "--no-index") for a in rest):
+        return False
+    if sub in GIT_READ:
+        return True
+    if sub == "branch":
+        if GIT_BRANCH_BAD & set(rest):
+            return False
+        pos = [a for a in rest if not a.startswith("-")]
+        return not pos or any(a in ("--list", "-l", "--contains", "--merged", "--no-merged", "--points-at") for a in rest)
+    if sub == "tag":
+        return not rest or rest[0] in ("-l", "--list", "-n")
+    if sub == "remote":
+        return not rest or rest[0] in ("-v", "show", "get-url")
+    if sub == "worktree":
+        return rest[:1] == ["list"]
+    if sub == "stash":
+        return rest[:1] == ["list"]
+    if sub == "config":
+        return bool(rest) and rest[0] in ("--get", "--list", "-l", "--get-all")
+    return False
+
+
+def _gh_ok(toks: list[str]) -> bool:
+    if len(toks) >= 4 and toks[1:3] == ["auth", "switch"]:      # the owner's own two accounts (workspace memory)
+        return toks[3] == "--user" and len(toks) == 5 and toks[4] in prreview.ACCOUNTS
+    if len(toks) >= 3 and (toks[1], toks[2]) in GH_READ:
+        return not ({"--web", "-w"} & set(toks))
+    if len(toks) >= 2 and toks[1] == "api":
+        return not (GH_API_BAD & set(toks)) and not any(t.startswith(("-f", "-F", "--raw-field=", "--field=")) for t in toks[2:])
+    return False
+
+
+def _find_ok(toks: list[str]) -> bool:
+    return not ({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"} & set(toks))
+
+
+def _ssh_ok(toks: list[str]) -> bool:
+    if not devpolicy._check_ssh(toks[1:]):
+        return False
+    host_i = next((i for i, a in enumerate(toks[1:], 1) if a in devpolicy.targets.dev_ssh_aliases()), None)
+    if host_i is None:
+        return False
+    remote = " ".join(toks[host_i + 1:])
+    stages = [s for s in re.split(r"\|", remote) if s.strip()]
+    return bool(stages) and all(SSH_REMOTE_OK.match(s) for s in stages) and not SSH_REMOTE_BAD.search(remote)
+
+
+def _curl_ok(toks: list[str]) -> bool:
+    args = toks[1:]
+    for i, a in enumerate(args):
+        flag = a.split("=", 1)[0]
+        if flag in ("-X", "--request"):
+            val = a.split("=", 1)[1] if "=" in a else (args[i + 1] if i + 1 < len(args) else "")
+            if val.upper() not in ("GET", "HEAD"):
+                return False
+        if flag in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "-F", "--form", "-T", "--upload-file"):
+            return False
+    return devpolicy._check_curl(args)
+
+
+def team_bash_allowed(cmd: str) -> tuple[bool, str]:
+    """Is this Bash command read-only enough for the teammate? Returns (ok, reason when not)."""
+    if not cmd.strip() or len(cmd) > 2000:
+        return False, "empty or too long"
+    flat = _SAFE_REDIR.sub("", cmd)
+    for seg in gate.split_segments(flat):
+        if gate.has_unsafe_expansion(seg):
+            return False, "redirections and command substitution are not allowed"
+        try:
+            toks = shlex.split(seg)
+        except ValueError:
+            return False, "could not parse the command"
+        if not toks:
+            continue
+        head = toks[0]
+        if any(secret_path(t) for t in toks[1:] if not t.startswith("-")):
+            return False, "secret-like files are off limits"
+        if head == "git":
+            ok = _git_ok(toks)
+        elif head == "gh":
+            ok = _gh_ok(toks)
+        elif head == "ssh":
+            ok = _ssh_ok(toks)
+        elif head == "curl":
+            ok = _curl_ok(toks)
+        elif head == "find":
+            ok = _find_ok(toks)
+        elif head in SAFE_READERS:
+            ok = True
+        else:
+            ok = False
+        if not ok:
+            return False, f"`{short(seg, 60)}` is not on the read-only list"
+    return True, ""
+
+
+def secret_path(p: str) -> bool:
+    path = Path(p).expanduser()
+    return (path.name.startswith(".env") or path.name in SECRET_NAMES or path.suffix.lower() in SECRET_SUFFIX
+            or bool(SECRET_PARTS & set(path.parts)))
+
+
+def team_decision(name: str, tin: dict) -> str | None:
+    """None = fine (the approval gate still gets its say); otherwise the reason for denying."""
+    if name in ("Grep", "Glob"):
+        return "secret-like locations are off limits" if secret_path(tin.get("path", "") or "") else None
+    if name == "Read":
+        return "secret-like files are off limits" if secret_path(tin.get("file_path", "") or "") else None
+    if name == "Bash":
+        ok, why = team_bash_allowed(tin.get("command", "") or "")
+        return None if ok else f"Bash is read-only for the teammate ({why}). For code changes use create_task or message_task."
+    if name.startswith("mcp__team__") or name.startswith("mcp__contextos__get_context"):
+        return None
+    return "The teammate only reads and steers: use create_task / message_task for anything that changes code."
+
+
+# ───────────────────────────── snapshot ─────────────────────────────
+
+def _first_line(text: str | None, n: int = 110) -> str:
+    for ln in (text or "").splitlines():
+        ln = ln.strip().lstrip("-•* ")
+        if ln and not ln.startswith("WORKBOT:"):
+            return short(ln, n)
+    return ""
+
+
+def task_line(bot: Any, t: Any, with_last: bool = True) -> str:
+    bits = [f"{t['id']} {t['status']}"]
+    if t["title"]:
+        bits.append(f"\"{short(t['title'], 70)}\"")
+    repos = bot.repos_of(t["id"])
+    where = ", ".join(sorted(repos)) + (f"@{t['branch']}" if t["branch"] else "") if repos else (t["branch"] or "")
+    if where:
+        bits.append(f"[{where}]")
+    if t["pr_url"]:
+        pr = prs.parse_pr_url(t["pr_url"])
+        fp = None
+        try:
+            fp = json.loads(t["pr_state_json"]) if t["pr_state_json"] else None
+        except ValueError:
+            pass
+        bits.append(f"PR {t['pr_url']} ({prs.describe(fp)})" if pr else f"PR {t['pr_url']}")
+    line = " ".join(bits)
+    if with_last:
+        last = _first_line(t["summary"])
+        if last:
+            line += f" | last: {last}"
+    return line
+
+
+def render_snapshot(bot: Any, now: dt.datetime | None = None) -> str:
+    """Compact, fresh view of everything the teammate may need. Pure read of bot state."""
+    now = now or dt.datetime.now()
+    st = bot.store
+    L = [f'<workbot_state as_of="{now:%a %d %b %Y %H:%M}">']
+    wh = bot.working_hours(now)
+    L.append(f"Now: {now:%A %d %b %H:%M}. Working hours {START_HOUR:02d}:00-{QUIT_HOUR:02d}:00 Mon-Fri: "
+             f"{'inside' if wh else 'outside'}. Bot signs off {bot.quit_at:%a %H:%M}. On the home network: "
+             f"{'yes' if bot.home_ok() else 'NO (new work is on hold)'}.")
+    L.append(f"Mode: {'PAUSED (no new work starts)' if bot.paused else 'running'} | overnight: "
+             f"{'on' if bot.overnight else 'off'} | usage limit: {bot.rl_text()} | spent today: ${bot.cost_today:.2f} | "
+             f"focus: {bot.focus or '-'} (the task he last focused or tapped Follow-up on)")
+    L.append(f"Running ({len(bot.slots)}/{bot.parallel} at once):" + ("" if bot.slots else " nothing"))
+    for o in bot.slots.values():
+        ago = f"{int(time.time() - o.last_activity_at)}s ago" if o.last_activity_at else "just started"
+        L.append(f"  {o.tid} ({o.kind}{'' if o.busy else ', idle'}) now: {o.last_activity or '-'} ({ago})")
+    q = [t for t in bot.ordered_turns() if t.kind != "chat"]
+    if q:
+        L.append("Queue (next first):")
+        for t in q[:8]:
+            why = bot.wait_reason(t.task_id)
+            L.append(f"  {t.task_id} ({t.kind})" + (f" waiting: {why}" if why else ""))
+    locks = bot.lock_summary()
+    if locks:
+        L.append("Dev deploy slots held:\n" + "\n".join("  " + x for x in locks.splitlines()))
+    if bot.ask_order:
+        L.append("Questions waiting for his answer (answer_question id):")
+        for qid in bot.ask_order:
+            if qid in bot.ask_info and qid in bot.pending and not bot.pending[qid].done():
+                tid, text = bot.ask_info[qid]
+                ch = bot.ask_choices.get(qid)
+                L.append(f"  id={qid} from {tid}: {short(text, 220)}" + (f" | choices: {' / '.join(ch)}" if ch else ""))
+    cards = [(cid, v) for cid, v in bot.card_info.items() if cid in bot.pending and not bot.pending[cid].done()]
+    if cards:
+        L.append("Cards waiting for his tap (decide_card id):")
+        for cid, (tid, kind, text) in cards:
+            L.append(f"  id={cid} from {tid} [{kind}]: {short(text, 220)}")
+    openish = [t for t in st.open_tasks()][:15]
+    L.append(f"Open tasks ({len(openish)}):" + ("" if openish else " none"))
+    for t in openish:
+        L.append("  " + task_line(bot, t))
+    tri = st.by_status("triaged")
+    if tri:
+        L.append(f"Triaged tickets not started ({len(tri)}):")
+        for t in tri[:8]:
+            d = st.details(t["id"])
+            L.append(f"  {t['id']} \"{short(t['title'], 60)}\" {'ready to start' if d.get('ready') else 'needs input'}"
+                     f"{' - ' + short(d.get('reason') or d.get('question') or '', 80) if d.get('reason') or d.get('question') else ''}")
+    start = (now - dt.timedelta(hours=24)).isoformat(sep=" ", timespec="seconds")
+    recent = [t for t in st.db.execute(
+        "SELECT * FROM tasks WHERE status IN ('done','skipped') AND updated_at >= ? ORDER BY updated_at DESC LIMIT 5", (start,))]
+    if recent:
+        L.append("Closed in the last 24h: " + "; ".join(f"{t['id']} {t['status']} {short(t['title'], 40)}" for t in recent))
+    L.append("</workbot_state>")
+    text = "\n".join(L)
+    return text if len(text) <= SNAPSHOT_MAX else text[:SNAPSHOT_MAX - 20] + "\n…(truncated)\n</workbot_state>"
+
+
+# ───────────────────────────── tools ─────────────────────────────
+
+S = {"type": "string"}
+Bo = {"type": "boolean"}
+
+
+def _obj(props: dict, required: tuple[str, ...] = ()) -> dict:
+    return {"type": "object", "properties": props, "required": list(required)}
+
+
+def _tid(args: dict, key: str = "id") -> str:
+    return str(args.get(key) or "").strip().upper()
+
+
+def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitable[str]]]]:
+    """name -> (description, schema, async fn(args) -> text). Every fn only calls existing Bot methods."""
+    st = bot.store
+
+    def need(tid: str):
+        row = st.get(tid) if tid else None
+        return row, (None if row else f"error: no task called {tid or '(none given)'}. list_tasks shows the real ids.")
+
+    async def list_tasks(a: dict) -> str:
+        rows = st.open_tasks() if not a.get("include_closed") else st.db.execute(
+            "SELECT * FROM tasks WHERE status NOT IN ('triaged') ORDER BY updated_at DESC LIMIT 25").fetchall()
+        return "\n".join(task_line(bot, t) for t in rows[:25]) or "no open tasks"
+
+    async def task_detail(a: dict) -> str:
+        tid = _tid(a)
+        row, err = need(tid)
+        if err:
+            return err
+        d = st.details(tid)
+        L = [task_line(bot, row, with_last=False),
+             f"source={row['source']} created={row['created_at'][:16]} started={(row['started_at'] or '-')[:16]} "
+             f"updated={row['updated_at'][:16]} cost=${row['cost_usd']:.2f}"]
+        if row["worktree"]:
+            L.append(f"worktree: {row['worktree']}")
+        sess = bot.slots.get(tid)
+        if sess:
+            L.append(f"running now ({sess.kind}): {sess.last_activity or '-'}")
+        for t in bot.ordered_turns():
+            if t.task_id == tid:
+                L.append(f"queued: {t.kind}" + (f" (waiting: {bot.wait_reason(tid)})" if bot.wait_reason(tid) else ""))
+        held = [lk["target"] for lk in st.locks() if lk["task_id"] == tid]
+        if held:
+            L.append("holds deploy slot(s): " + ", ".join(held))
+        if st.kv_get(f"waiting_target:{tid}"):
+            L.append(f"waiting for deploy slot {st.kv_get(f'waiting_target:{tid}')}")
+        for qid, (qt, text) in ((q, bot.ask_info[q]) for q in bot.ask_order if q in bot.ask_info):
+            if qt == tid:
+                L.append(f"has an unanswered question (id={qid}): {short(text, 300)}")
+        for cid, (ct, kind, text) in bot.card_info.items():
+            if ct == tid and cid in bot.pending and not bot.pending[cid].done():
+                L.append(f"has a card waiting for his tap (id={cid}, {kind}): {short(text, 300)}")
+        if bot.approved_repos(tid):
+            L.append("approved repos: " + ", ".join(sorted(bot.approved_repos(tid))))
+        desc = d.get("description") or d.get("summary") or d.get("plan") or ""
+        if desc:
+            L.append("description: " + short(desc, 700))
+        if d.get("extra_context"):
+            L.append("extra context: " + short(d["extra_context"], 500))
+        if row["summary"]:
+            L.append("last summary:\n" + row["summary"][-1500:])
+        ev = st.recent_events(tid, 12)
+        L.append("recent events:\n" + ("\n".join(f"  {e['ts'][5:16]} {e['kind']}: {short(e['text'], 200)}" for e in ev) or "  (none)"))
+        return "\n".join(L)
+
+    def wait_note(tid: str) -> str:
+        why = bot.wait_reason(tid)
+        return f" It will not start right away: {why}." if why else " It starts as soon as a slot is free."
+
+    async def start_task(a: dict) -> str:
+        key = _tid(a)
+        row = st.get(key) if key else None
+        if row is None and not re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", key or ""):
+            return f"error: {key or 'that'} is not a task or a Jira key. For new work use create_task."
+        if row and row["status"] in ("queued", "working", "shipping"):
+            return f"{key} is already {row['status']}."
+        await bot.enqueue(key, (a.get("notes") or "").strip())
+        return f"queued {key}." + wait_note(key)
+
+    async def create_task(a: dict) -> str:
+        desc = (a.get("description") or "").strip()
+        if not desc:
+            return "error: give me a description of the work"
+        tid = await bot.new_adhoc_task(desc, (a.get("repo_hint") or "").strip())
+        return f"created and queued {tid}." + wait_note(tid)
+
+    async def message_task(a: dict) -> str:
+        tid, text = _tid(a), (a.get("text") or "").strip()
+        row, err = need(tid)
+        if err:
+            return err
+        if not text:
+            return "error: nothing to send"
+        if row["status"] == "triaged" and not (row["session_id"] or row["started_at"]):
+            await bot.enqueue(tid, text)
+            return f"{tid} had not started yet, so I queued it to start with that note." + wait_note(tid)
+        await bot.queue_chat(tid, text)
+        pend = [q for q in bot.ask_order if bot.ask_info.get(q, ("",))[0] == tid]
+        busy = tid in bot.slots
+        return (f"passed to {tid}" + (" (it is mid-step and will see this right after)" if busy else "; its agent resumes to handle it.")
+                + (f" Note: {tid} is blocked on an unanswered question (id={pend[0]}); if his message answers it use answer_question."
+                   if pend else ""))
+
+    async def answer_question(a: dict) -> str:
+        qid, ans = str(a.get("question_id") or "").strip(), (a.get("answer") or "").strip()
+        if not ans:
+            return "error: no answer given"
+        tid = await bot.resolve_ask(qid, ans)
+        if tid is None:
+            open_ = ", ".join(bot.ask_order) or "none"
+            return f"error: no open question with id {qid!r} (open: {open_}). Check the state block."
+        return f"answered; {tid} carries on with: {short(ans, 120)}"
+
+    async def decide_card(a: dict) -> str:
+        cid, allow = str(a.get("card_id") or "").strip(), bool(a.get("allow"))
+        tid = await bot.resolve_card(cid, allow)
+        if tid is None:
+            return f"error: no open card with id {cid!r}. Check the state block."
+        return f"{'allowed' if allow else 'denied'} the request from {tid}."
+
+    async def ship(a: dict) -> str:
+        tid = _tid(a)
+        _, err = need(tid)
+        if err:
+            return err
+        r = await bot.start_ship(tid)
+        return "shipping: the agent pushes the branch and opens the PR." if r == "shipping" else f"error: {r}"
+
+    async def mark_tested(a: dict) -> str:
+        tid = _tid(a)
+        _, err = need(tid)
+        if err:
+            return err
+        rel = await bot.release_task(tid, "tested")
+        return f"marked tested; freed {', '.join(rel)}." if rel else "marked tested (it held no deploy slot)."
+
+    async def mark_done(a: dict) -> str:
+        tid = _tid(a)
+        _, err = need(tid)
+        if err:
+            return err
+        return "closed it." if await bot.done_task(tid) else "error: could not close it (probably still running; stop it first)."
+
+    async def skip(a: dict) -> str:
+        key = _tid(a)
+        if not key:
+            return "error: which ticket?"
+        await bot.skip_task(key)
+        return f"skipped {key}."
+
+    async def stop(a: dict) -> str:
+        want = _tid(a) or None
+        hit = await bot.stop_sessions(want)
+        return f"interrupt sent to {', '.join(hit)}." if hit else ("nothing is running." if not want else f"{want} is not running.")
+
+    async def pause(a: dict) -> str:
+        await bot.set_paused(True)
+        return "paused: running work finishes its current step, nothing new starts."
+
+    async def resume(a: dict) -> str:
+        await bot.set_paused(False)
+        return "resumed: queued work starts again."
+
+    async def set_overnight(a: dict) -> str:
+        on = bool(a.get("on"))
+        bot.set_overnight(on)
+        return ("overnight is ON: I keep working past sign-off until the queue drains. The laptop must stay on power with the lid open."
+                if on else f"overnight is OFF: normal sign-off at {QUIT_HOUR}:00.")
+
+    async def triage_now(a: dict) -> str:
+        bot.spawn(bot.triage())
+        return "triage started; a card per ticket arrives shortly."
+
+    async def digest(a: dict) -> str:
+        from digest import render_digest
+        text = render_digest(st, open_questions=bot.open_questions())
+        if a.get("send"):
+            await bot.send_digest()
+            return "sent the digest card to him."
+        return text
+
+    async def port(a: dict) -> str:
+        tid, ed = _tid(a), str(a.get("edition") or "").strip().lower()
+        _, err = need(tid)
+        if err:
+            return err
+        if ed not in ("community", "enterprise"):
+            return "error: edition must be community or enterprise"
+        await bot.port_task(tid, ed)
+        return f"port task created for {ed}."
+
+    async def attach(a: dict) -> str:
+        await bot.attach_session(_tid(a), str(a.get("session_uuid") or ""))
+        row = st.get(_tid(a))
+        return "attached (see the card)." if row and row["session_id"] == str(a.get("session_uuid") or "").lower() else "not attached (see above)."
+
+    async def release_lock(a: dict) -> str:
+        return await bot.release_lock(str(a.get("target") or "").strip())
+
+    async def focus(a: dict) -> str:
+        tid = _tid(a)
+        if not tid:
+            st.kv_set("focus", None)
+            return "focus cleared."
+        _, err = need(tid)
+        if err:
+            return err
+        st.kv_set("focus", tid)
+        return f"focus is now {tid}."
+
+    async def resume_task(a: dict) -> str:
+        tid = _tid(a)
+        _, err = need(tid)
+        if err:
+            return err
+        row = st.get(tid)
+        if row["status"] in ("queued", "working", "shipping"):
+            return f"{tid} is already {row['status']}."
+        await bot.resume_task(tid, (a.get("extra") or "").strip())
+        return f"queued {tid} to continue." + wait_note(tid)
+
+    async def fix_pr(a: dict) -> str:
+        tid = _tid(a)
+        _, err = need(tid)
+        if err:
+            return err
+        r = await bot.start_fix(tid)
+        return "queued a fix for the PR feedback." if r == "queued" else f"error: {r}"
+
+    idp = {"id": {**S, "description": "task id, e.g. T-3 or PROJ-1558"}}
+    return {
+        "list_tasks": ("List the open tasks (id, status, title, repo@branch, PR and CI state, last summary line). "
+                       "include_closed=true adds recently finished ones.", _obj({"include_closed": Bo}), list_tasks),
+        "task_detail": ("Everything about one task: status, repo/branch, PR state, what it is doing now, locks, pending "
+                        "question, description, last summary and recent events.", _obj(idp, ("id",)), task_detail),
+        "start_task": ("Start (queue) a Jira ticket or an existing task. notes = extra context from him (e.g. 'keep it small').",
+                       _obj({**idp, "notes": S}, ("id",)), start_task),
+        "create_task": ("Create a new ad-hoc task for code work and queue it. description must be self-contained (what he "
+                        "wants in his words, what done looks like); repo_hint = the repo directory if known.",
+                        _obj({"description": S, "repo_hint": S}, ("description",)), create_task),
+        "message_task": ("Send an instruction or answer to one task's agent (queued as its next step; resumes it if idle). "
+                         "Same as him replying to that task's message. NOT for answering a pending question (use answer_question).",
+                         _obj({**idp, "text": S}, ("id", "text")), message_task),
+        "answer_question": ("Answer a question a task is waiting on, using the id from the state block's 'Questions waiting' list.",
+                            _obj({"question_id": S, "answer": S}, ("question_id", "answer")), answer_question),
+        "decide_card": ("Allow or deny an approval/plan card listed in the state block. Only when he clearly said yes or no.",
+                        _obj({"card_id": S, "allow": Bo}, ("card_id", "allow")), decide_card),
+        "ship": ("He said ship it: the task's agent pushes its branch and opens ONE PR (needs the task in review).",
+                 _obj(idp, ("id",)), ship),
+        "mark_tested": ("He tested it on dev: release the task's deploy slot(s) so a waiting task can deploy.",
+                        _obj(idp, ("id",)), mark_tested),
+        "mark_done": ("Close a task as done (also releases its deploy slots).", _obj(idp, ("id",)), mark_done),
+        "skip": ("Drop a ticket he does not want worked on.", _obj(idp, ("id",)), skip),
+        "stop": ("Interrupt running work: one task (id) or everything (no id).", _obj({"id": S}), stop),
+        "pause": ("Stop starting new work (running tasks finish their current step).", _obj({}), pause),
+        "resume": ("Start picking up queued work again after a pause.", _obj({}), resume),
+        "set_overnight": ("Overnight mode on/off: keep working past sign-off until the queue is empty.",
+                          _obj({"on": Bo}, ("on",)), set_overnight),
+        "triage_now": ("Re-check Jira now and send a card for each new ticket.", _obj({}), triage_now),
+        "digest": ("The digest text (done, waiting on him, PRs, locks, queue, usage). send=true posts the card instead.",
+                   _obj({"send": Bo}), digest),
+        "port": ("Create a linked task that ports a finished task's change to the other edition (community or enterprise).",
+                 _obj({**idp, "edition": {**S, "enum": ["community", "enterprise"]}}, ("id", "edition")), port),
+        "attach": ("Bind an existing Claude Code session (uuid) to a task so its agent continues that work.",
+                   _obj({**idp, "session_uuid": S}, ("id", "session_uuid")), attach),
+        "release_lock": ("Free a dev deploy slot (target like dev-env:owner); hands it to the oldest waiting task.",
+                         _obj({"target": S}, ("target",)), release_lock),
+        "focus": ("Remember which task he is currently talking about (empty id clears it).", _obj({"id": S}), focus),
+        "resume_task": ("Continue an interrupted/waiting/finished task's agent, optionally with extra instructions.",
+                        _obj({**idp, "extra": S}, ("id",)), resume_task),
+        "fix_pr": ("Queue a fix for the CI failure / review feedback on a task's open PR.", _obj(idp, ("id",)), fix_pr),
+    }
+
+
+def build_team_mcp(bot: Any):
+    """The in-process `team` MCP server, plus name -> async fn(args) -> text. Each call runs with bot output captured:
+    the plain status lines the existing functions would have sent come back in the result, so the teammate words them
+    itself instead of the owner getting two messages."""
+    fns = build_tools(bot)
+    wrapped: dict[str, Callable[[dict], Awaitable[str]]] = {}
+    handlers = []
+    for name, (desc, schema, fn) in fns.items():
+        def mk(name=name, desc=desc, schema=schema, fn=fn):
+            async def run(args: dict) -> str:
+                try:
+                    with bot.capture_output() as buf:
+                        out = await fn(args or {})
+                except Exception as e:
+                    log.exception("team tool %s failed", name)
+                    return f"error: {type(e).__name__}: {short(e, 200)}"
+                return "\n".join(x for x in [out, *buf] if x).strip() or "done"
+
+            @tool(name, desc, schema)
+            async def handler(args: dict) -> dict:
+                text = await run(args)
+                return {"content": [{"type": "text", "text": text}], "is_error": text.startswith("error:")}
+            wrapped[name] = run
+            return handler
+        handlers.append(mk())
+    return create_sdk_mcp_server("team", tools=handlers), wrapped
+
+
+# ───────────────────────────── the teammate loop ─────────────────────────────
+
+class Teammate:
+    def __init__(self, bot: Any) -> None:
+        import sys
+        mod = sys.modules[type(bot).__module__]    # whichever module the running Bot lives in (bot or __main__)
+        Session = mod.Session
+        self.outcome_cls = mod.Outcome
+        self.bot = bot
+        self.pending: list[dict] = []     # messages waiting for the next turn
+        self.wake = asyncio.Event()
+        self.mcp, self.tools = build_team_mcp(bot)   # tools: name -> async fn(args) -> text (what the MCP handlers call)
+        self.sess = Session(bot, TEAM_ID, mcp=self.mcp)
+        self.sess.calls = []              # (tool name, input) of every tool use, for tests/selftest
+        self.turn_active = False
+        self.task: asyncio.Task | None = None
+        self.reset_requested = False
+        self.rl_told = 0.0
+        self.typing_pings = 0
+        self.last_prompt = ""
+
+    @property
+    def active(self) -> bool:
+        return self.turn_active or bool(self.pending)
+
+    # ── input ──
+    def submit(self, text: str, via: str = "text", quote: str | None = None, path: str | None = None) -> None:
+        self.pending.append({"text": text, "via": via, "quote": quote, "path": path, "at": dt.datetime.now()})
+        self.wake.set()
+
+    def start(self) -> asyncio.Task:
+        self.task = asyncio.create_task(self.run())
+        return self.task
+
+    def reset(self) -> None:
+        """/new: forget the conversation (next turn starts a fresh session)."""
+        self.reset_requested = True
+        self.wake.set()
+
+    # ── output ──
+    async def send(self, text: str) -> None:
+        for mid in await self.bot.tg.send_ids(text):
+            self.bot.store.map_msg(mid, TEAM_ID, "team")
+
+    async def _typing_loop(self) -> None:
+        ping = getattr(self.bot.tg, "typing", None)
+        while ping is not None:
+            try:
+                await ping()
+                self.typing_pings += 1
+            except Exception as e:
+                log.debug("typing indicator failed: %s", type(e).__name__)
+            await asyncio.sleep(TYPING_EVERY)
+
+    # ── session ──
+    def options(self, resume: str | None = None, session_id: str | None = None) -> ClaudeAgentOptions:
+        bot, sess = self.bot, self.sess
+
+        async def hook(inp: dict, tool_use_id: str | None, ctx: Any) -> dict:
+            why = team_decision(inp.get("tool_name", ""), inp.get("tool_input") or {})
+            if why:
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                               "permissionDecisionReason": why}}
+            return await bot.gate_hook(sess, inp, tool_use_id, ctx)
+
+        return ClaudeAgentOptions(
+            env={"WORKBOT_TASK": TEAM_ID, "WORKBOT_DB": str(bot.store.path), "WORKBOT_DEPLOY_GUARD": str(HOME / "deploy_guard.sh")},
+            cwd=str(bot.work_dir),
+            setting_sources=list(bot.setting_sources),
+            permission_mode=bot.permission_mode,
+            tools=["Read", "Grep", "Glob", "Bash"],
+            disallowed_tools=["Edit", "Write", "MultiEdit", "NotebookEdit", "Agent", "Task", "WebFetch", "WebSearch"],
+            hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[hook], timeout=PERM_TIMEOUT + 120, on_failure="block")]},
+            mcp_servers={"team": self.mcp},
+            system_prompt={"type": "preset", "preset": "claude_code", "append": team_rules()},
+            model=MODEL, effort=bot.effort, resume=resume, session_id=session_id,
+            stderr=lambda line: log.debug("cli: %s", line),
+        )
+
+    async def _connect(self, **kw: Any) -> None:
+        self.sess.client = ClaudeSDKClient(self.options(**kw))
+        await self.sess.client.connect()
+
+    async def ensure_client(self) -> str:
+        """reuse | resumed | fresh | lost (a stored session could not be resumed)."""
+        bot, sess = self.bot, self.sess
+        if sess.client:
+            return "reuse"
+        sid = bot.store.kv_get(SESSION_KV)
+        failed = False
+        if sid:
+            try:
+                await self._connect(resume=sid)
+                return "resumed"
+            except Exception as e:
+                log.warning("teammate resume failed (%s); starting fresh", type(e).__name__)
+                await bot.close_session(sess)
+                failed = True
+        new_id = str(uuid.uuid4())
+        await self._connect(session_id=new_id)
+        bot.store.kv_set(SESSION_KV, new_id)
+        return "lost" if failed else "fresh"
+
+    def build_prompt(self, batch: list[dict], note: str = "") -> str:
+        parts = [render_snapshot(self.bot)]
+        if note:
+            parts.append(note)
+        for m in batch:
+            body = ""
+            if m.get("quote"):
+                body += f"<replying_to>{m['quote']}</replying_to>\n"
+            if m.get("path"):
+                body += f'<attachment kind="image" path="{m["path"]}"/>\n'
+            hint = " (transcribed from a voice note; names may be misheard)" if m["via"] == "voice" else ""
+            parts.append(f'<message via="{m["via"]}" at="{m["at"]:%H:%M}">{hint}\n{body}{m["text"]}\n</message>')
+        return "\n\n".join(parts)
+
+    async def _drop(self) -> None:
+        await self.bot.close_session(self.sess)
+
+    async def _wait_rate_limit(self) -> None:
+        bot = self.bot
+        while bot.rl_paused():
+            if self.rl_told != bot.rl_until:
+                self.rl_told = bot.rl_until
+                await self.send(f"⏳ I'm at my usage limit until {dt.datetime.fromtimestamp(bot.rl_until):%a %H:%M}. "
+                                "I've got your message and will answer then.")
+            await asyncio.sleep(max(0.01, min(RL_POLL, bot.rl_until - time.time())))
+
+    async def attempt(self, batch: list[dict]):
+        bot, sess = self.bot, self.sess
+        mode = await self.ensure_client()
+        note = ("(Your earlier conversation could not be restored, so you start fresh: rely on the state block and your memory.)"
+                if mode == "lost" else "")
+        self.last_prompt = prompt = self.build_prompt(batch, note)
+        out = await self._query(prompt)
+        if mode == "resumed" and bot.resume_failed(out):
+            log.warning("resumed teammate session unusable; retrying fresh")
+            await self._drop()
+            new_id = str(uuid.uuid4())
+            await self._connect(session_id=new_id)
+            bot.store.kv_set(SESSION_KV, new_id)
+            self.last_prompt = prompt = self.build_prompt(
+                batch, "(Your earlier conversation could not be restored, so you start fresh: rely on the state block and your memory.)")
+            out = await self._query(prompt)
+        if out.result and out.result.session_id:
+            bot.store.kv_set(SESSION_KV, out.result.session_id)
+        if out.result is None and not out.saw_output:
+            await self._drop()                    # the CLI died: reconnect on the next message
+        return out
+
+    async def _query(self, prompt: str):
+        try:
+            async with asyncio.timeout(TURN_TIMEOUT):
+                return await self.bot.run_prompt(self.sess, prompt)
+        except TimeoutError:
+            await self._drop()
+            return self.outcome_cls(None, "that took too long", False)
+
+    async def run_turn(self, batch: list[dict]) -> None:
+        bot = self.bot
+        self.turn_active = True
+        typing: asyncio.Task | None = None
+        try:
+            await self._wait_rate_limit()
+            typing = asyncio.create_task(self._typing_loop())
+            out = await self.attempt(batch)
+            if bot.is_rate_limited(out):
+                r = bot.rl.get("resets_at") if bot.rl else None
+                until = float(r) if r and float(r) > time.time() else time.time() + 900
+                bot.rl_until = max(bot.rl_until, until)
+                self.rl_told = bot.rl_until
+                self.pending[:0] = batch              # answer these first once the limit lifts
+                await self.send(f"⏳ I've hit my usage limit, so I'll pick your message up after "
+                                f"{dt.datetime.fromtimestamp(until):%a %H:%M}.")
+                return
+            r = out.result
+            if r is None or r.is_error:
+                why = (r.subtype if r else "crash") + (f" {r.errors}" if r and r.errors else "")
+                log.warning("teammate turn failed: %s", short(why, 200))
+                await self.send(f"😕 I hit a problem and couldn't finish that ({short(why, 120)}). Can you send it again?")
+                return
+            text = out.text.strip()
+            if text and text != "(no summary)":
+                await self.send(text)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.exception("teammate turn crashed")
+            await self.send(f"😕 Something broke on my side ({type(e).__name__}). Can you send that again?")
+        finally:
+            if typing:
+                typing.cancel()
+                await asyncio.gather(typing, return_exceptions=True)
+            self.turn_active = False
+
+    async def run(self) -> None:
+        bot = self.bot
+        try:
+            while not bot.stop_event.is_set():
+                if self.reset_requested:
+                    self.reset_requested = False
+                    await self._drop()
+                    bot.store.kv_set(SESSION_KV, None)
+                if not self.pending:
+                    self.wake.clear()
+                    try:
+                        await asyncio.wait_for(self.wake.wait(), IDLE_SECONDS)
+                    except asyncio.TimeoutError:
+                        if self.sess.client:
+                            await self._drop()       # idle: free the CLI process (resumed on the next message)
+                    continue
+                batch, self.pending = self.pending, []
+                await self.run_turn(batch)
+        finally:
+            await bot.close_session(self.sess)
