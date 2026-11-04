@@ -10,6 +10,12 @@ from db import Store
 import prs
 
 
+ICON = {
+    "triaged": "🔎", "queued": "📥", "working": "🚧", "waiting": "⏳", "review": "👀", "shipping": "🚀",
+    "pr_open": "🔀", "done": "✅", "skipped": "⏭", "error": "❌", "interrupted": "⚠️", "deploy_wait": "⏸",
+}
+
+
 def _day_bounds(day: dt.date) -> tuple[str, str]:
     a = dt.datetime.combine(day, dt.time.min)
     return a.isoformat(sep=" ", timespec="seconds"), (a + dt.timedelta(days=1)).isoformat(sep=" ", timespec="seconds")
@@ -132,4 +138,35 @@ def render_standup(store: Store, now: dt.datetime | None = None,
         out.append("\nBlockers")
         out += [f"{_line(t, store)} — {t['status']}" for t in blockers]
         out += [f"• {tid} asks: {short(q, 100)}" for tid, q in qs]
+    return "\n".join(out)
+
+
+def task_lines(store: Store, limit: int = 12) -> tuple[list[str], list]:
+    """(lines, shown rows) for the open-tasks list (shared by /tasks and `workbot tasks`)."""
+    rows = store.open_tasks()
+    shown = rows[:limit]
+    lines = [f"{ICON.get(r['status'], '•')} {r['id']} · {r['status']} · {short(r['title'] or '(no title yet)', 50)}" for r in shown]
+    if len(rows) > len(shown):
+        lines.append(f"… and {len(rows) - len(shown)} more")
+    return lines, shown
+
+
+def render_tasks(store: Store) -> str:
+    lines, _ = task_lines(store, 40)
+    return "\n".join(lines) if lines else "nothing open"
+
+
+def render_status(store: Store, now: dt.datetime | None = None) -> str:
+    """What the DB alone knows (live slots and usage-limit state exist only in the bot's memory)."""
+    now = now or dt.datetime.now()
+    counts = {r["status"]: r["c"] for r in store.db.execute("SELECT status, COUNT(*) c FROM tasks GROUP BY status")}
+    out = [f"tasks: {', '.join(f'{k} {v}' for k, v in sorted(counts.items()) if k not in ('done', 'skipped')) or 'none open'}"]
+    q = store.queue()
+    out.append("queue: " + (", ".join(f"{t['id']}(p{t['priority']})" for t in q) or "empty"))
+    running = store.by_status("working", "shipping")
+    out.append("working: " + (", ".join(t["id"] for t in running) or "nobody"))
+    locks = store.locks()
+    out.append("locks: " + ("; ".join(f"{lk['target']} held by {lk['task_id']} since {lk['since'][5:16]}" for lk in locks) or "none"))
+    out.append(f"focus: {store.kv_get('focus') or '-'} · overnight: {'on' if store.kv_get('overnight') == '1' else 'off'} · "
+               f"spent today: ${store.day_cost(now.date()):.2f}")
     return "\n".join(out)

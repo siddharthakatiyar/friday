@@ -6,6 +6,7 @@ import asyncio
 import datetime as dt
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -2394,6 +2395,299 @@ def test_always_on_config_and_launchd_plist():
     assert "exec /usr/bin/caffeinate" in run_sh and "bot.py" in run_sh and os.access(root / "run.sh", os.X_OK)
     for doc in ("README.md", ".env.example"):
         assert "WORKBOT_ALWAYS_ON" in (root / doc).read_text(), doc
+
+
+# ───────────────────────── terminal chat: socket server + CLI ─────────────────────────
+
+import cli  # noqa: E402
+import ipc  # noqa: E402
+
+
+class IPCClient:
+    def __init__(self, r, w):
+        self.r, self.w = r, w
+
+    @classmethod
+    async def connect(cls, path, hello=True):
+        r, w = await asyncio.open_unix_connection(path)
+        c = cls(r, w)
+        if hello:
+            await c.send({"type": "hello"})
+        return c
+
+    async def send(self, obj):
+        self.w.write(json.dumps(obj).encode() + b"\n")
+        await self.w.drain()
+
+    async def recv(self, timeout=2.0):
+        line = await asyncio.wait_for(self.r.readline(), timeout)
+        return json.loads(line) if line else None
+
+    async def until(self, pred, timeout=2.0):
+        t0 = time.time()
+        seen = []
+        while time.time() - t0 < timeout:
+            ev = await self.recv(timeout)
+            if ev is None:
+                break
+            seen.append(ev)
+            if pred(ev):
+                return ev, seen
+        raise AssertionError(f"event not seen; got {seen}")
+
+    async def backlog(self):
+        out = []
+        while True:
+            ev = await self.recv()
+            if ev["type"] == "backlog_end":
+                return out
+            out.append(ev)
+
+    async def quiet(self, t=0.2):
+        try:
+            return await asyncio.wait_for(self.r.readline(), t)
+        except asyncio.TimeoutError:
+            return None
+
+    def close(self):
+        self.w.close()
+
+
+async def ipc_bot(d: Path):
+    sockdir = tempfile.mkdtemp(prefix="wbs", dir="/tmp")           # AF_UNIX paths are short on macOS
+    b = new_bot(d)
+    b.ipc.path = os.path.join(sockdir, "workbot.sock")
+    Path(b.ipc.path).write_text("stale")                            # a leftover file/socket from a crashed run
+    await b.ipc.start()
+    return b, sockdir
+
+
+@test
+async def test_ipc_socket_permissions_peer_check_and_backlog():
+    with tempfile.TemporaryDirectory() as d:
+        b, sockdir = await ipc_bot(Path(d))
+        try:
+            import stat
+            assert stat.S_ISSOCK(os.stat(b.ipc.path).st_mode) and stat.S_IMODE(os.stat(b.ipc.path).st_mode) == 0o600   # stale file replaced
+            b.store.create_task("PROJ-9", "jira", "nine", status="review")
+            mid = await b.say("PROJ-9", "I finished the thing", [[("🚀 Ship", "k:PROJ-9:ship")]], kind="report")
+            await b.on_message({"text": "thanks"})                                    # the owner's own message is part of the thread
+            for i in range(35):                                                       # more than the backlog size
+                await b.tg.send(f"filler {i}")
+            a = await IPCClient.connect(b.ipc.path)
+            back = await a.backlog()
+            assert len(back) == ipc.BACKLOG and all(e["backlog"] for e in back) and back[-1]["text"] == "filler 34"
+            assert not any(e.get("text") == "I finished the thing" for e in back)     # older than the last 30
+            b.ipc.ring.clear()
+            mid = await b.say("PROJ-9", "second report", [[("🚀 Ship", "k:PROJ-9:ship"), ("✅ Done", "k:PROJ-9:done")]], kind="report")
+            await b.on_message({"text": "ok"})
+            c = await IPCClient.connect(b.ipc.path)
+            back = await c.backlog()
+            assert [(e["type"], e.get("text")) for e in back] == [("msg", "second report"), ("you", "ok")]
+            assert back[0]["tag"] == "PROJ-9" and back[0]["ref"] == mid and back[0]["buttons"] == ["🚀 Ship", "✅ Done"]
+            assert "k:PROJ-9:ship" not in json.dumps(back)                              # callback data stays server-side
+            c.close()
+            # peer uid check: a peer that is not us is dropped without a word
+            real = b.ipc.peer_uid
+            b.ipc.peer_uid = lambda sock: os.getuid() + 1
+            x = await IPCClient.connect(b.ipc.path)
+            line = await asyncio.wait_for(x.r.readline(), 1)
+            assert line == b""                                                         # closed by the bot
+            b.ipc.peer_uid = real
+            assert real(b.ipc.server.sockets[0]) in (None, os.getuid())               # helper works on a listening socket (best effort)
+            import socket as _s
+            s1, s2 = _s.socketpair()
+            assert ipc.peer_uid(s1) in (os.getuid(), None)
+            ok = await IPCClient.connect(b.ipc.path)                                   # the real check lets us in
+            assert (await ok.backlog())
+            await ok.send({"type": "bogus"})
+            assert (await ok.recv())["type"] == "error"
+            ok.w.write(b"not json\n")
+            assert (await ok.recv())["error"] == "bad json"
+        finally:
+            await b.ipc.stop()
+        assert not os.path.exists(b.ipc.path)
+
+
+@test
+async def test_ipc_mirroring_both_ways_two_clients_buttons_and_reply_to():
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b, sockdir = await ipc_bot(dd)
+        try:
+            b.store.create_task("PROJ-9", "jira", "nine", status="review")
+            b.store.create_task("PROJ-1557", "jira", "big one", status="review")
+            a, c = await IPCClient.connect(b.ipc.path), await IPCClient.connect(b.ipc.path)
+            await a.backlog(); await c.backlog()
+            # a Telegram send (task report, teammate reply, edit) -> broadcast to BOTH clients with ref + tag + buttons
+            mid9 = await b.say("PROJ-9", "I'm done with nine", [[("🚀 Ship", "k:PROJ-9:ship")]], kind="report")
+            mid57 = await b.say("PROJ-1557", "report for 1557", kind="report")
+            for cl in (a, c):
+                ev = await cl.recv()
+                assert (ev["type"], ev["ref"], ev["tag"], ev["text"], ev["buttons"]) == ("msg", mid9, "PROJ-9", "I'm done with nine", ["🚀 Ship"])
+                assert (await cl.recv())["tag"] == "PROJ-1557"
+            await b.team.send("Morning! Two things are waiting for you.")
+            ev = await a.recv()
+            assert ev["who"] == "teammate" and ev["tag"] is None and (await c.recv())["text"].startswith("Morning")
+            await b.tg.edit(mid57, "report for 1557\n\n✅ done")
+            for cl in (a, c):
+                ev = await cl.recv()
+                assert (ev["type"], ev["ref"], ev["text"]) == ("edit", mid57, "report for 1557\n\n✅ done")
+            # an owner message typed in Telegram -> broadcast as "you (telegram)"
+            await b.on_message({"text": "what's the status?"})
+            for cl in (a, c):
+                ev = await cl.until(lambda e: e["type"] == "you")
+                assert (ev[0]["via"], ev[0]["text"]) == ("telegram", "what's the status?")
+            # terminal text -> teammate, broadcast as you (terminal), mirrored to Telegram and mapped so a reply to it hits the teammate
+            n_sent = len(b.tg.sent)
+            await a.send({"type": "text", "text": "ship the small one when ready", "reply_to": None})
+            ev = (await c.until(lambda e: e["type"] == "you" and e["via"] == "terminal"))[0]
+            assert ev["text"] == "ship the small one when ready"
+            await asyncio.sleep(0.1)
+            assert b.team.pending[-1]["text"] == "ship the small one when ready" and b.team.pending[-1]["via"] == "terminal"
+            mirror = b.tg.sent[n_sent]
+            assert mirror[1] == "💻 you: ship the small one when ready" and b.store.msg_task(mirror[0]) == ("TEAM", "team")
+            assert b.route(mirror[0]) == ("team", "TEAM")
+            await a.until(lambda e: e["type"] == "you" and e["via"] == "terminal")
+            assert await a.quiet() is None                                            # the mirror line is not echoed back as a bot message
+            b.team.pending.clear()
+            # reply_to a task's message ref -> that task (like a threaded Telegram reply)
+            await a.send({"type": "text", "text": "also add tests", "reply_to": mid9})
+            await a.until(lambda e: e["type"] == "you")
+            await asyncio.sleep(0.1)
+            t = b.turns[-1]
+            assert (t.task_id, t.kind, t.prompt) == ("PROJ-9", "chat", "also add tests") and not b.team.pending
+            # the CLI's `@1557 text`: resolved by the id suffix to that task's latest message
+            await c.send({"type": "text", "text": "rebase it", "task": "1557", "reply_to": None})
+            await c.until(lambda e: e["type"] == "you")
+            await asyncio.sleep(0.1)
+            assert (b.turns[-1].task_id, b.turns[-1].prompt) == ("PROJ-1557", "rebase it")
+            await c.send({"type": "text", "text": "x", "task": "4242"})
+            assert "no task matches" in (await c.until(lambda e: e["type"] == "error"))[0]["error"]
+            # /cmd passes through as a command
+            await a.send({"type": "text", "text": "/pause"})
+            await a.until(lambda e: e["type"] == "msg" and "Paused" in e["text"])
+            assert b.paused
+            # a button press from the terminal resolves the card through on_callback, and the card is edited for everyone
+            fut = asyncio.get_running_loop().create_future()
+            b.pending["p1"] = fut
+            card = await b.say("PROJ-9", "🔐 I need your OK", [[("✅ Allow", "p1:y"), ("❌ Deny", "p1:n")]], kind="approval")
+            ev = (await a.until(lambda e: e["type"] == "msg" and e["ref"] == card))[0]
+            assert ev["buttons"] == ["✅ Allow", "❌ Deny"]
+            await c.send({"type": "button", "ref": card, "index": 1})
+            assert (await a.until(lambda e: e["type"] == "you" and e["via"] == "terminal" and "Deny" in e["text"]))
+            await a.until(lambda e: e["type"] == "edit" and e["ref"] == card)
+            assert fut.result() is False and "❌ denied" in b.tg.edits[-1][1] and b.tg.edits[-1][0] == card
+            await c.send({"type": "button", "ref": card, "index": 0})                    # already answered
+            assert "no such button" in (await c.until(lambda e: e["type"] == "error"))[0]["error"]
+            # a Telegram tap is announced to the terminal too
+            fut2 = asyncio.get_running_loop().create_future()
+            b.pending["p2"] = fut2
+            card2 = await b.say("PROJ-9", "🔐 another", [[("✅ Allow", "p2:y")]], kind="approval")
+            await b.on_callback({"id": "tg1", "data": "p2:y", "message": {"message_id": card2, "text": "🔐 another"}})
+            ev = (await a.until(lambda e: e["type"] == "you" and e["via"] == "telegram" and "Allow" in e["text"]))[0]
+            assert fut2.result() is True
+            # is_running: over the socket (the CLI's `open` asks this) and via the helper client
+            b.slots["PROJ-9"] = b.make_session("PROJ-9")
+            assert (await asyncio.to_thread(cli.ask_bot, {"type": "is_running", "id": "proj-9"}, Path(b.ipc.path)))["running"] is True
+            b.slots.clear()
+            assert (await asyncio.to_thread(cli.ask_bot, {"type": "is_running", "id": "PROJ-9"}, Path(b.ipc.path)))["running"] is False
+            assert cli.ask_bot({"type": "is_running", "id": "x"}, Path(sockdir) / "nope.sock") is None
+        finally:
+            await b.ipc.stop()
+
+
+@test
+async def test_ipc_voice_and_photo_from_telegram_are_broadcast():
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        src = dd / "in.bin"
+        src.write_bytes(b"x")
+        b = botmod.Bot(tg=FakeVoiceTG(src), store=Store(dd / "t.db"), force=True)
+        b.inbox_dir = dd / "inbox"
+        b.ipc.path = os.path.join(tempfile.mkdtemp(prefix="wbs", dir="/tmp"), "s.sock")
+        await b.ipc.start()
+        try:
+            a = await IPCClient.connect(b.ipc.path)
+            await a.backlog()
+            b.transcribe = lambda p: "ship it"
+            await b.on_message({"message_id": 5, "voice": {"file_id": "V"}})
+            await asyncio.gather(*list(b.bg))
+            ev = (await a.until(lambda e: e["type"] == "you"))[0]
+            assert (ev["via"], ev["text"]) == ("telegram", "🎙 ship it")
+            extra = []
+            while (line := await a.quiet(0.2)):
+                extra.append(json.loads(line))
+            assert [e["text"] for e in extra if e["type"] == "msg"] == ["🎙 heard: ship it"] and not [e for e in extra if e["type"] == "you"]
+            await b.on_message({"message_id": 6, "photo": [{"file_id": "p"}], "caption": "look at this"})
+            await asyncio.gather(*list(b.bg))
+            ev = (await a.until(lambda e: e["type"] == "you" and "look at this" in e["text"]))[0]
+            assert ev["via"] == "telegram" and ev["text"].startswith("📷 look at this")
+        finally:
+            await b.ipc.stop()
+
+
+@test
+def test_cli_input_forms_events_status_and_open():
+    import contextlib
+    import io
+    st = cli.ChatState()
+    assert cli.parse_input("", st) == (None, None) and cli.parse_input("   ", st) == (None, None)
+    assert cli.parse_input("1", st)[1] == "no card with buttons to press right now"
+    st.feed({"type": "msg", "ref": 11, "tag": "PROJ-1557", "text": "old", "buttons": []})
+    st.feed({"type": "msg", "ref": 12, "tag": None, "text": "card", "buttons": ["Allow", "Deny"]})
+    st.feed({"type": "msg", "ref": 13, "tag": "T-3", "text": "other", "buttons": []})
+    assert cli.parse_input("2", st) == ({"type": "button", "ref": 12, "index": 1}, None)             # latest card with buttons
+    assert cli.parse_input("1", st)[0]["index"] == 0 and cli.parse_input("3", st)[1] == "the latest card has buttons 1-2"
+    assert cli.parse_input("@1557 please rebase", st) == (
+        {"type": "text", "text": "please rebase", "task": "1557", "reply_to": 11}, None)             # id suffix -> latest ref of that task
+    assert cli.parse_input("@t-3 hi there", st)[0]["reply_to"] == 13 and cli.parse_input("@9999 x", st)[0]["reply_to"] is None
+    assert cli.parse_input("@1557", st)[1].startswith("usage")
+    assert cli.parse_input("/status", st) == ({"type": "text", "text": "/status", "reply_to": None}, None)
+    assert cli.parse_input("what's up with 3 tasks", st)[0] == {"type": "text", "text": "what's up with 3 tasks", "reply_to": None}
+    st.feed({"type": "edit", "ref": 12, "text": "card\n\n✅ allowed"})                                  # an answered card cannot be pressed again
+    assert cli.parse_input("1", st)[1] == "no card with buttons to press right now"
+    out = cli.fmt_event({"type": "msg", "ref": 1, "tag": "T-1", "text": "hello", "buttons": ["Allow", "Deny"], "ts": 0})
+    assert "[T-1] hello" in out and "[1] Allow  [2] Deny" in out
+    assert "you (telegram): hi" in cli.fmt_event({"type": "you", "via": "telegram", "text": "hi", "ts": 0})
+    assert "teammate" in cli.fmt_event({"type": "msg", "who": "teammate", "text": "x", "ts": 0})
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        s = Store(d / "w.db")
+        s.create_task("T-1", "adhoc", "Add average()", status="working")
+        s.create_task("T-2", "adhoc", "Fix typo", status="queued")
+        s.update("T-2", session_id="sess-xyz")
+        s.claim_lock("dev-host:owner", "T-1")
+        s.add_day_cost(1.5)
+        real_db, real_sock = cli.DB, cli.SOCK
+        cli.DB, cli.SOCK = d / "w.db", d / "none.sock"
+        try:
+            for cmd, needles in (("status", ("bot: not running", "working: T-1", "queue: T-2", "dev-host:owner held by T-1", "$1.50")),
+                                 ("tasks", ("🚧 T-1", "📥 T-2", "Add average()")), ("digest", ("Digest", "Queued (1)"))):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    assert cli.main([cmd]) == 0
+                for n in needles:
+                    assert n in buf.getvalue(), (cmd, n, buf.getvalue())
+            ro = Store(d / "w.db", readonly=True)
+            try:
+                ro.kv_set("x", "1")
+                raise AssertionError("read-only store accepted a write")
+            except sqlite3.OperationalError:
+                pass
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                assert cli.main(["chat"]) == 1
+            assert "workbot isn't running" in err.getvalue()
+            # `open`: refused while the bot runs the task, allowed when it is down / idle
+            assert cli.plan_open(s, "t-2", None) == (["claude", "--resume", "sess-xyz"], None)
+            assert cli.plan_open(s, "T-2", False)[0] == ["claude", "--resume", "sess-xyz"]
+            assert "running right now" in cli.plan_open(s, "T-2", True)[1]
+            assert "no Claude session" in cli.plan_open(s, "T-1", None)[1] and "no task" in cli.plan_open(s, "ZZ-9", None)[1]
+        finally:
+            cli.DB, cli.SOCK = real_db, real_sock
+    shim = (Path(botmod.HOME) / "workbot").read_text()
+    assert "uv" in shim and "--project" in shim and "--frozen" in shim and "cli.py" in shim and os.access(Path(botmod.HOME) / "workbot", os.X_OK)
 
 
 if __name__ == "__main__":

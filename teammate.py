@@ -28,6 +28,7 @@ from claude_agent_sdk import (
 
 import devpolicy
 import gate
+from ipc import WHO as ipc_who
 import prreview
 import prs
 from config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
@@ -635,7 +636,12 @@ class Teammate:
 
     # ── output ──
     async def send(self, text: str) -> None:
-        for mid in await self.bot.tg.send_ids(text):
+        tok = ipc_who.set("teammate")
+        try:
+            ids = await self.bot.tg.send_ids(text)
+        finally:
+            ipc_who.reset(tok)
+        for mid in ids:
             self.bot.store.map_msg(mid, TEAM_ID, "team")
 
     async def _typing_loop(self) -> None:

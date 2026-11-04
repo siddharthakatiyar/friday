@@ -108,6 +108,18 @@ You do not need them: just talk to the bot (commands are shortcuts). `/task <des
 `/queue` · `/release TARGET` (free a deploy slot) · `/logs` (new dev error signatures today) · `/stop [ID]` ·
 `/pause`, `/resume` · `/new` (start the teammate chat over; tasks are untouched) · `/quit`. Voice notes work like typed messages.
 
+## Terminal client (`workbot`)
+
+A client of the RUNNING bot, not a second bot. `workbot chat` joins the same conversation as Telegram over a local Unix socket
+(`state/workbot.sock`, mode 0600, peer uid checked): everything the bot sends to Telegram (teammate replies, reports, questions,
+approval and triage cards, digests, card edits) appears live in the terminal, everything you type in Telegram shows as
+"you (telegram)", and what you type in the terminal goes to the teammate (or to a task) exactly like an unthreaded Telegram text
+and is mirrored to your phone as "💻 you: ...". On connect it prints the last ~30 messages. Input: plain text, `N` presses button N of
+the latest card (`[1] Allow  [2] Deny`), `@1557 text` replies to that task, `/cmd` runs a command.
+`workbot status|tasks|digest` read the DB read-only (work while the bot is down); `workbot open ID` runs `claude --resume <session>` in
+`~/code`, refused while the bot is running or has queued that task. Install: symlink the shim, e.g.
+`ln -s ~/workbot/workbot ~/.local/bin/workbot`.
+
 ## Safety model
 
 - **Chat allowlist**: only `TELEGRAM_CHAT_ID`, both for messages and button taps. The bot token is never logged
@@ -132,7 +144,7 @@ You do not need them: just talk to the bot (commands are shortcuts). `/task <des
 
 ## Files
 
-`bot.py` bot + scheduler · `teammate.py` conversational teammate · `config.py` · `db.py` · `gate.py` · `devpolicy.py` · `repoguard.py` · `targets.py` · `review.py` ·
+`bot.py` bot + scheduler · `teammate.py` conversational teammate · `ipc.py` terminal socket · `cli.py` + `workbot` terminal client · `config.py` · `db.py` · `gate.py` · `devpolicy.py` · `repoguard.py` · `targets.py` · `review.py` ·
 `readonly.py` · `prs.py` · `prreview.py` · `logwatch.py` · `morning.py` · `porting.py` · `voice.py` · `digest.py` · `prompts.py` ·
 `trailer.py` · `jira.py` · `tgapi.py` · `deploy_guard.{sh,py}` · `wakeup.{sh,py}` · `selftest.py` · `run.sh` ·
 `com.workbot.plist`, `com.workbot.wakeup.plist` · `tests/test_offline.py` · `.env.example` · `state/` (DB, lock, temp audio; git-ignored) · `logs/`.

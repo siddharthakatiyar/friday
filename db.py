@@ -91,8 +91,12 @@ def now_str(now: dt.datetime | None = None) -> str:
 
 
 class Store:
-    def __init__(self, path: Path | str):
+    def __init__(self, path: Path | str, readonly: bool = False):
         self.path = str(path)
+        if readonly:   # the CLI's view: never writes, no schema work, works while the bot runs or is down
+            self.db = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, check_same_thread=False, isolation_level=None)
+            self.db.row_factory = sqlite3.Row
+            return
         self.db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")

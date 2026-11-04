@@ -53,6 +53,7 @@ from claude_agent_sdk import (
 
 import attach
 import devpolicy
+import ipc
 import logwatch
 import morning
 import porting
@@ -70,7 +71,7 @@ from config import (
     setup_logging, short,
 )
 from db import CLOSED, NO_RETRIAGE, Store
-from digest import render_digest, render_standup
+from digest import ICON, render_digest, render_standup, task_lines
 from gate import GATED_BASH, GATED_TOOL, needs_gate  # noqa: F401  (re-exported for --gate users/tests)
 from jira import list_open_tickets, ticket_details
 from prompts import (
@@ -82,10 +83,6 @@ from trailer import find_pr_url, parse_trailer
 
 log = logging.getLogger("workbot")
 
-ICON = {
-    "triaged": "🔎", "queued": "📥", "working": "🚧", "waiting": "⏳", "review": "👀", "shipping": "🚀",
-    "pr_open": "🔀", "done": "✅", "skipped": "⏭", "error": "❌", "interrupted": "⚠️", "deploy_wait": "⏸",
-}
 REPORT_LEAD = {
     "review": "👀 This is ready for you to look at", "waiting": "⏳ I need your input", "pr_open": "🔀 PR is open",
     "done": "✅ All done", "deploy_wait": "⏸ Built, waiting for a dev slot", "queued": "📥 Back in line",
@@ -244,7 +241,8 @@ class Bot:
     def __init__(self, tg: Any = None, store: Store | None = None, force: bool = False,
                  work_dir: Path | str | None = None, setting_sources: list[str] | None = None,
                  effort: str | None = None) -> None:
-        self.tg = tg or Telegram(TOKEN, CHAT_ID)
+        self.ipc = ipc.IPC(self)                    # local socket for `workbot chat`; mirrors everything both ways
+        self.tg = ipc.MirrorTG(tg or Telegram(TOKEN, CHAT_ID), self.ipc)
         self.store = store or Store(DB_PATH)
         self.force = force
         self.always_on = ALWAYS_ON                  # 24x7 (WORKBOT_ALWAYS_ON=0 restores the 09:00-17:00 behaviour)
@@ -1543,6 +1541,8 @@ class Bot:
         text = (msg.get("text") or "").strip()
         if not text:
             return
+        if not msg.get("_via"):                     # (voice transcripts are broadcast by on_voice)
+            self.ipc.broadcast_you(text, "telegram")
         if text.startswith("/"):
             await self.on_command(text)
             return
@@ -1573,6 +1573,8 @@ class Bot:
         data = cb.get("data", "")
         cb_id = cb["id"]
         mid = (cb.get("message") or {}).get("message_id")
+        if not str(cb_id).startswith("ipc-"):       # taps from the terminal are announced by the ipc server itself
+            self.ipc.note_tap(mid, data, "telegram")
         orig = (cb.get("message") or {}).get("text", "")
 
         async def mark(label: str, edit: bool = True) -> None:
@@ -1683,16 +1685,14 @@ class Bot:
             await self.tg.edit(mid, f"{orig}\n\n{label}")
 
     async def answer(self, cb_id: str, text: str) -> None:
-        await self.tg.answer_callback(cb_id, text)
+        if not str(cb_id).startswith("ipc-"):       # a terminal tap has no Telegram callback to answer
+            await self.tg.answer_callback(cb_id, text)
 
     def tasks_text(self) -> tuple[str, list[list[tuple[str, str]]] | None]:
         rows = self.store.open_tasks()
         if not rows:
             return "I have nothing open right now. Tell me what to work on, or /triage to check Jira.", None
-        shown = rows[:12]
-        lines = [f"{ICON.get(r['status'], '•')} {r['id']} · {r['status']} · {short(r['title'] or '(no title yet)', 50)}" for r in shown]
-        if len(rows) > len(shown):
-            lines.append(f"… and {len(rows) - len(shown)} more")
+        lines, shown = task_lines(self.store)
         btns = [[(f"🎯 {r['id']}", f"k:{r['id']}:focus"), (f"▶️ {r['id']}", f"k:{r['id']}:resume"),
                  (f"✅ {r['id']}", f"k:{r['id']}:done")] for r in shown]
         return "Here's what I have open (focus: " + (self.focus or "-") + ")\n" + "\n".join(lines), btns
@@ -2223,6 +2223,7 @@ class Bot:
         if not text:
             await self.tg.send("🎙 I heard nothing in that voice note.")
             return
+        self.ipc.broadcast_you(f"🎙 {text}", "telegram")
         if len(text) <= VOICE_ECHO_MAX:             # short commands: show what I heard so a mishearing is caught; long ones just get acted on
             await self.tg.send(f"🎙 heard: {text}")
         synthetic = {"text": text, "reply_to_message": msg.get("reply_to_message"), "chat": msg.get("chat"),
@@ -2249,6 +2250,7 @@ class Bot:
             await self.tg.send("📷 I couldn't download that picture (too big, or Telegram refused). Could you send it again?")
             return
         caption = (msg.get("caption") or "").strip()
+        self.ipc.broadcast_you(f"📷 {caption or '(photo)'} ({got.name})", "telegram")
         await self.deliver_text(caption or "(no caption)", msg, via="photo", path=str(got))
 
     # ── morning housekeeping ──
@@ -2464,6 +2466,10 @@ class Bot:
             await self.ensure_attached_repos()
         except Exception:
             log.exception("attached-session repo derivation failed")
+        try:
+            await self.ipc.start()
+        except Exception:
+            log.exception("terminal socket failed to start; Telegram keeps working")
         worker = asyncio.create_task(self.worker())
         tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(), self.prreview_watcher(),
                                                   self.log_watcher(), self.team.run())]
@@ -2472,6 +2478,7 @@ class Bot:
             t.cancel()
         worker.cancel()  # the dispatcher cancels its slots; each slot closes its own client in its own task
         await asyncio.gather(worker, *tasks, return_exceptions=True)
+        await self.ipc.stop()
         for t in self.store.by_status("working", "shipping"):  # cut off mid-turn by shutdown
             self.store.kv_set(f"interrupted_from:{t['id']}", t["status"])
             self.store.set_status(t["id"], "interrupted")
