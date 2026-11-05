@@ -43,6 +43,10 @@ from claude_agent_sdk import (
     RateLimitEvent,
     ResultMessage,
     SystemMessage,
+    TERMINAL_TASK_STATUSES,
+    TaskNotificationMessage,
+    TaskStartedMessage,
+    TaskUpdatedMessage,
     TextBlock,
     ToolPermissionContext,
     ToolUseBlock,
@@ -62,8 +66,10 @@ import prs
 import readonly
 import repoguard
 import review
+import sessions
 import targets
 import teammate
+import termguard
 import voice
 from config import (
     ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
@@ -75,7 +81,7 @@ from digest import ICON, render_digest, render_standup, task_lines
 from gate import GATED_BASH, GATED_TOOL, needs_gate  # noqa: F401  (re-exported for --gate users/tests)
 from jira import list_open_tickets, ticket_details
 from prompts import (
-    TRIAGE_PROMPT, TRIAGE_SCHEMA, continue_prompt, fix_prompt, initial_prompt, seed_context,
+    dead_jobs_prompt, TRIAGE_PROMPT, TRIAGE_SCHEMA, continue_prompt, fix_prompt, initial_prompt, seed_context,
     ship_prompt, work_rules,
 )
 from tgapi import Telegram
@@ -100,6 +106,29 @@ DENY_PARTS = {".ssh", ".aws", ".git", ".gnupg"}
 VOICE_ECHO_MAX = 100                    # echo "🎙 heard: ..." only for transcripts up to this long; longer ones are just acted on
 INBOX_DIR = STATE_DIR / "tmp" / "inbox"  # photos / images he sends (deleted after INBOX_KEEP_DAYS in morning housekeeping)
 INBOX_KEEP_DAYS = 7
+# $ per million tokens (in, out); cache read = 0.1 x in, cache write 5m = 1.25 x in, 1h = 2 x in
+PRICES = {"sonnet": (2.0, 10.0), "haiku": (0.10, 0.50), "opus": (4.0, 20.0)}
+
+
+def estimate_cost(usage: dict | None, model: str = MODEL) -> float:
+    """Dollar estimate of ONE turn from ResultMessage.usage (used when a resumed session has no stored cost baseline, so its
+    lifetime total_cost_usd must not be booked as today's spend)."""
+    u = usage or {}
+    pin, pout = next((v for k, v in PRICES.items() if k in model), PRICES["sonnet"])
+    cc = u.get("cache_creation") or {}
+    w5, w1 = cc.get("ephemeral_5m_input_tokens"), cc.get("ephemeral_1h_input_tokens")
+    if w5 is None and w1 is None:
+        w5, w1 = u.get("cache_creation_input_tokens") or 0, 0
+    tok = lambda k: int(u.get(k) or 0)  # noqa: E731
+    return (tok("input_tokens") * pin + tok("output_tokens") * pout + tok("cache_read_input_tokens") * pin * 0.1
+            + int(w5 or 0) * pin * 1.25 + int(w1 or 0) * pin * 2.0) / 1e6
+
+
+BG_POLL = 30.0                         # how long one read of the stream lasts while a slot waits for background agents
+BG_GRACE = 20.0                        # after the last background job ends, how long to wait for the follow-up turn the CLI starts
+BG_CEILING = 6 * 3600                  # longest a slot waits for a session's background agents before giving up (and saying so)
+BG_BLOCKING_TYPES = ("local_agent", "local_workflow")   # delegated agent work: its completion wakes the session for a follow-up turn.
+# Background SHELLS are tracked and reported but never block the close: they may never end (e.g. a dev server).
 NO_TAG = {teammate.TEAM_ID, "chat", "LOGS"}   # pseudo task ids: their messages carry no trailing task tag
 
 
@@ -214,12 +243,26 @@ class Session:
         self.last_activity = ""
         self.last_activity_at = 0.0
         self.permission_mode: str | None = None      # reported by the CLI's init message
+        self.leaf_used = False                       # this client was resumed with resume_session_at
+        self.bg: dict[str, dict] = {}                # task id -> {type, desc, since}: background work the CLI reported and has not finished
+        self.bg_waiting = False                      # the slot is kept open only to wait for background agents
+        self.bg_since = 0.0
+        self.acc: dict = {"text": "", "saw": False}  # follow-up turn being read between queries
+        self.cut_notice: tuple[str, list[str]] | None = None   # (why, jobs) once background jobs were cut off
+        self.injected_seen = 0                       # results of CLI-injected turns skipped while reading our own
+        self.dead_notes: list[str] = []              # notifications about jobs that died with an earlier process
         # ResultMessage.total_cost_usd is cumulative for the CLI process, not per turn: track the last
         # total seen on this client and book only the difference.
         self.cost_seen = 0.0
         self.last_turn_cost = 0.0
+        self.cost_fresh: bool | None = None          # True: a session this client created; False: resumed; None: unknown (treated as fresh)
+        self.run_since = 0.0
+        self.run_touch = 0.0
         self.task: asyncio.Task | None = None
         self.mcp = mcp if mcp is not None else bot._build_mcp(self)
+
+    def blocking_bg(self) -> list[dict]:
+        return [t for t in self.bg.values() if t["type"] in BG_BLOCKING_TYPES]
 
     def turn_cost(self, total: float | None) -> float:
         total = total or 0.0
@@ -286,6 +329,9 @@ class Bot:
         self.card_info: dict[str, tuple[str, str, str]] = {}   # open approval/plan card id -> (task id, kind, text)
         self.card_text: dict[str, tuple[int | None, str]] = {}  # ask/card id -> (telegram message id, text), to edit when resolved in chat
         self._capture: contextvars.ContextVar = contextvars.ContextVar("workbot_capture", default=None)
+        self.term_hold: dict[str, dict] = {}        # task id -> {since, holders}: an interactive claude has the session open
+        self.term_force: dict[str, float] = {}      # task id -> epoch until which the terminal guard is overridden ("send it anyway")
+        self.find_holders = termguard.find_holders  # (sid, jsonl path) -> [description]; injectable for tests
         self.inbox_dir = INBOX_DIR                  # photos he sends (tests/selftest point this at a temp dir)
         self.team = teammate.Teammate(self)         # the conversational teammate (started by run())
 
@@ -736,7 +782,8 @@ class Bot:
     def make_session(self, tid: str) -> "Session":
         return Session(self, tid)
 
-    def work_options(self, sess: "Session", resume: str | None = None, session_id: str | None = None) -> ClaudeAgentOptions:
+    def work_options(self, sess: "Session", resume: str | None = None, session_id: str | None = None,
+                     resume_at: str | None = None) -> ClaudeAgentOptions:
         bypass = self.permission_mode == "bypassPermissions"
         return ClaudeAgentOptions(
             env={"WORKBOT_TASK": sess.tid, "WORKBOT_DB": str(self.store.path),
@@ -757,11 +804,13 @@ class Bot:
             model=MODEL,
             effort=self.effort,
             resume=resume,
+            resume_session_at=resume_at if resume else None,
             session_id=session_id,
             stderr=lambda line: log.debug("cli: %s", line),
         )
 
     async def _connect(self, sess: "Session", **kw: Any) -> None:
+        sess.cost_fresh = bool(kw.get("session_id")) and not kw.get("resume")
         sess.client = ClaudeSDKClient(self.work_options(sess, **kw))
         await sess.client.connect()
 
@@ -781,6 +830,25 @@ class Bot:
         else:
             self.store.update(tid, session_id=sid)
 
+    async def resume_leaf(self, tid: str, sid: str) -> str | None:
+        """uuid to resume the session at: the last transcript entry written by ANY entrypoint (see sessions.py for why).
+        Logged as a task event, with a warning when later writers skipped other branches (a fork)."""
+        try:
+            f = attach.session_file(self.work_dir, sid, self.projects_root)
+            if not f.is_file():
+                return None
+            rep = await asyncio.to_thread(sessions.fork_report, f)
+        except Exception as e:
+            log.warning("leaf detection failed: %s", type(e).__name__)
+            return None
+        lat = rep.get("latest")
+        if not lat:
+            return None
+        if tid not in NO_TAG:
+            self.store.add_event(tid, "note", f"resume from leaf {lat['uuid'][:8]} ({lat['entrypoint']} {lat['ts'][:19]}Z)"
+                                 + (f"; WARNING: the session had forked, {len(rep['orphaned'])} branch(es) skipped by later writers" if rep["forked"] else ""))
+        return lat["uuid"]
+
     async def ensure_session(self, sess: "Session", task) -> str:
         """Make sess.client hold the task's Claude session. Returns reuse|resumed|fresh|seeded."""
         if sess.client:
@@ -789,8 +857,20 @@ class Bot:
         sid = task["session_id"] if task else self.chat_session_id
         failed = False
         if sid:
+            leaf = await self.resume_leaf(tid, sid)
             try:
-                await self._connect(sess, resume=sid)
+                try:
+                    await self._connect(sess, resume=sid, resume_at=leaf)
+                    sess.leaf_used = bool(leaf)
+                except Exception as e:
+                    if not leaf:
+                        raise
+                    log.warning("resume at leaf failed (%s); plain resume", type(e).__name__)   # then the CLI picks its own branch
+                    if task:
+                        self.store.add_event(tid, "note", f"resume at leaf {leaf[:8]} failed ({type(e).__name__}); plain resume")
+                    await self.close_session(sess)
+                    await self._connect(sess, resume=sid)
+                    sess.leaf_used = False
                 log.info("resumed session for %s", tid)
                 return "resumed"
             except Exception as e:
@@ -845,40 +925,147 @@ class Bot:
         return r.api_error_status == 429 or bool(
             re.search(r"rate.?limit|usage limit|limit reached|too many requests|\b429\b", blob, re.I))
 
+    def absorb(self, sess: "Session", m: Any, acc: dict) -> ResultMessage | None:
+        """Take one stream message into the session's state; returns the ResultMessage when m is one."""
+        if isinstance(m, AssistantMessage):
+            for b in m.content:
+                if isinstance(b, TextBlock) and b.text.strip():
+                    acc["text"], acc["saw"] = b.text, True
+                elif isinstance(b, ToolUseBlock):
+                    acc["saw"] = True
+                    sess.last_activity = short(describe_tool(b.name, b.input))
+                    sess.last_activity_at = time.time()
+                    if sess.turn is not None and sess.last_activity_at - sess.run_touch > 5:
+                        sess.run_touch = sess.last_activity_at
+                        self.mark_running(sess.tid, sess.turn.kind, sess.run_since, sess.last_activity)
+                    calls = getattr(sess, "calls", None)
+                    if calls is not None:
+                        calls.append((b.name, b.input))
+                        del calls[:-200]
+        elif isinstance(m, TaskStartedMessage):
+            sess.bg[m.task_id] = {"type": m.task_type or "?", "desc": short(m.description, 100), "since": time.time()}
+            self.save_bg(sess)
+        elif isinstance(m, TaskUpdatedMessage):
+            if (m.status or (m.patch or {}).get("status")) in TERMINAL_TASK_STATUSES:
+                sess.bg.pop(m.task_id, None)
+                self.save_bg(sess)
+        elif isinstance(m, TaskNotificationMessage):
+            known = sess.bg.pop(m.task_id, None)
+            if known is None and m.status in ("stopped", "failed"):
+                sess.dead_notes.append(f"[{m.task_id}] {m.status}: {short(m.summary, 160)}")   # a job of an earlier, dead process
+            self.save_bg(sess)
+        elif isinstance(m, SystemMessage) and m.subtype == "init":
+            sess.permission_mode = (m.data or {}).get("permissionMode")   # what the CLI really runs in
+            self.seen_permission_modes.add(sess.permission_mode)
+        elif isinstance(m, RateLimitEvent):
+            self.note_rate_limit(m.rate_limit_info)
+        elif isinstance(m, ResultMessage):
+            self.add_cost(sess.tid, self.session_cost(sess, m))
+            return m
+        return None
+
+    def session_cost(self, sess: "Session", m: ResultMessage) -> float:
+        """Dollars to book for this ResultMessage. total_cost_usd is cumulative for the whole SESSION and is restored on resume,
+        so the baseline (the last lifetime total seen) is persisted per session id in kv `cost_total:<session id>`. A resumed
+        session with no stored baseline (an attached or old session) books an estimate for this one turn, never its lifetime."""
+        total = float(m.total_cost_usd or 0)
+        key = f"cost_total:{m.session_id or sess.tid}"
+        raw = self.store.kv_get(key)
+        if raw is not None:
+            base = float(raw)
+            delta = total - base if total >= base else total          # lower than the baseline = a counter that restarted
+        elif sess.cost_fresh is False:
+            delta = estimate_cost(m.usage)
+        else:
+            delta = total                                             # a session we created: its baseline was 0
+        self.store.kv_set(key, repr(total))
+        sess.cost_seen, sess.last_turn_cost = total, delta
+        return delta
+
+    def mark_running(self, tid: str, kind: str, since: float, last: str = "") -> None:
+        """kv running:<task> = what is running now, for readers that only have the DB (`workbot status`)."""
+        if tid not in NO_TAG:
+            self.store.kv_set_json(f"running:{tid}", {"kind": kind, "since": since, "last": last, "pid": os.getpid()})
+
+    def save_bg(self, sess: "Session") -> None:
+        """Persist the live background jobs (kv bg_pending:<task>) so a crash or restart can tell what was cut off."""
+        if sess.tid in NO_TAG:
+            return
+        self.store.kv_set(f"bg_pending:{sess.tid}", json.dumps([{"id": k, **v} for k, v in sess.bg.items()]) if sess.bg else None)
+
     async def run_prompt(self, sess: "Session", prompt: str) -> Outcome:
-        final_text, result, saw = "", None, False
+        acc, result = {"text": "", "saw": False}, None
         sess.busy = True
         try:
             assert sess.client
             await sess.client.query(prompt)
-            async for m in sess.client.receive_response():
-                if isinstance(m, AssistantMessage):
-                    for b in m.content:
-                        if isinstance(b, TextBlock) and b.text.strip():
-                            final_text, saw = b.text, True
-                        elif isinstance(b, ToolUseBlock):
-                            saw = True
-                            sess.last_activity = short(describe_tool(b.name, b.input))
-                            sess.last_activity_at = time.time()
-                            calls = getattr(sess, "calls", None)
-                            if calls is not None:
-                                calls.append((b.name, b.input))
-                                del calls[:-200]
-                elif isinstance(m, SystemMessage) and m.subtype == "init":
-                    sess.permission_mode = (m.data or {}).get("permissionMode")   # what the CLI really runs in
-                    self.seen_permission_modes.add(sess.permission_mode)
-                elif isinstance(m, RateLimitEvent):
-                    self.note_rate_limit(m.rate_limit_info)
-                elif isinstance(m, ResultMessage):
-                    result = m
-                    self.add_cost(sess.tid, sess.turn_cost(m.total_cost_usd))
+            async for m in sess.client.receive_messages():
+                r = self.absorb(sess, m, acc)
+                if r is None:
+                    continue
+                if self.injected_result(r):
+                    # The CLI injects turns of its own (e.g. "background task didn't finish before the previous session
+                    # ended"): that turn's ResultMessage is NOT the answer to our prompt. Taking it as the end of the turn
+                    # gave the 1-second "(no summary)" turns. Keep reading for our own result.
+                    log.info("ignoring the result of an injected turn (origin=%s)", (r.origin or {}).get("kind"))
+                    sess.injected_seen += 1
+                    acc["text"], acc["saw"] = "", False
+                    continue
+                result = r
+                break
         except Exception as e:
             log.exception("turn failed")
-            final_text = f"turn crashed: {type(e).__name__}: {short(e, 300)}"
+            acc["text"] = f"turn crashed: {type(e).__name__}: {short(e, 300)}"
         finally:
             sess.busy = False
-        text = (result.result if result and result.result else final_text) or "(no summary)"
-        return Outcome(result, text, saw)
+        text = (result.result if result and result.result else acc["text"]) or "(no summary)"
+        return Outcome(result, text, acc["saw"])
+
+    async def pump(self, sess: "Session", timeout: float) -> tuple[str, Outcome | None]:
+        """Read the stream for up to `timeout` s while the slot waits for background agents. ('result', outcome) when a
+        follow-up turn the CLI started by itself finished, ('timeout', None), or ('ended', None) when the CLI exited."""
+        result = None
+        try:
+            async with asyncio.timeout(timeout):
+                async for m in sess.client.receive_messages():
+                    if isinstance(m, AssistantMessage):
+                        sess.busy = True
+                    r = self.absorb(sess, m, sess.acc)
+                    if r is not None:
+                        result = r
+                        break
+                else:
+                    return "ended", None
+        except TimeoutError:
+            return "timeout", None
+        except Exception as e:
+            log.warning("waiting for background work failed: %s", type(e).__name__)
+            return "ended", None
+        sess.busy = False
+        acc, sess.acc = sess.acc, {"text": "", "saw": False}
+        text = (result.result if result.result else acc["text"]) or "(no summary)"
+        return "result", Outcome(result, text, acc["saw"])
+
+    @staticmethod
+    def injected_result(m: ResultMessage) -> bool:
+        """True for the result of a turn the session started by itself (task notification, scheduled prompt, peer message...)."""
+        kind = (getattr(m, "origin", None) or {}).get("kind")
+        return bool(kind) and kind != "human"
+
+    @staticmethod
+    def is_empty(out: Outcome) -> bool:
+        """The CLI finished without error but produced nothing at all: the owner's message was not worked on."""
+        r = out.result
+        return r is not None and not r.is_error and not out.saw_output and not (r.result or "").strip()
+
+    @staticmethod
+    def diag(out: Outcome) -> str:
+        r = out.result
+        if r is None:
+            return "no result message"
+        return (f"subtype={r.subtype} is_error={r.is_error} num_turns={r.num_turns} stop_reason={r.stop_reason} "
+                f"terminal_reason={r.terminal_reason} origin={r.origin} errors={short(r.errors, 160) if r.errors else None} "
+                f"api_error_status={r.api_error_status} duration_ms={r.duration_ms}")
 
     @staticmethod
     def resume_failed(out: Outcome) -> bool:
@@ -913,6 +1100,14 @@ class Bot:
         return initial_prompt(task["id"], task["source"], task["title"], self.store.details(task["id"]))
 
     async def execute(self, sess: "Session", turn: Turn) -> None:
+        sess.run_since = time.time()
+        self.mark_running(turn.task_id, turn.kind, sess.run_since)
+        try:
+            await self._execute(sess, turn)
+        finally:
+            self.store.kv_set(f"running:{turn.task_id}", None)
+
+    async def _execute(self, sess: "Session", turn: Turn) -> None:
         tid = turn.task_id
         task = self.store.get(tid) if tid != "chat" else None
         if tid != "chat" and (task is None or (task["status"] in CLOSED and turn.kind == "work")):
@@ -943,6 +1138,14 @@ class Bot:
             seed = seed_context(task, self.store.details(tid), self.store.recent_events(tid, 10)) if (
                 task and mode == "seeded") else ""
             out = await self.run_prompt(sess, seed + prompt)
+            if mode == "resumed" and sess.leaf_used and self.resume_failed(out):
+                log.warning("resume at a leaf of %s produced nothing; retrying with a plain resume", tid)
+                if task:
+                    self.store.add_event(tid, "note", "resume at the chosen leaf produced nothing; retried with a plain resume")
+                await self.close_session(sess)
+                await self._connect(sess, resume=task["session_id"] if task else self.chat_session_id)
+                sess.leaf_used = False
+                out = await self.run_prompt(sess, seed + prompt)
             if mode == "resumed" and self.resume_failed(out):
                 log.warning("resumed %s produced no output (%s); retrying with a fresh seeded session", tid, short(out.text, 120))
                 if task:
@@ -954,6 +1157,19 @@ class Bot:
                 if task:
                     seed = seed_context(self.store.get(tid), self.store.details(tid), self.store.recent_events(tid, 10))
                 out = await self.run_prompt(sess, seed + prompt)
+            if self.is_empty(out) and not sess.stop_requested:
+                if task:
+                    self.store.add_event(tid, "note", f"EMPTY turn ({turn.kind}), retrying once: {self.diag(out)}")
+                log.warning("empty %s turn for %s (%s); retrying once", turn.kind, tid, self.diag(out))
+                if sess.dead_notes:      # the only input was notifications about jobs that died with an earlier process
+                    retry = dead_jobs_prompt(sess.dead_notes) + "\n\n" + prompt
+                    sess.dead_notes = []
+                else:
+                    retry = "(My previous attempt at this produced no output at all. Please handle it now.)\n\n" + prompt
+                out = await self.run_prompt(sess, retry)
+                if self.is_empty(out) and not sess.stop_requested:
+                    await self.report_empty(sess, turn, task, prev, out)
+                    return
             await self.finish_turn(sess, turn, task, prev, out)
         except Exception as e:
             log.exception("execute failed for %s", tid)
@@ -964,6 +1180,36 @@ class Bot:
                            self.task_buttons(tid, "error") if task else None)
         finally:
             sess.turn = None
+
+    async def report_empty(self, sess: "Session", turn: Turn, task, prev: str | None, out: Outcome) -> None:
+        """A turn came back empty twice: say plainly that the message was NOT worked on (never a silent trip to review)."""
+        tid, d = turn.task_id, self.diag(out)
+        self.store.add_event(tid, "error", f"EMPTY turn x2 ({turn.kind}), not worked on: {d}") if task else None
+        status = "error" if turn.kind in ("work", "fix") else (
+            "review" if turn.kind == "ship" else (prev if prev not in (None, "working", "shipping", "queued") else "review"))
+        if task:
+            self.store.kv_set_json(f"retry:{tid}", {"kind": turn.kind, "prompt": turn.prompt})
+            self.store.set_status(tid, status)
+        what = f"\"{short(turn.prompt, 100)}\"" if turn.kind == "chat" and turn.prompt else f"the {turn.kind} request"
+        await self.say(tid, f"⚠️ I did NOT get to work on {what}: Claude's session came back empty twice, so nothing was changed "
+                            f"({short(d, 220)}). Tap Retry to send it again.",
+                       [[("▶️ Retry", f"k:{tid}:retry"), ("✅ Done", f"k:{tid}:done")]], kind="status")
+
+    async def retry_task(self, tid: str) -> str:
+        r = self.store.kv_json(f"retry:{tid}") if self.store.get(tid) else None
+        if not r:
+            return "nothing to retry"
+        self.store.kv_set(f"retry:{tid}", None)
+        kind, prompt = r.get("kind"), r.get("prompt")
+        if kind == "chat" and prompt:
+            await self.queue_chat(tid, prompt)
+        elif kind == "ship":
+            await self.start_ship(tid)
+        elif kind == "fix":
+            await self.start_fix(tid)
+        else:
+            await self.resume_task(tid)
+        return "retrying"
 
     async def requeue_rate_limited(self, sess: "Session", turn: Turn, out: Outcome) -> None:
         tid = turn.task_id
@@ -1057,8 +1303,14 @@ class Bot:
             await self.requeue_rate_limited(sess, turn, out)
             return
         status, text, ok = await self.record_outcome(sess, turn, task, prev, out)
-        if self.self_review and ok and status == "review" and turn.kind == "work" and not sess.stop_requested:
+        waiting = sess.blocking_bg()
+        if self.self_review and ok and status == "review" and turn.kind == "work" and not sess.stop_requested and not waiting:
             status, text, out = await self.run_self_review(sess, turn, text, out)
+        if waiting and ok and status in ("review", "done", "waiting") and not sess.stop_requested:
+            status = "working"                       # not finished: background agents are still on it
+            self.store.set_status(tid, "working")
+            text += (f"\n\n⏳ I'm still waiting on {len(waiting)} background job(s): "
+                     f"{'; '.join(t['desc'] for t in waiting[:3])}. I'll report again when they finish.")
         await self.report(sess, tid, out.result, text, status, "report")
 
     # ── self-review: a separate read-only session reviews the diff before the owner is pinged ──
@@ -1208,7 +1460,7 @@ class Bot:
     def pick_turn(self, now: dt.datetime | None = None) -> Turn | None:
         """Best runnable turn: priority, then FIFO; skips tasks already running, gated turns and conflicts."""
         for t in sorted(self.turns, key=lambda t: (-t.priority, t.seq)):
-            if t.task_id in self.slots or not self.turn_allowed(t, now):
+            if t.task_id in self.slots or t.task_id in self.term_hold or not self.turn_allowed(t, now):
                 continue
             if self.conflicts(t):
                 continue
@@ -1220,7 +1472,7 @@ class Bot:
 
     @property
     def busy(self) -> bool:
-        return any(s.busy or s.turn for s in self.slots.values())
+        return any(s.busy or s.turn or s.bg_waiting for s in self.slots.values())
 
     def next_turn_for(self, tid: str) -> Turn | None:
         """Linger: a follow-up turn for the same task reuses the live client instead of reconnecting."""
@@ -1231,15 +1483,109 @@ class Bot:
         return None
 
     async def run_slot(self, sess: "Session", turn: Turn | None) -> None:
+        cut = "the session was closed after its turn"
         try:
             while turn is not None and not self.stop_event.is_set():
                 await self.execute(sess, turn)
                 turn = self.next_turn_for(sess.tid)
+                if turn is None and sess.blocking_bg() and not sess.stop_requested:
+                    turn, cut = await self.wait_background(sess)     # keep the session (and the slot) open for background agents
+                if turn is not None and await self.terminal_hold_check(turn):
+                    self.turns.append(turn)                  # the owner opened it in a terminal meanwhile: hold, free the slot
+                    turn = None
+            if sess.stop_requested and sess.bg:
+                cut = "you stopped it"
+            if sess.bg:
+                cut = cut or "the session was closed after its turn"
+                loud = bool(sess.blocking_bg()) or cut != "the session was closed after its turn"   # shells left at a normal close: event only
+                self.note_bg_cut(sess, cut, keep_pending=self.stop_event.is_set(), loud=loud)
+                if loud and sess.cut_notice and not self.stop_event.is_set():
+                    await self.say(sess.tid, f"⚠️ I'm closing this session while {len(sess.cut_notice[1])} background job(s) were still "
+                                             f"running ({cut}), so they were cut off: {short('; '.join(sess.cut_notice[1]), 300)}.", kind="status")
+        except asyncio.CancelledError:
+            self.note_bg_cut(sess, "the bot is shutting down", keep_pending=True)   # restart recovery re-launches from the kv record
+            raise
         finally:
             await self.close_session(sess)
             if self.slots.get(sess.tid) is sess:
                 del self.slots[sess.tid]
             self.wake.set()
+
+    async def wait_background(self, sess: "Session") -> tuple[Turn | None, str]:
+        """The turn is over but background agents are still running: keep the client connected and keep reading, so their
+        completion (the CLI wakes the session for a follow-up turn) is handled instead of dying with a disconnect.
+        Returns (a queued turn for this task to run next, why we stopped waiting)."""
+        tid = sess.tid
+        sess.bg_waiting, sess.bg_since = True, time.time()
+        self.store.add_event(tid, "note", f"waiting on {len(sess.blocking_bg())} background job(s): "
+                                          + "; ".join(f"{t['type']} {t['desc']}" for t in sess.blocking_bg()))
+        grace_until = None
+        try:
+            while True:
+                blocking = sess.blocking_bg()
+                if blocking:
+                    grace_until = None
+                else:
+                    # A job's terminal frame arrives BEFORE the follow-up turn it wakes: closing now would cut that turn off.
+                    grace_until = grace_until or time.time() + BG_GRACE
+                    if time.time() > grace_until and not sess.busy:
+                        break
+                if self.stop_event.is_set():
+                    return None, "the bot is shutting down"
+                if sess.stop_requested:
+                    return None, "you stopped it"
+                if blocking and time.time() - sess.bg_since > BG_CEILING:
+                    await self.say(tid, f"⏳ I waited {BG_CEILING // 3600}h for {len(blocking)} background job(s) and I'm giving up: "
+                                        "closing the session cuts them off. Tell me if you want me to re-run them.", kind="status")
+                    return None, f"waited {BG_CEILING // 3600}h"
+                nxt = self.next_turn_for(tid)
+                if nxt is not None:
+                    return nxt, ""
+                kind, out = await self.pump(sess, BG_POLL)
+                if kind == "ended":
+                    return None, "the Claude process exited"
+                if kind == "result" and out is not None:
+                    await self.finish_followup(sess, out)
+                    if not sess.blocking_bg():
+                        break
+            self.store.add_event(tid, "note", "all background jobs finished")
+            return None, ""
+        finally:
+            sess.bg_waiting = False
+            sess.busy = False
+
+    async def finish_followup(self, sess: "Session", out: Outcome) -> None:
+        """A follow-up turn the CLI ran by itself when a background job finished: same task turn, same bookkeeping."""
+        tid = sess.tid
+        task = self.store.get(tid)
+        if task is None:
+            return
+        text = out.text.strip().lower()
+        if self.is_empty(out) or text.startswith("no response requested") or self.is_rate_limited(out):
+            self.store.add_event(tid, "note", f"background follow-up ended without anything to report: {short(out.text, 120)}")
+            return
+        status, body, ok = await self.record_outcome(sess, Turn(tid, "work", None, 0), task, task["status"], out)
+        waiting = sess.blocking_bg()
+        if waiting and ok and status in ("review", "done", "waiting"):
+            status = "working"
+            self.store.set_status(tid, "working")
+            body += f"\n\n⏳ Still waiting on {len(waiting)} more background job(s)."
+        await self.report(sess, tid, out.result, "A background job finished.\n\n" + body, status, "report")
+
+    def note_bg_cut(self, sess: "Session", why: str, keep_pending: bool = False, loud: bool = True) -> None:
+        """Never kill background work silently: event log (+ kv record for the restart path)."""
+        jobs = [f"{t['type']} {t['desc']}" for t in sess.bg.values()]
+        if not jobs or sess.tid in NO_TAG or sess.cut_notice:
+            return
+        if loud:
+            self.store.add_event(sess.tid, "error", f"session closed with {len(jobs)} background job(s) still running ({why}); "
+                                                    f"they are cut off: {'; '.join(jobs)[:600]}")
+        else:
+            self.store.add_event(sess.tid, "note", f"session closed with {len(jobs)} background shell task(s) still listed as running "
+                                                   f"({why}); they may not have finished: {'; '.join(jobs)[:400]}")
+        if not keep_pending:
+            self.store.kv_set(f"bg_pending:{sess.tid}", None)
+        sess.cut_notice = (why, jobs)
 
     def start_turn(self, turn: Turn) -> "Session":
         self.turns.remove(turn)
@@ -1259,6 +1605,8 @@ class Bot:
                     turn = self.pick_turn()
                     if turn is None:
                         break
+                    if await self.terminal_hold_check(turn):
+                        continue                             # held: pick_turn now skips that task
                     self.start_turn(turn)
                 self.wake.clear()
                 try:
@@ -1270,6 +1618,83 @@ class Bot:
             for t in tasks:
                 t.cancel()   # each slot closes its own client in its own task
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    # ── single-writer guard: never run a turn in a session an interactive claude has open ──
+    async def terminal_hold_check(self, turn: Turn) -> bool:
+        """True (and the turn is held) when a terminal has this task's session open. Only turns that would write to an
+        existing task session count; read-only research turns use their own fresh sessions."""
+        tid = turn.task_id
+        if turn.kind in ("prreview", "draft", "investigate") or tid in NO_TAG:
+            return False
+        row = self.store.get(tid)
+        if row is None or not row["session_id"] or self.term_force.get(tid, 0) > time.time():
+            return False
+        path = attach.session_file(self.work_dir, row["session_id"], self.projects_root)
+        try:
+            holders = await asyncio.to_thread(self.find_holders, row["session_id"], path)
+        except Exception as e:
+            log.warning("terminal check failed: %s", type(e).__name__)
+            return False
+        if not holders:
+            return False
+        first = tid not in self.term_hold
+        self.term_hold[tid] = {"since": self.term_hold.get(tid, {}).get("since") or dt.datetime.now().isoformat(timespec="seconds"),
+                               "holders": holders}
+        self.store.kv_set_json(f"blocked_by_terminal:{tid}", self.term_hold[tid])
+        if first:
+            self.store.add_event(tid, "note", f"blocked_by_terminal: {short(holders[0], 120)}")
+            what = "message" if turn.kind == "chat" else f"{turn.kind} request"
+            await self.say(tid, f"You've got {tid} open in a terminal, so I won't touch it there. I'm holding your {what} and will send "
+                                "it once you close that session, or say 'send it anyway'.",
+                           [[("📨 Send it anyway", f"k:{tid}:force")]], kind="hold")
+        return True
+
+    async def release_terminal_holds(self) -> list[str]:
+        """Re-check held tasks (every 30s): when the terminal is gone the held turns run. Returns the released task ids."""
+        released = []
+        for tid in list(self.term_hold):
+            if not any(t.task_id == tid for t in self.turns):
+                self.term_hold.pop(tid, None)               # nothing left to send (e.g. the task was closed)
+                self.store.kv_set(f"blocked_by_terminal:{tid}", None)
+                continue
+            row = self.store.get(tid)
+            holders = []
+            if row and row["session_id"]:
+                path = attach.session_file(self.work_dir, row["session_id"], self.projects_root)
+                try:
+                    holders = await asyncio.to_thread(self.find_holders, row["session_id"], path)
+                except Exception:
+                    holders = []
+            if holders:
+                self.term_hold[tid]["holders"] = holders
+                continue
+            self.term_hold.pop(tid, None)
+            self.store.kv_set(f"blocked_by_terminal:{tid}", None)
+            self.store.add_event(tid, "note", "terminal closed: running the held turn(s)")
+            released.append(tid)
+            await self.say(tid, f"👋 Your terminal session on {tid} is closed, so I'm sending what I was holding now.", kind="hold")
+        if released:
+            self.wake.set()
+        return released
+
+    async def force_terminal(self, tid: str) -> bool:
+        """'Send it anyway': run the held turns now (and for 15 minutes don't hold this task again). May fork the session."""
+        held = self.term_hold.pop(tid, None)
+        self.store.kv_set(f"blocked_by_terminal:{tid}", None)
+        self.term_force[tid] = time.time() + 900
+        if held:
+            self.store.add_event(tid, "note", "terminal guard overridden by the owner (send it anyway): may fork the session")
+        self.wake.set()
+        return held is not None
+
+    async def terminal_watcher(self) -> None:
+        while not self.stop_event.is_set():
+            await asyncio.sleep(30)
+            try:
+                if self.term_hold:
+                    await self.release_terminal_holds()
+            except Exception:
+                log.exception("terminal watcher failed")
 
     # ── ticket flow ──
     async def triage(self, announce_empty: bool = True) -> None:
@@ -1623,6 +2048,12 @@ class Bot:
             elif action == "skip":
                 await self.skip_task(tid)
                 await mark("⏭ skipped")
+            elif action == "retry":
+                r = await self.retry_task(tid)
+                await mark("▶️ retrying" if r == "retrying" else r, edit=(r == "retrying"))
+            elif action == "force":
+                ok = await self.force_terminal(tid)
+                await mark("📨 sending anyway" if ok else "nothing was held", edit=ok)
             elif action == "dismiss":
                 d = self.store.details(tid)
                 if tid.startswith("RV-") and d.get("pr_key"):
@@ -1722,16 +2153,19 @@ class Bot:
             run_lines = []
             for o in self.slots.values():
                 ago = f"{int(time.time() - o.last_activity_at)}s ago" if o.last_activity_at else "-"
-                run_lines.append(f"  {o.tid} ({o.kind}{'' if o.busy else ', idle'}) · {o.last_activity or '-'} ({ago})")
+                bgn = f" · waiting on {len(o.blocking_bg())} background job(s)" if o.blocking_bg() else ""
+                run_lines.append(f"  {o.tid} ({o.kind}{'' if o.busy else ', idle'}) · {o.last_activity or '-'} ({ago}){bgn}")
             await self.tg.send(
                 f"running ({len(self.slots)}/{self.parallel} slots):\n" + ("\n".join(run_lines) or "  idle") + "\n"
-                f"focus: {self.focus or '-'}\nqueue: {', '.join(f'{t.task_id}({t.kind})' for t in self.ordered_turns()) or 'empty'}\n"
+                f"focus: {self.focus or '-'}\n"
+                + (f"held (session open in a terminal): {', '.join(self.term_hold)}\n" if self.term_hold else "")
+                + f"queue: {', '.join(f'{t.task_id}({t.kind})' for t in self.ordered_turns()) or 'empty'}\n"
                 f"tasks: {', '.join(f'{k} {v}' for k, v in sorted(counts.items()) if k not in CLOSED) or 'none open'}\n"
                 f"locks: {self.lock_summary().replace(chr(10), '; ') or 'none'}\n"
                 f"open questions: {len(self.ask_order)} · teammate: {'thinking' if self.team.turn_active else 'idle'}"
                 f"{f' ({len(self.team.pending)} waiting)' if self.team.pending else ''}\n"
                 f"usage limit: {self.rl_text()}\n"
-                f"paused: {self.paused} · home: {self.home_ok()} · overnight: {self.overnight} · "
+                f"paused: {self.paused} · home: {self.home_ok()} · overnight: {'always on' if self.always_on else self.overnight} · "
                 f"signs off: {self.quit_at:%a %H:%M} · spent today: ${self.cost_today:.2f}"
             )
         elif cmd == "/tasks":
@@ -1839,9 +2273,11 @@ class Bot:
 
     async def stop_sessions(self, want: str | None = None) -> list[str]:
         """Interrupt running task sessions (one, or all when want is None); returns the task ids interrupted."""
-        live = [o for o in self.slots.values() if o.client and (o.busy or o.turn) and (want is None or o.tid == want)]
+        live = [o for o in self.slots.values() if o.client and (o.busy or o.turn or o.bg_waiting) and (want is None or o.tid == want)]
         for o in live:
             o.stop_requested = True
+            if o.bg:
+                self.store.add_event(o.tid, "error", f"/stop while {len(o.bg)} background job(s) were running: they are cut off")
             await o.client.interrupt()
         return [o.tid for o in live]
 
@@ -1859,6 +2295,8 @@ class Bot:
         if t is None:
             return None
         now = dt.datetime.now()
+        if tid in self.term_hold:
+            return "you have its session open in a terminal"
         if self.rl_paused():
             return f"usage limit until {dt.datetime.fromtimestamp(self.rl_until):%a %H:%M}"
         if self.paused:
@@ -2395,12 +2833,6 @@ class Bot:
         """Standup recap + Jira triage, once per day (09:00 on weekdays, or at startup if started later)."""
         self.store.kv_set("morning_date", dt.date.today().isoformat())
         self.store.kv_set("recap_date", dt.date.today().isoformat())
-        if os.environ.get("WORKBOT_OPEN_SLACK", "1") == "1":
-            # start the workday the normal way: open the Slack app (no API, no workspace app install)
-            try:
-                subprocess.Popen(["open", "-g", "-a", "Slack"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception:
-                log.exception("opening Slack failed")
         try:
             hk_line = await self.morning_housekeeping()
             await self.tg.send(render_standup(self.store, open_questions=self.open_questions()) + "\n\n" + hk_line)
@@ -2452,7 +2884,28 @@ class Bot:
             if t["status"] == "shipping":
                 btns[0].insert(1, ("🚀 Ship again", f"k:{t['id']}:ship"))
             await self.say(t["id"], f"⚠️ A restart interrupted me while this was {t['status']}: {short(t['title'], 80)}. Want me to pick it back up?", btns, kind="status")
+        self.store.db.execute("DELETE FROM kv WHERE k LIKE 'running:%'")       # markers of the previous process are stale
         n = self.restore_queue()
+        for r in self.store.db.execute("SELECT k, v FROM kv WHERE k LIKE 'bg_pending:%'").fetchall():
+            tid = r["k"].split(":", 1)[1]
+            try:
+                jobs = json.loads(r["v"] or "[]")
+            except ValueError:
+                jobs = []
+            self.store.kv_set(r["k"], None)
+            row = self.store.get(tid)
+            if not jobs or row is None or row["status"] in CLOSED:
+                continue
+            desc = "; ".join(f"{j.get('type')} {j.get('desc')}" for j in jobs)[:600]
+            self.store.add_event(tid, "error", f"background job(s) cut off by a restart: {desc}")
+            self.store.set_status(tid, "interrupted")
+            self.store.kv_set(f"interrupted_from:{tid}", "working")
+            if not any(t.task_id == tid and t.kind == "work" for t in self.turns):
+                self.enqueue_turn(tid, "work", continue_prompt(tid, dead_jobs_prompt(
+                    [f"[{j.get('id')}] {j.get('type')}: {j.get('desc')}" for j in jobs])), PRIO_NORMAL)
+                n += 1
+            await self.say(tid, f"⚠️ A restart cut off {len(jobs)} background job(s) on this task ({short(desc, 200)}). "
+                                "I'm resuming it and telling it to re-run them in the foreground.", kind="status")
         if n:
             await self.tg.send(f"📥 I'm back, and I've restored the {n} task(s) I had queued.")
 
@@ -2472,7 +2925,7 @@ class Bot:
             log.exception("terminal socket failed to start; Telegram keeps working")
         worker = asyncio.create_task(self.worker())
         tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(), self.prreview_watcher(),
-                                                  self.log_watcher(), self.team.run())]
+                                                  self.log_watcher(), self.team.run(), self.terminal_watcher())]
         await self.stop_event.wait()
         for t in tasks:
             t.cancel()
@@ -2488,6 +2941,10 @@ def main() -> None:
     if "--selftest" in sys.argv:   # live end-to-end test with a fake Telegram and throwaway repos
         import selftest
         selftest.main()
+        return
+    if "--selftest-resume" in sys.argv:   # live check of background-job handling and resume-at-leaf (real CLI, temp dir)
+        import selftest
+        selftest.main(resume=True)
         return
     if "--selftest-team" in sys.argv:   # live check of the conversational teammate (real agent turns, temp DB, fake Telegram)
         import selftest

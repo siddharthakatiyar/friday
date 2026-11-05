@@ -477,5 +477,92 @@ async def run_team() -> int:
     return 1 if failed else 0
 
 
-def main(team: bool = False) -> None:
-    sys.exit(asyncio.run(run_team() if team else run()))
+RESUME_COST_CAP = 0.8
+
+
+async def run_resume() -> int:
+    """REAL CLI: (1) a background agent outlives its turn: the slot stays open and the follow-up turn is reported;
+    (2) a background shell is cut off by a close, and the next resume (at the latest leaf) still answers our own prompt
+    even though the CLI injects a task-notification turn first. Temp dir, setting_sources=[], effort low."""
+    import logging
+
+    logging.basicConfig(level=logging.WARNING)
+    import bot as botmod
+    from bot import Bot
+
+    tmp = Path(tempfile.mkdtemp(prefix="workbot-resumetest-")).resolve()
+    store = Store(tmp / "selftest.db")
+    store.kv_set("overnight", "1")
+    tg = TeamTG()
+    bot = Bot(tg=tg, store=store, force=True, work_dir=tmp, setting_sources=[], effort="low")
+    bot.self_review = False
+    bot.find_holders = lambda sid, path: []
+    botmod.BG_POLL = 2.0
+    checks: list[tuple[str, bool, str]] = []
+
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        checks.append((name, bool(ok), detail))
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}{(' — ' + detail) if detail else ''}")
+
+    worker = asyncio.create_task(bot.worker())
+    trailer = "End with the trailer line: WORKBOT: repo=none branch=none worktree=" + str(tmp) + " state=review"
+    try:
+        print(f"resume selftest dir: {tmp}")
+        store.create_task("T-1", "adhoc", "bg agent", {"description": "x"}, status="triaged")
+        store.merge_details("T-1", description=(
+            "This is an automated test; do NOT call propose_plan, do not touch any repo. Start exactly ONE background subagent with the Agent "
+            "tool (subagent_type general-purpose, run_in_background true) whose prompt is: First run `sleep 25` with Bash, then reply with exactly the word PINEAPPLE. Do NOT wait for "
+            "it and do not poll it: end your turn right away with one line 'agent started'. " + trailer))
+        store.add_event("T-1", "note", "x")
+        bot.enqueue_turn("T-1", "work", None, 0)
+        seen_wait = False
+        t0 = time.time()
+        while time.time() - t0 < 420 and ("T-1" in bot.slots or not store.get("T-1")["started_at"]) and bot.cost_today < RESUME_COST_CAP:
+            s_ = bot.slots.get("T-1")
+            if s_ and s_.bg_waiting:
+                seen_wait = True
+            await asyncio.sleep(1)
+        evs = [e["text"] for e in store.recent_events("T-1", 40)]
+        check("1. the slot stayed open while the background agent ran (bg_waiting seen)", seen_wait, str([e[:70] for e in evs if "background" in e]))
+        check("1. the follow-up turn after the agent finished was reported", any("A background job finished" in m["text"] for m in tg.sent),
+              str([m["text"][:80] for m in tg.sent[-3:]]))
+        check("1. the session closed only after all background jobs were terminal and nothing was cut off",
+              "T-1" not in bot.slots and not any("cut off" in e for e in evs) and not any("closing this session" in m["text"] for m in tg.sent),
+              str([e[:90] for e in evs if "cut" in e or "closed" in e]))
+
+        # 2. an orphaned background shell + a resume at the latest leaf
+        store.create_task("T-2", "adhoc", "bg shell", {"description": "x"}, status="triaged")
+        store.merge_details("T-2", description=(
+            "Automated test; do NOT call propose_plan, touch no repo. Run `sleep 900` with Bash run_in_background true, do not wait for it, "
+            "and end your turn with one line 'shell started'. " + trailer))
+        bot.enqueue_turn("T-2", "work", None, 0)
+        t0 = time.time()
+        while time.time() - t0 < 300 and ("T-2" in bot.slots or not store.get("T-2")["started_at"]) and bot.cost_today < RESUME_COST_CAP:
+            await asyncio.sleep(1)
+        check("2. session 1 ended (shell tasks never block the close)", "T-2" not in bot.slots and bool(store.get("T-2")["session_id"]))
+        n_before = len(tg.sent)
+        await bot.queue_chat("T-2", "Reply with exactly the single word PONG and nothing else. Then the trailer WORKBOT: repo=none branch=none worktree=" + str(tmp) + " state=review")
+        t0 = time.time()
+        while time.time() - t0 < 300 and (("T-2" in bot.slots) or len(tg.sent) == n_before) and bot.cost_today < RESUME_COST_CAP:
+            await asyncio.sleep(1)
+        await asyncio.sleep(1)
+        reply = "\n".join(m["text"] for m in tg.sent[n_before:])
+        evs = [e["text"] for e in store.recent_events("T-2", 40)]
+        print("  T-2 events:", [e[:90] for e in evs])
+        check("2. the resume started from a logged leaf (resume_session_at accepted by the real CLI)", any(e.startswith("resume from leaf") for e in evs)
+              and not any("plain resume" in e and "failed" in e for e in evs), str([e[:70] for e in evs if "leaf" in e]))
+        check("2. our own prompt was answered (not a 1-second '(no summary)')", "PONG" in reply.upper(), reply[:120])
+    finally:
+        bot.stop_event.set()
+        bot.wake.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+    total = bot.cost_today
+    check("total cost under cap", total < RESUME_COST_CAP, f"${total:.2f}")
+    failed = [c for c in checks if not c[1]]
+    print(f"\nresume selftest: {len(checks) - len(failed)}/{len(checks)} checks passed, cost ${total:.2f}, dir {tmp}")
+    return 1 if failed else 0
+
+
+def main(team: bool = False, resume: bool = False) -> None:
+    sys.exit(asyncio.run(run_resume() if resume else (run_team() if team else run())))

@@ -46,7 +46,7 @@ SNAPSHOT_MAX = 7000
 TEAM_TOOLS = (
     "list_tasks", "task_detail", "start_task", "create_task", "message_task", "answer_question", "decide_card",
     "ship", "mark_tested", "mark_done", "skip", "stop", "pause", "resume", "set_overnight", "triage_now", "digest",
-    "port", "attach", "release_lock", "focus", "resume_task", "fix_pr",
+    "port", "attach", "release_lock", "focus", "resume_task", "fix_pr", "send_anyway",
 )
 
 # ───────────────────────────── guard: what the teammate may run ─────────────────────────────
@@ -207,7 +207,9 @@ def _first_line(text: str | None, n: int = 110) -> str:
 
 
 def task_line(bot: Any, t: Any, with_last: bool = True) -> str:
-    bits = [f"{t['id']} {t['status']}"]
+    live = bot.slots.get(t["id"])
+    bits = [f"{t['id']} {t['status']}" + (f" (RUNNING {live.kind} now)" if live and (live.turn or live.busy) else
+                                          " (waiting on background jobs)" if live and live.bg_waiting else "")]
     if t["title"]:
         bits.append(f"\"{short(t['title'], 70)}\"")
     repos = bot.repos_of(t["id"])
@@ -240,12 +242,18 @@ def render_snapshot(bot: Any, now: dt.datetime | None = None) -> str:
              f"{'inside' if wh else 'outside'}. Bot signs off {"never (running 24x7)" if bot.always_on else f"{bot.quit_at:%a %H:%M}"}. On the home network: "
              f"{'yes' if bot.home_ok() else 'NO (new work is on hold)'}.")
     L.append(f"Mode: {'PAUSED (no new work starts)' if bot.paused else 'running'} | overnight: "
-             f"{'on' if bot.overnight else 'off'} | usage limit: {bot.rl_text()} | spent today: ${bot.cost_today:.2f} | "
+             f"{'always on (24x7)' if bot.always_on else 'on' if bot.overnight else 'off'} | usage limit: {bot.rl_text()} | spent today: ${bot.cost_today:.2f} | "
              f"focus: {bot.focus or '-'} (the task he last focused or tapped Follow-up on)")
     L.append(f"Running ({len(bot.slots)}/{bot.parallel} at once):" + ("" if bot.slots else " nothing"))
     for o in bot.slots.values():
         ago = f"{int(time.time() - o.last_activity_at)}s ago" if o.last_activity_at else "just started"
-        L.append(f"  {o.tid} ({o.kind}{'' if o.busy else ', idle'}) now: {o.last_activity or '-'} ({ago})")
+        bgw = o.blocking_bg()
+        L.append(f"  {o.tid} ({o.kind}{'' if o.busy else ', idle'}) now: {o.last_activity or '-'} ({ago})"
+                 + (f" | waiting on {len(bgw)} background job(s): {'; '.join(t['desc'] for t in bgw[:3])}" if bgw else ""))
+    if bot.term_hold:
+        L.append("HELD because you have the session open in a terminal (a held message/turn is waiting; send_anyway overrides):")
+        for tid, h in bot.term_hold.items():
+            L.append(f"  {tid} since {h['since'][11:16]} ({short(h['holders'][0], 70)})")
     q = [t for t in bot.ordered_turns() if t.kind != "chat"]
     if q:
         L.append("Queue (next first):")
@@ -514,6 +522,16 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         await bot.resume_task(tid, (a.get("extra") or "").strip())
         return f"queued {tid} to continue." + wait_note(tid)
 
+    async def send_anyway(a: dict) -> str:
+        tid = _tid(a)
+        _, err = need(tid)
+        if err:
+            return err
+        if await bot.force_terminal(tid):
+            return (f"sending what was held for {tid} now, even though it is open in a terminal. "
+                    "Warn him: two writers on one session can fork the conversation.")
+        return f"nothing is being held for {tid} (it is not blocked by a terminal)."
+
     async def fix_pr(a: dict) -> str:
         tid = _tid(a)
         _, err = need(tid)
@@ -563,6 +581,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "focus": ("Remember which task he is currently talking about (empty id clears it).", _obj({"id": S}), focus),
         "resume_task": ("Continue an interrupted/waiting/finished task's agent, optionally with extra instructions.",
                         _obj({**idp, "extra": S}, ("id",)), resume_task),
+        "send_anyway": ("He said 'send it anyway': override the hold on a task whose session is open in a terminal and run the "
+                        "held message now (may fork the session).", _obj(idp, ("id",)), send_anyway),
         "fix_pr": ("Queue a fix for the CI failure / review feedback on a task's open PR.", _obj(idp, ("id",)), fix_pr),
     }
 
@@ -680,6 +700,7 @@ class Teammate:
         )
 
     async def _connect(self, **kw: Any) -> None:
+        self.sess.cost_fresh = bool(kw.get("session_id")) and not kw.get("resume")
         self.sess.client = ClaudeSDKClient(self.options(**kw))
         await self.sess.client.connect()
 
@@ -745,6 +766,10 @@ class Teammate:
             self.last_prompt = prompt = self.build_prompt(
                 batch, "(Your earlier conversation could not be restored, so you start fresh: rely on the state block and your memory.)")
             out = await self._query(prompt)
+        if bot.is_empty(out):                         # the CLI answered with nothing: try once more before giving up
+            log.warning("empty teammate turn (%s); retrying once", bot.diag(out))
+            self.last_prompt = prompt = "(Your previous attempt at this produced no output. Please answer now.)\n\n" + prompt
+            out = await self._query(prompt)
         if out.result and out.result.session_id:
             bot.store.kv_set(SESSION_KV, out.result.session_id)
         if out.result is None and not out.saw_output:
@@ -775,6 +800,10 @@ class Teammate:
                 self.pending[:0] = batch              # answer these first once the limit lifts
                 await self.send(f"⏳ I've hit my usage limit, so I'll pick your message up after "
                                 f"{dt.datetime.fromtimestamp(until):%a %H:%M}.")
+                return
+            if bot.is_empty(out):
+                log.warning("teammate turn empty twice: %s", bot.diag(out))
+                await self.send("😕 I didn't manage to answer that one (it came back empty twice). Could you send it again?")
                 return
             r = out.result
             if r is None or r.is_error:

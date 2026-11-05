@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 from typing import Iterable
 
-from config import short
+from config import ALWAYS_ON, short
 from db import Store
 import prs
 
@@ -141,11 +142,36 @@ def render_standup(store: Store, now: dt.datetime | None = None,
     return "\n".join(out)
 
 
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, ValueError, TypeError):
+        return True
+    return True
+
+
+def running_markers(store: Store, alive=pid_alive) -> dict[str, dict]:
+    """kv running:<task> markers the bot keeps while a turn of any kind runs; only those whose bot process is still alive."""
+    out: dict[str, dict] = {}
+    for r in store.db.execute("SELECT k, v FROM kv WHERE k LIKE 'running:%'").fetchall():
+        try:
+            info = json.loads(r["v"])
+        except ValueError:
+            continue
+        if alive(info.get("pid", 0)):
+            out[r["k"].split(":", 1)[1]] = info
+    return out
+
+
 def task_lines(store: Store, limit: int = 12) -> tuple[list[str], list]:
     """(lines, shown rows) for the open-tasks list (shared by /tasks and `workbot tasks`)."""
     rows = store.open_tasks()
     shown = rows[:limit]
-    lines = [f"{ICON.get(r['status'], '•')} {r['id']} · {r['status']} · {short(r['title'] or '(no title yet)', 50)}" for r in shown]
+    run = running_markers(store)
+    lines = [f"{ICON.get(r['status'], '•')} {r['id']} · {r['status']}{' (running ' + run[r['id']]['kind'] + ')' if r['id'] in run else ''}"
+             f" · {short(r['title'] or '(no title yet)', 50)}" for r in shown]
     if len(rows) > len(shown):
         lines.append(f"… and {len(rows) - len(shown)} more")
     return lines, shown
@@ -156,17 +182,23 @@ def render_tasks(store: Store) -> str:
     return "\n".join(lines) if lines else "nothing open"
 
 
-def render_status(store: Store, now: dt.datetime | None = None) -> str:
+def render_status(store: Store, now: dt.datetime | None = None, alive=pid_alive) -> str:
     """What the DB alone knows (live slots and usage-limit state exist only in the bot's memory)."""
     now = now or dt.datetime.now()
     counts = {r["status"]: r["c"] for r in store.db.execute("SELECT status, COUNT(*) c FROM tasks GROUP BY status")}
     out = [f"tasks: {', '.join(f'{k} {v}' for k, v in sorted(counts.items()) if k not in ('done', 'skipped')) or 'none open'}"]
     q = store.queue()
     out.append("queue: " + (", ".join(f"{t['id']}(p{t['priority']})" for t in q) or "empty"))
-    running = store.by_status("working", "shipping")
-    out.append("working: " + (", ".join(t["id"] for t in running) or "nobody"))
+    run = running_markers(store, alive)
+    now_ts = now.timestamp()
+    parts = [f"{tid} ({m['kind']}, {int(now_ts - m['since']) // 60}m" + (f", now: {m['last']}" if m.get("last") else "") + ")" for tid, m in run.items()]
+    parts += [t["id"] for t in store.by_status("working", "shipping") if t["id"] not in run]
+    out.append("working: " + (", ".join(parts) or "nobody"))
+    for r in store.db.execute("SELECT k, v FROM kv WHERE k LIKE 'blocked_by_terminal:%' OR k LIKE 'bg_pending:%'").fetchall():
+        kind, _, tid = r["k"].partition(":")
+        out.append(f"{'held: session open in a terminal' if kind == 'blocked_by_terminal' else 'waiting on background jobs'}: {tid}")
     locks = store.locks()
     out.append("locks: " + ("; ".join(f"{lk['target']} held by {lk['task_id']} since {lk['since'][5:16]}" for lk in locks) or "none"))
-    out.append(f"focus: {store.kv_get('focus') or '-'} · overnight: {'on' if store.kv_get('overnight') == '1' else 'off'} · "
+    out.append(f"focus: {store.kv_get('focus') or '-'} · overnight: {'always on' if ALWAYS_ON else 'on' if store.kv_get('overnight') == '1' else 'off'} · "
                f"spent today: ${store.day_cost(now.date()):.2f}")
     return "\n".join(out)

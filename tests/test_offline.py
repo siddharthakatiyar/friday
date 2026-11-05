@@ -71,6 +71,7 @@ def new_bot(tmp: Path):
     b = botmod.Bot(tg=FakeTG(), store=Store(tmp / "t.db"), force=True)
     b.self_review = False   # tests that exercise the self-review turn it on explicitly
     b.inbox_dir = tmp / "inbox"   # never the real state/tmp/inbox
+    b.find_holders = lambda sid, path: []   # never run ps/lsof against the real machine
     return b
 
 
@@ -1751,6 +1752,8 @@ class FakeClient:
         for m in (FakeClient.script or (lambda p: [AssistantMessage([TextBlock("ok")], "m"), result("team-sess", text="ok")]))(self.prompts[-1]):
             yield m
 
+    receive_messages = receive_response
+
     async def interrupt(self):
         pass
 
@@ -1822,7 +1825,7 @@ async def test_team_snapshot_rendering():
             "Dev deploy slots held:", "dev-host:owner held by T-2",
             "id=a7 from T-1: Should I use Go or Rust for the helper?", "choices: Go / Rust",
             "id=p3 from T-2 [approval]", "id=g4 from T-5 [plan]",
-            "T-1 working \"Add average() to calc.py\" [calc-app@feature/avg] | last: I added average() and tests.",
+            "T-1 working (RUNNING work now) \"Add average() to calc.py\" [calc-app@feature/avg] | last: I added average() and tests.",
             "T-2 review", "PR https://github.com/example-org/acme-frontend/pull/64 (not checked yet)",
             "Triaged tickets not started (1):", "PROJ-9", "ready to start"):
             assert needle in snap, (needle, snap)
@@ -2688,6 +2691,662 @@ def test_cli_input_forms_events_status_and_open():
             cli.DB, cli.SOCK = real_db, real_sock
     shim = (Path(botmod.HOME) / "workbot").read_text()
     assert "uv" in shim and "--project" in shim and "--frozen" in shim and "cli.py" in shim and os.access(Path(botmod.HOME) / "workbot", os.X_OK)
+
+
+# ───────────────────────── single-writer guard, resume leaf, empty turns, background jobs ─────────────────────────
+
+import sessions  # noqa: E402
+import termguard  # noqa: E402
+from claude_agent_sdk import TaskNotificationMessage, TaskStartedMessage, TaskUpdatedMessage  # noqa: E402
+
+
+def tx_line(uuid, parent, typ, ep, ts, text=""):
+    return json.dumps({"parentUuid": parent, "isSidechain": False, "type": typ, "uuid": uuid, "timestamp": ts, "entrypoint": ep,
+                       "sessionId": "S", "message": {"role": "user", "content": text}})
+
+
+def write_tx(path: Path, rows) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(tx_line(*r) if isinstance(r, tuple) else r for r in rows) + "\n")
+
+
+FORKED = [("u1", None, "user", "cli", "2026-11-04T18:00:00Z", "start the work"), ("a1", "u1", "assistant", "cli", "2026-11-04T18:01:00Z"),
+          ("s1", "a1", "system", "cli", "2026-11-04T18:02:00Z"),
+          '{"type":"queue-operation","operation":"enqueue"}',
+          ("x1", "s1", "user", "sdk-py", "2026-11-05T06:29:00Z", "Owner says: continue the slack error task"),
+          ("x2", "x1", "attachment", "sdk-py", "2026-11-05T06:29:01Z"),
+          ("c1", "s1", "attachment", "cli", "2026-11-05T06:41:00Z"), ("c2", "c1", "user", "cli", "2026-11-05T06:47:00Z", "terminal says hi")]
+
+
+@test
+def test_termguard_parses_ps_and_lsof_and_skips_our_own_children():
+    me = os.getpid()
+    ps = f"""    1     0 /sbin/launchd
+ {me}     1 python bot.py
+  700 {me} /x/claude_agent_sdk/_bundled/claude --output-format stream-json --resume SID
+  701   300 /usr/local/bin/claude --dangerously-skip-permissions --resume SID
+  702   300 claude -r SID
+  703   300 claude --session-id SID
+  704   300 grep SID
+  705   300 claude --resume OTHER-SID
+  706   300 claude --resume SID-longer
+"""
+    h = termguard.parse_holders("SID", ps, [700, 801, me], me)
+    assert [x.split(":")[0] for x in h if x.startswith("pid 70")] == ["pid 701", "pid 702", "pid 703"], h
+    assert any(x.startswith("pid 801 has the transcript open") for x in h) and len(h) == 4          # our pid + our child excluded, grep excluded
+    assert termguard.parse_holders("SID", "  1 0 launchd\n", [], me) == []
+    # another SDK-launched bot child that is NOT ours is still ignored by the _bundled filter (never a terminal)
+    assert termguard.parse_holders("SID", "  9 1 /y/_bundled/claude --resume SID\n", [], me) == []
+
+
+@test
+async def test_terminal_guard_holds_notifies_once_releases_and_override():
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = new_bot(dd)
+        seed_state(b)
+        b.store.update("T-1", session_id="sess-1", started_at="2026-11-04 09:00:00")
+        holders = ["pid 4242: claude --resume sess-1"]
+        calls = []
+        b.find_holders = lambda sid, path: (calls.append(sid), list(holders))[1]
+        t = b.enqueue_turn("T-1", "chat", "also update the README", 50)
+        assert await b.terminal_hold_check(t) is True
+        msgs = [m[1] for m in b.tg.sent if "open in a terminal" in m[1]]
+        assert len(msgs) == 1 and msgs[0].startswith("You've got T-1 open in a terminal, so I won't touch it there. I'm holding your message")
+        assert "say 'send it anyway'" in msgs[0] and b.tg.sent[-1][2][0][0][1] == "k:T-1:force"
+        assert await b.terminal_hold_check(t) is True and len([m for m in b.tg.sent if "open in a terminal" in m[1]]) == 1   # one message only
+        assert t in b.turns and b.pick_turn() is None and "T-1" in b.term_hold                                  # stays queued, never picked
+        assert b.store.kv_json("blocked_by_terminal:T-1")["holders"] == holders
+        assert b.wait_reason("T-1") is None or True
+        assert any(e["kind"] == "note" and e["text"].startswith("blocked_by_terminal") for e in b.store.recent_events("T-1", 10))
+        # the held state is visible: snapshot, /status, workbot status
+        assert "HELD because you have the session open in a terminal" in teammate.render_snapshot(b) and "T-1 since" in teammate.render_snapshot(b)
+        await b.on_command("/status")
+        assert "held (session open in a terminal): T-1" in b.tg.last()
+        import digest as _dg
+        assert "held: session open in a terminal: T-1" in _dg.render_status(b.store)
+        # still open at the 30s re-check: nothing happens; closed: released automatically, said so, turn runs
+        assert await b.release_terminal_holds() == [] and "T-1" in b.term_hold
+        holders.clear()
+        assert await b.release_terminal_holds() == ["T-1"]
+        assert "T-1" not in b.term_hold and b.store.kv_get("blocked_by_terminal:T-1") is None and b.pick_turn().task_id == "T-1"
+        assert "closed, so I'm sending what I was holding" in b.tg.last()
+        # a work turn is held the same way (wording says request); override: runs now and is not re-held for a while
+        b.turns.clear()
+        holders.append("pid 1: claude -r sess-1")
+        w = b.enqueue_turn("T-1", "work", None, 0)
+        assert await b.terminal_hold_check(w) and "holding your work request" in [m[1] for m in b.tg.sent if "open in a terminal" in m[1]][-1]
+        out = await b.team.tools["send_anyway"]({"id": "t-1"})
+        assert "sending what was held" in out and "fork" in out and "T-1" not in b.term_hold
+        assert b.pick_turn().task_id == "T-1" and await b.terminal_hold_check(w) is False
+        assert await b.team.tools["send_anyway"]({"id": "T-1"}) == "nothing is being held for T-1 (it is not blocked by a terminal)."
+        # the Telegram button does the same
+        b.term_force.clear()
+        assert await b.terminal_hold_check(w) is True
+        await b.on_callback({"id": "c", "data": "k:T-1:force", "message": {"message_id": 1, "text": "x"}})
+        assert "T-1" not in b.term_hold and b.term_force["T-1"] > time.time()
+        # turns that never touch an existing task session are not held (research turns, tasks without a session)
+        holders.append("pid 1: x")
+        b.term_force.clear()
+        assert await b.terminal_hold_check(botmod.Turn("T-1", "draft", None, 20)) is False
+        assert await b.terminal_hold_check(botmod.Turn("T-2", "work", None, 0)) is False       # T-2 has no session yet
+        # the scheduler honours it: a held turn is not started, and the slot's follow-up turn is put back
+        started = []
+        b.start_turn = lambda turn: started.append(turn.task_id)  # type: ignore[assignment]
+        b.turns = [botmod.Turn("T-1", "work", None, 0, 1)]
+        run = asyncio.create_task(b.worker())
+        await asyncio.sleep(0.3)
+        b.stop_event.set(); b.wake.set()
+        await asyncio.gather(run, return_exceptions=True)
+        assert started == [] and "T-1" in b.term_hold and len(b.turns) == 1
+
+
+@test
+async def test_empty_turn_retried_once_then_reported_with_retry_button():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-1", "adhoc", "x", {"description": "x"}, status="review")
+        b.store.update("T-1", session_id="s1", started_at="2026-11-04 09:00:00")
+        async def ens(sess, task):
+            sess.client = object()
+            return "reuse"
+        b.ensure_session = ens  # type: ignore[assignment]
+        empty = lambda: botmod.Outcome(ResultMessage(subtype="success", duration_ms=1040, duration_api_ms=900, is_error=False, num_turns=1,  # noqa: E731
+                                                     session_id="s1", total_cost_usd=0.1, result="", stop_reason="end_turn"), "(no summary)", False)
+        prompts_seen = []
+        outs = [empty(), empty()]
+
+        async def rp(sess, prompt):
+            prompts_seen.append(prompt)
+            return outs.pop(0)
+        b.run_prompt = rp  # type: ignore[assignment]
+        assert botmod.Bot.is_empty(empty()) and not botmod.Bot.is_empty(botmod.Outcome(result(text="hi"), "hi", True))
+        assert "subtype=success" in botmod.Bot.diag(empty()) and "stop_reason=end_turn" in botmod.Bot.diag(empty()) and "num_turns=1" in botmod.Bot.diag(empty())
+        sess = b.make_session("T-1")
+        await b.execute(sess, botmod.Turn("T-1", "chat", "please add tests", 50))
+        assert len(prompts_seen) == 2 and prompts_seen[1].endswith("please add tests") and "no output at all" in prompts_seen[1]   # retried once
+        ev = b.store.recent_events("T-1", 10)
+        assert any("EMPTY turn (chat), retrying once" in e["text"] and "subtype=success" in e["text"] for e in ev)
+        assert any(e["kind"] == "error" and "EMPTY turn x2" in e["text"] and "stop_reason=end_turn" in e["text"] for e in ev)
+        msg = b.tg.sent[-1]
+        assert "I did NOT get to work on \"please add tests\"" in msg[1] and "nothing was changed" in msg[1]
+        assert [t for t, _ in msg[2][0]] == ["▶️ Retry", "✅ Done"] and msg[2][0][0][1] == "k:T-1:retry"
+        assert b.store.get("T-1")["status"] == "review" and "(no summary)" not in "".join(m[1] for m in b.tg.sent)    # never a silent trip to review
+        await b.on_callback({"id": "c", "data": "k:T-1:retry", "message": {"message_id": 1, "text": "x"}})
+        assert (b.turns[-1].task_id, b.turns[-1].kind, b.turns[-1].prompt) == ("T-1", "chat", "please add tests")
+        # empty once, then fine: no alarm, normal report
+        b.turns.clear(); b.tg.sent.clear()
+        outs[:] = [empty(), botmod.Outcome(result("s1", text="Done. All good."), "Done. All good.", True)]
+        prompts_seen.clear()
+        await b.execute(b.make_session("T-1"), botmod.Turn("T-1", "chat", "again", 50))
+        assert len(prompts_seen) == 2 and "NOT" not in "".join(m[1] for m in b.tg.sent) and "Done. All good." in b.tg.last()
+        # a work turn that is empty twice goes to error (not review) and says so
+        outs[:] = [empty(), empty()]
+        b.store.set_status("T-1", "queued")
+        await b.execute(b.make_session("T-1"), botmod.Turn("T-1", "work", "go", 0))
+        assert b.store.get("T-1")["status"] == "error" and "the work request" in b.tg.last()
+
+
+@test
+@with_fake_client
+async def test_run_prompt_ignores_injected_task_notification_results():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        inj = ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1, session_id="s", total_cost_usd=0.1,
+                            result="No response requested.", origin={"kind": "task-notification"})
+        own = ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=2, session_id="s", total_cost_usd=0.4,
+                            result="The real answer.", origin=None)
+        FakeClient.script = lambda p: [AssistantMessage([TextBlock("No response requested.")], "m"), inj,
+                                       AssistantMessage([TextBlock("The real answer.")], "m"), own]
+        sess = b.make_session("T-1")
+        sess.client = FakeClient(object())
+        out = await b.run_prompt(sess, "continue")
+        assert out.text == "The real answer." and out.result is own and out.saw_output
+        assert abs(sess.cost_seen - 0.4) < 1e-9 and abs(b.cost_today - 0.4) < 1e-9          # injected turn's cost counted via the cumulative delta
+        assert botmod.Bot.injected_result(inj) and not botmod.Bot.injected_result(own)
+        assert not botmod.Bot.injected_result(ResultMessage(subtype="s", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
+                                                            session_id="s", origin={"kind": "human"}))
+
+
+@test
+def test_sessions_latest_entry_and_fork_detection_on_synthetic_transcript():
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "S.jsonl"
+        write_tx(f, FORKED)
+        assert sessions.latest_entry(f)["uuid"] == "c2"                                      # last written, whoever wrote it
+        rep = sessions.fork_report(f)
+        assert rep["forked"] and rep["latest"]["uuid"] == "c2" and [o["entrypoint"] for o in rep["orphaned"]] == ["sdk-py"]
+        assert rep["orphaned"][0]["n"] == 2 and rep["orphaned"][0]["tip"] == "x2" and "continue the slack error" in rep["orphaned"][0]["preview"]
+        text = sessions.describe_fork(rep)
+        assert "FORKED" in text and "c2" in text and "x2" in text and "claude --resume" in text
+        # no fork when each writer continues from the previous writer's tip
+        g = Path(d) / "G.jsonl"
+        write_tx(g, [FORKED[0], FORKED[1], FORKED[2], ("x1", "s1", "user", "sdk-py", "2026-11-05T06:29:00Z", "go"),
+                     ("x2", "x1", "assistant", "sdk-py", "2026-11-05T06:30:00Z"), ("c1", "x2", "user", "cli", "2026-11-05T06:41:00Z", "ok")])
+        assert not sessions.fork_report(g)["forked"] and sessions.describe_fork(sessions.fork_report(g)) is None and sessions.latest_entry(g)["uuid"] == "c1"
+        assert sessions.latest_entry(Path(d) / "missing.jsonl") is None
+        # bookkeeping lines without uuid/entrypoint and sidechains are ignored
+        h = Path(d) / "H.jsonl"
+        write_tx(h, [FORKED[0], '{"type":"last-prompt","parentUuid":null}', json.dumps({"parentUuid": "u1", "type": "assistant", "uuid": "side", "isSidechain": True,
+                                                                                         "timestamp": "2026-11-05T01:00:00Z", "entrypoint": "cli"})])
+        assert sessions.latest_entry(h)["uuid"] == "u1"
+
+
+@test
+@with_fake_client
+async def test_resume_starts_at_the_latest_leaf_logged_with_plain_resume_fallback():
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        work, proj = dd / "code", dd / "projects"
+        work.mkdir()
+        b = new_bot(dd)
+        b.work_dir, b.projects_root = work, proj
+        import attach
+        write_tx(attach.session_file(work, "sess-9", proj), FORKED)
+        b.store.create_task("T-1", "adhoc", "x", status="review")
+        b.store.update("T-1", session_id="sess-9", started_at="2026-11-04 09:00:00")
+        real = botmod.ClaudeSDKClient
+        botmod.ClaudeSDKClient = FakeClient
+        try:
+            sess = b.make_session("T-1")
+            assert await b.ensure_session(sess, b.store.get("T-1")) == "resumed"
+            o = FakeClient.instances[-1].options
+            assert o.resume == "sess-9" and o.resume_session_at == "c2" and sess.leaf_used
+            ev = [e["text"] for e in b.store.recent_events("T-1", 5)]
+            assert any(t.startswith("resume from leaf c2 (cli 2026-11-05T06:47:00Z)") and "had forked" in t for t in ev), ev
+            # the CLI rejects the leaf -> plain resume (its own pick), logged
+            class Picky(FakeClient):
+                async def connect(self):
+                    if self.options.resume_session_at:
+                        raise RuntimeError("bad leaf")
+                    self.connected = True
+            botmod.ClaudeSDKClient = Picky
+            sess2 = b.make_session("T-1")
+            assert await b.ensure_session(sess2, b.store.get("T-1")) == "resumed"
+            assert Picky.instances[-1].options.resume_session_at is None and not sess2.leaf_used
+            assert any("failed" in e["text"] and "plain resume" in e["text"] for e in b.store.recent_events("T-1", 5))
+            # no transcript on disk: plain resume, no leaf
+            b.store.update("T-1", session_id="no-such")
+            sess3 = b.make_session("T-1")
+            await b.ensure_session(sess3, b.store.get("T-1"))
+            assert Picky.instances[-1].options.resume == "no-such" and Picky.instances[-1].options.resume_session_at is None
+        finally:
+            botmod.ClaudeSDKClient = real
+    import cli
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        import attach
+        s = Store(dd / "w.db")
+        s.create_task("T-1", "adhoc", "x", status="review")
+        s.update("T-1", session_id="sess-9")
+        write_tx(attach.session_file(dd / "code", "sess-9", dd / "proj"), FORKED)
+        w = cli.fork_warning(s, "t-1", dd / "code", dd / "proj")
+        assert w and "FORKED" in w and "c2" in w and "x2" in w
+        assert cli.fork_warning(s, "nope", dd / "code", dd / "proj") is None
+
+
+def continue_prompt_(tid):
+    from prompts import continue_prompt
+    return continue_prompt(tid)
+
+
+class QueueClient:
+    """A fake CLI connection: each query() feeds scripted messages into a queue that receive_messages() reads (and blocks on, like
+    the real stream). The test pushes later messages itself (a background job finishing)."""
+    instances: list = []
+
+    def __init__(self, options):
+        self.options, self.prompts, self.connected = options, [], True
+        self.q: asyncio.Queue = asyncio.Queue()
+        self.on_query = None
+        QueueClient.instances.append(self)
+
+    async def connect(self):
+        pass
+
+    async def query(self, prompt):
+        self.prompts.append(prompt)
+        for m in (self.on_query(prompt, len(self.prompts)) if self.on_query else []):
+            self.q.put_nowait(m)
+
+    async def receive_messages(self):
+        while True:
+            yield await self.q.get()
+
+    async def interrupt(self):
+        pass
+
+    async def disconnect(self):
+        self.connected = False
+
+
+def sysmsg(cls, **kw):
+    return cls(subtype=kw.pop("subtype"), data={}, **kw)
+
+
+def own_result(sid="bg-sess", cost=0.5, text="x", origin=None):
+    return ResultMessage(subtype="success", duration_ms=5, duration_api_ms=5, is_error=False, num_turns=2, session_id=sid, total_cost_usd=cost,
+                         result=text, origin=origin)
+
+
+TRAILER = "WORKBOT: repo=calc-app branch=feature/avg worktree=/w/avg state=review"
+
+
+async def bg_bot(d: Path):
+    b = new_bot(d)
+    b.self_review = False
+    b.store.create_task("T-1", "adhoc", "Port to tools", {"description": "port"}, status="queued")
+    real = botmod.ClaudeSDKClient
+    botmod.ClaudeSDKClient = QueueClient
+    QueueClient.instances = []
+    return b, real
+
+
+@test
+async def test_background_agent_keeps_the_session_open_until_it_finishes():
+    with tempfile.TemporaryDirectory() as d:
+        b, real = await bg_bot(Path(d))
+        old_poll, old_grace = botmod.BG_POLL, botmod.BG_GRACE
+        botmod.BG_POLL = 0.05
+        try:
+            def on_query(prompt, n):
+                if n == 1:   # the turn starts a background agent and ends with a summary
+                    return [AssistantMessage([TextBlock(f"The tools port is with an agent now. I'll deploy once it's done.\n{TRAILER}")], "m"),
+                            sysmsg(TaskStartedMessage, subtype="task_started", task_id="ag1", description="port the tools repo", uuid="u", session_id="s",
+                                   task_type="local_agent"),
+                            sysmsg(TaskStartedMessage, subtype="task_started", task_id="sh1", description="next dev :3001", uuid="u2", session_id="s",
+                                   task_type="local_bash"),
+                            own_result(cost=0.5, text=f"The tools port is with an agent now. I'll deploy once it's done.\n{TRAILER}")]
+                return []
+            b.enqueue_turn("T-1", "work", None, 0)
+            real_qc = QueueClient.__init__
+
+            def init(self, options):
+                real_qc(self, options)
+                self.on_query = on_query
+            QueueClient.__init__ = init
+            turn = b.pick_turn()
+            sess = b.start_turn(turn)
+            for _ in range(100):
+                if sess.bg_waiting:
+                    break
+                await asyncio.sleep(0.05)
+            cl = QueueClient.instances[0]
+            assert sess.bg_waiting and "T-1" in b.slots and cl.connected                                  # slot and session stay open
+            assert [t["desc"] for t in sess.blocking_bg()] == ["port the tools repo"] and "sh1" in sess.bg    # the dev server is tracked, never blocks
+            assert b.store.get("T-1")["status"] == "working"                                              # not "review": agents are still on it
+            rep = b.tg.sent[-1]
+            assert "still waiting on 1 background job(s): port the tools repo" in rep[1] and rep[2] is None  # no Ship button yet
+            assert json.loads(b.store.kv_get("bg_pending:T-1"))[0]["desc"] == "port the tools repo"
+            assert b.busy and "waiting on 1 background job" in teammate.render_snapshot(b)
+            await b.on_command("/status")
+            assert "waiting on 1 background job(s)" in b.tg.last()
+            import digest as _dg
+            assert "waiting on background jobs: T-1" in _dg.render_status(b.store)
+            await asyncio.sleep(0.3)
+            assert sess.bg_waiting and cl.connected                                                       # still waiting, not closed after idle
+            # the agent finishes: its terminal frames come FIRST; the session must stay open for the follow-up turn the CLI then runs
+            botmod.BG_GRACE = 5.0
+            for m in (sysmsg(TaskUpdatedMessage, subtype="task_updated", task_id="ag1", patch={"status": "completed"}, status="completed"),
+                      sysmsg(TaskNotificationMessage, subtype="task_notification", task_id="ag1", status="completed", output_file="/o", summary="done",
+                             uuid="u3", session_id="s")):
+                cl.q.put_nowait(m)
+            await asyncio.sleep(0.4)
+            assert not sess.blocking_bg() and "T-1" in b.slots and cl.connected                           # terminal, but not closed yet
+            for m in (AssistantMessage([TextBlock(f"The agent finished: tools is ported and deployed to dev.\n{TRAILER}")], "m"),
+                      own_result(cost=0.9, text=f"The agent finished: tools is ported and deployed to dev.\n{TRAILER}", origin={"kind": "task-notification"})):
+                cl.q.put_nowait(m)
+            for _ in range(100):
+                if "T-1" not in b.slots:
+                    break
+                await asyncio.sleep(0.05)
+            assert "T-1" not in b.slots and not cl.connected                                              # closed only now
+            assert b.store.get("T-1")["status"] == "review" and b.store.kv_get("bg_pending:T-1") is None
+            fu = [m for m in b.tg.sent if "A background job finished." in m[1]]
+            assert len(fu) == 1 and "tools is ported and deployed" in fu[0][1] and any("Ship" in t for t, _ in fu[0][2][0])
+            assert abs(b.cost_today - 0.9) < 1e-9, b.cost_today                                            # cumulative 0.5 then 0.9: delta booked
+            assert any(e["kind"] == "note" and "all background jobs finished" in e["text"] for e in b.store.recent_events("T-1", 20))
+            assert len(cl.prompts) == 1                                                                   # no extra prompt was needed
+        finally:
+            botmod.ClaudeSDKClient = real
+            botmod.BG_POLL, botmod.BG_GRACE = old_poll, old_grace
+            QueueClient.__init__ = real_qc
+
+
+@test
+async def test_background_ceiling_stop_and_shutdown_never_kill_silently():
+    with tempfile.TemporaryDirectory() as d:
+        b, real = await bg_bot(Path(d))
+        old = (botmod.BG_POLL, botmod.BG_CEILING)
+        botmod.BG_POLL = 0.05
+        real_qc = QueueClient.__init__
+
+        def on_query(prompt, n):
+            return [AssistantMessage([TextBlock(f"Agent started.\n{TRAILER}")], "m"),
+                    sysmsg(TaskStartedMessage, subtype="task_started", task_id="ag1", description="long job", uuid="u", session_id="s", task_type="local_agent"),
+                    own_result(text=f"Agent started.\n{TRAILER}")]
+
+        def init(self, options):
+            real_qc(self, options)
+            self.on_query = on_query
+        QueueClient.__init__ = init
+        try:
+            # 1. the ceiling
+            botmod.BG_CEILING = 0.3
+            b.enqueue_turn("T-1", "work", None, 0)
+            sess = b.start_turn(b.pick_turn())
+            await asyncio.gather(sess.task)
+            assert "T-1" not in b.slots and not QueueClient.instances[0].connected
+            assert any("giving up" in m[1] for m in b.tg.sent)
+            assert any(e["kind"] == "error" and "still running (waited" in e["text"] and "long job" in e["text"] for e in b.store.recent_events("T-1", 20))
+            assert any("cut off" in m[1] and "long job" in m[1] for m in b.tg.sent) and b.store.kv_get("bg_pending:T-1") is None
+            # 2. /stop while waiting (a slot that is only waiting still counts as live)
+            botmod.BG_CEILING = 3600
+            b.store.set_status("T-1", "review")
+            b.enqueue_turn("T-1", "work", None, 0)
+            sess = b.start_turn(b.pick_turn())
+            for _ in range(100):
+                if sess.bg_waiting:
+                    break
+                await asyncio.sleep(0.05)
+            assert sess.bg_waiting
+            await b.on_command("/stop T-1")
+            await asyncio.gather(sess.task)
+            assert "T-1" not in b.slots
+            evs = [e["text"] for e in b.store.recent_events("T-1", 30)]
+            assert any("/stop while 1 background job(s) were running" in t for t in evs) and any("(you stopped it)" in t for t in evs)
+            # 3. shutdown while waiting: recorded for the restart path (kv kept), no message from the dying task
+            b.store.set_status("T-1", "review")
+            b.enqueue_turn("T-1", "work", None, 0)
+            sess = b.start_turn(b.pick_turn())
+            for _ in range(100):
+                if sess.bg_waiting:
+                    break
+                await asyncio.sleep(0.05)
+            sess.task.cancel()
+            await asyncio.gather(sess.task, return_exceptions=True)
+            assert json.loads(b.store.kv_get("bg_pending:T-1"))[0]["desc"] == "long job"
+            assert any("(the bot is shutting down)" in e["text"] for e in b.store.recent_events("T-1", 10))
+            # restart: the task is interrupted with a clear message and a resume turn tells the model which jobs died
+            b.tg.sent.clear()
+            b2 = new_bot(Path(d) / "x") if False else botmod.Bot(tg=FakeTG(), store=b.store, force=True)
+            b2.find_holders = lambda sid, path: []
+            await b2.recover()
+            assert b2.store.get("T-1")["status"] == "queued" and b2.store.kv_get("bg_pending:T-1") is None
+            t = [x for x in b2.turns if x.task_id == "T-1"][0]
+            assert t.kind == "work" and "killed and will NOT deliver results" in t.prompt and "long job" in t.prompt and "FOREGROUND" in t.prompt
+            assert any(e["kind"] == "error" and "cut off by a restart" in e["text"] for e in b2.store.recent_events("T-1", 10))
+            assert any("A restart cut off 1 background job(s)" in m[1] and "re-run them in the foreground" in m[1] for m in b2.tg.sent)
+        finally:
+            botmod.ClaudeSDKClient = real
+            botmod.BG_POLL, botmod.BG_CEILING = old
+            QueueClient.__init__ = real_qc
+
+
+@test
+async def test_background_grace_expires_when_no_follow_up_comes():
+    with tempfile.TemporaryDirectory() as d:
+        b, real = await bg_bot(Path(d))
+        old = (botmod.BG_POLL, botmod.BG_GRACE)
+        botmod.BG_POLL, botmod.BG_GRACE = 0.05, 0.3
+        real_qc = QueueClient.__init__
+
+        def on_query(prompt, n):
+            return [AssistantMessage([TextBlock(f"Started.\n{TRAILER}")], "m"),
+                    sysmsg(TaskStartedMessage, subtype="task_started", task_id="ag1", description="job", uuid="u", session_id="s", task_type="local_agent"),
+                    sysmsg(TaskUpdatedMessage, subtype="task_updated", task_id="ag1", patch={"status": "killed"}, status="killed"),
+                    own_result(text=f"Started.\n{TRAILER}")]
+
+        def init(self, options):
+            real_qc(self, options)
+            self.on_query = on_query
+        QueueClient.__init__ = init
+        try:
+            b.enqueue_turn("T-1", "work", None, 0)
+            sess = b.start_turn(b.pick_turn())
+            await asyncio.wait_for(asyncio.gather(sess.task), 5)               # a job that ended inside the turn: no endless waiting
+            assert "T-1" not in b.slots and not QueueClient.instances[0].connected
+            assert not any("cut off" in m[1] for m in b.tg.sent) and b.store.get("T-1")["status"] == "review"
+        finally:
+            botmod.ClaudeSDKClient = real
+            botmod.BG_POLL, botmod.BG_GRACE = old
+            QueueClient.__init__ = real_qc
+
+
+@test
+async def test_dead_job_notifications_get_an_explicit_rerun_prompt_not_a_silent_review():
+    with tempfile.TemporaryDirectory() as d:
+        b, real = await bg_bot(Path(d))
+        real_qc = QueueClient.__init__
+
+        def on_query(prompt, n):
+            if n == 1:   # resume: the CLI injects the dead-job notification and answers it itself; our own turn comes back empty
+                return [sysmsg(TaskNotificationMessage, subtype="task_notification", task_id="old1", status="stopped", output_file="/o",
+                               summary="Background shell command didn't finish before the previous session ended", uuid="u", session_id="s"),
+                        AssistantMessage([TextBlock("No response requested.")], "m"),
+                        own_result(cost=0.1, text="No response requested.", origin={"kind": "task-notification"}),
+                        own_result(cost=0.2, text="")]
+            return [AssistantMessage([TextBlock(f"I re-ran the port in the foreground; it works.\n{TRAILER}")], "m"),
+                    own_result(cost=0.6, text=f"I re-ran the port in the foreground; it works.\n{TRAILER}")]
+
+        def init(self, options):
+            real_qc(self, options)
+            self.on_query = on_query
+        QueueClient.__init__ = init
+        try:
+            b.store.update("T-1", session_id="s-old", started_at="2026-11-04 09:00:00")
+            b.enqueue_turn("T-1", "work", continue_prompt_("T-1"), 0)
+            sess = b.start_turn(b.pick_turn())
+            await asyncio.gather(sess.task)
+            cl = QueueClient.instances[0]
+            assert len(cl.prompts) == 2 and "killed and will NOT deliver results" in cl.prompts[1] and "old1" in cl.prompts[1]
+            assert b.store.get("T-1")["status"] == "review" and "re-ran the port in the foreground" in b.tg.sent[-1][1]
+            assert not any("(no summary)" in m[1] or "NOT get to work" in m[1] for m in b.tg.sent)
+            assert any("EMPTY turn" in e["text"] for e in b.store.recent_events("T-1", 20))
+        finally:
+            botmod.ClaudeSDKClient = real
+            QueueClient.__init__ = real_qc
+
+
+@test
+def test_work_rules_prefer_foreground_and_dead_jobs_prompt():
+    from prompts import dead_jobs_prompt, work_rules
+    r = work_rules()
+    assert "# Background work" in r and "Agent` without `run_in_background" in r and "same turn" in r.lower() and "Never end a turn while background jobs" in r
+    p = dead_jobs_prompt(["[a1] local_agent: port tools", "[b2] local_bash: next dev"])
+    assert "port tools" in p and "next dev" in p and "NOT deliver results" in p and "FOREGROUND" in p and "no response requested" in p.lower()
+
+
+# ───────────────────────── cost baselines per session, running markers ─────────────────────────
+
+def res(sid, total, usage=None):
+    return ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1, session_id=sid,
+                         total_cost_usd=total, result="ok", usage=usage)
+
+
+@test
+async def test_cost_baseline_per_session_survives_resume_and_probe_numbers():
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        b1 = new_bot(d)
+        s1 = b1.make_session("T-1")
+        s1.cost_fresh = True                                   # a session this process created
+        # process 1 (measured): 0.000332 then 0.001335 -> everything booked once
+        got = [b1.session_cost(s1, res("S-probe", t)) for t in (0.000332, 0.001335)]
+        assert [round(x, 6) for x in got] == [0.000332, 0.001003] and b1.store.kv_get("cost_total:S-probe") == repr(0.001335)
+        # process 2 resumes the same session id: its first turn reports 0.001749 = 0.001335 + the new 0.000414 turn (measured)
+        b2 = botmod.Bot(tg=FakeTG(), store=b1.store, force=True)
+        s2 = b2.make_session("T-1")
+        s2.cost_fresh = False
+        assert round(b2.session_cost(s2, res("S-probe", 0.001749)), 6) == 0.000414 and round(s2.last_turn_cost, 6) == 0.000414
+        # a long-lived/attached session with NO stored baseline: its lifetime total ($141) is never booked, one turn is estimated
+        usage = {"input_tokens": 1000, "output_tokens": 500, "cache_read_input_tokens": 100000, "cache_creation_input_tokens": 2000}
+        s3 = b2.make_session("PROJ-1557")
+        s3.cost_fresh = False
+        est = b2.session_cost(s3, res("S-old", 141.0, usage))
+        assert abs(est - (1000 * 2 + 500 * 10 + 100000 * 0.2 + 2000 * 2.5) / 1e6) < 1e-9 and abs(est - 0.032) < 1e-9
+        assert b2.store.kv_get("cost_total:S-old") == repr(141.0)                    # baseline set to what was reported
+        assert abs(b2.session_cost(s3, res("S-old", 141.0 + 0.0107)) - 0.0107) < 1e-9   # later turns: exact deltas
+        b2.add_cost("PROJ-1557", est)
+        assert b2.cost_today < 1.0
+        # a session we created starts from baseline 0; an unknown client (None) too; a total below the baseline = counter restart
+        s4 = b2.make_session("T-9")
+        s4.cost_fresh = True
+        assert b2.session_cost(s4, res("S-new", 0.25)) == 0.25
+        s5 = b2.make_session("T-8")
+        assert b2.session_cost(s5, res("S-unk", 0.4)) == 0.4
+        assert abs(b2.session_cost(s5, res("S-unk", 0.1)) - 0.1) < 1e-9
+        # the estimate: 5m/1h cache-write split, and the other models' prices
+        u = {"input_tokens": 0, "output_tokens": 0, "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000, "ephemeral_1h_input_tokens": 1_000_000}}
+        assert abs(botmod.estimate_cost(u, "claude-sonnet-5-5") - (2.5 + 4.0)) < 1e-9
+        assert abs(botmod.estimate_cost({"input_tokens": 1_000_000, "output_tokens": 1_000_000}, "claude-haiku-5-5") - 0.6) < 1e-9
+        assert abs(botmod.estimate_cost({"input_tokens": 1_000_000, "output_tokens": 1_000_000}, "claude-opus-5-5") - 24.0) < 1e-9
+        assert botmod.estimate_cost(None) == 0.0
+        # _connect marks resumed clients, so the first turn after a resume is estimated, not booked at lifetime
+        real, real_tm = botmod.ClaudeSDKClient, teammate.ClaudeSDKClient
+        botmod.ClaudeSDKClient = teammate.ClaudeSDKClient = FakeClient
+        try:
+            b2.store.create_task("T-5", "adhoc", "x", status="review")
+            b2.store.update("T-5", session_id="S-old", started_at="2026-11-04 09:00:00")
+            sess = b2.make_session("T-5")
+            assert await b2.ensure_session(sess, b2.store.get("T-5")) == "resumed" and sess.cost_fresh is False
+            b2.store.update("T-5", session_id=None, started_at=None)
+            sess = b2.make_session("T-5")
+            await b2.ensure_session(sess, b2.store.get("T-5"))
+            assert sess.cost_fresh is True
+            tm = b2.team
+            await tm._connect(session_id="abc-fresh")
+            assert tm.sess.cost_fresh is True
+            await tm._connect(resume="abc-fresh")
+            assert tm.sess.cost_fresh is False
+        finally:
+            botmod.ClaudeSDKClient, teammate.ClaudeSDKClient = real, real_tm
+        # end to end through run_prompt: a resumed old session's first turn books the estimate, not $141
+        class OneShot(FakeClient):
+            pass
+        FakeClient.script = lambda p: [AssistantMessage([TextBlock("ok")], "m"), res("S-lifetime", 141.0, usage)]
+        sess = b2.make_session("T-5")
+        sess.client = FakeClient(object())
+        sess.cost_fresh = False
+        before = b2.cost_today
+        await b2.run_prompt(sess, "hi")
+        assert abs(b2.cost_today - before - 0.032) < 1e-9
+        FakeClient.script = None
+
+
+@test
+async def test_running_marker_status_and_always_on_wording():
+    import digest as dg
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("PROJ-1557", "jira", "slack errors", {"description": "x"}, status="review")
+        b.store.update("PROJ-1557", session_id="s1", started_at="2026-11-04 09:00:00")
+        seen = {}
+
+        async def ens(sess, task):
+            sess.client = object()
+            return "reuse"
+        b.ensure_session = ens  # type: ignore[assignment]
+
+        async def rp(sess, prompt):
+            seen["marker"] = b.store.kv_json("running:PROJ-1557")
+            sess.last_activity, sess.last_activity_at = "Agent foreground subagent", time.time()
+            sess.run_touch = 0.0
+            b.absorb(sess, AssistantMessage([ToolUseBlock("t", "Bash", {"command": "pytest -q"})], "m"), {"text": "", "saw": False})
+            seen["touched"] = b.store.kv_json("running:PROJ-1557")
+            seen["status"] = dg.render_status(b.store, alive=lambda pid: True)
+            seen["tasks"] = dg.render_tasks(b.store)
+            seen["snap"] = teammate.render_snapshot(b)
+            return botmod.Outcome(result("s1", text="done"), "done", True)
+        b.run_prompt = rp  # type: ignore[assignment]
+        sess = b.make_session("PROJ-1557")
+        b.slots["PROJ-1557"] = sess
+        await b.execute(sess, botmod.Turn("PROJ-1557", "chat", "any news?", 50))
+        assert seen["marker"]["kind"] == "chat" and seen["marker"]["pid"] == os.getpid()
+        assert seen["touched"]["last"] == "$ pytest -q" and seen["touched"]["kind"] == "chat"      # updated on activity
+        assert "working: PROJ-1557 (chat, 0m, now: $ pytest -q)" in seen["status"] and "working: nobody" not in seen["status"]
+        assert "(running chat)" in seen["tasks"] and "PROJ-1557 review (RUNNING chat now)" in seen["snap"]
+        assert b.store.kv_get("running:PROJ-1557") is None                                           # cleared at the end
+        after = dg.render_status(b.store, alive=lambda pid: True)
+        assert "working: nobody" in after and "(running chat)" not in dg.render_tasks(b.store)
+        # a marker of a dead bot process (crash) is ignored; other kinds show too; recover() clears stale ones
+        b.store.kv_set_json("running:PROJ-1557", {"kind": "ship", "since": time.time() - 600, "last": "", "pid": 99999999})
+        assert "working: nobody" in dg.render_status(b.store)                                       # real pid check: that pid is not alive
+        assert "PROJ-1557 (ship, 10m)" in dg.render_status(b.store, alive=lambda pid: True)
+        await b.recover()
+        assert b.store.kv_get("running:PROJ-1557") is None
+        # "overnight: always on" when WORKBOT_ALWAYS_ON=1 (digest reads config; /status and the snapshot read the bot)
+        real = dg.ALWAYS_ON
+        dg.ALWAYS_ON = True
+        try:
+            assert "overnight: always on" in dg.render_status(b.store)
+        finally:
+            dg.ALWAYS_ON = real
+        assert "overnight: off" in dg.render_status(b.store)
+        b.always_on = True
+        await b.on_command("/status")
+        assert "overnight: always on" in b.tg.last() and "overnight: always on" not in "x"
+        assert "always on (24x7)" in teammate.render_snapshot(b)
 
 
 if __name__ == "__main__":

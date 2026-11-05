@@ -157,6 +157,20 @@ def plan_open(store, tid: str, running: bool | None) -> tuple[list[str] | None, 
     return ["claude", "--resume", row["session_id"]], None
 
 
+def fork_warning(store, tid: str, work_dir: Path, projects_root: Path | None = None) -> str | None:
+    """Text warning when the task's session has branches skipped by later writers (terminal vs bot), else None."""
+    import attach
+    import sessions
+    row = store.get(tid.upper())
+    if row is None or not row["session_id"]:
+        return None
+    f = attach.session_file(work_dir, row["session_id"], projects_root)
+    try:
+        return sessions.describe_fork(sessions.fork_report(f)) if f.is_file() else None
+    except OSError:
+        return None
+
+
 def cmd_open(tid: str) -> int:
     from config import WORK_DIR
     store = open_store()
@@ -166,6 +180,9 @@ def cmd_open(tid: str) -> int:
     if err:
         print(err, file=sys.stderr)
         return 1
+    warn = fork_warning(store, tid, WORK_DIR)
+    if warn:
+        print("⚠️  " + warn, file=sys.stderr)
     os.chdir(WORK_DIR)
     try:
         os.execvp(argv[0], argv)
