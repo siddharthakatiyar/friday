@@ -146,9 +146,20 @@ def open_store(db: Path | None = None):
     return Store(db, readonly=True)
 
 
+def resolve_task(store, tid: str):
+    """Task row for an exact id, or a bare number that uniquely matches a task id ending in -<number> ("1557" -> PROJ-1557)."""
+    tid = tid.strip().upper()
+    row = store.get(tid)
+    if row is None and tid.isdigit():
+        hits = [r for r in store.db.execute("SELECT id FROM tasks").fetchall() if str(r[0]).upper().endswith("-" + tid)]
+        if len(hits) == 1:
+            row = store.get(hits[0][0])
+    return row
+
+
 def plan_open(store, tid: str, running: bool | None) -> tuple[list[str] | None, str | None]:
     """(argv for claude, None) or (None, why not). running=None means the bot is down."""
-    row = store.get(tid.upper())
+    row = resolve_task(store, tid)
     if row is None:
         return None, f"no task {tid}"
     if not row["session_id"]:
@@ -305,7 +316,7 @@ class TranscriptFollower:
 def pick_watch_task(store, tid: str | None, alive=None) -> tuple[object | None, str]:
     """(task row, how it was chosen) or (None, why not)."""
     if tid:
-        row = store.get(tid.upper())
+        row = resolve_task(store, tid)
         if row is None:
             return None, f"no task {tid}"
         return (row, f"task {row['id']}") if row["session_id"] else (None, f"{row['id']} has no Claude session yet")
