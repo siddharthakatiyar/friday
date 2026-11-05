@@ -116,7 +116,7 @@ approval and triage cards, digests, card edits) appears live in the terminal, ev
 "you (telegram)", and what you type in the terminal goes to the teammate (or to a task) exactly like an unthreaded Telegram text
 and is mirrored to your phone as "💻 you: ...". On connect it prints the last ~30 messages. Input: plain text, `N` presses button N of
 the latest card (`[1] Allow  [2] Deny`), `@1557 text` replies to that task, `/cmd` runs a command.
-`workbot status|tasks|digest` read the DB read-only (work while the bot is down); `workbot open ID` runs `claude --resume <session>` in
+`workbot status|tasks|digest` read the DB read-only (work while the bot is down); `workbot watch [ID] [--no-follow] [-n N]` is a read-only live tail of a task session and its subagents (never writes the transcript, never starts Claude; with no ID it picks the running task); `workbot open ID` runs `claude --resume <session>` in
 `~/code`, refused while the bot is running or has queued that task. Install: symlink the shim, e.g.
 `ln -s ~/workbot/workbot ~/.local/bin/workbot`.
 

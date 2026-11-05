@@ -3349,6 +3349,82 @@ async def test_running_marker_status_and_always_on_wording():
         assert "always on (24x7)" in teammate.render_snapshot(b)
 
 
+@test
+def test_cli_watch_formats_merges_partial_lines_and_autopicks():
+    import io
+    import datetime as dt
+
+    def iso(sec):
+        return dt.datetime.fromtimestamp(1_700_000_000 + sec, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def line(typ, content, sec, **kw):
+        return json.dumps({"type": typ, "timestamp": iso(sec), "message": {"role": typ, "content": content}, **kw}) + "\n"
+
+    sid = "11111111-2222-3333-4444-555555555555"
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        main = d / f"{sid}.jsonl"
+        sub = d / sid / "subagents"
+        sub.mkdir(parents=True)
+        main.write_text(
+            line("user", "do the thing\nsecond line", 0)
+            + json.dumps({"type": "api-request", "timestamp": iso(1)}) + "\n"
+            + json.dumps({"type": "attachment", "timestamp": iso(1)}) + "\n"
+            + line("assistant", [{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "x" * 300}], 2)
+            + line("assistant", [{"type": "tool_use", "name": "Bash", "input": {"command": "ls -l\nrm"}},
+                                 {"type": "tool_use", "name": "Read", "input": {"file_path": "/a/b.py"}},
+                                 {"type": "tool_use", "name": "Agent", "input": {"description": "Explore it"}},
+                                 {"type": "tool_use", "name": "Grep", "input": {"pattern": "x"}}], 3)
+            + line("user", [{"type": "tool_result", "content": "fine"}, {"type": "tool_result", "content": "boom\nmore", "is_error": True}], 4)
+            + line("user", "<task-notification>\n<status>failed</status>\n</task-notification>", 6))
+        (sub / "agent-abcd1234.jsonl").write_text(line("assistant", [{"type": "text", "text": "sub says hi"}], 5))
+        before = main.read_bytes()
+        buf = io.StringIO()
+        cli.watch(main, follow=False, n=30, out=buf)
+        lines = buf.getvalue().splitlines()
+        hh = lambda sec: time.strftime("%H:%M:%S", time.localtime(1_700_000_000 + sec))
+        assert lines[0] == f"{hh(0)} 📨 do the thing second line"
+        assert lines[1] == f"{hh(2)} 💬 " + "x" * 200
+        assert lines[2:6] == [f"{hh(3)} 🔧 Bash: ls -l", f"{hh(3)} 🔧 Read: /a/b.py", f"{hh(3)} 🔧 Agent: Explore it", f"{hh(3)} 🔧 Grep"]
+        assert lines[6:8] == [f"{hh(4)}    ↳ ok", f"{hh(4)}    ↳ error: boom"]
+        assert lines[8] == f"{hh(5)}    [agent abcd] 💬 sub says hi"            # subagent merged by timestamp, between 4 and 6
+        assert lines[9] == f"{hh(6)} 🔔 background job failed" and len(lines) == 10      # noise skipped
+        buf = io.StringIO()
+        cli.watch(main, follow=False, n=3, out=buf)
+        assert buf.getvalue().splitlines() == lines[-3:]
+        # follow: a partial last line is held back until its newline arrives; new subagent files are picked up
+        fol = cli.TranscriptFollower(main)
+        assert len(fol.poll()) == 10 and fol.poll() == []
+        full = line("assistant", [{"type": "text", "text": "late"}], 7)
+        with open(main, "ab") as f:
+            f.write(full[:25].encode())
+        assert fol.poll() == []
+        with open(main, "ab") as f:
+            f.write(full[25:].encode())
+        assert [e[2] for e in fol.poll()] == [f"{hh(7)} 💬 late"]
+        (sub / "agent-zzzz9999.jsonl").write_text(line("assistant", [{"type": "text", "text": "new agent"}], 8))
+        assert [e[2] for e in fol.poll()] == [f"{hh(8)}    [agent zzzz] 💬 new agent"]
+        assert main.read_bytes().startswith(before)                                    # only ever read
+        # the path comes from the injectable projects dir; auto-pick prefers a running marker, then the latest session
+        from config import WORK_DIR
+        import attach
+        assert cli.watch_path(sid, d) == attach.session_file(WORK_DIR, sid, d)
+        s = Store(d / "w.db")
+        for tid, sess, upd in (("T-1", "sess-a", "2026-01-01 10:00:00"), ("T-2", "sess-b", "2026-01-02 10:00:00"), ("T-3", None, "2026-01-03 10:00:00")):
+            s.create_task(tid, "adhoc", tid, status="working")
+            s.db.execute("UPDATE tasks SET session_id=?, updated_at=? WHERE id=?", (sess, upd, tid))
+        s.db.commit()
+        row, how = cli.pick_watch_task(s, None)
+        assert row["id"] == "T-2" and "most recently" in how
+        s.kv_set_json("running:T-1", {"kind": "chat", "since": time.time(), "last": "", "pid": os.getpid()})
+        row, how = cli.pick_watch_task(s, None)
+        assert row["id"] == "T-1" and "running chat" in how
+        s.kv_set_json("running:T-1", {"kind": "chat", "since": time.time(), "last": "", "pid": 99999999})   # dead pid: ignored
+        assert cli.pick_watch_task(s, None)[0]["id"] == "T-2"
+        assert cli.pick_watch_task(s, "t-1")[0]["id"] == "T-1"
+        assert "no Claude session" in cli.pick_watch_task(s, "T-3")[1] and "no task" in cli.pick_watch_task(s, "T-9")[1]
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

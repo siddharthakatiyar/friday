@@ -5,6 +5,7 @@
   workbot status    tasks / queue / locks, straight from the DB (read-only; works while the bot is down)
   workbot tasks     open tasks, from the DB
   workbot digest    the digest, from the DB
+  workbot watch [ID] [--no-follow] [-n N]   read-only tail of what a task's Claude session (and its subagents) is doing
   workbot open ID   claude --resume <the task's session> in ~/code (refused while the bot is running that task)
 
 Chat input:  text -> teammate | N -> press button N of the latest card | @1557 text -> reply to that task | /cmd -> command
@@ -192,6 +193,179 @@ def cmd_open(tid: str) -> int:
     return 0
 
 
+# ───────────────────────────── watch: read-only tail of a task's transcript ─────────────────────────────
+
+def _first_line(text: str, n: int) -> str:
+    text = (text or "").strip()
+    line = text.splitlines()[0] if text else ""
+    return line[:n]
+
+
+def _parse_ts(ts: str | None) -> float:
+    import datetime as dt
+    try:
+        return dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _tool_summary(b: dict) -> str:
+    name, inp = b.get("name", "?"), b.get("input") or {}
+    if name == "Bash":
+        return f"Bash: {_first_line(str(inp.get('command', '')), 120)}"
+    if name in ("Read", "Edit", "Write"):
+        return f"{name}: {inp.get('file_path', '')}"
+    if name == "Agent":
+        return f"Agent: {inp.get('description', '')}"
+    return name
+
+
+def _result_text(content) -> str:
+    if isinstance(content, list):
+        return "\n".join(str(c.get("text", "")) for c in content if isinstance(c, dict))
+    return str(content or "")
+
+
+def transcript_events(obj: dict) -> list[tuple[float, str]]:
+    """One transcript line (parsed) -> [(utc epoch, text)] for the events worth showing; noise types give []."""
+    t, msg, ts = obj.get("type"), obj.get("message") or {}, _parse_ts(obj.get("timestamp"))
+    content = msg.get("content")
+    out: list[str] = []
+    if t == "assistant" and isinstance(content, list):
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "text" and (b.get("text") or "").strip():
+                out.append("💬 " + " ".join(b["text"].split())[:200])
+            elif b.get("type") == "tool_use":
+                out.append("🔧 " + _tool_summary(b))
+    elif t == "user" and isinstance(content, str):
+        if content.lstrip().startswith("<task-notification>"):
+            m = re.search(r"<status>(.*?)</status>", content)
+            out.append("🔔 background job " + ("finished" if (m and m.group(1).strip() == "completed") else "failed"))
+        elif content.strip():
+            out.append("📨 " + " ".join(content.split())[:150])
+    elif t == "user" and isinstance(content, list):
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "tool_result":
+                out.append("   ↳ error: " + _first_line(_result_text(b.get("content")), 160) if b.get("is_error") else "   ↳ ok")
+    return [(ts, o) for o in out]
+
+
+def format_watch_line(ts: float, text: str, agent: str | None = None) -> str:
+    hh = time.strftime("%H:%M:%S", time.localtime(ts)) if ts else "--:--:--"
+    return f"{hh} " + (f"   [agent {agent[:4]}] " if agent else "") + text
+
+
+class TranscriptFollower:
+    """Reads (never writes) a session's jsonl files; remembers a byte offset per file and holds back a partial last line."""
+
+    def __init__(self, main: Path):
+        self.main = main
+        self.pos: dict[Path, int] = {}
+        self.partial: dict[Path, bytes] = {}
+
+    def files(self) -> list[Path]:
+        sub = self.main.parent / self.main.stem / "subagents"
+        return [self.main] + (sorted(sub.glob("agent-*.jsonl")) if sub.is_dir() else [])
+
+    def agent_id(self, f: Path) -> str | None:
+        return None if f == self.main else f.stem[len("agent-"):]
+
+    def poll(self) -> list[tuple[float, int, str]]:
+        """New complete lines since the last poll, as (ts, order, formatted line)."""
+        out: list[tuple[float, int, str]] = []
+        for f in self.files():
+            try:
+                with open(f, "rb") as fh:
+                    size = os.fstat(fh.fileno()).st_size
+                    off = self.pos.get(f, 0)
+                    if size < off:                                  # truncated/rotated: start over
+                        off, self.partial[f] = 0, b""
+                    fh.seek(off)
+                    data = fh.read()
+            except OSError:
+                continue
+            self.pos[f] = off + len(data)
+            buf = self.partial.get(f, b"") + data
+            *lines, rest = buf.split(b"\n")
+            self.partial[f] = rest
+            for raw in lines:
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    for ts, text in transcript_events(obj):
+                        out.append((ts, len(out), format_watch_line(ts, text, self.agent_id(f))))
+        out.sort(key=lambda e: (e[0], e[1]))
+        return out
+
+
+def pick_watch_task(store, tid: str | None, alive=None) -> tuple[object | None, str]:
+    """(task row, how it was chosen) or (None, why not)."""
+    if tid:
+        row = store.get(tid.upper())
+        if row is None:
+            return None, f"no task {tid}"
+        return (row, f"task {row['id']}") if row["session_id"] else (None, f"{row['id']} has no Claude session yet")
+    import digest
+    marks = digest.running_markers(store, **({"alive": alive} if alive else {}))
+    for k, info in sorted(marks.items(), key=lambda kv: -float(kv[1].get("since") or 0)):
+        row = store.get(k)
+        if row is not None and row["session_id"]:
+            return row, f"{row['id']} (running {info.get('kind', '?')})"
+    row = store.db.execute("SELECT * FROM tasks WHERE session_id IS NOT NULL AND session_id != '' ORDER BY updated_at DESC, id LIMIT 1").fetchone()
+    return (row, f"{row['id']} (most recently updated; nothing is running)") if row else (None, "no task has a session yet")
+
+
+def watch(main: Path, follow: bool = True, n: int = 30, out=None, sleep=time.sleep, stop=lambda: False) -> None:
+    out = out or sys.stdout
+    fol = TranscriptFollower(main)
+    for _ts, _i, line in fol.poll()[-n:] if n > 0 else []:
+        print(line, file=out, flush=True)
+    while follow and not stop():
+        sleep(1.0)
+        for _ts, _i, line in fol.poll():
+            print(line, file=out, flush=True)
+
+
+def watch_path(session_id: str, projects_dir: Path | None = None) -> Path:
+    from config import WORK_DIR
+    import attach
+    root = projects_dir or (Path(os.environ["WORKBOT_PROJECTS_DIR"]) if os.environ.get("WORKBOT_PROJECTS_DIR") else None)
+    return attach.session_file(WORK_DIR, session_id, root)
+
+
+def cmd_watch(argv: list[str]) -> int:
+    follow, n, tid, i = True, 30, None, 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--no-follow":
+            follow = False
+        elif a == "-n" and i + 1 < len(argv) and argv[i + 1].isdigit():
+            n, i = int(argv[i + 1]), i + 1
+        elif not a.startswith("-") and tid is None:
+            tid = a
+        else:
+            print("usage: workbot watch [TASK-ID] [--no-follow] [-n N]", file=sys.stderr)
+            return 2
+        i += 1
+    row, how = pick_watch_task(open_store(), tid)
+    if row is None:
+        print(how, file=sys.stderr)
+        return 1
+    main = watch_path(row["session_id"])
+    print(f"watching {how}, session {row['session_id']}" + ("" if main.is_file() else " (transcript file not found yet)"))
+    if follow:
+        n = 15
+    try:
+        watch(main, follow=follow, n=n)
+    except KeyboardInterrupt:
+        print()
+    return 0
+
+
 def cmd_chat() -> int:
     try:
         import readline
@@ -279,6 +453,8 @@ def main(argv: list[str]) -> int:
         else:
             print(f"bot: {'running' if up else 'not running'}\n" + digest.render_status(store))
         return 0
+    if cmd == "watch":
+        return cmd_watch(argv[1:])
     if cmd == "open" and len(argv) == 2:
         return cmd_open(argv[1])
     print(__doc__)

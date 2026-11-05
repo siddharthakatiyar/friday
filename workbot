@@ -1,4 +1,4 @@
 #!/bin/bash
-# `workbot chat|status|tasks|digest|open ID`: symlink this into ~/.local/bin (see README). Works from any directory.
+# `workbot chat|status|tasks|digest|watch|open ID`: symlink this into ~/.local/bin (see README). Works from any directory.
 UV="$(command -v uv || echo "$HOME/.local/bin/uv")"
 exec "$UV" run --project "$HOME/workbot" --frozen python "$HOME/workbot/cli.py" "$@"
