@@ -417,7 +417,8 @@ class Bot:
             "ask_human",
             "Ask Owner a question on Telegram and wait for his reply (blocks up to 4h). Use for decisions, "
             "missing context, or anything you would otherwise guess. One short, specific question; offer `choices` "
-            "when the answer is one of a few options. Never include code, diffs or secrets.",
+            "when the answer is one of a few options. Never include code, diffs or secrets. Light markdown renders "
+            "(bold, bullets, `code`); no tables, no paragraph over ~3 lines.",
             {
                 "type": "object",
                 "properties": {
@@ -434,7 +435,9 @@ class Bot:
         @tool(
             "notify",
             "Send Owner a short one-way status update on Telegram (does not wait). Use sparingly: milestone "
-            "reached, blocked, deployed. Never include code, diffs or secrets.",
+            "reached, blocked, deployed. Never include code, diffs or secrets. Format for a phone: one-line headline, "
+            "then short one-fact bullets (lists of >3 items on separate lines, never inline), blank line between "
+            "sections, no tables, no paragraph over ~3 lines. Light markdown renders.",
             {"text": str},
         )
         async def notify(args: dict) -> dict:

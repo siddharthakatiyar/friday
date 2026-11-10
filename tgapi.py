@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+import tgformat
+
 log = logging.getLogger("workbot")
 
 
@@ -17,23 +19,43 @@ class Telegram:
         self.chat_id = chat_id
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(70.0, connect=10.0))
 
-    async def call(self, method: str, **params: Any) -> Any:
+    async def _post(self, method: str, params: dict[str, Any]) -> tuple[Any, int | None, str]:
+        """-> (result or None, error_code, description). Retries 429s and network errors."""
         for attempt in range(5):
             try:
                 r = await self.http.post(f"{self.base}/{method}", json=params)
                 d = r.json()
                 if d.get("ok"):
-                    return d["result"]
+                    return d["result"], None, ""
                 if d.get("error_code") == 429:
                     await asyncio.sleep(d.get("parameters", {}).get("retry_after", 3))
                     continue
-                log.warning("telegram %s failed: %s", method, d.get("description"))
-                return None
+                return None, d.get("error_code"), str(d.get("description") or "")
             except (httpx.HTTPError, ValueError) as e:
                 # never log str(e): some httpx errors embed the URL, which holds the token
                 log.warning("telegram %s error: %s", method, type(e).__name__)
                 await asyncio.sleep(2 * (attempt + 1))
-        return None
+        return None, None, "network"
+
+    async def call(self, method: str, **params: Any) -> Any:
+        result, code, desc = await self._post(method, params)
+        if result is None and code is not None:
+            log.warning("telegram %s failed: %s", method, desc)
+        return result
+
+    @staticmethod
+    def _is_parse_error(code: int | None, desc: str) -> bool:
+        return code == 400 and "parse entities" in desc.lower()
+
+    async def _send_formatted(self, method: str, html_text: str, plain_text: str, **params: Any) -> Any:
+        """HTML first; if Telegram rejects the markup, resend as plain text. A message is never dropped."""
+        result, code, desc = await self._post(method, {**params, "text": html_text, "parse_mode": "HTML"})
+        if result is None and self._is_parse_error(code, desc):
+            log.warning("telegram %s: HTML rejected (%s); resending as plain text", method, desc)
+            result, code, desc = await self._post(method, {**params, "text": plain_text})
+        if result is None and code is not None:
+            log.warning("telegram %s failed: %s", method, desc)
+        return result
 
     async def call_multipart(self, method: str, data: dict[str, Any], file_field: str, path: Path) -> Any:
         """multipart/form-data upload (sendPhoto / sendDocument). Single attempt + one 429 retry."""
@@ -59,16 +81,15 @@ class Telegram:
 
     async def send_ids(self, text: str, buttons: list[list[tuple[str, str]]] | None = None) -> list[int]:
         """Send (chunked at 3900 chars); returns every message_id sent. Buttons go on the last chunk."""
-        text = text or "(empty)"
-        chunks = [text[i : i + 3900] for i in range(0, len(text), 3900)]
+        chunks = tgformat.html_chunks(text or "(empty)")
         ids: list[int] = []
-        for i, chunk in enumerate(chunks):
-            params: dict[str, Any] = {"chat_id": self.chat_id, "text": chunk, "disable_web_page_preview": True}
+        for i, (html_text, plain_text) in enumerate(chunks):
+            params: dict[str, Any] = {"chat_id": self.chat_id, "disable_web_page_preview": True}
             if buttons and i == len(chunks) - 1:
                 params["reply_markup"] = {
                     "inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in buttons]
                 }
-            msg = await self.call("sendMessage", **params)
+            msg = await self._send_formatted("sendMessage", html_text, plain_text, **params)
             if msg:
                 ids.append(msg["message_id"])
         return ids
@@ -118,7 +139,9 @@ class Telegram:
         await self.call("sendChatAction", chat_id=self.chat_id, action="typing")
 
     async def edit(self, message_id: int, text: str) -> None:
-        await self.call("editMessageText", chat_id=self.chat_id, message_id=message_id, text=text[:4000])
+        html_text, plain_text = tgformat.html_chunks(text or "(empty)")[0]
+        await self._send_formatted("editMessageText", html_text, plain_text,
+                                   chat_id=self.chat_id, message_id=message_id)
 
     async def answer_callback(self, cb_id: str, text: str = "") -> None:
         await self.call("answerCallbackQuery", callback_query_id=cb_id, text=text)

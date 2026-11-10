@@ -2354,7 +2354,7 @@ def test_voice_and_user_facing_templates_sound_like_one_teammate():
     for new in ("I'm online", "I couldn't get this started", "I've hit my usage limit", "number {self.position(t)} in line",
                 "Want me to take it?", "I need your OK before I do this"):
         assert new in src, new
-    assert "Telegram" in prompts.team_rules() and "no markdown" in prompts.team_rules()
+    assert "Telegram" in prompts.team_rules() and "no tables" in prompts.team_rules()
 
 
 # ───────────────────────── always-on (WORKBOT_ALWAYS_ON) ─────────────────────────
@@ -3483,6 +3483,127 @@ def test_cli_watch_formats_merges_partial_lines_and_autopicks():
         assert cli.pick_watch_task(s, None)[0]["id"] == "T-2"
         assert cli.pick_watch_task(s, "t-1")[0]["id"] == "T-1"
         assert "no Claude session" in cli.pick_watch_task(s, "T-3")[1] and "no task" in cli.pick_watch_task(s, "T-9")[1]
+
+
+# ───────────────────────── tgformat: markdown -> Telegram HTML ─────────────────────────
+
+@test
+def test_tgformat_bold_italic_code_link_heading_bullets():
+    import tgformat as tf
+    r = tf.render("# Title\n**Done** and *soft* and _also_ `x < y` [docs](https://a.b/c?d=1&e=2)\n- one\n* two\n  - nested")
+    assert r.startswith("<b>Title</b>\n")
+    assert "<b>Done</b>" in r and "<i>soft</i>" in r and "<i>also</i>" in r and "<code>x &lt; y</code>" in r
+    assert '<a href="https://a.b/c?d=1&amp;e=2">docs</a>' in r
+    assert "\n• one\n• two\n  • nested" in r
+
+
+@test
+def test_tgformat_table_becomes_bullet_lines():
+    import tgformat as tf
+    r = tf.render("| Service | Lost | Dupes | Mem | Verdict |\n|---|---|---|---|---|\n| `tools` | 0 | 5 | 27 MiB | Pass |\n| agg | 1 | 0 | 3 MiB | Fail |")
+    assert r == "• <code>tools</code>: lost 0, dupes 5, mem 27 MiB, Pass\n• agg: lost 1, dupes 0, mem 3 MiB, Fail", r
+    assert "|" not in r and "<pre>" not in r
+
+
+@test
+def test_tgformat_underscores_and_ids_are_not_italic():
+    import tgformat as tf
+    for t in ("acme_cronjob and SLACK_ERROR_WEBHOOK", "T-3 asm_aggregator_v2 PROJ-1558", "a * b * c", "src/*.py and *.ts"):
+        assert "<i>" not in tf.render(t), t
+    assert tf.render("acme_cronjob") == "acme_cronjob"
+    assert tf.render("(_x_) and _y_.") == "(<i>x</i>) and <i>y</i>."
+    assert tf.render("`a_b_c` _ok_") == "<code>a_b_c</code> <i>ok</i>"
+
+
+@test
+def test_tgformat_escapes_html_and_fences():
+    import tgformat as tf
+    assert tf.render("a < b & c > d <ok>") == "a &lt; b &amp; c &gt; d &lt;ok&gt;"
+    r = tf.render("before\n```py\nif a<b: **x** & y\n```\nafter **b**")
+    assert r == "before\n<pre>if a&lt;b: **x** &amp; y</pre>\nafter <b>b</b>", r
+    assert tf.render("```\nunclosed <b>") == "<pre>unclosed &lt;b&gt;</pre>"
+
+
+@test
+def test_tgformat_chunks_on_lines_and_never_split_tags():
+    import re
+    import tgformat as tf
+    text = "\n".join(f"- **item {i}** with `code_{i}` & <x>" for i in range(400))
+    parts = tf.html_chunks(text)
+    assert len(parts) > 1
+    for h, plain in parts:
+        assert len(h) <= tf.HARD_LIMIT and len(plain) <= tf.HARD_LIMIT
+        assert h.count("<b>") == h.count("</b>") and h.count("<code>") == h.count("</code>")
+        assert not re.search(r"&(?![a-z]+;)", h) and not h.rstrip().endswith(("<", "&amp", "&lt"))
+    assert all(src.count("\n") >= 0 for src in tf.chunk_source(text))
+    assert "\n".join(tf.chunk_source(text)) == text                      # lossless, only split at line boundaries
+    # a fence cut by a chunk boundary is closed and reopened, so each piece renders as a <pre>
+    fenced = "```\n" + "\n".join(f"line {i} <" for i in range(1000)) + "\n```"
+    ps = tf.html_chunks(fenced)
+    assert len(ps) > 1 and all(h.startswith("<pre>") and h.endswith("</pre>") for h, _ in ps)
+    # a single huge line is hard-split rather than looping or overflowing
+    assert all(len(c) <= tf.CHUNK for c in tf.chunk_source("x" * 10000))
+    assert sum(len(c) for c in tf.chunk_source("x" * 10000)) == 10000
+    # entity-heavy text re-splits so the converted size stays under Telegram's limit
+    assert all(len(h) <= tf.HARD_LIMIT for h, _ in tf.html_chunks("&\n" * 3000))
+
+
+@test
+def test_tgformat_plain_fallback_strips_symbols():
+    import tgformat as tf
+    p = tf.to_plain("# Head\n**Done** `x` _y_ [d](https://a.b)\n- a & b <c>\n| h | v |\n|---|---|\n| k | 1 |\n```\ncode\n```")
+    assert p == "Head\nDone x y d (https://a.b)\n• a & b <c>\n• k: v 1\ncode", p
+
+
+@test
+async def test_telegram_html_send_falls_back_to_plain_and_never_logs_token():
+    import logging
+    import tgapi
+    tg = tgapi.Telegram("TEST-TOKEN-NOT-REAL", 1)
+    sent: list[dict] = []
+
+    async def post(method, params):
+        sent.append(params)
+        if params.get("parse_mode") == "HTML":
+            return None, 400, "Bad Request: can't parse entities: Unsupported start tag at byte offset 3"
+        return {"message_id": 7}, None, ""
+    tg._post = post
+    ids = await tg.send_ids("**hi** a<b")
+    assert ids == [7] and len(sent) == 2
+    assert sent[0]["parse_mode"] == "HTML" and sent[0]["text"] == "<b>hi</b> a&lt;b"
+    assert "parse_mode" not in sent[1] and sent[1]["text"] == "hi a<b"
+    # other 400s (e.g. message not modified) are not retried as plain text
+    sent.clear()
+
+    async def post2(method, params):
+        sent.append(params)
+        return None, 400, "Bad Request: message is not modified"
+    tg._post = post2
+    await tg.edit(5, "x")
+    assert len(sent) == 1
+    # transport errors log the exception type only, never str(e) (which can embed the token URL)
+    import httpx
+    records: list[str] = []
+
+    class H(logging.Handler):
+        def emit(self, rec): records.append(rec.getMessage())
+    h = H()
+    logging.getLogger("workbot").addHandler(h)
+    tg2 = tgapi.Telegram("SECRET-TOKEN-XYZ", 1)
+
+    async def boom(url, json=None):
+        raise httpx.ConnectError("failed for https://api.telegram.org/botSECRET-TOKEN-XYZ/sendMessage")
+    tg2.http.post = boom
+    real_sleep = asyncio.sleep
+
+    async def nosleep(_): return None
+    tgapi.asyncio.sleep = nosleep
+    try:
+        assert await tg2.call("sendMessage", chat_id=1, text="x") is None
+    finally:
+        tgapi.asyncio.sleep = real_sleep
+        logging.getLogger("workbot").removeHandler(h)
+    assert records and all("SECRET" not in r for r in records) and any("ConnectError" in r for r in records)
 
 
 if __name__ == "__main__":
