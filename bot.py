@@ -2019,7 +2019,7 @@ class Bot:
         """The text of the message he is replying to (Telegram includes it), for the teammate's context."""
         q = msg.get("reply_to_message") or {}
         t = (q.get("text") or q.get("caption") or "").strip()
-        return short(t, 400) if t else None
+        return short(t, 4000) if t else None     # the whole message (Telegram caps text at 4096); a 400-char cut hid numbered points
 
     async def on_message(self, msg: dict) -> None:
         if msg.get("voice") or msg.get("audio"):

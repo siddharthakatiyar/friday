@@ -9,6 +9,7 @@ short "💻 you: ..." line. Button presses go through Bot.on_callback, exactly l
 Protocol: newline-delimited JSON over state/workbot.sock (mode 0600, peer uid checked).
   client -> bot  {"type":"hello"}  {"type":"text","text":..,"reply_to":ref|null,"task":id|null}
                  {"type":"button","ref":ref,"index":n}  (0-based)  {"type":"is_running","id":ID}
+                 {"type":"say","task":id,"text":..}  (post about a task via the bot; replies route to that task)
   bot -> client  {"type":"msg","ref","text","tag","who","buttons":[labels],"ts"}  {"type":"you","via","text","ts"}
                  {"type":"edit","ref","text"}  {"type":"backlog_end"}  {"type":"is_running",...}  {"type":"error","error"}
 Button callback data never leaves the bot: clients send (ref, index) and the bot looks the data up."""
@@ -196,6 +197,16 @@ class IPC:
             self.broadcast_you(f"tapped {label}", "terminal")
             await bot.on_callback({"id": f"ipc-{int(time.time() * 1000)}", "data": data,
                                    "message": {"message_id": ref, "text": self.texts.get(ref, "")}})
+        elif kind == "say":
+            # an outside script (e.g. a Claude Code session) posting about a task through the bot, so his replies
+            # to it route back to that task instead of landing on the teammate with no thread
+            tid = self.resolve_task(str(msg.get("task") or ""))
+            text = str(msg.get("text") or "").strip()
+            if not tid or not text:
+                self._reply(writer, {"type": "error", "error": "say needs a known task and text"})
+                return
+            ref = await bot.say(tid, text, kind="report")
+            self._reply(writer, {"type": "said", "ref": ref, "task": tid})
         elif kind == "is_running":
             tid = str(msg.get("id") or "").strip().upper()
             running = tid in bot.slots or any(t.task_id == tid and t.kind != "chat" for t in bot.turns)
