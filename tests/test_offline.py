@@ -1062,6 +1062,22 @@ def test_network_failure_classifier():
 
 
 @test
+async def test_parked_chat_turn_survives_restart():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("P-1", "jira", "p", status="interrupted")
+        later = time.time() + 600
+        b.enqueue_turn("P-1", "chat", "keep going", 5, not_before=later)
+        assert b.store.kv_json("parked:P-1")["kind"] == "chat"
+        b2 = new_bot(Path(d))                      # a restart: fresh in-memory list from the same DB
+        b2.restore_queue()
+        got = [t for t in b2.turns if t.task_id == "P-1"]
+        assert len(got) == 1 and got[0].kind == "chat" and got[0].prompt == "keep going" and got[0].not_before == later
+        b2.restore_queue()                         # idempotent
+        assert len([t for t in b2.turns if t.task_id == "P-1"]) == 1
+
+
+@test
 async def test_network_failure_requeue():
     msg = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
     noon = dt.datetime(2026, 11, 4, 12, 0)

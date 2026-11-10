@@ -1128,6 +1128,7 @@ class Bot:
         fresh = bool(task) and not (task["session_id"] or task["started_at"])
         try:
             if task:
+                self.store.kv_set(f"parked:{tid}", None)
                 if turn.kind != "chat":
                     self.store.kv_set(f"pending:{tid}", None)
                     self.store.kv_set(f"interrupted_from:{tid}", None)
@@ -1471,6 +1472,10 @@ class Bot:
             self.store.set_status(tid, "shipping", priority=priority)
         if not_before and tid != "chat":
             self.store.kv_set(f"not_before:{tid}", repr(not_before))
+            if kind not in ("work", "fix", "prreview"):
+                # a parked chat/ship turn (rate limit, network) has no `queued` row; persist it so a restart keeps it
+                self.store.kv_set_json(f"parked:{tid}", {"kind": kind, "prompt": prompt, "priority": priority,
+                                                          "not_before": not_before})
         self.turns.append(t)
         self.wake.set()
         return t
@@ -1482,6 +1487,17 @@ class Bot:
             p = self.store.kv_json(f"pending:{r['id']}", {}) or {}
             nb = float(self.store.kv_get(f"not_before:{r['id']}", "0") or 0)
             self.turns.append(Turn(r["id"], p.get("kind", "work"), p.get("prompt"), r["priority"], next(self.seq), nb))
+        have = {t.task_id for t in self.turns}
+        for k, v in self.store.db.execute("SELECT k, v FROM kv WHERE k LIKE 'parked:%'").fetchall():
+            tid = k.split(":", 1)[1]
+            try:
+                p = json.loads(v or "{}")
+            except ValueError:
+                p = {}
+            if tid in have or not p.get("kind") or not self.store.get(tid):
+                continue
+            self.turns.append(Turn(tid, p["kind"], p.get("prompt"), int(p.get("priority") or 0), next(self.seq),
+                                   float(p.get("not_before") or 0)))
         self.wake.set()
         return len(self.store.queue())
 
