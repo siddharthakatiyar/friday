@@ -1046,6 +1046,66 @@ async def test_rate_limit_pause_and_requeue():
 
 
 @test
+def test_network_failure_classifier():
+    import httpx
+    import netcheck as nc
+    for t in ("API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)", "connect ECONNREFUSED 1.2.3.4:443",
+              "read ECONNRESET", "ETIMEDOUT", "Claude Code couldn't reach Anthropic to load your organization's settings (could not connect)"):
+        assert nc.is_network_failure(t), t
+    assert not nc.is_network_failure("all done, PR is up") and not nc.is_network_failure("") and not nc.is_network_failure(None)
+    assert nc.is_network_failure(httpx.ConnectError("x")) and nc.is_network_failure(ConnectionResetError("x"))
+    assert nc.is_network_failure(RuntimeError("getaddrinfo ENOTFOUND api.anthropic.com")) and not nc.is_network_failure(ValueError("bad"))
+    assert nc.net_decision(0, False) == "wait" and nc.net_decision(4, False) == "wait"
+    assert nc.net_decision(0, True) == "retry" and nc.net_decision(3, True) == "retry" and nc.net_decision(4, True) == "giveup"
+    g = nc.backoff_delays()
+    assert [next(g) for _ in range(6)] == [30, 60, 120, 240, 300, 300]
+
+
+@test
+async def test_network_failure_requeue():
+    msg = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+    noon = dt.datetime(2026, 11, 4, 12, 0)
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        state = {"up": False}
+
+        async def probe():
+            return state["up"]
+        b.net_probe = probe
+
+        async def nosleep(_):
+            state["up"] = True
+        b.net_sleep = nosleep
+        b.store.create_task("N-1", "jira", "n", status="working")
+        err = botmod.Outcome(result("s", is_error=True, subtype="error_during_execution", text=msg), msg, True)
+        turn = botmod.Turn("N-1", "work", None, 0)
+        # network down: parked, status not error/review, one pause note, one resume note, then runnable again
+        await fin(b, turn, b.store.get("N-1"), "queued", err)
+        assert b.store.get("N-1")["status"] == "queued" and b.net_down and b.turns[-1].task_id == "N-1"
+        assert b.store.kv_get("netfail:N-1") is None                      # not counted while the network is down
+        assert any(e["text"].startswith("interrupted by a network failure") for e in b.store.recent_events("N-1", 5))
+        assert b.pick_turn(noon) is None
+        await b.net_watcher
+        assert not b.net_down and b.pick_turn(noon).task_id == "N-1"
+        sent = [m[1] for m in b.tg.sent]
+        assert sum("Network is down" in m for m in sent) == 1 and sum("Network is back" in m for m in sent) == 1
+        # network up but the turn keeps failing: counted, re-queued 4 times, 5th falls back to the normal error path
+        b.turns.clear()
+        for i in range(4):
+            await fin(b, turn, b.store.get("N-1"), "queued", err)
+            assert b.store.get("N-1")["status"] == "queued" and b.store.kv_get("netfail:N-1") == str(i + 1)
+            assert b.turns[-1].not_before > time.time()
+            b.turns.clear()
+        await fin(b, turn, b.store.get("N-1"), "queued", err)
+        assert b.store.get("N-1")["status"] == "error" and not b.turns and b.store.kv_get("netfail:N-1") is None
+        # a crash exception of network class is detected too; a normal reply that merely mentions ENOTFOUND is not
+        crash = botmod.Outcome(None, "turn crashed: ConnectError: ENOTFOUND", False)
+        assert botmod.Bot.is_network_failed(crash)
+        assert not botmod.Bot.is_network_failed(botmod.Outcome(result(text="fixed the ENOTFOUND bug"), "fixed the ENOTFOUND bug", True))
+        assert not botmod.Bot.is_network_failed(botmod.Outcome(result(is_error=True, text="boom"), "boom", True))
+
+
+@test
 async def test_self_review_rounds():
     import review
     with tempfile.TemporaryDirectory() as d:

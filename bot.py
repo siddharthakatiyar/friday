@@ -60,6 +60,7 @@ import devpolicy
 import ipc
 import logwatch
 import morning
+import netcheck
 import porting
 import prreview
 import prs
@@ -313,6 +314,10 @@ class Bot:
         self.rl: dict = {}                          # last RateLimitInfo
         self.rl_until = 0.0                         # epoch: no new turns before this
         self.rl_notified = 0.0
+        self.net_down = False                       # network unreachable: no new turns until the watcher sees it back
+        self.net_watcher: asyncio.Task | None = None
+        self.net_probe = netcheck.reachable         # injectable for tests
+        self.net_sleep = asyncio.sleep
         self.started_at = dt.datetime.now()
         self.quit_at = compute_quit_at(self.started_at)
         self.cost_today = self.store.day_cost()
@@ -1173,6 +1178,8 @@ class Bot:
             await self.finish_turn(sess, turn, task, prev, out)
         except Exception as e:
             log.exception("execute failed for %s", tid)
+            if netcheck.is_network_failure(e) and not sess.stop_requested and await self.requeue_network(sess, turn, None, e):
+                return
             if task:
                 self.store.set_status(tid, "error")
                 self.store.add_event(tid, "error", f"{type(e).__name__}: {short(e, 300)}")
@@ -1210,6 +1217,59 @@ class Bot:
         else:
             await self.resume_task(tid)
         return "retrying"
+
+    @staticmethod
+    def is_network_failed(out: "Outcome") -> bool:
+        """The turn ended on a network-class failure (an error result, a crash, or an 'API Error' text), not a normal reply."""
+        r = out.result
+        if r is not None and not r.is_error and not out.text.lstrip().startswith("API Error"):
+            return False
+        if r is None and not (out.text.startswith("turn crashed") or out.text.lstrip().startswith("API Error")):
+            return False
+        return netcheck.is_network_failure(f"{(r.errors or '') if r else ''} {out.text}")
+
+    async def requeue_network(self, sess: "Session", turn: Turn, out: Outcome | None, exc: BaseException | None = None) -> bool:
+        """Park the same turn until the network is back (like the rate-limit pause). False = give up: use the error path."""
+        tid = turn.task_id
+        n = int(self.store.kv_get(f"netfail:{tid}", "0") or 0)
+        up = await self.net_probe()
+        what = type(exc).__name__ if exc else "network error"
+        decision = netcheck.net_decision(n, up)
+        if decision == "giveup":
+            self.store.kv_set(f"netfail:{tid}", None)
+            if tid != "chat":
+                self.store.add_event(tid, "note", f"network errors x{n + 1} with the network reachable; giving up on auto-retry")
+            return False
+        if decision == "retry":
+            self.store.kv_set(f"netfail:{tid}", str(n + 1))
+        not_before = time.time() + (netcheck.BACKOFF_START if decision == "retry" else 0)
+        if decision == "wait":
+            self.start_net_watch()
+        if tid != "chat":
+            self.store.set_status(tid, "interrupted")
+            self.store.add_event(tid, "note", f"interrupted by a network failure ({what}); re-queued"
+                                              f"{' until the network is back' if decision == 'wait' else f' (attempt {n + 2})'}")
+        self.enqueue_turn(tid, turn.kind, turn.prompt, turn.priority, not_before=not_before)
+        return True
+
+    def start_net_watch(self) -> None:
+        """Mark the network down (blocks new turns) and poll with backoff; one note when it pauses, one when it resumes."""
+        if self.net_down:
+            return
+        self.net_down = True
+        self.net_watcher = asyncio.get_running_loop().create_task(self._net_watch())
+
+    async def _net_watch(self) -> None:
+        try:
+            await self.tg.send("📡 Network is down, so I've paused. I'll resume on my own when it's back.")
+            for delay in netcheck.backoff_delays():
+                await self.net_sleep(delay)
+                if await self.net_probe():
+                    break
+        finally:
+            self.net_down = False
+            self.wake.set()
+        await self.tg.send("▶️ Network is back: resuming.")
 
     async def requeue_rate_limited(self, sess: "Session", turn: Turn, out: Outcome) -> None:
         tid = turn.task_id
@@ -1294,6 +1354,11 @@ class Bot:
 
     async def finish_turn(self, sess: "Session", turn: Turn, task, prev: str | None, out: Outcome) -> None:
         tid = turn.task_id
+        if self.is_network_failed(out) and not sess.stop_requested:
+            if await self.requeue_network(sess, turn, out):
+                return
+        elif task is not None:
+            self.store.kv_set(f"netfail:{tid}", None)
         if task is None:  # scratch chat
             if out.result and out.result.session_id:
                 self._store_session_id(tid, out.result.session_id)
@@ -1443,7 +1508,7 @@ class Bot:
 
     def turn_allowed(self, t: Turn, now: dt.datetime | None = None) -> bool:
         now = now or dt.datetime.now()
-        if self.rl_paused():
+        if self.rl_paused() or self.net_down:
             return False
         if t.not_before and t.not_before > time.time():
             return False
