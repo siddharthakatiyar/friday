@@ -337,6 +337,9 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         sess = bot.slots.get(tid)
         if sess:
             L.append(f"running now ({sess.kind}): {sess.last_activity or '-'}")
+        steps = recent_activity(row["session_id"])
+        if steps:
+            L.append("its last steps (from its transcript; real progress even when it sends no notes):\n  " + "\n  ".join(steps))
         for t in bot.ordered_turns():
             if t.task_id == tid:
                 L.append(f"queued: {t.kind}" + (f" (waiting: {bot.wait_reason(tid)})" if bot.wait_reason(tid) else ""))
@@ -545,7 +548,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "list_tasks": ("List the open tasks (id, status, title, repo@branch, PR and CI state, last summary line). "
                        "include_closed=true adds recently finished ones.", _obj({"include_closed": Bo}), list_tasks),
         "task_detail": ("Everything about one task: status, repo/branch, PR state, what it is doing now, locks, pending "
-                        "question, description, last summary and recent events.", _obj(idp, ("id",)), task_detail),
+                        "question, description, last summary, recent events, and its last steps from its transcript (use these to say "
+                        "what it is actually doing; notes alone undercount progress).", _obj(idp, ("id",)), task_detail),
         "start_task": ("Start (queue) a Jira ticket or an existing task. notes = extra context from him (e.g. 'keep it small').",
                        _obj({**idp, "notes": S}, ("id",)), start_task),
         "create_task": ("Create a new ad-hoc task for code work and queue it. description must be self-contained (what he "
@@ -616,6 +620,46 @@ def build_team_mcp(bot: Any):
 
 
 # ───────────────────────────── the teammate loop ─────────────────────────────
+
+def recent_activity(session_id: str | None, n: int = 12) -> list[str]:
+    """The task agent's last few steps (tool descriptions / short texts, local time) from the tail of its transcript,
+    so 'what is it doing' isn't answered from progress notes alone (it can work for an hour without a note)."""
+    if not session_id:
+        return []
+    hits = sorted(Path("~/.claude/projects").expanduser().glob(f"*/{session_id}.jsonl"),
+                  key=lambda p: p.stat().st_mtime, reverse=True)
+    if not hits:
+        return []
+    try:
+        with open(hits[0], "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - 600_000))
+            lines = fh.read().decode("utf-8", "replace").splitlines()[1:]
+    except OSError:
+        return []
+    out: list[str] = []
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") != "assistant":
+            continue
+        try:
+            when = dt.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).astimezone().strftime("%H:%M")
+        except (KeyError, ValueError):
+            when = "?"
+        for c in (d.get("message") or {}).get("content") or []:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "tool_use":
+                i = c.get("input") or {}
+                what = i.get("description") or i.get("text") or str(i.get("command") or "")[:100] or c.get("name", "")
+                out.append(f"{when} {c.get('name', '')}: {short(what, 160)}")
+            elif c.get("type") == "text" and c.get("text", "").strip():
+                out.append(f"{when} said: {short(c['text'], 200)}")
+    return out[-n:]
+
 
 class Teammate:
     def __init__(self, bot: Any) -> None:
