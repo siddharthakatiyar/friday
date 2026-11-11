@@ -316,6 +316,7 @@ class Bot:
         self.rl_notified = 0.0
         self.net_down = False                       # network unreachable: no new turns until the watcher sees it back
         self.net_watcher: asyncio.Task | None = None
+        self.stall_timeout = 75 * 60                # run_prompt watchdog (s)
         self.net_probe = netcheck.reachable         # injectable for tests
         self.net_sleep = asyncio.sleep
         self.started_at = dt.datetime.now()
@@ -1007,11 +1008,24 @@ class Bot:
         try:
             assert sess.client
             await sess.client.query(prompt)
-            async for m in sess.client.receive_messages():
+            it = sess.client.receive_messages().__aiter__()
+            while True:
+                try:
+                    # watchdog: a CLI that goes silent this long without finishing is stuck (lost result), not working
+                    m = await asyncio.wait_for(it.__anext__(), timeout=self.stall_timeout)
+                except StopAsyncIteration:
+                    break
+                except TimeoutError:
+                    log.warning("turn stalled: no message for %ds", self.stall_timeout)
+                    acc["text"] = (f"turn stalled: no output from the agent for {self.stall_timeout // 60} min, so I "
+                                   "stopped waiting. Check its state before resuming.")
+                    break
                 r = self.absorb(sess, m, acc)
                 if r is None:
                     continue
-                if self.injected_result(r):
+                if self.injected_result(r) and not (r.is_error or netcheck.is_network_failure(r.result or "")):
+                    # (an injected turn that ERRORED, e.g. ENOTFOUND, leaves the CLI idle: our own result never comes, so
+                    # it ends this turn; skipping it hung PROJ-1557 for 14 hours on 2026-11-10)
                     # The CLI injects turns of its own (e.g. "background task didn't finish before the previous session
                     # ended"): that turn's ResultMessage is NOT the answer to our prompt. Taking it as the end of the turn
                     # gave the 1-second "(no summary)" turns. Keep reading for our own result.
