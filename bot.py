@@ -319,6 +319,10 @@ class Bot:
         self.stall_timeout = 75 * 60                # run_prompt watchdog (s)
         self.net_probe = netcheck.reachable         # injectable for tests
         self.net_sleep = asyncio.sleep
+        self.live_interval = 90.0                   # live progress message: seconds between edits
+        self.live_sleep = asyncio.sleep             # injectable for tests
+        self.live_now = dt.datetime.now             # injectable for tests
+        self.live_steps = teammate.recent_activity  # injectable for tests
         self.started_at = dt.datetime.now()
         self.quit_at = compute_quit_at(self.started_at)
         self.cost_today = self.store.day_cost()
@@ -1580,14 +1584,104 @@ class Bot:
                 return t
         return None
 
+    # ── live progress message: one quiet, periodically edited message per running task turn ──
+    def live_enabled(self) -> bool:
+        return self.store.kv_get("live_progress", "1") != "0"
+
+    @staticmethod
+    def fence(steps: list[str], empty: str) -> str:
+        return "```\n" + ("\n".join(x.replace("```", "ˌˌˌ") for x in steps) if steps else empty) + "\n```"
+
+    async def live_text(self, tid: str, header: str, n: int = 6) -> str:
+        row = self.store.get(tid)
+        sid = row["session_id"] if row else None
+        steps = await asyncio.to_thread(self.live_steps, sid, n) if sid else []
+        return f"{header}\n{self.fence(steps, 'starting…')}\n— {tid}"
+
+    async def live_start(self, sess: "Session", turn: Turn) -> dict | None:
+        """Send the live message and start its updater. None when it doesn't apply (teammate/chat/log pseudo ids, no task
+        row, toggled off). Pair every call with live_stop() in a finally."""
+        tid = turn.task_id
+        if tid in NO_TAG or self.store.get(tid) is None or not self.live_enabled():
+            return None
+        try:
+            text = await self.live_text(tid, f"🔄 {tid} working — live steps")
+            mid = await self.say(tid, text, kind="live")
+        except Exception as e:
+            log.warning("live progress start failed: %s", type(e).__name__)
+            return None
+        if mid is None:
+            return None
+        live: dict = {"tid": tid, "mid": mid, "sess": sess, "last": text}
+        live["task"] = asyncio.create_task(self.live_loop(live))
+        return live
+
+    async def live_edit(self, live: dict, header: str) -> None:
+        text = await self.live_text(live["tid"], header)
+        if text == live["last"]:
+            return                                   # Telegram would answer 400 "message is not modified"
+        live["last"] = text
+        await self.tg.edit(live["mid"], text)
+
+    async def live_loop(self, live: dict) -> None:
+        tid = live["tid"]
+        while True:
+            await self.live_sleep(self.live_interval)
+            if not self.live_enabled():
+                continue
+            try:
+                await self.live_edit(live, f"🔄 {tid} working — live steps")
+            except Exception as e:
+                log.warning("live progress edit failed: %s", type(e).__name__)
+
+    async def live_stop(self, live: dict | None) -> None:
+        """Always cancel the updater (normal end, exception, /stop, park, re-queue, shutdown), then one final edit."""
+        if live is None:
+            return
+        live["task"].cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await live["task"]
+        if not self.live_enabled():
+            return
+        tid = live["tid"]
+        head = (f"🛑 {tid} turn stopped at " if live["sess"].stop_requested else f"✅ {tid} turn finished at ") + f"{self.live_now():%H:%M}"
+        try:
+            await asyncio.wait_for(self.live_edit(live, head), timeout=10)
+        except Exception as e:
+            log.warning("live progress final edit failed: %s", type(e).__name__)
+
+    async def progress_command(self, arg: str) -> None:
+        """/progress [ID]: the last ~15 steps of one task, or of every running task."""
+        import cli
+        if arg:
+            row = cli.resolve_task(self.store, arg.split()[0])
+            if row is None:
+                await self.tg.send(f"I don't have a task called {arg.split()[0].upper()}.")
+                return
+            tids = [row["id"]]
+        else:
+            tids = [t for t in self.slots if t not in NO_TAG]
+            if not tids:
+                await self.tg.send("Nothing is running.")
+                return
+        for tid in tids:
+            row = self.store.get(tid)
+            steps = await asyncio.to_thread(self.live_steps, row["session_id"], 15) if row and row["session_id"] else []
+            state = "running" if tid in self.slots else (row["status"] if row else "?")
+            await self.say(tid, f"📋 {tid} ({state}), last steps\n{self.fence(steps, '(no steps yet)')}", kind="status")
+
     async def run_slot(self, sess: "Session", turn: Turn | None) -> None:
         cut = "the session was closed after its turn"
         try:
             while turn is not None and not self.stop_event.is_set():
-                await self.execute(sess, turn)
-                turn = self.next_turn_for(sess.tid)
-                if turn is None and sess.blocking_bg() and not sess.stop_requested:
-                    turn, cut = await self.wait_background(sess)     # keep the session (and the slot) open for background agents
+                live = await self.live_start(sess, turn)
+                try:
+                    await self.execute(sess, turn)
+                    turn = self.next_turn_for(sess.tid)
+                    if turn is None and sess.blocking_bg() and not sess.stop_requested:
+                        turn, cut = await self.wait_background(sess)     # keep the session (and the slot) open for background agents
+                finally:
+                    await self.live_stop(live)
                 if turn is not None and await self.terminal_hold_check(turn):
                     self.turns.append(turn)                  # the owner opened it in a terminal meanwhile: hold, free the slot
                     turn = None
@@ -2241,6 +2335,7 @@ class Bot:
                 "/status – what's running, queued, locked, usage limit\n/digest – summary now\n/overnight – keep working past sign-off until the queue drains\n"
                 "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work KEY [context] – queue a ticket\n/skip KEY – drop a ticket\n"
                 "/queue – show queue\n"
+                "/progress [ID] – last steps of a task (default: all running)\n/live on|off – the self-updating \"working\" message per turn\n"
                 "/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – start our chat over (tasks are untouched)\n/quit – shut down\n\n"
                 "Private drafts I send: PR pre-reviews (RV-n), spec drafts (📝), error investigations (🔍). I never post anywhere for you; voice notes are transcribed locally."
             )
@@ -2341,6 +2436,14 @@ class Bot:
                 await self.tg.send("Nothing is running." if not want else f"{want} isn't running.")
             for tid in hit:
                 await self.tg.send(f"🛑 Told {tid} to stop.")
+        elif cmd == "/progress":
+            await self.progress_command(arg)
+        elif cmd == "/live":
+            a = arg.lower()
+            if a in ("on", "off"):
+                self.store.kv_set("live_progress", "1" if a == "on" else "0")
+            await self.tg.send(f"Live progress messages are {'on' if self.live_enabled() else 'off'}"
+                               + ("" if a in ("on", "off") else " (use /live on or /live off)."))
         elif cmd == "/pause":
             await self.set_paused(True)
             await self.tg.send("⏸ Paused: I'll finish what I'm doing but won't start anything new.")

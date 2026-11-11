@@ -3622,6 +3622,187 @@ async def test_telegram_html_send_falls_back_to_plain_and_never_logs_token():
     assert records and all("SECRET" not in r for r in records) and any("ConnectError" in r for r in records)
 
 
+# ───────────────────────── live progress ─────────────────────────
+
+def live_bot(d, steps):
+    """A bot whose run_slot turn blocks on `gate`; its live updater is driven by `ticks` (an injected sleep)."""
+    b = new_bot(Path(d))
+    b.live_steps = lambda sid, n: list(steps) if sid else []
+    b.live_now = lambda: dt.datetime(2026, 11, 11, 14, 5)
+    ticks: asyncio.Queue = asyncio.Queue()
+
+    async def sleep(_):
+        await ticks.get()
+    b.live_sleep = sleep
+    return b, ticks
+
+
+async def live_run(b, ticks, body, between):
+    """Run T-1's slot with `body` as the turn; `between` runs while it is blocked. Returns when the slot is done."""
+    b.turns.clear()                      # /task queued a turn; only the one we run here counts
+    gate = asyncio.Event()
+
+    async def fake_execute(sess, turn):
+        await gate.wait()
+        await body(sess)
+    b.execute = fake_execute  # type: ignore[assignment]
+    sess = b.make_session("T-1")
+    b.slots["T-1"] = sess
+    turn = botmod.Turn("T-1", "work", None, 0)
+    t = asyncio.create_task(b.run_slot(sess, turn))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    await between()
+    gate.set()
+    try:
+        await t
+    except BaseException:
+        pass
+    return sess
+
+
+@test
+async def test_live_progress_send_edit_unchanged_final():
+    with tempfile.TemporaryDirectory() as d:
+        steps = ["14:00 Bash: ls"]
+        b, ticks = live_bot(d, steps)
+        await b.on_command("/task live task")
+        assert b.store.get("T-1")["session_id"] is None
+
+        async def body(sess):
+            pass
+
+        async def between():
+            live = [m for m in b.tg.sent if "live steps" in m[1]]
+            assert len(live) == 1 and "starting…" in live[0][1] and "T-1 working" in live[0][1]
+            mid = live[0][0]
+            assert b.store.db.execute("SELECT task_id FROM msg_map WHERE message_id=?", (mid,)).fetchone()[0] == "T-1"
+            b.store.update("T-1", session_id="sid-1")
+            ticks.put_nowait(1)
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert len(b.tg.edits) == 1 and "14:00 Bash: ls" in b.tg.edits[0][1] and b.tg.edits[0][0] == mid
+            ticks.put_nowait(1)                                  # nothing new: no second edit
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert len(b.tg.edits) == 1
+            steps.append("14:01 Edit: foo.py")
+            ticks.put_nowait(1)
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert len(b.tg.edits) == 2 and "14:01 Edit: foo.py" in b.tg.edits[1][1]
+        await live_run(b, ticks, body, between)
+        assert len([m for m in b.tg.sent if "live steps" in m[1]]) == 1
+        assert len(b.tg.edits) == 3 and "✅ T-1 turn finished at 14:05" in b.tg.edits[-1][1]
+        assert "live steps" not in b.tg.edits[-1][1] and "14:01 Edit: foo.py" in b.tg.edits[-1][1]
+        assert not [t for t in asyncio.all_tasks() if t is not asyncio.current_task()], "orphan task"
+
+
+@test
+async def test_live_progress_final_edit_on_exception_and_updater_cancelled():
+    with tempfile.TemporaryDirectory() as d:
+        b, ticks = live_bot(d, ["14:00 Bash: ls"])
+        await b.on_command("/task live task")
+        b.store.update("T-1", session_id="sid-1")
+        made = []
+        orig = asyncio.create_task
+
+        def spy(coro, **kw):
+            t = orig(coro, **kw)
+            made.append(t)
+            return t
+
+        async def body(sess):
+            raise RuntimeError("boom")
+
+        async def between():
+            pass
+        asyncio.create_task = spy  # type: ignore[assignment]
+        try:
+            await live_run(b, ticks, body, between)
+        finally:
+            asyncio.create_task = orig  # type: ignore[assignment]
+        assert "✅ T-1 turn finished at 14:05" in b.tg.edits[-1][1]
+        assert any(t.done() and t.cancelled() for t in made), "updater was not cancelled"
+        # a cancelled slot (shutdown / interrupt) still stops the updater and edits once more
+        b.tg.edits.clear()
+        made.clear()
+
+        async def body2(sess):
+            raise asyncio.CancelledError()
+        asyncio.create_task = spy  # type: ignore[assignment]
+        try:
+            await live_run(b, ticks, body2, between)
+        finally:
+            asyncio.create_task = orig  # type: ignore[assignment]
+        assert b.tg.edits and "turn finished" in b.tg.edits[-1][1]
+        assert any(t.cancelled() for t in made)
+        assert not [t for t in asyncio.all_tasks() if t is not asyncio.current_task()], "orphan task"
+
+
+@test
+async def test_live_progress_stop_label_and_skips():
+    with tempfile.TemporaryDirectory() as d:
+        b, ticks = live_bot(d, ["14:00 Bash: ls"])
+        await b.on_command("/task live task")
+
+        async def body(sess):
+            sess.stop_requested = True
+
+        async def between():
+            pass
+        await live_run(b, ticks, body, between)
+        assert "🛑 T-1 turn stopped at 14:05" in b.tg.edits[-1][1]
+        # the teammate / chat pseudo-sessions never get one
+        n = len(b.tg.sent)
+        assert await b.live_start(b.make_session("chat"), botmod.Turn("chat", "chat", "hi", 0)) is None
+        assert await b.live_start(b.make_session(teammate.TEAM_ID), botmod.Turn(teammate.TEAM_ID, "chat", "hi", 0)) is None
+        assert len(b.tg.sent) == n
+
+
+@test
+async def test_live_command_off_disables():
+    with tempfile.TemporaryDirectory() as d:
+        b, ticks = live_bot(d, ["14:00 Bash: ls"])
+        await b.on_command("/task live task")
+        await b.on_command("/live")
+        assert "on" in b.tg.last()
+        await b.on_command("/live off")
+        assert "off" in b.tg.last() and b.store.kv_get("live_progress") == "0"
+        n = len(b.tg.sent)
+
+        async def body(sess):
+            pass
+
+        async def between():
+            pass
+        await live_run(b, ticks, body, between)
+        assert len(b.tg.sent) == n and not b.tg.edits
+        await b.on_command("/live on")
+        assert b.live_enabled()
+
+
+@test
+async def test_progress_command():
+    with tempfile.TemporaryDirectory() as d:
+        b, ticks = live_bot(d, [f"14:{i:02d} Bash: step {i}" for i in range(20)])
+        await b.on_command("/progress")
+        assert "Nothing is running" in b.tg.last()
+        await b.on_command("/task live task")
+        b.store.update("T-1", session_id="sid-1")
+        await b.on_command("/progress nope")
+        assert "don't have a task" in b.tg.last()
+        await b.on_command("/progress 1")                         # bare number resolves like the CLI
+        assert "T-1" in b.tg.last() and "step 0" in b.tg.last()
+        b.slots["T-1"] = b.make_session("T-1")
+        n = len(b.tg.sent)
+        await b.on_command("/progress")
+        assert len(b.tg.sent) == n + 1 and "running" in b.tg.last() and "T-1" in b.tg.last()
+        await b.on_command("/help")
+        assert "/progress" in b.tg.last() and "/live" in b.tg.last()
+        assert b.tg.sent[-1][1].count("/progress") == 1
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)
