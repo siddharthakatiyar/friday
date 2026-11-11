@@ -29,7 +29,7 @@ import sys
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -198,6 +198,7 @@ class Turn:
     priority: int
     seq: int = 0
     not_before: float = 0.0     # epoch seconds: don't start before (rate-limit re-queue)
+    queued_at: float = field(default_factory=time.time)
 
 
 @dataclass
@@ -1127,6 +1128,9 @@ class Bot:
 
     async def execute(self, sess: "Session", turn: Turn) -> None:
         sess.run_since = time.time()
+        if turn.kind == "chat" and turn.task_id != "chat" and turn.prompt and sess.run_since - turn.queued_at > 10:
+            # he was told "⏳ I'll pass that on…": say when it actually reaches the agent
+            await self.say(turn.task_id, f"▶️ Picked up your message now: {short(turn.prompt, 120)}", kind="status")
         self.mark_running(turn.task_id, turn.kind, sess.run_since)
         try:
             await self._execute(sess, turn)
@@ -1477,7 +1481,10 @@ class Bot:
             cost = f", ${turn_usd:.2f}" if turn_usd else ""
             lead = REPORT_LEAD.get(status or "", "✅ Update")
             head = f"{lead} ({result.num_turns} steps{cost})"
-        btns = self.task_buttons(tid, status) if status and tid != "chat" else None
+        stopped = sess is not None and sess.stop_requested
+        btns = self.task_buttons(tid, status) if status and tid != "chat" and not stopped else None
+        if stopped and (not text.strip() or text.strip() == "(no summary)"):
+            text = "(cut off before it said anything)"
         await self.say(tid, f"{head}\n\n{text[:3500]}", btns, kind=kind)
 
     # ── queue + scheduler ──
