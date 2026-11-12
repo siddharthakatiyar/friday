@@ -253,7 +253,7 @@ class Portal:
         path, q = u.path, parse_qs(u.query)
         if method == "GET":
             if path in ("/", "/index.html"):
-                return self._resp(200, PAGE.encode(), "text/html")
+                return self._resp(200, page_html().encode(), "text/html")
             if path == "/api/state":
                 return self._json(200, snapshot(self.bot))
             if path == "/api/running":
@@ -310,6 +310,17 @@ class Portal:
 
 
 # ───────────── the page ─────────────
+
+PAGE_FILE = Path(__file__).resolve().parent / "portal.html"
+
+
+def page_html() -> str:
+    """portal.html next to this file (read per request, so UI edits need no bot restart); the inline page is the fallback."""
+    try:
+        return PAGE_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return PAGE
+
 
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
