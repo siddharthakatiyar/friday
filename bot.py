@@ -73,7 +73,7 @@ import teammate
 import termguard
 import voice
 from config import (
-    ASK_TIMEOUT, CHAT_ID, COMPACT_WINDOW, DB_PATH, EFFORT, HOME, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
+    ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
     PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, TOKEN, WORK_DIR,
     setup_logging, short,
 )
@@ -246,6 +246,7 @@ class Session:
         self.last_activity_at = 0.0
         self.permission_mode: str | None = None      # reported by the CLI's init message
         self.leaf_used = False                       # this client was resumed with resume_session_at
+        self.epoch = 0                               # bot.account_epoch when this client connected (which Claude login it uses)
         self.bg: dict[str, dict] = {}                # task id -> {type, desc, since}: background work the CLI reported and has not finished
         self.bg_waiting = False                      # the slot is kept open only to wait for background agents
         self.bg_since = 0.0
@@ -314,6 +315,8 @@ class Bot:
         self.seen_permission_modes: set[str | None] = set()   # CLI-reported modes of task sessions (selftest proof)
         self.rl: dict = {}                          # last RateLimitInfo
         self.rl_until = 0.0                         # epoch: no new turns before this
+        self.account_epoch = 0                      # bumped when the active Claude login changes (account switcher)
+        self.account_id: str | None = None
         self.rl_notified = 0.0
         self.net_down = False                       # network unreachable: no new turns until the watcher sees it back
         self.net_watcher: asyncio.Task | None = None
@@ -781,8 +784,7 @@ class Bot:
         bypass = self.permission_mode == "bypassPermissions"
         return ClaudeAgentOptions(
             env={"WORKBOT_TASK": sess.tid, "WORKBOT_DB": str(self.store.path),
-                 "WORKBOT_DEPLOY_GUARD": str(HOME / "deploy_guard.sh"),  # honoured by stop-build-deploy.sh
-                 "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(COMPACT_WINDOW)},
+                 "WORKBOT_DEPLOY_GUARD": str(HOME / "deploy_guard.sh")},  # honoured by stop-build-deploy.sh
             cwd=str(self.work_dir),
             setting_sources=list(self.setting_sources),  # CLAUDE.md, memory, skills, deploy hooks
             permission_mode=self.permission_mode,
@@ -807,6 +809,7 @@ class Bot:
     async def _connect(self, sess: "Session", **kw: Any) -> None:
         sess.cost_fresh = bool(kw.get("session_id")) and not kw.get("resume")
         sess.client = ClaudeSDKClient(self.work_options(sess, **kw))
+        sess.epoch = self.account_epoch
         await sess.client.connect()
 
     async def close_session(self, sess: "Session") -> None:
@@ -898,6 +901,46 @@ class Bot:
         elif info.status == "allowed" and self.rl_until and time.time() >= self.rl_until:
             self.rl_until = 0.0
 
+    # ── Claude account switcher (claude-account-switcher swaps the Keychain login + ~/.claude.json oauthAccount) ──
+    @staticmethod
+    def read_account_id() -> str | None:
+        try:
+            d = json.loads((Path.home() / ".claude.json").read_text())
+            return (d.get("oauthAccount") or {}).get("accountUuid") or None
+        except Exception:
+            return None
+
+    async def account_watcher(self) -> None:
+        self.account_id = await asyncio.to_thread(self.read_account_id)
+        while True:
+            await asyncio.sleep(30)
+            cur = await asyncio.to_thread(self.read_account_id)
+            if cur and self.account_id and cur != self.account_id:
+                await self.on_account_switch()
+            if cur:
+                self.account_id = cur
+
+    async def on_account_switch(self) -> None:
+        """The active Claude login changed: the old account's usage limit no longer applies. Lift the pause, release turns
+        parked for the reset, and make every idle client reconnect on the new login (running turns finish first)."""
+        was_paused = self.rl_paused()
+        self.account_epoch += 1
+        self.rl_until, self.rl, self.rl_notified = 0.0, {}, 0.0
+        for t in self.turns:
+            t.not_before = 0.0
+        for k, v in self.store.db.execute("SELECT k, v FROM kv WHERE k LIKE 'not_before:%' OR k LIKE 'parked:%'").fetchall():
+            if k.startswith("not_before:"):
+                self.store.kv_set(k, None)
+            else:
+                try:
+                    p = json.loads(v)
+                    p["not_before"] = 0.0
+                    self.store.kv_set_json(k, p)
+                except Exception:
+                    pass
+        log.info("claude account switched (epoch %d); usage pause lifted", self.account_epoch)
+        await self.tg.send("🔁 Switched to your other Claude account" + (", so I'm picking work up again now." if was_paused else "."))
+
     def rl_paused(self) -> bool:
         return time.time() < self.rl_until
 
@@ -951,7 +994,7 @@ class Bot:
             self.save_bg(sess)
         elif isinstance(m, SystemMessage) and m.subtype == "compact_boundary":
             if sess.tid not in NO_TAG:
-                self.store.add_event(sess.tid, "note", "context compacted (session grew past the context cap)")
+                self.store.add_event(sess.tid, "note", "context compacted")
         elif isinstance(m, SystemMessage) and m.subtype == "init":
             sess.permission_mode = (m.data or {}).get("permissionMode")   # what the CLI really runs in
             self.seen_permission_modes.add(sess.permission_mode)
@@ -1298,6 +1341,14 @@ class Bot:
 
     async def requeue_rate_limited(self, sess: "Session", turn: Turn, out: Outcome) -> None:
         tid = turn.task_id
+        if sess.epoch != self.account_epoch:
+            # this client still ran on the old login; the switcher has moved on: retry right away on the new one
+            await self.close_session(sess)
+            if tid != "chat":
+                self.store.set_status(tid, "interrupted")
+                self.store.add_event(tid, "note", "hit the usage limit on the old Claude account; retrying on the new one")
+            self.enqueue_turn(tid, turn.kind, turn.prompt, turn.priority)
+            return
         r = self.rl.get("resets_at") if self.rl else None
         until = float(r) if r and float(r) > time.time() else time.time() + 900
         self.rl_until = max(self.rl_until, until)
@@ -1680,6 +1731,8 @@ class Bot:
         cut = "the session was closed after its turn"
         try:
             while turn is not None and not self.stop_event.is_set():
+                if sess.client and sess.epoch != self.account_epoch:
+                    await self.close_session(sess)       # the Claude login was switched: reconnect (resume) on the new one
                 live = await self.live_start(sess, turn)
                 try:
                     await self.execute(sess, turn)
@@ -3137,7 +3190,8 @@ class Bot:
             log.exception("terminal socket failed to start; Telegram keeps working")
         worker = asyncio.create_task(self.worker())
         tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(), self.prreview_watcher(),
-                                                  self.log_watcher(), self.team.run(), self.terminal_watcher())]
+                                                  self.log_watcher(), self.team.run(), self.terminal_watcher(),
+                                                  self.account_watcher())]
         await self.stop_event.wait()
         for t in tasks:
             t.cancel()

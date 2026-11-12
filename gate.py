@@ -1,7 +1,8 @@
 """Approval gate, deliberately narrow (the owner runs in bypass mode and does not want to be asked about routine things).
 
 A 🔐 card is only for:
-  * `gh pr create` outside a ship turn (inside a 🚀 Ship turn a plain `gh pr create` is auto-allowed),
+  * a NON-draft `gh pr create` outside a ship turn (a plain `gh pr create --draft` is allowed in any turn since 2026-11-12,
+    and inside a 🚀 Ship turn any plain `gh pr create` is),
   * `gh pr merge` and `gh pr close`,
   * actions that post as the owner: `gh pr comment|review`, `gh issue create|comment|close|edit`, `twg` Jira write verbs,
     and Slack/Atlassian/GitHub/Linear/Notion MCP write tools.
@@ -162,15 +163,44 @@ def ship_segment_allowed(seg: str, branch: str | None) -> bool:
     return False
 
 
+def is_draft_pr_create(tokens: list[str]) -> bool:
+    """A plain `gh pr create` (only known flags) that carries --draft/-d as a flag, not as some flag's value."""
+    if not is_safe_pr_create(tokens):
+        return False
+    toks, i = tokens[3:], 0
+    while i < len(toks):
+        flag, eq, _ = toks[i].partition("=")
+        if flag in _PR_CREATE_VALUE_FLAGS:
+            i += 1 if eq else 2
+            continue
+        if flag in ("--draft", "-d"):
+            return True
+        i += 1
+    return False
+
+
+def draft_segment_allowed(seg: str) -> bool:
+    if has_unsafe_expansion(seg):
+        return False
+    try:
+        tokens = shlex.split(seg)
+    except ValueError:
+        return False
+    return bool(tokens) and is_draft_pr_create(tokens)
+
+
 def bash_needs_gate(cmd: str, turn_kind: str, branch: str | None = None) -> bool:
     if not GATED_BASH.search(cmd):
         return False
-    if turn_kind != "ship":
-        return True
     cmd = re.sub(r"\s2>&1", "", cmd)  # harmless stderr merge; its '&' would otherwise split the command
     for seg in split_segments(cmd):
-        if GATED_BASH.search(seg) and not ship_segment_allowed(seg, branch):
-            return True
+        if not GATED_BASH.search(seg):
+            continue
+        if turn_kind == "ship" and ship_segment_allowed(seg, branch):
+            continue
+        if draft_segment_allowed(seg):        # draft PRs need no tap (he reviews drafts before they go anywhere)
+            continue
+        return True
     return False
 
 

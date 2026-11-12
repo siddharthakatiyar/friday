@@ -31,7 +31,7 @@ import gate
 from ipc import WHO as ipc_who
 import prreview
 import prs
-from config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, TEAM_COMPACT_WINDOW, short
+from config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
 from prompts import team_rules
 
 log = logging.getLogger("workbot")
@@ -732,8 +732,7 @@ class Teammate:
             return await bot.gate_hook(sess, inp, tool_use_id, ctx)
 
         return ClaudeAgentOptions(
-            env={"WORKBOT_TASK": TEAM_ID, "WORKBOT_DB": str(bot.store.path), "WORKBOT_DEPLOY_GUARD": str(HOME / "deploy_guard.sh"),
-                 "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(TEAM_COMPACT_WINDOW)},
+            env={"WORKBOT_TASK": TEAM_ID, "WORKBOT_DB": str(bot.store.path), "WORKBOT_DEPLOY_GUARD": str(HOME / "deploy_guard.sh")},
             cwd=str(bot.work_dir),
             setting_sources=list(bot.setting_sources),
             permission_mode=bot.permission_mode,
@@ -749,6 +748,7 @@ class Teammate:
     async def _connect(self, **kw: Any) -> None:
         self.sess.cost_fresh = bool(kw.get("session_id")) and not kw.get("resume")
         self.sess.client = ClaudeSDKClient(self.options(**kw))
+        self.sess.epoch = self.bot.account_epoch
         await self.sess.client.connect()
 
     async def ensure_client(self) -> str:
@@ -799,6 +799,8 @@ class Teammate:
 
     async def attempt(self, batch: list[dict]):
         bot, sess = self.bot, self.sess
+        if sess.client and sess.epoch != bot.account_epoch:
+            await self._drop()                    # the Claude login was switched: reconnect on the new one
         mode = await self.ensure_client()
         note = ("(Your earlier conversation could not be restored, so you start fresh: rely on the state block and your memory.)"
                 if mode == "lost" else "")

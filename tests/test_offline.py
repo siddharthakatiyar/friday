@@ -2926,6 +2926,32 @@ async def test_ship_from_pr_open_with_note_and_paused_notice():
 
 
 @test
+def test_draft_pr_create_needs_no_card_in_any_turn():
+    from gate import needs_gate
+    B = lambda c, k="work": needs_gate("Bash", {"command": c}, k, "feature/x")  # noqa: E731
+    assert not B("gh pr create --draft --base main --title 'x' --body-file /tmp/b.md")
+    assert not B("cd r; git push -u origin feature/x 2>&1 | tail -1; gh pr create -d --base main --title 'a b' --body-file /tmp/x.md 2>&1 | tail -1")
+    assert B("gh pr create --base main --title 'x'")                        # non-draft: card
+    assert B("gh pr create --title '--draft' --base main")                  # --draft only as a value: card
+    assert B("gh pr create --draft --title $(cat f)") and B("gh pr merge 5") and B("gh pr comment 5 -b hi")
+
+
+@test
+async def test_account_switch_lifts_usage_pause_and_reconnects():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-1", "adhoc", "t", status="review")
+        b.rl_until = time.time() + 3600
+        t = b.enqueue_turn("T-1", "chat", "go", 50, not_before=time.time() + 3600)
+        sess = b.make_session("T-1")
+        assert not b.pick_turn()
+        await b.on_account_switch()
+        assert not b.rl_paused() and t.not_before == 0 and b.pick_turn() is t
+        assert b.store.kv_get("not_before:T-1") is None and "other Claude account" in b.tg.last()
+        assert sess.epoch != b.account_epoch                                   # its client reconnects before the next turn
+
+
+@test
 @with_fake_client
 async def test_stall_watchdog_waits_while_a_card_waits_on_the_owner():
     with tempfile.TemporaryDirectory() as d:

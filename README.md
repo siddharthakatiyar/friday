@@ -17,12 +17,13 @@ PRs, and drafts things for you. **It never posts anywhere as you**: every output
 - **Tasks.** Jira tickets (read-only via the `twg` CLI) and `/task` ad-hoc tasks live in a SQLite DB. Each task has its own
   Claude session, resumed across days. Up to `WORKBOT_PARALLEL` (default 2) tasks run at once, never in the same repo or
   on the same deploy target.
-- **Plan first.** A new task must call `propose_plan(repos, summary)` before editing. One repo: approved. More than one:
-  you tap Go / Change / Hold.
+- **Plan first.** A new task must call `propose_plan(repos, summary)` before editing. It is approved at once; a multi-repo
+  plan sends you a notice (say stop to hold). On dev the agent deploys and tests on its own and only asks real product questions.
 - **Build, deploy to dev, verify.** Backend: calls the changed endpoints on the dev host. Frontend: starts `next dev` on
   the edition's fixed port and sends a screenshot. Then a **self-review** (a separate read-only session reviews the diff;
   up to two rounds, fixes go back to the task session) before you are pinged.
-- **Ship.** 🚀 Ship pushes the branch and opens the PR (the only time `git push` / `gh pr create` are auto-allowed).
+- **Ship.** 🚀 Ship (or saying "ship" / "raise PRs" to the teammate) pushes and opens DRAFT PRs, one per changed repo, with no
+  approval cards; it works from review, pr_open, waiting and error, and takes a scope note.
   A PR watcher then reports CI failures, review comments, green checks and merges, with 🔧 Fix / 🙈 Ignore.
 - **Private drafts** (nothing is ever posted): PR pre-reviews for PRs where you are a requested reviewer
   (ranked findings with file:line and paste-ready comments), 📝 spec drafts for tickets triage marked not-ready,
@@ -132,7 +133,7 @@ the latest card (`[1] Allow  [2] Deny`), `@1557 text` replies to that task, `/cm
   in `--selftest` with `gh pr merge`). Read-only sessions (reviews, drafts, investigations) stay `dontAsk` plus a deny-by-default hook.
 - **Dev auto-allow list** (`devpolicy.py`): dev deploys, `login.sh`, ssh to the dev hosts, curl to the dev APIs, `next dev` on 3000/3001, headless
   screenshots are explicitly allowed (built from the deploy config). There is no prod-like catch: there is no prod access.
-- **Multi-repo plan gate**: a NEW task whose `propose_plan` lists more than one repo asks for ▶️ Go / ✏️ Change / ⏸ Hold. Tasks attached with `/attach` or with approved repos are never asked, and there is no mid-task repo check.
+- **Multi-repo plans**: approved at once with a notice (no Go tap since 2026-11-12); there is no mid-task repo check.
 - **Deploy lock**: one task per deploy target (`host:service`, or `frontend-<edition>:<port>`) until you tap 🚀 Ship / 🧪 Tested / ✅ Done
   or `/release`; the project Stop hook honours it via `WORKBOT_DEPLOY_GUARD`. Waiting tasks are re-queued on release.
 - **Private drafts only**: PR pre-reviews, spec drafts and investigations run in read-only sessions (Read/Grep/Glob and `gh pr diff|view`),
