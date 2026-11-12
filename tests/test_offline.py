@@ -867,55 +867,19 @@ async def test_plan_and_multirepo_enforcement():
         assert "approved" in await b.propose_plan(s2, [str(dd / "alpha")], "just alpha")   # path -> repo name
         assert b.approved_repos("T-2") == {"alpha"} and b.plan_proposed("T-2") and b.store.get("T-2")["repo"] == "alpha"
         assert await hook("Write", {"file_path": str(dd / "beta" / "z.py")}, ) == {} and asked == []
-        # multi-repo plan: blocks on Go / Change / Hold buttons
+        # multi-repo plan: approved at once (no Go tap since 2026-11-12), he gets a notice
         b.store.create_task("T-3", "adhoc", "T-3", status="working")
-        s3 = b.make_session("T-3")
-        t = asyncio.create_task(b.propose_plan(s3, ["alpha", "beta"], "touch both"))
-        for _ in range(50):
-            await asyncio.sleep(0.01)
-            gids = [k for k in b.pending if k.startswith("g")]
-            if gids:
-                break
-        assert gids and not t.done()
-        card = [m for m in b.tg.sent if "plan touches 2 repos" in m[1]][-1]
-        assert [x for x, _ in card[2][0]] == ["▶️ Go", "✏️ Change", "⏸ Hold"] and "alpha, beta" in card[1] and card[1].startswith("📋 My plan touches 2 repos")
-        assert b.approved_repos("T-3") == set()                                # nothing approved until Go
-        await b.on_callback({"id": "c", "data": f"{gids[0]}:go", "message": {"message_id": 1, "text": "x"}})
-        assert "approved" in await t and b.approved_repos("T-3") == {"alpha", "beta"}
-        # Change -> asks for text, returns it to the agent, approves nothing
-        b.store.create_task("T-4", "adhoc", "T-4", status="working")
-        s4 = b.make_session("T-4")
-        t = asyncio.create_task(b.propose_plan(s4, ["alpha", "beta"], "x"))
-        for _ in range(50):
-            await asyncio.sleep(0.01)
-            gids = [k for k in b.pending if k.startswith("g")]
-            if gids:
-                break
-        await b.on_callback({"id": "c", "data": f"{gids[0]}:chg", "message": {"message_id": 1, "text": "x"}})
-        for _ in range(50):
-            await asyncio.sleep(0.01)
-            if b.ask_order:
-                break
-        mid_q = next(m for m, q in b.ask_msgs.items() if q in b.ask_order)
-        await b.on_message({"text": "only alpha please", "reply_to_message": {"message_id": mid_q}})   # a reply to the question answers it
-        res = await t
-        assert "only alpha please" in res and "propose_plan again" in res and b.approved_repos("T-4") == set()
-        # pre-approved repos (e.g. /attach): propose_plan with several repos never shows the card
+        res = await b.propose_plan(b.make_session("T-3"), ["alpha", "beta"], "touch both")
+        assert "approved" in res and b.approved_repos("T-3") == {"alpha", "beta"} and not [k for k in b.pending if k.startswith("g")]
+        note = [m for m in b.tg.sent if "Going ahead in 2 repos" in m[1]][-1]
+        assert "alpha, beta" in note[1] and "touch both" in note[1] and not note[2]
+        assert any("auto-approved" in e["text"] for e in b.store.recent_events("T-3", 5))
+        # pre-approved repos (e.g. /attach): no notice either
         b.store.create_task("T-6", "adhoc", "T-6", status="working")
         b.add_approved("T-6", ["alpha"])
-        n_cards = len([m for m in b.tg.sent if "plan touches" in m[1]])
+        n = len(b.tg.sent)
         assert "approved" in await b.propose_plan(b.make_session("T-6"), ["alpha", "beta"], "x")
-        assert len([m for m in b.tg.sent if "plan touches" in m[1]]) == n_cards and b.approved_repos("T-6") == {"alpha", "beta"}
-        # Hold
-        b.store.create_task("T-5", "adhoc", "T-5", status="working")
-        t = asyncio.create_task(b.propose_plan(b.make_session("T-5"), ["alpha", "beta"], "x"))
-        for _ in range(50):
-            await asyncio.sleep(0.01)
-            gids = [k for k in b.pending if k.startswith("g")]
-            if gids:
-                break
-        await b.on_callback({"id": "c", "data": f"{gids[0]}:hold", "message": {"message_id": 1, "text": "x"}})
-        assert "on hold" in await t and b.approved_repos("T-5") == set()
+        assert len(b.tg.sent) == n and b.approved_repos("T-6") == {"alpha", "beta"}
         assert (await b.propose_plan(b.make_session("T-5"), [], "x")).startswith("error")
         # prompts carry the rule; triage schema + digest carry repos
         from prompts import TRIAGE_SCHEMA, initial_prompt
@@ -2024,7 +1988,7 @@ async def test_team_tools_call_existing_functions():
         await tools["digest"]({"send": True})
         assert calls == [
             ("enqueue", "PROJ-5", "keep it small"), ("new_adhoc_task", "do x", "calc-app"), ("queue_chat", "T-2", "also update the README"),
-            ("resolve_ask", "a7", "use Go"), ("resolve_card", "p3", True), ("start_ship", "T-2"), ("release_task", "T-2", "tested"),
+            ("resolve_ask", "a7", "use Go"), ("resolve_card", "p3", True), ("start_ship", "T-2", ""), ("release_task", "T-2", "tested"),
             ("done_task", "T-2"), ("skip_task", "PROJ-9"), ("stop_sessions", "T-1"), ("stop_sessions", None), ("set_paused", True),
             ("set_paused", False), ("set_overnight", True), ("triage",), ("port_task", "T-2", "community"),
             ("attach_session", "T-2", "b11bf38f-52c8-4cd2-93e6-47d5d1190503"), ("release_lock", "dev-env:owner"),
@@ -2187,8 +2151,8 @@ async def test_team_options_and_hook():
         sp = o.system_prompt
         assert sp["preset"] == "claude_code" and sp["append"] == __import__("prompts").team_rules()
         assert "junior software engineer on the acme team" in sp["append"] and "Hinglish" in sp["append"]
-        for needle in ("never say", "NEVER edit code", "Jira is read-only", "answer_question", "decide_card", "one short clarifying question",
-                       "no prod access", "more than one repo", "Never paste secrets"):
+        for needle in ("never say", "NEVER edit code", "Jira is read-only", "answer_question", "decide_card", "Default to action",
+                       "no prod access", "multi-repo plans", "Never paste secrets"):
             assert needle.lower() in sp["append"].lower() or needle.lower().replace(" ", "") in sp["append"].lower().replace(" ", ""), needle
         hook = o.hooks["PreToolUse"][0].hooks[0]
         deny = lambda name, tin: hook({"tool_name": name, "tool_input": tin, "cwd": str(d)}, "i", None)  # noqa: E731
@@ -2942,6 +2906,23 @@ async def test_run_prompt_ignores_injected_task_notification_results():
         assert botmod.Bot.injected_result(inj) and not botmod.Bot.injected_result(own)
         assert not botmod.Bot.injected_result(ResultMessage(subtype="s", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
                                                             session_id="s", origin={"kind": "human"}))
+
+
+@test
+async def test_ship_from_pr_open_with_note_and_paused_notice():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("PROJ-7", "jira", "seven", status="pr_open")
+        assert await b.start_ship("PROJ-7", "only ssl-recon and payment") == "shipping"
+        t = b.turns[-1]
+        assert t.kind == "ship" and "--draft" in t.prompt and "only ssl-recon and payment" in t.prompt
+        assert (await b.start_ship("PROJ-7")).startswith("can't ship")          # a ship already queued
+        b.store.create_task("PROJ-8", "jira", "eight", status="triaged")
+        assert (await b.start_ship("PROJ-8")).startswith("can't ship")          # never started
+        b.rl_until = time.time() + 600
+        b.store.create_task("PROJ-9", "jira", "nine", status="review")
+        await b.queue_chat("PROJ-9", "revert org-env")
+        assert "usage limit is used up" in b.tg.last()
 
 
 @test

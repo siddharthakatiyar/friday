@@ -35,6 +35,10 @@ PARALLEL = max(1, int(os.environ.get("WORKBOT_PARALLEL", "2")))   # concurrent t
 RL_PAUSE_UTIL = 0.95                                              # pause new turns at/above this utilisation
 MODEL = "claude-sonnet-5-5"
 EFFORT = "high"
+# Context cap (tokens): the CLI auto-compacts a session once it grows past this. Uncapped, PROJ-1557 re-read a median
+# 485-807k tokens on EVERY request (up to 966k), which was nearly all of its ~$20/day. Measured 2026-11-12.
+COMPACT_WINDOW = 300_000
+TEAM_COMPACT_WINDOW = 150_000
 JQL = os.environ.get(
     "WORKBOT_JQL",
     # the "BE/FE - OWNER" column on the board (status id 10000)

@@ -73,7 +73,7 @@ import teammate
 import termguard
 import voice
 from config import (
-    ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
+    ASK_TIMEOUT, CHAT_ID, COMPACT_WINDOW, DB_PATH, EFFORT, HOME, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
     PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, TOKEN, WORK_DIR,
     setup_logging, short,
 )
@@ -617,34 +617,14 @@ class Bot:
         if len(names) == 1:
             self.add_approved(tid, names)
             return f"approved: you may change {names[0]}. Go ahead."
-        gid = f"g{next(self.ids)}"
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self.pending[gid] = fut
-        self.card_info[gid] = (tid, "plan", f"plan touches {len(names)} repos ({', '.join(names)}): {short(summary, 200)}")
-        text = (f"📋 My plan touches {len(names)} repos: {', '.join(names)}.\n\n{summary[:1500]}\n\n"
-                "Shall I go ahead? ▶️ Go to start · ✏️ Change to rework it · ⏸ Hold to stop")
-        mid = await self.say(tid, text, [[("▶️ Go", f"{gid}:go"), ("✏️ Change", f"{gid}:chg"), ("⏸ Hold", f"{gid}:hold")]],
-                             kind="plan")
-        self.card_text[gid] = (mid, text)
-        try:
-            val = await asyncio.wait_for(fut, ASK_TIMEOUT)
-        except asyncio.TimeoutError:
-            val = "hold"
-        finally:
-            self.pending.pop(gid, None)
-            self.card_info.pop(gid, None)
-            self.card_text.pop(gid, None)
-        if val == "go":
-            self.add_approved(tid, names)
-            if tid != "chat":
-                self.store.add_event(tid, "approval", f"multi-repo plan approved: {', '.join(names)}")
-            return f"approved: you may change {', '.join(names)}. Go ahead."
-        if val == "chg":
-            ans = await self.ask("✏️ What should I change in the plan (repos or approach)?", None, tid)
-            return (f"Owner wants the plan changed: {ans}\nAdjust it and call propose_plan again; "
-                    "do not change anything until a plan is approved.")
-        return ("Owner put this task on hold. Change nothing. End the turn now with a one-line summary and "
-                "the trailer state=waiting.")
+        # Multi-repo plans no longer wait for a Go tap (2026-11-12: "it should not ask very basic things"). He is told,
+        # and can still say stop/hold; nothing outward-facing happens without the ship/PR rules anyway.
+        self.add_approved(tid, names)
+        if tid != "chat":
+            self.store.add_event(tid, "approval", f"multi-repo plan auto-approved: {', '.join(names)}")
+        await self.say(tid, f"📋 Going ahead in {len(names)} repos: {', '.join(names)}.\n\n{summary[:800]}\n\n(Say stop if you want me to hold.)",
+                       kind="status")
+        return f"approved: you may change {', '.join(names)}. Go ahead."
 
     async def wait_repos_free(self, sess: "Session", names: list[str]) -> str | None:
         """Parallel tasks may not share a repo: wait (up to 30 min) until the other session lets go."""
@@ -801,7 +781,8 @@ class Bot:
         bypass = self.permission_mode == "bypassPermissions"
         return ClaudeAgentOptions(
             env={"WORKBOT_TASK": sess.tid, "WORKBOT_DB": str(self.store.path),
-                 "WORKBOT_DEPLOY_GUARD": str(HOME / "deploy_guard.sh")},  # honoured by stop-build-deploy.sh
+                 "WORKBOT_DEPLOY_GUARD": str(HOME / "deploy_guard.sh"),  # honoured by stop-build-deploy.sh
+                 "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(COMPACT_WINDOW)},
             cwd=str(self.work_dir),
             setting_sources=list(self.setting_sources),  # CLAUDE.md, memory, skills, deploy hooks
             permission_mode=self.permission_mode,
@@ -968,6 +949,9 @@ class Bot:
             if known is None and m.status in ("stopped", "failed"):
                 sess.dead_notes.append(f"[{m.task_id}] {m.status}: {short(m.summary, 160)}")   # a job of an earlier, dead process
             self.save_bg(sess)
+        elif isinstance(m, SystemMessage) and m.subtype == "compact_boundary":
+            if sess.tid not in NO_TAG:
+                self.store.add_event(sess.tid, "note", "context compacted (session grew past the context cap)")
         elif isinstance(m, SystemMessage) and m.subtype == "init":
             sess.permission_mode = (m.data or {}).get("permissionMode")   # what the CLI really runs in
             self.seen_permission_modes.add(sess.permission_mode)
@@ -2046,16 +2030,18 @@ class Bot:
     async def release_command(self, arg: str) -> None:
         await self.reply(await self.release_lock(arg))
 
-    async def start_ship(self, tid: str) -> str:
+    async def start_ship(self, tid: str, note: str = "") -> str:
         row = self.store.get(tid)
         if row is None:
             return "unknown task"
-        reship = row["status"] == "interrupted" and self.store.kv_get(f"interrupted_from:{tid}") == "shipping"
-        if row["status"] != "review" and not reship:
+        # Any settled state can ship (pr_open too: a multi-repo task opens further PRs; "ship" from pr_open was refused
+        # on 2026-11-12 and the PRs then needed a card each). Only an untouched ticket or a ship already queued can't.
+        if row["status"] in ("triaged", "shipping") or any(t.task_id == tid and t.kind == "ship" for t in self.turns):
             return f"can't ship from status {row['status']}"
-        self.store.add_event(tid, "note", "🚀 Ship tapped: push + PR authorised for this turn only")
+        self.store.add_event(tid, "note", "🚀 Ship: push + draft PR(s) authorised for this turn only" + (f" ({short(note, 200)})" if note else ""))
         await self.release_task(tid, "shipped")
-        t = self.enqueue_turn(tid, "ship", ship_prompt(row), PRIO_SHIP)
+        t = self.enqueue_turn(tid, "ship", ship_prompt(row) + (f"\n\nOwner's instructions for this ship: {note}" if note else ""),
+                              PRIO_SHIP)
         await self.say(tid, f"🚀 On it: pushing the branch and opening the PR (number {self.position(t)} in line).", kind="status")
         return "shipping"
 
@@ -2203,7 +2189,10 @@ class Bot:
         if tid != "chat":
             self.store.add_event(tid, "answer", f"(chat) {short(text, 300)}")
         self.enqueue_turn(tid, "chat", text, PRIO_CHAT)
-        if tid in self.slots:
+        if self.rl_paused():
+            await self.say(tid, f"⏳ Got it, but the Claude usage limit is used up, so nothing runs until "
+                                f"{dt.datetime.fromtimestamp(self.rl_until):%H:%M}. I'll pass it on then.", kind="status")
+        elif tid in self.slots:
             await self.say(tid, "⏳ Got it. I'll pass that on as soon as this step finishes (say stop if you'd rather interrupt).", kind="status")
         elif len(self.slots) >= self.parallel:
             await self.say(tid, f"⏳ Got it. All {self.parallel} of my workers are busy ({', '.join(self.slots)}), so I'll pass that on as soon as one frees up.", kind="status")

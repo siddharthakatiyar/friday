@@ -31,7 +31,7 @@ import gate
 from ipc import WHO as ipc_who
 import prreview
 import prs
-from config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
+from config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, TEAM_COMPACT_WINDOW, short
 from prompts import team_rules
 
 log = logging.getLogger("workbot")
@@ -427,7 +427,7 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         _, err = need(tid)
         if err:
             return err
-        r = await bot.start_ship(tid)
+        r = await bot.start_ship(tid, (a.get("note") or "").strip())
         return "shipping: the agent pushes the branch and opens the PR." if r == "shipping" else f"error: {r}"
 
     async def mark_tested(a: dict) -> str:
@@ -562,8 +562,10 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                             _obj({"question_id": S, "answer": S}, ("question_id", "answer")), answer_question),
         "decide_card": ("Allow or deny an approval/plan card listed in the state block. Only when he clearly said yes or no.",
                         _obj({"card_id": S, "allow": Bo}, ("card_id", "allow")), decide_card),
-        "ship": ("He said ship it: the task's agent pushes its branch and opens ONE PR (needs the task in review).",
-                 _obj(idp, ("id",)), ship),
+        "ship": ("He said ship / push / raise the PR(s): the task's agent pushes and opens DRAFT PR(s) with no approval cards. "
+                 "Works from review, pr_open, waiting, error. Put any scope he gave (which repos, base branch) in note. Use this, "
+                 "not message_task, whenever he asks for a push or PR.",
+                 _obj({**idp, "note": S}, ("id",)), ship),
         "mark_tested": ("He tested it on dev: release the task's deploy slot(s) so a waiting task can deploy.",
                         _obj(idp, ("id",)), mark_tested),
         "mark_done": ("Close a task as done (also releases its deploy slots).", _obj(idp, ("id",)), mark_done),
@@ -730,7 +732,8 @@ class Teammate:
             return await bot.gate_hook(sess, inp, tool_use_id, ctx)
 
         return ClaudeAgentOptions(
-            env={"WORKBOT_TASK": TEAM_ID, "WORKBOT_DB": str(bot.store.path), "WORKBOT_DEPLOY_GUARD": str(HOME / "deploy_guard.sh")},
+            env={"WORKBOT_TASK": TEAM_ID, "WORKBOT_DB": str(bot.store.path), "WORKBOT_DEPLOY_GUARD": str(HOME / "deploy_guard.sh"),
+                 "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(TEAM_COMPACT_WINDOW)},
             cwd=str(bot.work_dir),
             setting_sources=list(bot.setting_sources),
             permission_mode=bot.permission_mode,
