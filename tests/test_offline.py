@@ -892,7 +892,8 @@ async def test_plan_and_multirepo_enforcement():
 async def test_parallel_scheduler_and_conflicts():
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
-        assert b.parallel == 2
+        assert b.parallel >= 1000                 # no limit by default (2026-11-12); the scheduler test below caps it at 2
+        b.parallel = 2
         for t, repo in (("A-1", "alpha"), ("B-2", "alpha"), ("C-3", "gamma"), ("D-4", "acme-frontend"), ("E-5", "acme-frontend")):
             b.store.create_task(t, "jira", t, status="triaged")
             b.store.kv_set_json(f"approved_repos:{t}", [repo])
@@ -923,7 +924,7 @@ async def test_parallel_scheduler_and_conflicts():
         assert b.pick_turn(noon).task_id == "chat"          # runnable (no repo conflicts) -- worker only starts it if len(slots) < parallel
         await b.on_command("/status")
         st = b.tg.last()
-        assert "2/2 slots" in st and "A-1 (work" in st and "C-3 (work" in st and "usage limit:" in st
+        assert "2/2 tasks" in st and "A-1 (work" in st and "C-3 (work" in st and "usage limit:" in st
         gate.set()
         await asyncio.gather(*[s.task for s in list(b.slots.values())])
         assert b.slots == {}
@@ -1555,7 +1556,7 @@ async def test_team_snapshot_rendering():
         assert snap.startswith('<workbot_state as_of="Wed 04 Nov 2026 14:32">') and snap.endswith("</workbot_state>")
         for needle in (
             "Working hours 09:00-17:00 Mon-Fri: inside", "PAUSED", "overnight: on", "focus: T-2", "spent today",
-            "Running (1/2 at once):", "T-1 (work) now: $ pytest -q (12s ago)",               # what the running slot is doing
+            "Running (1, no limit at once):", "T-1 (work) now: $ pytest -q (12s ago)",               # what the running slot is doing
             "Queue (next first):", "PROJ-11 (work) waiting: I'm paused",
             "Dev deploy slots held:", "dev-host:owner held by T-2",
             "id=a7 from T-1: Should I use Go or Rust for the helper?", "choices: Go / Rust",
@@ -3234,7 +3235,7 @@ async def test_portal_http_state_auth_and_write_endpoints():
             assert json.loads((await http(p.port, "POST", "/api/text", {"text": "more please", "task": "T-1"}, token=tok))[1])["routed"] == "task T-1"
             assert (b.turns[-1].task_id, b.turns[-1].kind, b.turns[-1].prompt) == ("T-1", "chat", "more please")
             code, body = await http(p.port, "POST", "/api/text", {"text": "/status"}, token=tok)
-            assert code == 200 and json.loads(body)["routed"] == "command" and "slots" in b.tg.last()
+            assert code == 200 and json.loads(body)["routed"] == "command" and "running (" in b.tg.last()
             code, body = await http(p.port, "POST", "/api/text", {"text": "what is going on?"}, token=tok)
             assert json.loads(body)["routed"] == "teammate" and b.team.pending[-1]["text"] == "what is going on?"
             assert (await http(p.port, "POST", "/api/text", {"text": ""}, token=tok))[0] == 400

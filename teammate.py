@@ -242,7 +242,7 @@ def render_snapshot(bot: Any, now: dt.datetime | None = None) -> str:
     L.append(f"Mode: {'PAUSED (no new work starts)' if bot.paused else 'running'} | overnight: "
              f"{'always on (24x7)' if bot.always_on else 'on' if bot.overnight else 'off'} | usage limit: {bot.rl_text()} | spent today: ${bot.cost_today:.2f} | "
              f"focus: {bot.focus or '-'} (the task he last focused or tapped Follow-up on)")
-    L.append(f"Running ({len(bot.slots)}/{bot.parallel} at once):" + ("" if bot.slots else " nothing"))
+    L.append(f"Running ({len(bot.slots)}" + (f"/{bot.parallel}" if bot.parallel < 1000 else ", no limit") + " at once):" + ("" if bot.slots else " nothing"))
     for o in bot.slots.values():
         ago = f"{int(time.time() - o.last_activity_at)}s ago" if o.last_activity_at else "just started"
         bgw = o.blocking_bg()

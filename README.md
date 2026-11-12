@@ -15,7 +15,7 @@ task's progress, time spent and ETA. **It never posts anywhere as you**: anythin
   message, steers the work bot through a `team` tool set, and can read code, PRs and dev logs itself (read-only). It never edits code:
   it creates or messages tasks. Photos you send are saved under `state/tmp/inbox/` (deleted after 7 days) and handed over by path.
 - **Tasks.** Jira tickets (read-only via the `twg` CLI) and `/task` ad-hoc tasks live in a SQLite DB. Each task has its own
-  Claude session, resumed across days. Up to `WORKBOT_PARALLEL` (default 2) tasks run at once, never in the same repo or
+  Claude session, resumed across days. Any number of tasks run at once (`WORKBOT_PARALLEL` caps it if set), never in the same repo or
   on the same deploy target.
 - **Plan first.** A new task must call `propose_plan(repos, summary)` before editing. It is approved at once; a multi-repo
   plan sends you a notice (say stop to hold). On dev the agent deploys and tests on its own and only asks real product questions.
@@ -66,7 +66,7 @@ and is resumed across restarts from a stored session id. The agent ends every tu
    | `WORKBOT_PORTAL_PORT` | no | local portal port (default 47821) |
    | `WORKBOT_QUIT_HOUR` / `WORKBOT_START_HOUR` | no | sign-off 17 / morning routine 9 |
    | `WORKBOT_ALWAYS_ON` | no | `1` (default): runs 24x7, never signs off, any turn kind starts at any hour/day (like a permanent `/overnight`), triage still at 09:00 and the digest at 17:00 on weekdays (once a day, no quit). `0`: old 09:00-17:00 hours, digest-and-quit at 17:00 |
-   | `WORKBOT_PARALLEL` | no | concurrent task sessions (default 2) |
+   | `WORKBOT_PARALLEL` | no | cap on concurrent task sessions (default: no limit) |
    | `WORKBOT_JQL` | no | Jira query for triage |
 
 4. **Jira**: install and authenticate the Atlassian `twg` CLI (`twg auth login`); the bot only reads (`workitem query/get`).

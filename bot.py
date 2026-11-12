@@ -2343,7 +2343,7 @@ class Bot:
                 bgn = f" · waiting on {len(o.blocking_bg())} background job(s)" if o.blocking_bg() else ""
                 run_lines.append(f"  {o.tid} ({o.kind}{'' if o.busy else ', idle'}) · {o.last_activity or '-'} ({ago}){bgn}")
             await self.tg.send(
-                f"running ({len(self.slots)}/{self.parallel} slots):\n" + ("\n".join(run_lines) or "  idle") + "\n"
+                f"running ({len(self.slots)}" + (f"/{self.parallel}" if self.parallel < 1000 else "") + " tasks):\n" + ("\n".join(run_lines) or "  idle") + "\n"
                 f"focus: {self.focus or '-'}\n"
                 + (f"held (session open in a terminal): {', '.join(self.term_hold)}\n" if self.term_hold else "")
                 + f"queue: {', '.join(f'{t.task_id}({t.kind})' for t in self.ordered_turns()) or 'empty'}\n"

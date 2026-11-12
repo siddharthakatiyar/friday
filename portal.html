@@ -174,7 +174,7 @@ function hero(d){
   $("state").textContent=state+(b.teammate==="thinking"?" · teammate is replying":"");
   $("headline").innerHTML=head; $("sub").innerHTML=sub;
   $("stats").innerHTML=[
-    [`${b.slots_used} of ${b.slots_total}`,"tasks running now"],
+    [b.slots_total>=1000?b.slots_used:`${b.slots_used} of ${b.slots_total}`,"tasks running now"],
     ["$"+b.spend_today.toFixed(2),"spent today"],
     [d.tasks.length,"open tasks"],
     [d.triaged.length,"tickets not started"],
