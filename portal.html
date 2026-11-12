@@ -113,7 +113,7 @@ section{display:flex;flex-direction:column;gap:12px;min-width:0}
 </style></head>
 <body><div class="wrap">
   <header class="hero">
-    <div class="hero-top"><span class="pulse" id="pulse"></span><span id="state">Connecting to workbot…</span></div>
+    <div class="hero-top"><span class="pulse" id="pulse"></span><span id="state">Connecting to the bot…</span></div>
     <div class="headline" id="headline">Loading…</div>
     <div class="sub" id="sub"></div>
     <div class="stats" id="stats"></div>
@@ -161,19 +161,19 @@ function segs(p){let h="";const n=p==null?0:Math.round(p/5);for(let i=0;i<20;i++
 function hero(d){
   const b=d.bot, run=d.running.filter(r=>r.busy||r.task), waiting=d.needs_you.questions.length+d.needs_you.cards.length;
   const pulse=$("pulse"); pulse.className="pulse";
-  let state="Running", head, sub="";
+  let state="Online and ready for work", head, sub="";
   if(b.state.startsWith("usage limit")){pulse.classList.add("warn");state="Paused: Claude "+b.state;head="Taking a breather until the usage limit resets.";}
   else if(b.state==="network down"){pulse.classList.add("bad");state="Offline";head="No network. I'll pick up where I left off.";}
   else if(b.state==="paused"){pulse.classList.add("warn");state="Paused by you";head="Paused. Nothing new starts until you resume.";}
   if(!head){
-    if(run.length){pulse.classList.add("live");
+    if(run.length){pulse.classList.add("live");state="Online and working";
       const r=run[0], t=d.tasks.find(x=>x.id===r.task);
       head=`Working on <em>${esc(r.task)}</em>${run.length>1?` and ${run.length-1} more`:""}`;
       sub=(t?esc(t.title)+". ":"")+(r.last?`Last step: ${esc(r.last)}${r.last_ago_s!=null?` (${dur(r.last_ago_s)} ago)`:""}`:"");
     } else if(waiting){pulse.classList.add("warn");head=`${waiting} thing${waiting>1?"s":""} waiting on you`;sub="Answer on Telegram and work carries on.";}
     else {head="All quiet. Nothing running right now.";sub=d.tasks.length?`${d.tasks.length} open task${d.tasks.length>1?"s":""} below.`:"No open tasks.";}
   }
-  $("state").textContent=state+(b.teammate==="thinking"?" · teammate is replying":"");
+  $("state").textContent=state+(b.teammate==="thinking"?", and replying to you on Telegram":"");
   $("headline").innerHTML=head; $("sub").innerHTML=sub;
   $("stats").innerHTML=[
     [b.slots_total>=1000?b.slots_used:`${b.slots_used} of ${b.slots_total}`,"tasks running now"],
