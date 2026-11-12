@@ -63,6 +63,7 @@ and is resumed across restarts from a stored session id. The agent ends every tu
    | `TELEGRAM_CHAT_ID` | yes | your numeric Telegram user id (the chat allowlist) |
    | `HOME_GATEWAY_MACS` | yes | MAC(s) of your home router; the WFH gate (`bot.py --gate`) |
    | `WORKBOT_CWD` | no | workspace root (default `~/code`) |
+   | `WORKBOT_PORTAL_PORT` | no | local portal port (default 47821) |
    | `WORKBOT_QUIT_HOUR` / `WORKBOT_START_HOUR` | no | sign-off 17 / morning routine 9 |
    | `WORKBOT_ALWAYS_ON` | no | `1` (default): runs 24x7, never signs off, any turn kind starts at any hour/day (like a permanent `/overnight`), triage still at 09:00 and the digest at 17:00 on weekdays (once a day, no quit). `0`: old 09:00-17:00 hours, digest-and-quit at 17:00 |
    | `WORKBOT_PARALLEL` | no | concurrent task sessions (default 2) |
@@ -98,6 +99,32 @@ You do not need them: just talk to the bot (commands are shortcuts). `/task <des
 `/queue` · `/release TARGET` (free a deploy slot) · `/stop [ID]` ·
 `/pause`, `/resume` · `/new` (start the teammate chat over; tasks are untouched) · `/quit`.
 
+## Portal (local web page)
+
+Started inside the bot process: open **http://127.0.0.1:47821/** (override with `WORKBOT_PORTAL_PORT`; loopback only, a busy port
+only logs a warning). One self-contained page (no CDN, light/dark), refreshed every 10 s. It shows: a status strip (running / paused /
+usage limit until HH:MM / network down, a short Claude account label, spend today, slots), what **needs you** (open questions and
+approval cards; answer them on Telegram), **running now** (turn kind, since, last activity), every open task with a progress bar,
+time spent, an ETA and PR links (click a row for done / left lists, the latest summary and the last events), the queue and deploy
+locks, recent cost per task, and triaged-not-started Jira tickets with the triage reason.
+
+Progress comes from the agent: the `report_progress(percent, done, left, note?)` workbot tool (no approval, silent, logged as a
+`progress` task event, stored in kv `progress:<task>`), called at the end of every turn. Time spent is each turn's CLI duration
+minus time blocked on your answers/cards (kv `active_ms:<task>`; the turn in flight is added live), shown next to wall time since
+the task started. ETA = `active * (100 - p) / p` for `p` in (0, 100), e.g. "~3h left (at 40% after 2h)"; "—" until progress is reported.
+
+API (JSON). GETs are open on localhost (the Host header must be loopback); POSTs need `Authorization: Bearer $(cat state/portal.token)`
+(token created on first start, mode 0600, git-ignored):
+
+| Endpoint | Meaning |
+|---|---|
+| `GET /api/state` | everything the page shows |
+| `GET /api/running?id=X` | `{id, running}`: is the task running or queued (not chat turns) |
+| `POST /api/say {task, text}` | post about a task through the bot so your Telegram replies route to that task; returns `{ref}` |
+| `POST /api/text {text, task?}` | send text as you: with `task` to that task's session, a leading `/` runs the command, otherwise to the teammate |
+
+`task` accepts an id or a unique number (`1557` for `PROJ-1557`).
+
 ## Safety model
 
 - **Chat allowlist**: only `TELEGRAM_CHAT_ID`, both for messages and button taps. The bot token is never logged
@@ -121,7 +148,7 @@ You do not need them: just talk to the bot (commands are shortcuts). `/task <des
 
 ## Files
 
-`bot.py` bot + scheduler · `teammate.py` conversational teammate · `config.py` · `db.py` · `gate.py` · `devpolicy.py` · `repoguard.py` · `targets.py` ·
+`bot.py` bot + scheduler · `portal.py` local web portal + API · `teammate.py` conversational teammate · `config.py` · `db.py` · `gate.py` · `devpolicy.py` · `repoguard.py` · `targets.py` ·
 `prs.py` · `morning.py` · `digest.py` · `prompts.py` · `termguard.py` · `sessions.py` · `attach.py` · `netcheck.py` · `tgformat.py` ·
 `trailer.py` · `jira.py` · `tgapi.py` · `deploy_guard.{sh,py}` · `wakeup.{sh,py}` · `selftest.py` · `run.sh` ·
 `com.workbot.plist`, `com.workbot.wakeup.plist` · `tests/test_offline.py` · `.env.example` · `state/` (DB, lock, token; git-ignored) · `logs/`.

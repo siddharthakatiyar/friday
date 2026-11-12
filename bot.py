@@ -59,6 +59,7 @@ import attach
 import devpolicy
 import morning
 import netcheck
+import portal
 import prs
 import repoguard
 import sessions
@@ -325,6 +326,8 @@ class Bot:
         self.card_info: dict[str, tuple[str, str, str]] = {}   # open approval/plan card id -> (task id, kind, text)
         self.card_text: dict[str, tuple[int | None, str]] = {}  # ask/card id -> (telegram message id, text), to edit when resolved in chat
         self._capture: contextvars.ContextVar = contextvars.ContextVar("workbot_capture", default=None)
+        self.human_wait: dict[str, float] = {}      # task id -> seconds spent blocked on his answers this turn (not 'active' time)
+        self.portal: portal.Portal | None = None
         self.term_hold: dict[str, dict] = {}        # task id -> {since, holders}: an interactive claude has the session open
         self.term_force: dict[str, float] = {}      # task id -> epoch until which the terminal guard is overridden ("send it anyway")
         self.find_holders = termguard.find_holders  # (sid, jsonl path) -> [description]; injectable for tests
@@ -497,6 +500,26 @@ class Bot:
             text = await bot.propose_plan(sess, args.get("repos") or [], args.get("summary", ""))
             return {"content": [{"type": "text", "text": text}]}
 
+        @tool(
+            "report_progress",
+            "Silently record your progress on this task for the owner's dashboard (no Telegram message). Call it at the end "
+            "of EVERY turn and whenever a milestone changes. percent = honest 0-100 estimate of the whole task; done/left = "
+            "short one-line items (max 8 each); note = optional one-liner.",
+            {
+                "type": "object",
+                "properties": {
+                    "percent": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "done": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                    "left": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                    "note": {"type": "string"},
+                },
+                "required": ["percent", "done", "left"],
+            },
+        )
+        async def report_progress(args: dict) -> dict:
+            text = bot.report_progress(sess.tid, args.get("percent"), args.get("done"), args.get("left"), args.get("note"))
+            return {"content": [{"type": "text", "text": text}]}
+
         return create_sdk_mcp_server(
             "workbot", tools=[ask_human, notify, send_photo, send_file, claim_deploy, deploy_status, propose_plan])
 
@@ -645,12 +668,14 @@ class Bot:
             self.ask_msgs[mid] = qid
         if tid != "chat":
             self.store.add_event(tid, "question", short(self.ask_info[qid][1], 400))
+        waited_from = time.time()
         try:
             return await asyncio.wait_for(fut, ASK_TIMEOUT)
         except asyncio.TimeoutError:
             return ("(No reply from Owner within 4h. Do not guess: stop work that depends on this "
                     "and summarise where you left off.)")
         finally:
+            self.human_wait[tid] = self.human_wait.get(tid, 0.0) + (time.time() - waited_from)
             self.pending.pop(qid, None)
             self.card_text.pop(qid, None)
             self.ask_choices.pop(qid, None)
@@ -669,6 +694,7 @@ class Bot:
         mid = await self.say(tid, text, [[("✅ Allow", f"{pid}:y"), ("❌ Deny", f"{pid}:n")]], kind="approval")
         self.card_text[pid] = (mid, text)
         ok = False
+        waited_from = time.time()
         try:
             ok = bool(await asyncio.wait_for(fut, PERM_TIMEOUT))
             return ok
@@ -677,6 +703,7 @@ class Bot:
                 await self.tg.edit(mid, text + "\n\n⌛ No answer, so I said no.")
             return False
         finally:
+            self.human_wait[tid] = self.human_wait.get(tid, 0.0) + (time.time() - waited_from)
             self.pending.pop(pid, None)
             self.card_info.pop(pid, None)
             self.card_text.pop(pid, None)
@@ -778,7 +805,8 @@ class Bot:
             mcp_servers={"workbot": sess.mcp},
             allowed_tools=[] if bypass else [
                 "mcp__workbot__ask_human", "mcp__workbot__notify", "mcp__workbot__send_photo", "mcp__workbot__send_file",
-                "mcp__workbot__claim_deploy", "mcp__workbot__deploy_status", "mcp__workbot__propose_plan"],
+                "mcp__workbot__claim_deploy", "mcp__workbot__deploy_status", "mcp__workbot__propose_plan",
+                "mcp__workbot__report_progress"],
             system_prompt={"type": "preset", "preset": "claude_code", "append": self.rules},
             model=MODEL,
             effort=self.effort,
@@ -984,8 +1012,37 @@ class Bot:
             self.note_rate_limit(m.rate_limit_info)
         elif isinstance(m, ResultMessage):
             self.add_cost(sess.tid, self.session_cost(sess, m))
+            self.add_active(sess.tid, m.duration_ms)
             return m
         return None
+
+    def add_active(self, tid: str, duration_ms: int | None) -> None:
+        """Accumulate a turn's active time (kv active_ms:<task>): the CLI's turn duration minus the time spent blocked on
+        his answers or approval cards."""
+        waited = int(self.human_wait.pop(tid, 0.0) * 1000)
+        if tid in NO_TAG:
+            return
+        ms = max(0, int(duration_ms or 0) - waited)
+        self.store.kv_set(f"active_ms:{tid}", str(int(self.store.kv_get(f"active_ms:{tid}", "0") or 0) + ms))
+
+    def report_progress(self, tid: str, percent: Any, done: Any, left: Any, note: Any = "") -> str:
+        """The agent's honest progress (kv progress:<task>), shown by the portal. Returns the tool's reply text."""
+        if tid in NO_TAG:
+            return "no task to attach progress to"
+        try:
+            pct = max(0, min(100, int(round(float(percent)))))
+        except (TypeError, ValueError):
+            return "error: percent must be a number 0-100"
+
+        def items(xs: Any) -> list[str]:
+            xs = xs if isinstance(xs, list) else ([xs] if xs else [])
+            return [short(x, 160) for x in xs if str(x).strip()][:8]
+        rec = {"percent": pct, "done": items(done), "left": items(left), "note": short(note or "", 200),
+               "at": dt.datetime.now().isoformat(timespec="seconds")}
+        self.store.kv_set_json(f"progress:{tid}", rec)
+        self.store.add_event(tid, "progress", f"{pct}% · {len(rec['done'])} done, {len(rec['left'])} left"
+                             + (f" · {rec['note']}" if rec["note"] else ""))
+        return f"progress recorded: {pct}%"
 
     def session_cost(self, sess: "Session", m: ResultMessage) -> float:
         """Dollars to book for this ResultMessage. total_cost_usd is cumulative for the whole SESSION and is restored on resume,
@@ -2726,6 +2783,12 @@ class Bot:
             await self.ensure_attached_repos()
         except Exception:
             log.exception("attached-session repo derivation failed")
+        try:
+            self.portal = portal.Portal(self)
+            await self.portal.start()
+        except Exception as e:     # a busy port must never take the bot down
+            log.warning("portal not started (%s)", type(e).__name__)
+            self.portal = None
         worker = asyncio.create_task(self.worker())
         tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(),
                                                   self.team.run(), self.terminal_watcher(),
@@ -2735,6 +2798,8 @@ class Bot:
             t.cancel()
         worker.cancel()  # the dispatcher cancels its slots; each slot closes its own client in its own task
         await asyncio.gather(worker, *tasks, return_exceptions=True)
+        if self.portal:
+            await self.portal.stop()
         for t in self.store.by_status("working", "shipping"):  # cut off mid-turn by shutdown
             self.store.kv_set(f"interrupted_from:{t['id']}", t["status"])
             self.store.set_status(t["id"], "interrupted")

@@ -3133,6 +3133,136 @@ async def test_progress_command():
         assert b.tg.sent[-1][1].count("/progress") == 1
 
 
+@test
+async def test_report_progress_storage_and_active_time():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-1", "adhoc", "prog", status="working")
+        assert b.report_progress("T-1", 250, ["a"] * 12, ["x\n  y"], "n") == "progress recorded: 100%"     # clamped, capped at 8
+        rec = b.store.kv_json("progress:T-1")
+        assert rec["percent"] == 100 and len(rec["done"]) == 8 and rec["left"] == ["x y"] and rec["note"] == "n" and rec["at"]
+        assert b.report_progress("T-1", "40", ["one"], [], "")  == "progress recorded: 40%"
+        assert b.store.kv_json("progress:T-1")["percent"] == 40
+        assert b.report_progress("T-1", "lots", [], []).startswith("error")
+        assert b.report_progress("chat", 10, [], []).startswith("no task")
+        assert any(e["kind"] == "progress" and "40%" in e["text"] for e in b.store.recent_events("T-1", 10))
+        assert "report_progress" in Path(botmod.__file__).read_text() and "mcp__workbot__report_progress" in Path(botmod.__file__).read_text()
+        # active time: the turn's duration minus the time blocked on his answers; accumulates across turns
+        b.add_active("T-1", 60_000)
+        b.human_wait["T-1"] = 20.0
+        b.add_active("T-1", 30_000)
+        assert b.store.kv_get("active_ms:T-1") == str(60_000 + 10_000) and "T-1" not in b.human_wait
+        b.add_active("TEAM", 5000)
+        assert b.store.kv_get("active_ms:TEAM") is None
+
+
+@test
+def test_portal_eta_math():
+    import portal
+    H = 3600_000
+    assert portal.eta_ms(40, 2 * H) == 3 * H and portal.eta_ms(50, H) == H and portal.eta_ms(90, 9 * H) == H
+    assert portal.eta_ms(None, H) is None and portal.eta_ms(0, H) is None and portal.eta_ms(100, H) is None and portal.eta_ms(40, 0) is None
+    assert portal.fmt_ms(3 * H + 10 * 60_000) == "3h 10m" and portal.fmt_ms(2 * H) == "2h" and portal.fmt_ms(45 * 60_000) == "45m"
+    assert portal.fmt_ms(1000) == "<1m"
+    assert portal.eta_text(40, 2 * H) == "~3h left (at 40% after 2h)"
+    assert portal.eta_text(None, H) == "—" and portal.eta_text(0, H) == "—" and portal.eta_text(100, H) == "complete"
+    assert portal.eta_text(30, 0) == "—"
+
+
+async def http(port, method, path, body=None, token=None, host="127.0.0.1"):
+    r, w = await asyncio.open_connection("127.0.0.1", port)
+    data = json.dumps(body).encode() if body is not None else b""
+    head = f"{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Length: {len(data)}\r\n"
+    if token:
+        head += f"Authorization: Bearer {token}\r\n"
+    w.write(head.encode() + b"\r\n" + data)
+    await w.drain()
+    raw = await r.read()
+    w.close()
+    hd, _, payload = raw.partition(b"\r\n\r\n")
+    return int(hd.split()[1]), payload
+
+
+@test
+async def test_portal_http_state_auth_and_write_endpoints():
+    import portal
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = new_bot(dd)
+        b.store.create_task("PROJ-7", "jira", "Seven", status="working")
+        b.store.update("PROJ-7", started_at="2026-11-12 09:00:00", pr_url="https://github.com/o/r/pull/7")
+        b.store.kv_set_json("progress:PROJ-7", {"percent": 40, "done": ["a"], "left": ["b", "c"], "note": "", "at": "2026-11-12T10:00:00"})
+        b.store.kv_set("active_ms:PROJ-7", str(2 * 3600_000))
+        b.store.create_task("PROJ-8", "jira", "Eight", {"ready": False, "question": "which endpoint?"}, status="triaged")
+        b.store.create_task("T-1", "adhoc", "adhoc one", status="review")
+        b.store.add_event("T-1", "note", "hello")
+        tp = dd / "portal.token"
+        p = portal.Portal(b, port=0, token_path=tp)
+        await p.start()
+        try:
+            assert p.port and tp.stat().st_mode & 0o777 == 0o600 and len(tp.read_text().strip()) == 64
+            tok = tp.read_text().strip()
+            code, body = await http(p.port, "GET", "/")
+            assert code == 200 and b"<title>workbot</title>" in body and b"/api/state" in body and b"cdn" not in body.lower()
+            code, body = await http(p.port, "GET", "/api/state")
+            st = json.loads(body)
+            assert code == 200 and {t["id"] for t in st["tasks"]} == {"PROJ-7", "T-1"}
+            t7 = next(t for t in st["tasks"] if t["id"] == "PROJ-7")
+            assert t7["percent"] == 40 and t7["left"] == ["b", "c"] and t7["eta"].startswith("~3h left") and t7["prs"] == ["https://github.com/o/r/pull/7"]
+            assert next(t for t in st["tasks"] if t["id"] == "T-1")["eta"] == "—"
+            assert st["triaged"][0]["id"] == "PROJ-8" and st["triaged"][0]["question"] == "which endpoint?"
+            assert st["bot"]["state"] == "running" and st["bot"]["slots_total"] == b.parallel and "@" not in json.dumps(st["bot"])
+            # open question and card show up as "needs you"
+            b.ask_order.append("a1"); b.ask_info["a1"] = ("T-1", "use Go?"); b.pending["a1"] = asyncio.get_running_loop().create_future()
+            st = json.loads((await http(p.port, "GET", "/api/state"))[1])
+            assert st["needs_you"]["questions"][0]["text"] == "use Go?"
+            # rebinding guard and unknown paths
+            assert (await http(p.port, "GET", "/api/state", host="evil.example"))[0] == 403
+            assert (await http(p.port, "GET", "/nope"))[0] == 404
+            # writes: no token -> 401, wrong token -> 401, right token -> works
+            assert (await http(p.port, "POST", "/api/say", {"task": "T-1", "text": "hi"}))[0] == 401
+            assert (await http(p.port, "POST", "/api/say", {"task": "T-1", "text": "hi"}, token="x" * 64))[0] == 401
+            assert (await http(p.port, "POST", "/api/text", {"text": "hi"}))[0] == 401
+            n = len(b.tg.sent)
+            code, body = await http(p.port, "POST", "/api/say", {"task": "t-1", "text": "report from outside"}, token=tok)
+            out = json.loads(body)
+            assert code == 200 and out["ref"] and out["task"] == "T-1" and "report from outside" in b.tg.sent[n][1]
+            assert b.store.msg_task(out["ref"])[0] == "T-1"
+            assert (await http(p.port, "POST", "/api/say", {"task": "nope", "text": "x"}, token=tok))[0] == 400
+            # text: to a task, a bare number, a command, or the teammate
+            b.turns.clear()
+            assert json.loads((await http(p.port, "POST", "/api/text", {"text": "more please", "task": "T-1"}, token=tok))[1])["routed"] == "task T-1"
+            assert (b.turns[-1].task_id, b.turns[-1].kind, b.turns[-1].prompt) == ("T-1", "chat", "more please")
+            code, body = await http(p.port, "POST", "/api/text", {"text": "/status"}, token=tok)
+            assert code == 200 and json.loads(body)["routed"] == "command" and "slots" in b.tg.last()
+            code, body = await http(p.port, "POST", "/api/text", {"text": "what is going on?"}, token=tok)
+            assert json.loads(body)["routed"] == "teammate" and b.team.pending[-1]["text"] == "what is going on?"
+            assert (await http(p.port, "POST", "/api/text", {"text": ""}, token=tok))[0] == 400
+            # running
+            assert json.loads((await http(p.port, "GET", "/api/running?id=T-1"))[1]) == {"id": "T-1", "running": False}   # queued chat turns do not count
+            b.slots["PROJ-7"] = b.make_session("PROJ-7")
+            assert json.loads((await http(p.port, "GET", "/api/running?id=7"))[1]) == {"id": "PROJ-7", "running": True}
+        finally:
+            await p.stop()
+
+
+
+@test
+async def test_portal_busy_port_is_a_warning_not_a_crash():
+    import portal
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        busy = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
+        try:
+            p = portal.Portal(b, port=busy.sockets[0].getsockname()[1], token_path=Path(d) / "t")
+            await p.start()
+            assert p.server is None and p.port == 0
+            await p.stop()
+        finally:
+            busy.close()
+        assert portal.PORTAL_PORT == 47821 or os.environ.get("WORKBOT_PORTAL_PORT")
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

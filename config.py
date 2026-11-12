@@ -44,6 +44,8 @@ ASK_TIMEOUT = 4 * 3600
 PERM_TIMEOUT = 2 * 3600
 PR_POLL_SECONDS = 600
 DB_PATH = STATE_DIR / "workbot.db"
+PORTAL_PORT = int(os.environ.get("WORKBOT_PORTAL_PORT", "47821") or 47821)   # local web portal (127.0.0.1 only)
+PORTAL_TOKEN_PATH = STATE_DIR / "portal.token"                                # bearer token for the portal's write endpoints
 
 # priorities (higher runs first)
 PRIO_SHIP = 100
