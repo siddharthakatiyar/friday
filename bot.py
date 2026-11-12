@@ -1007,6 +1007,10 @@ class Bot:
             return
         self.store.kv_set(f"bg_pending:{sess.tid}", json.dumps([{"id": k, **v} for k, v in sess.bg.items()]) if sess.bg else None)
 
+    def waiting_on_human(self, tid: str) -> bool:
+        """True while an approval/plan card or a question of this task is still open on Telegram."""
+        return any(i[0] == tid for i in list(self.card_info.values()) + list(self.ask_info.values()))
+
     async def run_prompt(self, sess: "Session", prompt: str) -> Outcome:
         acc, result = {"text": "", "saw": False}, None
         sess.busy = True
@@ -1014,16 +1018,27 @@ class Bot:
             assert sess.client
             await sess.client.query(prompt)
             it = sess.client.receive_messages().__aiter__()
+            nxt: asyncio.Future | None = None
             while True:
-                try:
-                    # watchdog: a CLI that goes silent this long without finishing is stuck (lost result), not working
-                    m = await asyncio.wait_for(it.__anext__(), timeout=self.stall_timeout)
-                except StopAsyncIteration:
-                    break
-                except TimeoutError:
+                # watchdog: a CLI that goes silent this long without finishing is stuck (lost result), not working.
+                # Silence while a card of this task waits on Owner (approval/question/plan) is NOT a stall: the
+                # 75-min watchdog killed PROJ-1557's PR-approval wait on 2026-11-12. The card has its own timeout.
+                # asyncio.wait (not wait_for) so a timeout doesn't cancel the stream's pending read.
+                if nxt is None:
+                    nxt = asyncio.ensure_future(it.__anext__())
+                done, _ = await asyncio.wait({nxt}, timeout=self.stall_timeout)
+                if not done:
+                    if self.waiting_on_human(sess.tid):
+                        continue
+                    nxt.cancel()
                     log.warning("turn stalled: no message for %ds", self.stall_timeout)
                     acc["text"] = (f"turn stalled: no output from the agent for {self.stall_timeout // 60} min, so I "
                                    "stopped waiting. Check its state before resuming.")
+                    break
+                fut, nxt = nxt, None
+                try:
+                    m = fut.result()
+                except StopAsyncIteration:
                     break
                 r = self.absorb(sess, m, acc)
                 if r is None:

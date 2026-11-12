@@ -2945,6 +2945,32 @@ async def test_run_prompt_ignores_injected_task_notification_results():
 
 
 @test
+@with_fake_client
+async def test_stall_watchdog_waits_while_a_card_waits_on_the_owner():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.stall_timeout = 0.1
+        own = ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=2, session_id="s", total_cost_usd=0.1,
+                            result="PRs opened.", origin=None)
+        FakeClient.script = lambda p: [AssistantMessage([TextBlock("PRs opened.")], "m"), own]
+        FakeClient.delay = 0.5                                     # silent 5x the watchdog...
+        b.card_info["p1"] = ("T-1", "approval", "gh pr create")    # ...but an approval card of this task is open
+        sess = b.make_session("T-1")
+        sess.client = FakeClient(object())
+        out = await b.run_prompt(sess, "open the PRs")
+        assert out.result is own and out.text == "PRs opened."
+        # another task's card does not hold this one: real silence still trips the watchdog
+        b.card_info["p1"] = ("T-2", "approval", "x")
+        sess.client = FakeClient(object())
+        out = await b.run_prompt(sess, "go")
+        assert out.result is None and "turn stalled" in out.text
+        b.card_info.clear(); b.ask_info["a1"] = ("T-1", "which branch?")
+        sess.client = FakeClient(object())
+        out = await b.run_prompt(sess, "go")
+        assert out.result is own
+
+
+@test
 def test_sessions_latest_entry_and_fork_detection_on_synthetic_transcript():
     with tempfile.TemporaryDirectory() as d:
         f = Path(d) / "S.jsonl"
