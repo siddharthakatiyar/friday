@@ -109,39 +109,6 @@ def render_digest(store: Store, now: dt.datetime | None = None,
     return "\n".join(out)
 
 
-def render_standup(store: Store, now: dt.datetime | None = None,
-                   open_questions: Iterable[tuple[str, str]] = ()) -> str:
-    """Morning recap / standup draft: yesterday's touched tasks + current open items."""
-    now = now or dt.datetime.now()
-    y = previous_workday(now.date())
-    start, end = _day_bounds(y)
-    touched = store.touched_between(start, end)
-    done_y = {t["id"] for t in store.done_between(start, end)}
-    out = [f"☀️ Morning! Standup draft — {now:%a %d %b}", f"\nYesterday ({y:%a %d %b})"]
-    if touched:
-        for t in touched:
-            tag = "done" if t["id"] in done_y else t["status"]
-            out.append(f"{_line(t, store)} — {tag}" + (f" · {t['pr_url']}" if t["pr_url"] else ""))
-    else:
-        out.append("• nothing recorded")
-
-    out.append("\nToday / open")
-    openish = [t for t in store.open_tasks() if t["status"] not in ("done", "skipped")]
-    if openish:
-        out += [f"{_line(t, store)} — {t['status']}" + (f" · {prs.describe(_fp(t))}" if t["status"] == "pr_open" else "")
-                for t in openish[:15]]
-    else:
-        out.append("• nothing open")
-
-    blockers = [t for t in openish if t["status"] in ("waiting", "interrupted", "error")]
-    qs = list(open_questions)
-    if blockers or qs:
-        out.append("\nBlockers")
-        out += [f"{_line(t, store)} — {t['status']}" for t in blockers]
-        out += [f"• {tid} asks: {short(q, 100)}" for tid, q in qs]
-    return "\n".join(out)
-
-
 def pid_alive(pid: int) -> bool:
     try:
         os.kill(int(pid), 0)

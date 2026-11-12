@@ -57,28 +57,21 @@ from claude_agent_sdk import (
 
 import attach
 import devpolicy
-import ipc
-import logwatch
 import morning
 import netcheck
-import porting
-import prreview
 import prs
-import readonly
 import repoguard
-import review
 import sessions
 import targets
 import teammate
 import termguard
-import voice
 from config import (
     ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
     PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, TOKEN, WORK_DIR,
     setup_logging, short,
 )
 from db import CLOSED, NO_RETRIAGE, Store
-from digest import ICON, render_digest, render_standup, task_lines
+from digest import ICON, render_digest, task_lines
 from gate import GATED_BASH, GATED_TOOL, needs_gate  # noqa: F401  (re-exported for --gate users/tests)
 from jira import list_open_tickets, ticket_details
 from prompts import (
@@ -96,15 +89,11 @@ REPORT_LEAD = {
     "error": "❌ I ran into an error", "interrupted": "⚠️ I got interrupted", "shipping": "🚀 Shipping", "working": "🚧 Still working",
 }
 TITLE_PHRASE = {"outward-facing action": "it acts as you outside this laptop (a post, a merge or a PR)"}
-MAX_LOG_NOTIFS_PER_DAY = 10
-PRIO_REVIEW = prreview.PRIO_REVIEW
-PRIO_RESEARCH = prreview.PRIO_RESEARCH
 SEND_ROOTS_EXTRA = ("/tmp",)
 MAX_SEND_BYTES = 10 * 1024 * 1024
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 DENY_SUFFIX = {".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3", ".env"}
 DENY_PARTS = {".ssh", ".aws", ".git", ".gnupg"}
-VOICE_ECHO_MAX = 100                    # echo "🎙 heard: ..." only for transcripts up to this long; longer ones are just acted on
 INBOX_DIR = STATE_DIR / "tmp" / "inbox"  # photos / images he sends (deleted after INBOX_KEEP_DAYS in morning housekeeping)
 INBOX_KEEP_DAYS = 7
 # $ per million tokens (in, out); cache read = 0.1 x in, cache write 5m = 1.25 x in, 1h = 2 x in
@@ -130,7 +119,7 @@ BG_GRACE = 20.0                        # after the last background job ends, how
 BG_CEILING = 6 * 3600                  # longest a slot waits for a session's background agents before giving up (and saying so)
 BG_BLOCKING_TYPES = ("local_agent", "local_workflow")   # delegated agent work: its completion wakes the session for a follow-up turn.
 # Background SHELLS are tracked and reported but never block the close: they may never end (e.g. a dev server).
-NO_TAG = {teammate.TEAM_ID, "chat", "LOGS"}   # pseudo task ids: their messages carry no trailing task tag
+NO_TAG = {teammate.TEAM_ID, "chat"}   # pseudo task ids: their messages carry no trailing task tag
 
 
 # ───────────────────────────── WFH gate ─────────────────────────────
@@ -287,8 +276,7 @@ class Bot:
     def __init__(self, tg: Any = None, store: Store | None = None, force: bool = False,
                  work_dir: Path | str | None = None, setting_sources: list[str] | None = None,
                  effort: str | None = None) -> None:
-        self.ipc = ipc.IPC(self)                    # local socket for `workbot chat`; mirrors everything both ways
-        self.tg = ipc.MirrorTG(tg or Telegram(TOKEN, CHAT_ID), self.ipc)
+        self.tg = tg or Telegram(TOKEN, CHAT_ID)
         self.store = store or Store(DB_PATH)
         self.force = force
         self.always_on = ALWAYS_ON                  # 24x7 (WORKBOT_ALWAYS_ON=0 restores the 09:00-17:00 behaviour)
@@ -296,7 +284,6 @@ class Bot:
         self.setting_sources = ["user", "project", "local"] if setting_sources is None else setting_sources
         self.effort = effort or EFFORT
         self.permission_mode = "bypassPermissions"   # owner: "we only use dangerously skip permissions"; gate_hook is the safety net
-        self.self_review = True
         self.parallel = PARALLEL
         self.turns: list[Turn] = []                 # in-memory work list (rebuilt from the DB at startup)
         self.slots: dict[str, Session] = {}         # task id -> running session (at most self.parallel)
@@ -332,11 +319,6 @@ class Bot:
         self.cost_today = self.store.day_cost()
         self.pr_failures: dict[str, int] = {}
         self.bg: set[asyncio.Task] = set()
-        self.ro_env: dict[str, str] = {}            # extra env for read-only research sessions (selftest: fake gh on PATH)
-        self.gh_review_requests = prreview.list_review_requests   # injectable for tests/selftest
-        self.gh_token = prreview.token_for
-        self.fetch_logs = logwatch.fetch_logs
-        self.transcribe = voice.transcribe
         self.projects_root: Path | None = None      # ~/.claude/projects (overridable for tests)
         self.stop_event = asyncio.Event()
         self.rules = work_rules()
@@ -1024,7 +1006,7 @@ class Bot:
         return delta
 
     def mark_running(self, tid: str, kind: str, since: float, last: str = "") -> None:
-        """kv running:<task> = what is running now, for readers that only have the DB (`workbot status`)."""
+        """kv running:<task> = what is running now, for readers that only have the DB (the portal)."""
         if tid not in NO_TAG:
             self.store.kv_set_json(f"running:{tid}", {"kind": kind, "since": since, "last": last, "pid": os.getpid()})
 
@@ -1185,9 +1167,6 @@ class Bot:
         if tid != "chat" and (task is None or (task["status"] in CLOSED and turn.kind == "work")):
             return
         sess.kind, sess.turn, sess.stop_requested = turn.kind, turn, False
-        if turn.kind in ("prreview", "draft", "investigate"):
-            await self.run_readonly_turn(sess, turn, task)
-            return
         prev = task["status"] if task else None
         fresh = bool(task) and not (task["session_id"] or task["started_at"])
         try:
@@ -1445,79 +1424,12 @@ class Bot:
             return
         status, text, ok = await self.record_outcome(sess, turn, task, prev, out)
         waiting = sess.blocking_bg()
-        if self.self_review and ok and status == "review" and turn.kind == "work" and not sess.stop_requested and not waiting:
-            status, text, out = await self.run_self_review(sess, turn, text, out)
         if waiting and ok and status in ("review", "done", "waiting") and not sess.stop_requested:
             status = "working"                       # not finished: background agents are still on it
             self.store.set_status(tid, "working")
             text += (f"\n\n⏳ I'm still waiting on {len(waiting)} background job(s): "
                      f"{'; '.join(t['desc'] for t in waiting[:3])}. I'll report again when they finish.")
         await self.report(sess, tid, out.result, text, status, "report")
-
-    # ── self-review: a separate read-only session reviews the diff before the owner is pinged ──
-    async def review_pass(self, tid: str, worktree: str, title: str, previous: list[dict] | None = None) -> list[dict] | None:
-        """One fresh, short-lived, read-only review session. Returns findings, or None if it could not run."""
-        opts = ClaudeAgentOptions(
-            cwd=worktree, setting_sources=[], tools=["Read", "Grep", "Glob", "Bash"],
-            allowed_tools=review.READONLY_ALLOWED, permission_mode="dontAsk",
-            hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[review.review_hook], timeout=30, on_failure="block")]},
-            model=MODEL, effort=self.effort, max_turns=40,
-            output_format={"type": "json_schema", "schema": review.REVIEW_SCHEMA},
-            stderr=lambda line: log.debug("cli: %s", line),
-        )
-        result = None
-        try:
-            async def go():
-                nonlocal result
-                async for m in query(prompt=review.build_prompt(title, previous), options=opts):
-                    if isinstance(m, RateLimitEvent):
-                        self.note_rate_limit(m.rate_limit_info)
-                    elif isinstance(m, ResultMessage):
-                        result = m
-            await asyncio.wait_for(go(), 900)
-        except Exception as e:
-            log.warning("review pass failed: %s", type(e).__name__)
-            return None
-        if result is None or result.is_error or not isinstance(result.structured_output, dict):
-            return None
-        self.add_cost(tid, result.total_cost_usd or 0)
-        return [f for f in (result.structured_output.get("findings") or []) if isinstance(f, dict)]
-
-    async def run_self_review(self, sess: "Session", turn: Turn, text: str, out: Outcome) -> tuple[str, str, Outcome]:
-        """Up to MAX_ROUNDS review rounds. Returns (status, text with the review summary, latest outcome)."""
-        tid = turn.task_id
-        row = self.store.get(tid)
-        wt = row["worktree"]
-
-        def done(status: str, line: str, out_: Outcome, body: str) -> tuple[str, str, Outcome]:
-            self.store.add_event(tid, "review", line)
-            return status, f"{body}\n\n🔎 I had my own diff reviewed: {line}", out_
-
-        if not wt or not Path(wt).is_dir():
-            return done("review", "self-review skipped (no worktree path in the trailer)", out, text)
-        f1 = await self.review_pass(tid, wt, row["title"])
-        if f1 is None:
-            return done("review", "self-review could not run (review session failed)", out, text)
-        if not f1:
-            return done("review", "self-review: 0 found", out, text)
-        await self.say(tid, f"🔎 My self-review found {len(f1)} issue(s) in my own change; I'm fixing them before I bother you.", kind="status")
-        fixed_out = await self.run_prompt(sess, review.fix_prompt(f1, 1))
-        if self.is_rate_limited(fixed_out):
-            return done("review", f"self-review: {len(f1)} found, fix turn hit a rate limit; items:\n{review.format_findings(f1)}",
-                        out, text)
-        st2, text2, ok2 = await self.record_outcome(sess, Turn(tid, "work", None, 0), self.store.get(tid), "review", fixed_out)
-        if not ok2 or st2 != "review":
-            return done(st2, f"self-review: {len(f1)} found, fix turn ended in state '{st2}'; items:\n{review.format_findings(f1)}",
-                        fixed_out, text2)
-        f2 = await self.review_pass(tid, self.store.get(tid)["worktree"] or wt, row["title"], previous=f1)
-        if f2 is None:
-            return done(st2, f"self-review: {len(f1)} found, fix applied, re-review could not run; items:\n{review.format_findings(f1)}",
-                        fixed_out, text2)
-        found, fixed, rem = review.tally(f1, f2)
-        line = f"self-review: {found} found, {fixed} fixed, {rem} remaining"
-        if f2:
-            line += "\n" + review.format_findings(f2)
-        return done(st2, line, fixed_out, text2)
 
     async def report(self, sess: "Session | None", tid: str, result: ResultMessage | None, text: str,
                      status: str | None, kind: str) -> None:
@@ -1540,14 +1452,14 @@ class Bot:
     # ── queue + scheduler ──
     def enqueue_turn(self, tid: str, kind: str, prompt: str | None, priority: int, not_before: float = 0.0) -> Turn:
         t = Turn(tid, kind, prompt, priority, next(self.seq), not_before)
-        if kind in ("work", "fix", "prreview"):
+        if kind in ("work", "fix"):
             self.store.set_status(tid, "queued", priority=priority)
             self.store.kv_set_json(f"pending:{tid}", {"kind": kind, "prompt": prompt})
         elif kind == "ship":
             self.store.set_status(tid, "shipping", priority=priority)
         if not_before and tid != "chat":
             self.store.kv_set(f"not_before:{tid}", repr(not_before))
-            if kind not in ("work", "fix", "prreview"):
+            if kind not in ("work", "fix"):
                 # a parked chat/ship turn (rate limit, network) has no `queued` row; persist it so a restart keeps it
                 self.store.kv_set_json(f"parked:{tid}", {"kind": kind, "prompt": prompt, "priority": priority,
                                                           "not_before": not_before})
@@ -1610,8 +1522,6 @@ class Bot:
             return True
         if self.paused or not self.home_ok():
             return False
-        if t.kind == "prreview" and not (self.working_hours(now) or self.overnight):
-            return False          # PR pre-reviews only during working hours
         if t.kind == "work" and now.hour < START_HOUR and not self.overnight:
             return False          # before working hours: queued ticket work waits (ship/fix are explicit taps)
         return True
@@ -1709,9 +1619,8 @@ class Bot:
 
     async def progress_command(self, arg: str) -> None:
         """/progress [ID]: the last ~15 steps of one task, or of every running task."""
-        import cli
         if arg:
-            row = cli.resolve_task(self.store, arg.split()[0])
+            row = self.store.resolve(arg.split()[0])
             if row is None:
                 await self.tg.send(f"I don't have a task called {arg.split()[0].upper()}.")
                 return
@@ -1875,7 +1784,7 @@ class Bot:
         """True (and the turn is held) when a terminal has this task's session open. Only turns that would write to an
         existing task session count; read-only research turns use their own fresh sessions."""
         tid = turn.task_id
-        if turn.kind in ("prreview", "draft", "investigate") or tid in NO_TAG:
+        if tid in NO_TAG:
             return False
         row = self.store.get(tid)
         if row is None or not row["session_id"] or self.term_force.get(tid, 0) > time.time():
@@ -2010,9 +1919,9 @@ class Bot:
             else:
                 blocked.append((v["key"], title, v.get("question") or v["reason"]))
         if blocked:
-            await self.tg.send(f"🟡 {len(blocked)} ticket(s) I wouldn't start without you. I can read the code and draft a spec plus questions for the reporter (📝 Draft), or you can give me context and I'll start one anyway.")
+            await self.tg.send(f"🟡 {len(blocked)} ticket(s) I wouldn't start without you. Tap Start anyway, or send me context first and I'll start it with that.")
             for key, title, why in blocked:   # one card per ticket so the buttons fit
-                await self.say(key, f"🟡 I looked at {title}. I'd hold off: {why}\n\nShall I draft a spec first?", [[("📝 Draft", f"t:{key}:draft"), ("⏭ Skip", f"t:{key}:skip")]], kind="triage")
+                await self.say(key, f"🟡 I looked at {title}. I'd hold off: {why}\n\nStart it anyway?", [[("▶️ Start anyway", f"t:{key}:go"), ("⏭ Skip", f"t:{key}:skip")]], kind="triage")
 
     def position(self, t: Turn) -> int:
         return [x for x in self.ordered_turns() if x.kind != "chat"].index(t) + 1
@@ -2176,13 +2085,6 @@ class Bot:
     async def send_digest(self) -> None:
         await self.tg.send(render_digest(self.store, open_questions=self.open_questions()))
 
-    async def morning_recap(self) -> None:
-        today = dt.date.today().isoformat()
-        if self.store.kv_get("recap_date") == today:
-            return
-        self.store.kv_set("recap_date", today)
-        await self.tg.send(render_standup(self.store, open_questions=self.open_questions()))
-
     # ── Telegram input ──
     def route(self, reply_to: int | None) -> tuple[str, str]:
         """Where a plain-text message goes: ('ask', qid) a reply to an open question's own message |
@@ -2211,7 +2113,7 @@ class Bot:
 
     async def on_message(self, msg: dict) -> None:
         if msg.get("voice") or msg.get("audio"):
-            self.spawn(self.on_voice(msg))      # transcription runs in a thread; don't hold up polling
+            await self.tg.send("🎙 Voice notes aren't supported, please type it.")
             return
         if msg.get("photo") or (msg.get("document") or {}).get("mime_type", "").startswith("image/"):
             self.spawn(self.on_photo(msg))
@@ -2219,8 +2121,6 @@ class Bot:
         text = (msg.get("text") or "").strip()
         if not text:
             return
-        if not msg.get("_via"):                     # (voice transcripts are broadcast by on_voice)
-            self.ipc.broadcast_you(text, "telegram")
         if text.startswith("/"):
             await self.on_command(text)
             return
@@ -2254,8 +2154,6 @@ class Bot:
         data = cb.get("data", "")
         cb_id = cb["id"]
         mid = (cb.get("message") or {}).get("message_id")
-        if not str(cb_id).startswith("ipc-"):       # taps from the terminal are announced by the ipc server itself
-            self.ipc.note_tap(mid, data, "telegram")
         orig = (cb.get("message") or {}).get("text", "")
 
         async def mark(label: str, edit: bool = True) -> None:
@@ -2268,9 +2166,6 @@ class Bot:
             if action == "go":
                 await mark("▶️ queued")
                 await self.enqueue(key)
-            elif action == "draft":
-                await mark("📝 drafting", edit=False)
-                await self.start_draft(key)
             else:
                 if self.store.get(key) is None:
                     self.store.create_task(key, "jira", "", {}, status="skipped")
@@ -2311,24 +2206,8 @@ class Bot:
                 ok = await self.force_terminal(tid)
                 await mark("📨 sending anyway" if ok else "nothing was held", edit=ok)
             elif action == "dismiss":
-                d = self.store.details(tid)
-                if tid.startswith("RV-") and d.get("pr_key"):
-                    self.store.kv_set(f"prrev_dismissed:{d['pr_key']}", "1")
                 self.store.set_status(tid, "skipped") if self.store.get(tid) else None
-                await mark("🙈 dismissed (no further auto-reviews of that PR)" if tid.startswith("RV-") else "🙈 dismissed")
-            elif action == "rereview":
-                row = self.store.get(tid)
-                if row is None or tid in self.slots or any(t.task_id == tid for t in self.turns):
-                    await mark("already queued/running", edit=False)
-                else:
-                    self.enqueue_turn(tid, "prreview", None, PRIO_REVIEW)
-                    await mark("🔁 queued", edit=False)
-            elif action == "startspec":
-                await mark("▶️ starting with this spec")
-                await self.start_with_spec(tid)
-            elif action == "fixit":
-                await mark("▶️ task created")
-                await self.fix_from_investigation(tid)
+                await mark("🙈 dismissed")
             elif action == "ignore":
                 self.store.add_event(tid, "note", "PR feedback ignored")
                 await mark("🙈 ignored")
@@ -2338,11 +2217,6 @@ class Bot:
                 await self.say(tid, "💬 Reply to this message with what you want me to do next on this task.", kind="hint")
             else:
                 await mark("unknown action", edit=False)
-            return
-        if data.startswith("lg:"):
-            _, sig, _ = data.split(":", 2)
-            await mark("🔍 investigating", edit=False)
-            await self.start_investigation(sig)
             return
         if data.startswith("hk:"):
             label = await self.housekeeping_callback(data)
@@ -2372,8 +2246,7 @@ class Bot:
             await self.tg.edit(mid, f"{orig}\n\n{label}")
 
     async def answer(self, cb_id: str, text: str) -> None:
-        if not str(cb_id).startswith("ipc-"):       # a terminal tap has no Telegram callback to answer
-            await self.tg.answer_callback(cb_id, text)
+        await self.tg.answer_callback(cb_id, text)
 
     def tasks_text(self) -> tuple[str, list[list[tuple[str, str]]] | None]:
         rows = self.store.open_tasks()
@@ -2390,18 +2263,18 @@ class Bot:
         arg = arg.strip()
         if cmd in ("/start", "/help"):
             await self.tg.send(
-                "Just talk to me normally, by text or voice, like you would to a teammate on Slack (English, Hindi or Hinglish). "
+                "Just talk to me normally, by text, like you would to a teammate on Slack (English, Hindi or Hinglish). "
                 "Ask what I'm doing, tell me to start, ship, pause or stop something, answer my questions, send a screenshot. "
                 "Reply to one of my task messages to talk to that task directly. The commands below are only shortcuts.\n\n"
                 "/task <desc> – new ad-hoc task (queued right away)\n/tasks – open tasks + buttons\n"
-                "/focus ID – note which task you mean by \"it\"\n/attach ID <session-uuid> – bind an existing Claude Code session to a task\n/port ID community|enterprise – port a finished task to the other edition\n/logs – new dev error signatures today\n/resume ID [extra] – continue a task's session\n"
+                "/focus ID – note which task you mean by \"it\"\n/attach ID <session-uuid> – bind an existing Claude Code session to a task\n/resume ID [extra] – continue a task's session\n"
                 "/done ID – close a task\n/log ID – last events\n"
                 "/status – what's running, queued, locked, usage limit\n/digest – summary now\n/overnight – keep working past sign-off until the queue drains\n"
                 "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work KEY [context] – queue a ticket\n/skip KEY – drop a ticket\n"
                 "/queue – show queue\n"
                 "/progress [ID] – last steps of a task (default: all running)\n/live on|off – the self-updating \"working\" message per turn\n"
                 "/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – start our chat over (tasks are untouched)\n/quit – shut down\n\n"
-                "Private drafts I send: PR pre-reviews (RV-n), spec drafts (📝), error investigations (🔍). I never post anywhere for you; voice notes are transcribed locally."
+                "I never post anywhere for you. Progress for all tasks: the local portal."
             )
         elif cmd == "/status":
             counts: dict[str, int] = {}
@@ -2455,17 +2328,12 @@ class Bot:
         elif cmd == "/attach":
             parts = arg.split()
             await self.attach_session(parts[0] if parts else "", parts[1] if len(parts) > 1 else "")
-        elif cmd == "/port":
-            parts = arg.split()
-            await self.port_task(parts[0].upper() if parts else "", parts[1] if len(parts) > 1 else "")
-        elif cmd == "/logs":
-            await self.logs_command()
         elif cmd == "/digest":
             await self.send_digest()
         elif cmd == "/overnight":
             if self.always_on:
                 await self.tg.send("🌙 I'm running 24x7 right now (WORKBOT_ALWAYS_ON), so overnight mode is permanently on. "
-                                   f"I'll still send the standup at {START_HOUR}:00 and the digest at {QUIT_HOUR}:00 on weekdays.")
+                                   f"I'll still triage Jira at {START_HOUR}:00 and send the digest at {QUIT_HOUR}:00 on weekdays.")
                 return
             on = not self.overnight
             self.set_overnight(on)
@@ -2601,337 +2469,16 @@ class Bot:
                 except Exception:
                     log.exception("handling update failed")
 
-    # ═════════ stage B: private drafts (PR pre-reviews, spec drafts, error investigations), voice, port, housekeeping ═════════
+    # ═════════ stage B: spawn helper, port, photos, housekeeping ═════════
     def spawn(self, coro) -> "asyncio.Task":
         t = asyncio.create_task(coro, context=contextvars.Context())   # clean context: never inherit a teammate tool's output capture
         self.bg.add(t)
         t.add_done_callback(self.bg.discard)
         return t
 
-    async def readonly_query(self, tid: str, prompt: str, schema: dict, opts: ClaudeAgentOptions) -> tuple[dict | None, bool]:
-        """One-shot read-only research session with structured output. Returns (output, rate_limited)."""
-        result = None
-        try:
-            async def go():
-                nonlocal result
-                async for m in query(prompt=prompt, options=opts):
-                    if isinstance(m, RateLimitEvent):
-                        self.note_rate_limit(m.rate_limit_info)
-                    elif isinstance(m, ResultMessage):
-                        result = m
-            await asyncio.wait_for(go(), 900)
-        except Exception as e:
-            log.warning("readonly session failed: %s", type(e).__name__)
-            return None, False
-        if result is not None:
-            self.add_cost(tid, result.total_cost_usd or 0)
-        if result is None or result.is_error:
-            limited = result is not None and self.is_rate_limited(Outcome(result, result.result or "", True))
-            return None, limited
-        out = result.structured_output
-        return (out if isinstance(out, dict) else None), False
-
-    def ro_options(self, cwd: str, allowed: list[str], hook, setting_sources: list[str], env: dict | None = None) -> ClaudeAgentOptions:
-        shell = any(x.startswith("Bash") for x in allowed)
-        return ClaudeAgentOptions(
-            cwd=cwd, setting_sources=setting_sources, tools=["Read", "Grep", "Glob"] + (["Bash"] if shell else []),
-            allowed_tools=allowed, permission_mode="dontAsk",
-            hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[hook], timeout=30, on_failure="block")]},
-            model=MODEL, effort=self.effort, max_turns=40, env={**self.ro_env, **(env or {})},
-            stderr=lambda line: log.debug("cli: %s", line),
-        )
-
-    async def run_readonly_turn(self, sess: "Session", turn: Turn, task) -> None:
-        """prreview | draft | investigate: private one-shot research, result sent to the owner as a draft."""
-        tid, kind = turn.task_id, turn.kind
-        d = self.store.details(tid)
-        sess.kind, sess.turn, sess.busy = kind, turn, True
-        try:
-            if kind == "prreview":
-                self.store.set_status(tid, "working", priority=0)
-                tok = await self.gh_token(d.get("account", ""))
-                if not tok:
-                    raise RuntimeError(f"no gh token for {d.get('account')}")
-                local = WORK_DIR / d.get("repo", "").split("/")[-1]
-                (STATE_DIR / "tmp").mkdir(exist_ok=True)
-                opts = self.ro_options(str(local if local.is_dir() else STATE_DIR / "tmp"), readonly.PRREVIEW_ALLOWED,
-                                       readonly.prreview_hook, [], {"GH_TOKEN": tok, "GH_PROMPT_DISABLED": "1"})
-                schema, prompt = readonly.PRREVIEW_SCHEMA, readonly.PRREVIEW_PROMPT.format(
-                    url=d["url"], title=d.get("title", ""), author=d.get("author", "?"))
-            elif kind == "draft":
-                self.store.merge_details(tid, drafting=True)
-                opts = self.ro_options(str(self.work_dir), readonly.RESEARCH_ALLOWED, readonly.research_hook, list(self.setting_sources))
-                schema, prompt = readonly.SPEC_SCHEMA, readonly.SPEC_PROMPT.format(
-                    key=tid, title=task["title"], why=d.get("question") or d.get("reason") or "unclear scope",
-                    details=json.dumps({k: d.get(k) for k in ("description", "comments", "type", "priority", "labels", "reason", "question")}, indent=1)[:6000])
-            else:  # investigate
-                self.store.set_status(tid, "working", priority=0)
-                opts = self.ro_options(str(self.work_dir), readonly.RESEARCH_ALLOWED, readonly.research_hook, list(self.setting_sources))
-                schema, prompt = readonly.INVESTIGATE_SCHEMA, readonly.INVESTIGATE_PROMPT.format(
-                    target=d.get("target", "?"), sig=d.get("norm", ""), count=d.get("count", 1), sample=d.get("sample", "")[:2500])
-            opts.output_format = {"type": "json_schema", "schema": schema}
-            out, limited = await self.readonly_query(tid, prompt, schema, opts)
-            if limited:
-                r = self.rl.get("resets_at") if self.rl else None
-                until = float(r) if r and float(r) > time.time() else time.time() + 900
-                self.rl_until = max(self.rl_until, until)
-                self.enqueue_turn(tid, kind, turn.prompt, turn.priority, not_before=until)
-                await self.say(tid, f"⏳ I've hit my usage limit, so I'll redo this {kind} after {dt.datetime.fromtimestamp(until):%H:%M}.", kind="status")
-                return
-            if out is None:
-                raise RuntimeError("the research session returned no structured result")
-            if kind == "prreview":
-                text = readonly.format_prreview(tid, d, out)
-                self.store.update(tid, summary=text[:4000])
-                self.store.set_status(tid, "done")
-                self.store.add_event(tid, "review", f"PR pre-review: {len(out.get('findings') or [])} finding(s) for {d.get('pr_key')} @ {d.get('head_sha', '')[:8]}")
-                await self.say(tid, text, [[("🙈 Dismiss", f"k:{tid}:dismiss"), ("🔁 Re-review", f"k:{tid}:rereview")]], kind="prreview")
-            elif kind == "draft":
-                text = readonly.format_spec(tid, task["title"], out)
-                self.store.merge_details(tid, spec=out.get("spec", ""), spec_questions=out.get("questions", []),
-                                         repos=out.get("repos") or d.get("repos") or [], drafting=False)
-                self.store.add_event(tid, "note", "draft spec produced (read-only research)")
-                await self.say(tid, text, [[("▶️ Start with this spec", f"k:{tid}:startspec"), ("⏭ Skip", f"k:{tid}:skip")]], kind="draft")
-            else:
-                text = readonly.format_investigation(tid, d, out)
-                self.store.merge_details(tid, investigation=out)
-                self.store.set_status(tid, "done")
-                self.store.add_event(tid, "note", f"investigation: {short(out.get('likely_cause', ''), 200)}")
-                await self.say(tid, text, [[("▶️ Fix it", f"k:{tid}:fixit"), ("⏭ Dismiss", f"k:{tid}:dismiss")]], kind="investigation")
-        except Exception as e:
-            log.warning("%s turn for %s failed: %s", kind, tid, type(e).__name__)
-            if kind == "draft":
-                self.store.merge_details(tid, drafting=False)
-            else:
-                self.store.set_status(tid, "done")
-            self.store.add_event(tid, "error", f"{kind} failed: {type(e).__name__}: {short(e, 200)}")
-            await self.say(tid, f"⚠️ I couldn't finish that {kind}: {type(e).__name__}: {short(e, 160)}", kind="status")
-        finally:
-            sess.busy, sess.turn = False, None
-
-    # ── PR pre-reviews (private drafts; nothing is ever posted) ──
     def working_hours(self, now: dt.datetime | None = None) -> bool:
         now = now or dt.datetime.now()
         return now.weekday() < 5 and START_HOUR <= now.hour < QUIT_HOUR
-
-    async def queue_pr_review(self, p: dict) -> str:
-        key = f"{p['repo']}#{p['number']}"
-        rid = self.store.kv_get(f"prrev:{key}")
-        details = {"url": p["url"], "repo": p["repo"], "number": p["number"], "title": p["title"], "author": p["author"],
-                   "head_sha": p["head_sha"], "account": p["account"], "pr_key": key}
-        if rid and self.store.get(rid):
-            self.store.merge_details(rid, **details)
-            row = self.store.get(rid)
-            if row["status"] in ("queued", "working"):
-                return rid
-            self.store.update(rid, title=p["title"])
-        else:
-            n = int(self.store.kv_get("rv_seq", "0") or 0) + 1
-            self.store.kv_set("rv_seq", str(n))
-            rid = f"RV-{n}"
-            self.store.create_task(rid, "review", p["title"], details, status="triaged")
-            self.store.kv_set(f"prrev:{key}", rid)
-        self.store.add_event(rid, "note", f"queued pre-review of {key} @ {p['head_sha'][:8]}")
-        self.enqueue_turn(rid, "prreview", None, PRIO_REVIEW)
-        return rid
-
-    async def check_review_requests(self) -> list[str]:
-        """New PR or new head SHA where the owner is a requested reviewer -> queue a private pre-review."""
-        queued, seen_urls = [], set()
-        for acct in prreview.ACCOUNTS:
-            try:
-                prs_ = await self.gh_review_requests(acct)
-            except Exception as e:
-                log.warning("review-request listing failed for %s: %s", acct, type(e).__name__)
-                continue
-            for p in prs_:
-                if p["url"] in seen_urls:
-                    continue
-                seen_urls.add(p["url"])
-                key = f"{p['repo']}#{p['number']}"
-                if self.store.kv_get(f"prrev_dismissed:{key}") or self.store.pr_seen(key, p["head_sha"]):
-                    continue
-                self.store.pr_mark(key, p["head_sha"])
-                queued.append(await self.queue_pr_review(p))
-        return queued
-
-    async def prreview_watcher(self) -> None:
-        await asyncio.sleep(40)
-        while True:
-            try:
-                if self.working_hours() or self.always_on:
-                    await self.check_review_requests()
-            except Exception:
-                log.exception("review-request watcher failed")
-            await asyncio.sleep(900)
-
-    # ── 🟡 tickets: draft a spec ──
-    async def start_draft(self, key: str) -> None:
-        row = self.store.get(key)
-        if row is None:
-            self.store.create_task(key, "jira", "", {}, status="triaged")
-        elif self.store.details(key).get("drafting") or any(t.task_id == key and t.kind == "draft" for t in self.turns) \
-                or (key in self.slots):
-            await self.say(key, "📝 I'm already drafting that one.", kind="status")
-            return
-        self.enqueue_turn(key, "draft", None, PRIO_RESEARCH)
-        await self.say(key, "📝 I'm reading the code to draft a spec for this (read-only, nothing is changed). I'll send it when it's ready.", kind="status")
-
-    async def start_with_spec(self, key: str) -> None:
-        d = self.store.details(key)
-        spec = d.get("spec") or ""
-        if not spec:
-            await self.say(key, "I don't have a draft spec stored for this ticket.", kind="status")
-            return
-        qs = "\n".join(f"- {q}" for q in d.get("spec_questions") or [])
-        self.store.merge_details(key, extra_context=(
-            "Draft spec from a read-only research pass, approved by Owner as the starting point (the questions below "
-            f"for the reporter are still unanswered; make the least risky assumption or ask_human):\n{spec}\nOpen questions:\n{qs}"))
-        await self.enqueue(key)
-
-    # ── dev error-log watcher ──
-    async def check_logs(self) -> list[str]:
-        """Scan the owner's dev containers; notify (batched, capped at 10/day) only about NEW signatures."""
-        new: list[tuple[str, str, dict]] = []
-        for t in logwatch.owner_targets():
-            try:
-                text = await self.fetch_logs(t)
-            except Exception as e:
-                day = dt.date.today().isoformat()
-                if self.store.kv_get(f"logfail:{t['label']}") != day:
-                    self.store.kv_set(f"logfail:{t['label']}", day)
-                    await self.tg.send(f"🪵 I can't read logs for {t['label']} ({type(e).__name__}); I'll keep trying quietly today.")
-                log.warning("log fetch %s failed: %s", t["label"], type(e).__name__)
-                continue
-            for sig, info in logwatch.scan(text).items():
-                if self.store.sig_upsert(sig, t["label"], info["sample"], info["count"]):
-                    new.append((t["label"], sig, info))
-        if not new:
-            return []
-        day_key = f"logs_notified:{dt.date.today().isoformat()}"
-        used = int(self.store.kv_get(day_key, "0") or 0)
-        room = max(0, MAX_LOG_NOTIFS_PER_DAY - used)
-        batch, suppressed = new[:room], len(new) - len(new[:room])
-        if batch:
-            lines = [f"🪵 I spotted {len(batch)} new error signature(s) on your dev containers:"]
-            for label, sig, info in batch:
-                lines.append(f"• {sig} [{label}] ×{info['count']}: {short(info['norm'], 150)}")
-            if suppressed:
-                lines.append(f"(+{suppressed} more not shown: I only ping {MAX_LOG_NOTIFS_PER_DAY} a day; /logs lists them all)")
-            self.store.kv_set(day_key, str(used + len(batch)))
-            for _, sig, _ in batch:
-                self.store.sig_mark_notified(sig)
-            await self.say("LOGS", "\n".join(lines),
-                           [[(f"🔍 {sig[:6]} · {short(info['norm'], 28)}", f"lg:{sig}:inv")] for _, sig, info in batch], kind="logs")
-        return [s for _, s, _ in batch]
-
-    async def log_watcher(self) -> None:
-        await asyncio.sleep(60)
-        while True:
-            try:
-                if self.working_hours() or self.always_on:
-                    await self.check_logs()
-            except Exception:
-                log.exception("log watcher failed")
-            await asyncio.sleep(900)
-
-    async def start_investigation(self, sig: str) -> None:
-        row = self.store.sig_get(sig)
-        if row is None:
-            await self.tg.send(f"I don't recognise the error signature {sig}.")
-            return
-        existing = self.store.kv_get(f"inv:{sig}")
-        if existing and self.store.get(existing) and self.store.get(existing)["status"] in ("queued", "working"):
-            await self.say(existing, "🔍 I'm already looking into that one.", kind="status")
-            return
-        n = int(self.store.kv_get("lg_seq", "0") or 0) + 1
-        self.store.kv_set("lg_seq", str(n))
-        lid = f"LG-{n}"
-        self.store.create_task(lid, "logs", f"{row['target']}: {short(row['sample'], 60)}",
-                               {"sig": sig, "target": row["target"], "norm": logwatch.signature(row["sample"])[1],
-                                "sample": row["sample"], "count": row["count"]}, status="triaged")
-        self.store.kv_set(f"inv:{sig}", lid)
-        self.enqueue_turn(lid, "investigate", None, PRIO_RESEARCH)
-        await self.say(lid, f"🔍 Looking into {sig} now (read-only, nothing is changed).", kind="status")
-
-    async def fix_from_investigation(self, lid: str) -> None:
-        d = self.store.details(lid)
-        inv = d.get("investigation") or {}
-        if not inv:
-            await self.say(lid, "I don't have an investigation stored for this.", kind="status")
-            return
-        desc = (f"Fix a dev error seen on {d.get('target')} (signature {d.get('sig')}).\nSample log line: {d.get('sample', '')[:400]}\n"
-                f"Likely cause: {inv.get('likely_cause')}\nEvidence: {'; '.join(inv.get('evidence') or [])}\n"
-                f"Proposed fix: {inv.get('proposed_fix')}\nRepo: {inv.get('repo')} (confidence {inv.get('confidence')}). "
-                "Verify the diagnosis in the code before changing anything.")
-        tid = self.store.next_adhoc_id()
-        self.store.create_task(tid, "adhoc", short(f"fix {d.get('target')}: {inv.get('likely_cause', '')}", 80),
-                               {"description": desc, "from_logs": lid, "repos": [inv.get("repo")] if inv.get("repo") else []}, status="triaged")
-        t = self.enqueue_turn(tid, "work", None, PRIO_NORMAL)
-        await self.say(tid, f"📥 I've made a task from that investigation and queued it (number {self.position(t)} in line).", kind="status")
-
-    async def logs_command(self) -> None:
-        start = dt.datetime.combine(dt.date.today(), dt.time.min).isoformat(sep=" ", timespec="seconds")
-        rows = self.store.sigs_since(start)
-        if not rows:
-            await self.tg.send("🪵 No new error signatures today.")
-            return
-        await self.say("LOGS", "🪵 New error signatures today:\n" + "\n".join(
-            f"• {r['sig']} [{r['target']}] ×{r['count']}{'' if r['notified'] else ' (not notified: cap)'}: {short(r['sample'], 110)}"
-            for r in rows[:25]),
-            [[(f"🔍 {r['sig'][:6]}", f"lg:{r['sig']}:inv")] for r in rows[:10]], kind="logs")
-
-    # ── /port ──
-    async def port_task(self, src_id: str, edition_arg: str) -> None:
-        src = self.store.get(src_id)
-        edition = porting.EDITIONS.get(edition_arg.lower())
-        if src is None or edition is None:
-            await self.reply("usage: /port <TASK-ID> community|enterprise")
-            return
-        summary = await asyncio.to_thread(porting.diff_summary, src["worktree"])
-        tid = self.store.next_adhoc_id()
-        self.store.create_task(tid, "adhoc", short(f"port {src_id} to {edition}: {src['title']}", 80),
-                               {"description": porting.build_prompt(src, edition, summary), "ported_from": src_id,
-                                "edition": edition, "repos": [src["repo"]] if src["repo"] else []}, status="triaged")
-        self.store.add_event(src_id, "note", f"ported to {edition} as {tid}")
-        t = self.enqueue_turn(tid, "work", None, PRIO_NORMAL)
-        await self.say(tid, f"📥 Porting {src_id} to {edition}: a new task with a fresh worktree off that edition's base and the usual plan, deploy and review (number {self.position(t)} in line).", kind="status")
-
-    # ── voice notes (transcribed locally; audio is deleted right after) ──
-    async def on_voice(self, msg: dict) -> None:
-        media = msg.get("voice") or msg.get("audio") or {}
-        file_id = media.get("file_id")
-        if not file_id:
-            return
-        ping = getattr(self.tg, "typing", None)
-        if ping:
-            await ping()                        # transcription takes a few seconds: show I'm on it
-        dest = STATE_DIR / "tmp" / f"voice-{msg.get('message_id', 0)}-{int(time.time())}.ogg"
-        try:
-            got = await self.tg.download_file(file_id, dest)
-            if not got:
-                await self.tg.send("🎙 I couldn't download that voice note (too big, or Telegram refused).")
-                return
-            try:
-                text = await asyncio.to_thread(self.transcribe, got)
-            except Exception as e:
-                log.warning("transcription failed: %s", type(e).__name__)
-                await self.tg.send(f"🎙 I couldn't transcribe that voice note ({type(e).__name__}: {short(e, 120)}). Could you type it or send it again?")
-                return
-        finally:
-            try:
-                dest.unlink(missing_ok=True)       # the audio never outlives this call
-            except OSError:
-                pass
-        if not text:
-            await self.tg.send("🎙 I heard nothing in that voice note.")
-            return
-        self.ipc.broadcast_you(f"🎙 {text}", "telegram")
-        if len(text) <= VOICE_ECHO_MAX:             # short commands: show what I heard so a mishearing is caught; long ones just get acted on
-            await self.tg.send(f"🎙 heard: {text}")
-        synthetic = {"text": text, "reply_to_message": msg.get("reply_to_message"), "chat": msg.get("chat"),
-                     "from": msg.get("from"), "_via": "voice"}
-        await self.on_message(synthetic)
 
     # ── photos / images: saved under state/tmp/inbox and handed over by path ──
     async def on_photo(self, msg: dict) -> None:
@@ -2953,7 +2500,6 @@ class Bot:
             await self.tg.send("📷 I couldn't download that picture (too big, or Telegram refused). Could you send it again?")
             return
         caption = (msg.get("caption") or "").strip()
-        self.ipc.broadcast_you(f"📷 {caption or '(photo)'} ({got.name})", "telegram")
         await self.deliver_text(caption or "(no caption)", msg, via="photo", path=str(got))
 
     # ── morning housekeeping ──
@@ -3095,12 +2641,11 @@ class Bot:
         return not self.busy and not self.slots and not asks and not any(t.kind == "ship" for t in self.turns)
 
     async def morning_routine(self) -> None:
-        """Standup recap + Jira triage, once per day (09:00 on weekdays, or at startup if started later)."""
+        """Housekeeping + Jira triage, once per day (09:00 on weekdays, or at startup if started later)."""
         self.store.kv_set("morning_date", dt.date.today().isoformat())
-        self.store.kv_set("recap_date", dt.date.today().isoformat())
         try:
             hk_line = await self.morning_housekeeping()
-            await self.tg.send(render_standup(self.store, open_questions=self.open_questions()) + "\n\n" + hk_line)
+            await self.tg.send(hk_line)
             await self.triage(announce_empty=True)
         except Exception:
             log.exception("morning routine failed")
@@ -3136,10 +2681,7 @@ class Bot:
     async def recover(self) -> None:
         """Startup: working/shipping leftovers -> interrupted (+ Resume button); restore the persisted queue."""
         for t in self.store.by_status("working", "shipping"):
-            if t["source"] == "review":                # private one-shot research: just run it again
-                self.enqueue_turn(t["id"], "prreview", None, PRIO_REVIEW)
-                continue
-            if t["source"] == "logs":                  # investigations are tap-triggered: the owner can tap again
+            if t["source"] in ("review", "logs"):      # leftovers of removed features (PR pre-reviews, investigations)
                 self.store.set_status(t["id"], "done")
                 continue
             self.store.kv_set(f"interrupted_from:{t['id']}", t["status"])
@@ -3178,26 +2720,21 @@ class Bot:
         n = self.store.import_state_json(STATE_DIR / "state.json")
         if n:
             log.info("imported %d task(s) from state.json", n)
-        await self.tg.send(f"👋 I'm online ({dt.datetime.now():%a %H:%M}). Just talk to me, by text or voice, like you would on Slack; /help lists the shortcuts.")
+        await self.tg.send(f"👋 I'm online ({dt.datetime.now():%a %H:%M}). Just talk to me, by text, like you would on Slack; /help lists the shortcuts.")
         await self.recover()
         try:
             await self.ensure_attached_repos()
         except Exception:
             log.exception("attached-session repo derivation failed")
-        try:
-            await self.ipc.start()
-        except Exception:
-            log.exception("terminal socket failed to start; Telegram keeps working")
         worker = asyncio.create_task(self.worker())
-        tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(), self.prreview_watcher(),
-                                                  self.log_watcher(), self.team.run(), self.terminal_watcher(),
+        tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(),
+                                                  self.team.run(), self.terminal_watcher(),
                                                   self.account_watcher())]
         await self.stop_event.wait()
         for t in tasks:
             t.cancel()
         worker.cancel()  # the dispatcher cancels its slots; each slot closes its own client in its own task
         await asyncio.gather(worker, *tasks, return_exceptions=True)
-        await self.ipc.stop()
         for t in self.store.by_status("working", "shipping"):  # cut off mid-turn by shutdown
             self.store.kv_set(f"interrupted_from:{t['id']}", t["status"])
             self.store.set_status(t["id"], "interrupted")

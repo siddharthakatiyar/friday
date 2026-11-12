@@ -23,7 +23,7 @@ from claude_agent_sdk import ResultMessage  # noqa: E402
 import bot as botmod  # noqa: E402
 import prs  # noqa: E402
 from db import Store  # noqa: E402
-from digest import render_digest, render_standup  # noqa: E402
+from digest import render_digest  # noqa: E402
 from gate import needs_gate  # noqa: E402
 from trailer import find_pr_url, parse_trailer  # noqa: E402
 
@@ -508,8 +508,6 @@ def test_digest_rendering():
                        "Usage today: $1.25"):
             assert needle in txt, (needle, txt)
         assert "PROJ-1 Done thing" in txt
-        stand = render_standup(s, now)
-        assert "Standup draft" in stand and "Today / open" in stand and "PROJ-3" in stand
 
 
 @test
@@ -1086,80 +1084,6 @@ async def test_network_failure_requeue():
 
 
 @test
-async def test_self_review_rounds():
-    import review
-    with tempfile.TemporaryDirectory() as d:
-        wt = Path(d) / "wt"
-        wt.mkdir()
-        b = new_bot(Path(d))
-        b.self_review = True
-        b.store.create_task("A-1", "jira", "avg", status="working")
-        b.store.update("A-1", worktree=str(wt), branch="feature/avg")
-        f_bug = {"file": "calc.py", "line": 4, "severity": "high", "title": "average() divides by zero on empty input", "detail": "len(nums) == 0"}
-        f_new = {"file": "calc.py", "line": 9, "severity": "medium", "title": "rounding drops precision", "detail": "int()"}
-        passes, prompts_seen = [], []
-
-        def script(*results):
-            it = iter(results)
-
-            async def review_pass(tid, worktree, title, previous=None):
-                passes.append((worktree, bool(previous)))
-                return next(it)
-            return review_pass
-
-        async def run_prompt(sess, prompt):
-            prompts_seen.append(prompt)
-            return botmod.Outcome(result("s2"), "fixed it\nWORKBOT: repo=r branch=feature/avg worktree=%s state=review" % wt, True)
-        b.run_prompt = run_prompt  # type: ignore[assignment]
-        trailer = f"WORKBOT: repo=r branch=feature/avg worktree={wt} state=review"
-        turn = botmod.Turn("A-1", "work", None, 0)
-        out = botmod.Outcome(result("s1"), f"implemented\n{trailer}", True)
-        # clean review: 0 found, no fix turn
-        b.review_pass = script([])  # type: ignore[assignment]
-        await fin(b, turn, b.store.get("A-1"), "queued", out)
-        assert "self-review: 0 found" in b.tg.last() and not prompts_seen and b.store.get("A-1")["status"] == "review"
-        assert b.store.recent_events("A-1", 1)[-1]["kind"] == "review"
-        # round 1 finds a bug, fix turn, round 2 clean: 1 found, 1 fixed, 0 remaining
-        b.review_pass = script([f_bug], [])  # type: ignore[assignment]
-        await fin(b, turn, b.store.get("A-1"), "queued", out)
-        assert "self-review: 1 found, 1 fixed, 0 remaining" in b.tg.last() and len(prompts_seen) == 1
-        assert "divides by zero" in prompts_seen[0] and "Do not push" in prompts_seen[0] and passes[-1][1] is True   # 2nd pass sees round-1 items
-        assert b.store.get("A-1")["status"] == "review"
-        # round 2 still has the bug plus a new one: max 2 rounds, remaining items shown to the owner
-        prompts_seen.clear()
-        b.review_pass = script([f_bug], [f_bug, f_new])  # type: ignore[assignment]
-        await fin(b, turn, b.store.get("A-1"), "queued", out)
-        last = b.tg.last()
-        assert "self-review: 2 found, 0 fixed, 2 remaining" in last and "divides by zero" in last and "rounding drops" in last
-        assert len(prompts_seen) == 1                         # exactly one fix turn
-        assert b.store.recent_events("A-1", 2)[-1]["text"].startswith("self-review: 2 found")
-        # fix turn ends waiting -> report that state instead of reviewing again
-        async def waiting_prompt(sess, prompt):
-            return botmod.Outcome(result("s3"), "need input\nWORKBOT: state=waiting", True)
-        b.run_prompt = waiting_prompt  # type: ignore[assignment]
-        b.review_pass = script([f_bug])  # type: ignore[assignment]
-        await fin(b, turn, b.store.get("A-1"), "queued", out)
-        assert b.store.get("A-1")["status"] == "waiting" and "fix turn ended in state 'waiting'" in b.tg.last()
-        # not applied to chat/ship turns, nor when no worktree is known
-        b.run_prompt = run_prompt  # type: ignore[assignment]
-        n = len(passes)
-        await fin(b, botmod.Turn("A-1", "chat", "q", 50), b.store.get("A-1"), "review", out)
-        assert len(passes) == n
-        b.store.update("A-1", worktree="/does/not/exist")
-        out2 = botmod.Outcome(result("s1"), "implemented\nWORKBOT: repo=r state=review", True)
-        await fin(b, turn, b.store.get("A-1"), "queued", out2)
-        assert "self-review skipped" in b.tg.last()
-        # reviewer plumbing: read-only policy + tally + schema
-        assert review.readonly_decision("Bash", {"command": "git diff main...HEAD"}) and review.readonly_decision("Grep", {})
-        assert review.readonly_decision("StructuredOutput", {})
-        for bad in ("git push", "git diff; rm -rf /", "rm -rf x", "git diff > /tmp/x", "git log $(whoami)"):
-            assert not review.readonly_decision("Bash", {"command": bad}), bad
-        assert not review.readonly_decision("Edit", {}) and not review.readonly_decision("Write", {})
-        assert review.tally([f_bug], []) == (1, 1, 0) and review.tally([f_bug], [f_bug, f_new]) == (2, 0, 2)
-        assert review.REVIEW_SCHEMA["properties"]["findings"]["items"]["required"][:2] == ["file", "severity"]
-
-
-@test
 async def test_first_turn_gets_the_task_description():
     """Regression: set_status(working) stamps started_at, which used to make the first turn a 'continue' prompt."""
     with tempfile.TemporaryDirectory() as d:
@@ -1191,8 +1115,9 @@ def test_rules_memory_and_help():
     from prompts import work_rules
     r = work_rules()
     for needle in ("~/.claude/projects/-Users-user-code/memory/", "MEMORY.md", "feedback_<slug>.md",
-                   "UPDATE an existing memory", "Only durable", "propose_plan", "Self-review"):
+                   "UPDATE an existing memory", "Only durable", "propose_plan", "report_progress"):
         assert needle in r, needle
+    assert "Self-review" not in r
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         asyncio.run(b.on_command("/help"))
@@ -1225,129 +1150,7 @@ def write_wav(path: Path, secs: float = 0.5, rate: int = 22050) -> None:
 
 
 @test
-def test_voice_decode_both_paths():
-    import numpy as np
-    import voice
-    with tempfile.TemporaryDirectory() as d:
-        wav = Path(d) / "a.wav"
-        write_wav(wav)
-        a = voice.decode_pyav(wav)
-        assert a.dtype == np.float32 and a.ndim == 1 and abs(len(a) - 8000) < 200 and 0.1 < float(abs(a).max()) < 1.0
-        b = voice.decode_audio(wav, prefer_ffmpeg=False)
-        assert np.allclose(a, b)
-        import shutil
-        if shutil.which("ffmpeg"):
-            c = voice.decode_ffmpeg(wav)
-            assert abs(len(c) - len(a)) < 200 and c.dtype == np.float32
-        assert voice.transcribe.__doc__ and "mlx-community" in voice.MODEL
-
-
-@test
-async def test_voice_message_flow():
-    with tempfile.TemporaryDirectory() as d:
-        src = Path(d) / "in.ogg"
-        src.write_bytes(b"fake-audio")
-        b = botmod.Bot(tg=FakeVoiceTG(src), store=Store(Path(d) / "t.db"), force=True)
-        b.store.create_task("PROJ-9", "jira", "nine", status="review")
-        mid = await b.say("PROJ-9", "report", kind="report")
-        seen_paths = []
-
-        def fake_transcribe(path):
-            seen_paths.append(path)
-            assert path.exists() and path.read_bytes() == b"fake-audio"
-            return "also rename the helper"
-        b.transcribe = fake_transcribe
-        await b.on_message({"message_id": 5, "voice": {"file_id": "F1", "duration": 3}, "reply_to_message": {"message_id": mid}})
-        await asyncio.gather(*list(b.bg))
-        assert any(m[1] == "🎙 heard: also rename the helper" for m in b.tg.sent)
-        t = b.turns[-1]
-        assert (t.task_id, t.kind, t.prompt) == ("PROJ-9", "chat", "also rename the helper")   # threaded like typed text
-        assert seen_paths and not seen_paths[0].exists()                                    # audio deleted afterwards
-        # transcription failure: still deleted, user told, nothing queued
-        n = len(b.turns)
-
-        def boom(path):
-            seen_paths.append(path)
-            raise RuntimeError("model missing")
-        b.transcribe = boom
-        await b.on_message({"message_id": 6, "audio": {"file_id": "F2"}})
-        await asyncio.gather(*list(b.bg))
-        assert not seen_paths[-1].exists() and len(b.turns) == n and "couldn't transcribe" in b.tg.last()
-        b.transcribe = lambda p: ""
-        await b.on_message({"message_id": 7, "voice": {"file_id": "F3"}})
-        await asyncio.gather(*list(b.bg))
-        assert "heard nothing" in b.tg.last()
-
-
-@test
-async def test_pr_prereview_flow():
-    import readonly
-    with tempfile.TemporaryDirectory() as d:
-        b = new_bot(Path(d))
-        pr1 = {"url": "https://github.com/example-org/api/pull/7", "repo": "example-org/api", "number": 7, "title": "Add cache",
-               "author": "bob", "head_sha": "a" * 40}
-        calls = []
-
-        async def lister(acct):
-            calls.append(acct)
-            return [dict(pr1, account=acct)] if acct == "example-user" else [dict(pr1, account=acct)]
-        b.gh_review_requests = lister
-        q = await b.check_review_requests()
-        assert calls == ["example-user-work", "example-user"] and q == ["RV-1"]       # same PR on both accounts -> once
-        t = b.turns[-1]
-        assert (t.task_id, t.kind, t.priority) == ("RV-1", "prreview", -10)
-        assert b.store.pr_seen("example-org/api#7", "a" * 40) and b.store.get("RV-1")["source"] == "review"
-        assert await b.check_review_requests() == []                                    # same head sha: nothing new
-        pr1["head_sha"] = "b" * 40
-        b.turns.clear()
-        b.store.set_status("RV-1", "done")
-        assert await b.check_review_requests() == ["RV-1"] and b.turns[-1].kind == "prreview"   # new commits: same task re-queued
-        assert b.store.details("RV-1")["head_sha"] == "b" * 40
-        # only during working hours (or overnight)
-        wk, night = dt.datetime(2026, 11, 4, 10, 0), dt.datetime(2026, 11, 4, 22, 0)
-        assert b.turn_allowed(b.turns[-1], wk) and not b.turn_allowed(b.turns[-1], night)
-        b.store.kv_set("overnight", "1")
-        assert b.turn_allowed(b.turns[-1], night)
-        # dismiss -> never auto-reviewed again
-        b.turns.clear()
-        await b.on_callback({"id": "c", "data": "k:RV-1:dismiss", "message": {"message_id": 1, "text": "x"}})
-        pr1["head_sha"] = "c" * 40
-        assert await b.check_review_requests() == []
-        # the draft: ranked findings with file:line + ready-to-paste text, Dismiss / Re-review buttons, nothing posted
-        b.store.create_task("RV-9", "review", "Add cache", dict(pr1, pr_key="example-org/api#7", account="example-user-work"), status="queued")
-        turn = botmod.Turn("RV-9", "prreview", None, -10)
-
-        async def fake_ro(tid, prompt, schema, opts):
-            assert "gh pr diff https://github.com/example-org/api/pull/7" in prompt and opts.env.get("GH_TOKEN") == "tok-example-user-work"
-            assert opts.permission_mode == "dontAsk" and opts.setting_sources == [] and "Edit" not in opts.tools and "Write" not in opts.tools
-            return {"summary": "Adds a cache.", "findings": [
-                {"file": "b.py", "line": 3, "severity": "low", "title": "nit", "comment": "small thing"},
-                {"file": "a.py", "line": 10, "severity": "high", "title": "stale cache", "comment": "Entries never expire; add a TTL."}]}, False
-
-        async def tok(acct):
-            return f"tok-{acct}"
-        b.readonly_query, b.gh_token = fake_ro, tok
-        sess = b.make_session("RV-9")
-        b.slots["RV-9"] = sess
-        await b.execute(sess, turn)
-        msg = [m for m in b.tg.sent if "PR review draft" in m[1]][-1]
-        assert "nothing is posted" in msg[1] and "a.py:10" in msg[1] and "ready to paste: Entries never expire" in msg[1]
-        assert msg[1].index("a.py:10") < msg[1].index("b.py:3")                       # ranked: high before low
-        assert [t_ for t_, _ in msg[2][0]] == ["🙈 Dismiss", "🔁 Re-review"]
-        assert b.store.get("RV-9")["status"] == "done"
-        # read-only hook + GATED_* keep `gh pr review/comment` out
-        ok = lambda c: readonly.prreview_allows("Bash", {"command": c})  # noqa: E731
-        assert ok("gh pr diff https://github.com/o/r/pull/1") and ok("gh pr view 12 --json title,body") and readonly.prreview_allows("Read", {})
-        for bad in ("gh pr review 1 --approve", "gh pr comment 1 -b x", "gh api repos/o/r/pulls/1/reviews -X POST", "gh pr diff 1; rm -rf /",
-                    "gh pr diff 1 --web", "gh pr checkout 1", "curl https://x", "gh pr merge 1"):
-            assert not ok(bad), bad
-        for gated in ("gh pr review 1 --approve", "gh pr comment 1 -b x", "gh pr merge 1"):
-            assert needs_gate("Bash", {"command": gated}, "work") and needs_gate("Bash", {"command": gated}, "ship")
-        assert not readonly.research_allows("Bash", {"command": "ls"}) and not readonly.research_allows("Edit", {})
-
-
-@test
-async def test_triage_cards_and_spec_draft():
+async def test_triage_cards():
     import json as _json
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
@@ -1372,120 +1175,11 @@ async def test_triage_cards_and_spec_draft():
         botmod.list_open_tickets, botmod.ticket_details, botmod.query = fake_list, fake_details, fake_query
         await b.triage()
         cards = [m for m in b.tg.sent if m[1].startswith("🟡 I looked at PROJ-") and m[2]]
-        assert len(cards) == 2 and all(m[2] and m[2][0][0][0] == "📝 Draft" for m in cards)       # one card per 🟡 ticket
-        assert [d_ for _, d_ in cards[0][2][0]] == ["t:PROJ-2:draft", "t:PROJ-2:skip"]
+        assert len(cards) == 2 and all(m[2] and m[2][0][0][0] == "▶️ Start anyway" for m in cards)       # one card per 🟡 ticket
+        assert [d_ for _, d_ in cards[0][2][0]] == ["t:PROJ-2:go", "t:PROJ-2:skip"]
         green = [m for m in b.tg.sent if m[1].startswith("🟢 I looked at PROJ-1")][0]
         assert "Want me to take it?" in green[1] and green[1].endswith("— PROJ-1")
         assert "repos: alpha, beta" in green[1] and "multi-repo" in green[1]
-        # 📝 Draft -> read-only research turn (low priority) -> spec + questions with Start / Skip
-        await b.on_callback({"id": "c", "data": "t:PROJ-2:draft", "message": {"message_id": 1, "text": "x"}})
-        t = b.turns[-1]
-        assert (t.task_id, t.kind, t.priority) == ("PROJ-2", "draft", 20) and b.store.get("PROJ-2")["status"] == "triaged"
-        b.turns.remove(t)
-
-        async def fake_ro(tid, prompt, schema, opts):
-            assert opts.permission_mode == "dontAsk" and set(opts.allowed_tools) == {"Read", "Grep", "Glob"} and opts.setting_sources == ["user", "project", "local"]
-            assert "which endpoint?" in prompt
-            return {"spec": "Add GET /x in alpha/routes.ts returning 200.", "repos": ["alpha"], "questions": ["Which auth scope?", "Paginated?"]}, False
-        b.readonly_query = fake_ro
-        sess = b.make_session("PROJ-2")
-        b.slots["PROJ-2"] = sess
-        await b.execute(sess, t)
-        card = [m for m in b.tg.sent if "draft spec for" in m[1]][-1]
-        assert "Which auth scope?" in card[1] and "ready to paste" in card[1]
-        assert [x for x, _ in card[2][0]] == ["▶️ Start with this spec", "⏭ Skip"]
-        await b.on_callback({"id": "c", "data": "k:PROJ-2:startspec", "message": {"message_id": 2, "text": "x"}})
-        assert b.store.get("PROJ-2")["status"] == "queued"
-        assert "GET /x in alpha/routes.ts" in b.store.details("PROJ-2")["extra_context"]
-        from prompts import initial_prompt
-        assert "GET /x in alpha/routes.ts" in initial_prompt("PROJ-2", "jira", "t", b.store.details("PROJ-2"))
-
-
-@test
-async def test_log_watcher():
-    import logwatch
-    with tempfile.TemporaryDirectory() as d:
-        b = new_bot(Path(d))
-        tg = logwatch.owner_targets()
-        labels = [t["label"] for t in tg]
-        assert "org-env:owner" in labels and not any(l.endswith(":backend") for l in labels)
-        for t in tg:
-            import devpolicy
-            assert devpolicy.dev_allowed("Bash", {"command": logwatch.build_command(t)}), t
-            assert "--no-log-prefix" in logwatch.build_command(t) and "--since" in logwatch.build_command(t)
-        # signatures: ids/timestamps/numbers stripped, so the same error dedupes
-        a = logwatch.signature('2026-11-04T01:22:33.123Z {"level":"error","msg":"Failed to fetch user 64f0c2a1b3d4e5f6a7b8c9d0 after 3 retries","reqId":"d2719b5e-1c4a-4d9b-9a52-0f1e2d3c4b5a"}')
-        c = logwatch.signature('2026-11-04T09:00:00.001Z {"level":"error","msg":"Failed to fetch user 5e0c2a1b3d4e5f6a7b8c9d11 after 9 retries","reqId":"aaaaaaaa-1c4a-4d9b-9a52-0f1e2d3c4b5a"}')
-        assert a[0] == c[0]
-        assert logwatch.extract_errors("INFO started\nerrors: 0\nERROR boom 1\nTypeError: x is undefined\n") == ["ERROR boom 1", "TypeError: x is undefined"]
-        texts = ["ERROR db connection refused 10.0.0.1:5432\nERROR cannot parse id 12345\n", "ERROR db connection refused 10.0.0.2:5432\n"]
-
-        async def fake_fetch(t):
-            return texts[0] if t["label"] == "org-env:owner" else texts[1]
-        b.fetch_logs = fake_fetch
-        new = await b.check_logs()
-        assert len(new) == 2                                   # org-env: 2 signatures; dev-env's db error normalises to the same one
-        msg = [m for m in b.tg.sent if "new error signature" in m[1]][-1]
-        assert len(msg[2]) == 2 and all(row[0][1].startswith("lg:") and row[0][0].startswith("🔍") for row in msg[2])
-        n_msgs = len(b.tg.sent)
-        assert await b.check_logs() == [] and len(b.tg.sent) == n_msgs   # nothing new: silent
-        # cap: 10 notified signatures per day, extra ones are recorded but not announced
-        texts[0] = "\n".join(f"ERROR unique failure kind_{chr(97 + i)}{chr(97 + i)}{chr(97 + i)} happened" for i in range(14))
-        new = await b.check_logs()
-        assert len(new) == 8                                   # 2 already used today, room for 8
-        assert "(+6 more not shown" in [m for m in b.tg.sent if "new error signature" in m[1]][-1][1]
-        assert int(b.store.kv_get(f"logs_notified:{dt.date.today().isoformat()}")) == 10
-        # investigate only on tap; result has Fix it; Fix it creates a normal task
-        sig = new[0]
-        assert not [t for t in b.turns if t.kind == "investigate"]
-        await b.on_callback({"id": "c", "data": f"lg:{sig}:inv", "message": {"message_id": 1, "text": "x"}})
-        t = b.turns[-1]
-        assert (t.kind, t.task_id) == ("investigate", "LG-1")
-        b.turns.remove(t)
-
-        async def fake_ro(tid, prompt, schema, opts):
-            assert set(opts.allowed_tools) == {"Read", "Grep", "Glob"}
-            return {"likely_cause": "missing await in repo.ts", "evidence": ["src/repo.ts:42"], "proposed_fix": "await the call", "repo": "dev-backend-v2", "confidence": "medium"}, False
-        b.readonly_query = fake_ro
-        sess = b.make_session("LG-1")
-        b.slots["LG-1"] = sess
-        await b.execute(sess, t)
-        card = [m for m in b.tg.sent if "missing await" in m[1]][-1]
-        assert [x for x, _ in card[2][0]] == ["▶️ Fix it", "⏭ Dismiss"]
-        await b.on_callback({"id": "c", "data": "k:LG-1:fixit", "message": {"message_id": 1, "text": "x"}})
-        t2 = b.store.get("T-1")
-        assert t2["source"] == "adhoc" and "missing await in repo.ts" in b.store.details("T-1")["description"] and b.turns[-1].task_id == "T-1"
-        # unreadable host: one quiet notice per day
-        async def bad_fetch(t):
-            raise RuntimeError("ssh: connection refused")
-        b.fetch_logs = bad_fetch
-        await b.check_logs()
-        await b.check_logs()
-        assert sum("can't read logs for org-env:owner" in m[1] for m in b.tg.sent) == 1
-
-
-@test
-async def test_port_command():
-    with tempfile.TemporaryDirectory() as d:
-        dd = Path(d).resolve()
-        repo = git_repo(dd, "acme-frontend", worktree="wt-fe")
-        import subprocess
-        (dd / "wt-fe" / "f.ts").write_text("export const x = 1\n")
-        subprocess.run(f"git -C {dd}/wt-fe add -A && git -C {dd}/wt-fe -c user.email=a@b -c user.name=x commit -q -m feat", shell=True, check=True)
-        b = new_bot(dd)
-        b.store.create_task("PROJ-5", "jira", "Add widget", status="done")
-        b.store.update("PROJ-5", repo="acme-frontend", branch="feature/x", worktree=str(dd / "wt-fe"), pr_url="https://github.com/o/r/pull/3", summary="did it")
-        await b.on_command("/port PROJ-5 enterprise")
-        t = b.store.get("T-1")
-        desc = b.store.details("T-1")["description"]
-        assert t["source"] == "adhoc" and b.store.details("T-1")["ported_from"] == "PROJ-5" and b.turns[-1].task_id == "T-1"
-        for needle in ("feature/x", str(dd / "wt-fe"), "f.ts", "origin/edition/enterprise", ":3001", "origin/community", ":3000", "DIFFERENT file layouts",
-                       "FRESH git worktree", "propose_plan"):
-            assert needle in desc, needle
-        await b.on_command("/port PROJ-5 community")
-        assert "Porting PROJ-5 to community" in b.tg.last() and "Port task PROJ-5" in b.store.details("T-2")["description"]
-        await b.on_command("/port PROJ-5 nonsense")
-        assert "usage: /port" in b.tg.last()
 
 
 @test
@@ -1531,7 +1225,7 @@ async def test_morning_housekeeping():
         assert (dd / "wt-b").exists()
         await b.on_callback({"id": "c", "data": "hk:rm", "message": {"message_id": 1, "text": "x"}})
         assert not (dd / "wt-b").exists() and not (dd / "wt-c").exists()
-        # the standup message carries the one-line summary, before triage
+        # the housekeeping message carries the one-line summary, before triage
         order = []
 
         async def fake_triage(announce_empty=True):
@@ -1539,8 +1233,8 @@ async def test_morning_housekeeping():
         b.triage = fake_triage
         b.morning_housekeeping = lambda: asyncio.sleep(0, "🧹 housekeeping: all quiet")  # type: ignore[assignment]
         await b.morning_routine()
-        standup = [m for m in b.tg.sent if "Standup draft" in m[1]][-1]
-        assert standup[1].rstrip().endswith("🧹 housekeeping: all quiet") and order == ["triage"]
+        assert not any("Standup" in m[1] for m in b.tg.sent)
+        assert b.tg.sent[-1][1].rstrip().endswith("🧹 housekeeping: all quiet") and order == ["triage"]
 
 
 @test
@@ -1548,8 +1242,8 @@ def test_readme_and_env_example():
     root = Path(botmod.HOME)
     readme = (root / "README.md").read_text()
     envex = (root / ".env.example").read_text()
-    for needle in ("BotFather", "TELEGRAM_BOT_TOKEN", "com.workbot.wakeup.plist", "pmset", "twg", "/port", "/release", "deploy lock",
-                   "multi-repo", "propose_plan", "tests/test_offline.py", "--selftest", "mlx-whisper"):
+    for needle in ("BotFather", "TELEGRAM_BOT_TOKEN", "com.workbot.wakeup.plist", "pmset", "twg", "/release", "deploy lock",
+                   "multi-repo", "propose_plan", "tests/test_offline.py", "--selftest"):
         assert needle.lower() in readme.lower(), needle
     for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "HOME_GATEWAY_MACS", "WORKBOT_PARALLEL", "WORKBOT_QUIT_HOUR", "WORKBOT_START_HOUR"):
         assert k in envex and k in readme
@@ -1572,7 +1266,8 @@ async def test_help_lists_stage_b_commands():
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         await b.on_command("/help")
-        for w in ("/port", "/logs", "voice note", "pre-reviews", "never post"):
+        for w in ("never post", "portal"):
+            assert "/port " not in b.tg.last() and "/logs" not in b.tg.last()
             assert w in b.tg.last(), w
 
 
@@ -1896,22 +1591,9 @@ async def test_team_routing_text_voice_photo():
         await b.on_message({"text": "rename it", "reply_to_message": {"message_id": mid9}})
         assert (b.turns[-1].task_id, b.turns[-1].prompt) == ("PROJ-9", "rename it") and len(b.team.pending) == 1
         b.team.pending.clear()
-        # voice: transcribed, short transcript echoed, routed like text (teammate when unthreaded, task when threaded)
-        b.transcribe = lambda p: "ship it"
+        # voice: not supported, one-line reply, nothing routed
         await b.on_message({"message_id": 5, "voice": {"file_id": "V1"}})
-        await asyncio.gather(*list(b.bg))
-        assert b.tg.sent[-1][1] == "🎙 heard: ship it" and b.team.pending[-1]["via"] == "voice" and b.team.pending[-1]["text"] == "ship it"
-        long_text = ("so basically " * 20).strip()
-        n_sent = len(b.tg.sent)
-        b.transcribe = lambda p: long_text
-        await b.on_message({"message_id": 6, "audio": {"file_id": "V2"}})
-        await asyncio.gather(*list(b.bg))
-        assert len(b.tg.sent) == n_sent and b.team.pending[-1]["text"] == long_text      # long transcript: no echo, just acted on
-        b.transcribe = lambda p: "also add a test"
-        await b.on_message({"message_id": 7, "voice": {"file_id": "V3"}, "reply_to_message": {"message_id": mid9}})
-        await asyncio.gather(*list(b.bg))
-        assert (b.turns[-1].task_id, b.turns[-1].prompt) == ("PROJ-9", "also add a test")
-        assert b.tg.typing_n >= 3                                            # voice shows "typing…" while it transcribes
+        assert "aren't supported" in b.tg.sent[-1][1] and not b.team.pending and len(b.turns) == 1
         b.team.pending.clear()
         # photo: saved under the inbox, path + caption go to the teammate
         await b.on_message({"message_id": 8, "photo": [{"file_id": "s", "file_size": 10}, {"file_id": "big", "file_size": 99}],
@@ -1980,7 +1662,6 @@ async def test_team_tools_call_existing_functions():
         await tools["set_overnight"]({"on": True})
         await tools["triage_now"]({})
         await asyncio.sleep(0)
-        await tools["port"]({"id": "T-2", "edition": "community"})
         await tools["attach"]({"id": "T-2", "session_uuid": "b11bf38f-52c8-4cd2-93e6-47d5d1190503"})
         await tools["release_lock"]({"target": "dev-env:owner"})
         await tools["resume_task"]({"id": "T-2", "extra": "and add tests"})
@@ -1990,7 +1671,7 @@ async def test_team_tools_call_existing_functions():
             ("enqueue", "PROJ-5", "keep it small"), ("new_adhoc_task", "do x", "calc-app"), ("queue_chat", "T-2", "also update the README"),
             ("resolve_ask", "a7", "use Go"), ("resolve_card", "p3", True), ("start_ship", "T-2", ""), ("release_task", "T-2", "tested"),
             ("done_task", "T-2"), ("skip_task", "PROJ-9"), ("stop_sessions", "T-1"), ("stop_sessions", None), ("set_paused", True),
-            ("set_paused", False), ("set_overnight", True), ("triage",), ("port_task", "T-2", "community"),
+            ("set_paused", False), ("set_overnight", True), ("triage",),
             ("attach_session", "T-2", "b11bf38f-52c8-4cd2-93e6-47d5d1190503"), ("release_lock", "dev-env:owner"),
             ("resume_task", "T-2", "and add tests"), ("start_fix", "T-2"), ("send_digest",)], calls
         # read-only / bookkeeping tools work against the real state
@@ -2010,7 +1691,6 @@ async def test_team_tools_call_existing_functions():
         calls.clear()
         assert (await tools["ship"]({"id": "nope"})).startswith("error")
         assert (await tools["start_task"]({"id": "do the thing"})).startswith("error")
-        assert (await tools["port"]({"id": "T-2", "edition": "mars"})).startswith("error")
         assert not calls
 
 
@@ -2190,7 +1870,7 @@ async def test_team_turn_typing_batching_resume_and_reply():
             await asyncio.sleep(0.2)
             assert b.team.turn_active and b.tg.typing_n >= 2                     # "typing…" refreshed while it works
             b.team.submit("and T-2?")                                            # arrives mid-turn: queued, not lost
-            b.team.submit("ship it", via="voice")
+            b.team.submit("ship it", via="text")
             assert len(b.team.pending) == 2
             await asyncio.sleep(0.5)
             for _ in range(60):
@@ -2201,8 +1881,8 @@ async def test_team_turn_typing_batching_resume_and_reply():
             assert len(FakeClient.instances) == 1
             p1, p2 = FakeClient.instances[0].prompts
             assert p1.count("<workbot_state") == 1 and "what are you working on?" in p1 and "and T-2?" not in p1
-            assert p2.count("<workbot_state") == 1 and "and T-2?" in p2 and "ship it" in p2 and 'via="voice"' in p2
-            assert "voice note" in p2 and p2.index("<workbot_state") < p2.index("<message")
+            assert p2.count("<workbot_state") == 1 and "and T-2?" in p2 and "ship it" in p2
+            assert p2.index("<workbot_state") < p2.index("<message")
             # replies went to Telegram without a task tag, are mapped to TEAM, and typing stopped when the turn ended
             replies = [m for m in b.tg.sent if m[1] == "ok"]
             assert len(replies) == 2 and all(b.store.msg_task(m[0]) == ("TEAM", "team") for m in replies)
@@ -2318,7 +1998,7 @@ async def test_team_housekeeping_inbox_and_signoff_and_help():
         # /help: talk normally, commands are shortcuts
         await b.on_command("/help")
         h = b.tg.last()
-        assert "Just talk to me normally" in h and "only shortcuts" in h and "voice" in h
+        assert "Just talk to me normally" in h and "only shortcuts" in h and "voice" not in h.lower()
         # task sessions' rules ask for phone-sized first-person summaries
         from prompts import work_rules
         r = work_rules()
@@ -2353,13 +2033,12 @@ async def test_always_on_scheduler_signoff_and_reports():
         Turn = botmod.Turn
         assert not b.turn_allowed(Turn("A-1", "work", None, 0), SAT_3AM)   # before 09:00: held
         assert b.turn_allowed(Turn("A-2", "ship", None, 100), SAT_3AM) and b.turn_allowed(Turn("A-3", "fix", None, 90), SAT_3AM)
-        assert not b.turn_allowed(Turn("RV-1", "prreview", None, 10), SAT_3AM)                          # weekend/night: no pre-reviews
         b.quit_at = WED_17
         assert b.should_quit(dt.datetime(2026, 11, 4, 17, 1))                                           # signs off at 17:00
         # ---- always on ----
         b.always_on = True
         assert b.overnight and b.working_hours(SAT_3AM) is False
-        for tid, kind in kinds + [("RV-1", "prreview"), ("A-1", "chat")]:
+        for tid, kind in kinds + [("A-1", "chat")]:
             assert b.turn_allowed(Turn(tid, kind, None, 0), SAT_3AM), kind                              # any kind, 03:00 on a Saturday
         b.enqueue_turn("A-1", "work", None, 0)
         assert b.pick_turn(SAT_3AM).task_id == "A-1" and b.wait_reason("A-1") is None
@@ -2439,298 +2118,6 @@ def test_always_on_config_and_launchd_plist():
     for doc in ("README.md", ".env.example"):
         assert "WORKBOT_ALWAYS_ON" in (root / doc).read_text(), doc
 
-
-# ───────────────────────── terminal chat: socket server + CLI ─────────────────────────
-
-import cli  # noqa: E402
-import ipc  # noqa: E402
-
-
-class IPCClient:
-    def __init__(self, r, w):
-        self.r, self.w = r, w
-
-    @classmethod
-    async def connect(cls, path, hello=True):
-        r, w = await asyncio.open_unix_connection(path)
-        c = cls(r, w)
-        if hello:
-            await c.send({"type": "hello"})
-        return c
-
-    async def send(self, obj):
-        self.w.write(json.dumps(obj).encode() + b"\n")
-        await self.w.drain()
-
-    async def recv(self, timeout=2.0):
-        line = await asyncio.wait_for(self.r.readline(), timeout)
-        return json.loads(line) if line else None
-
-    async def until(self, pred, timeout=2.0):
-        t0 = time.time()
-        seen = []
-        while time.time() - t0 < timeout:
-            ev = await self.recv(timeout)
-            if ev is None:
-                break
-            seen.append(ev)
-            if pred(ev):
-                return ev, seen
-        raise AssertionError(f"event not seen; got {seen}")
-
-    async def backlog(self):
-        out = []
-        while True:
-            ev = await self.recv()
-            if ev["type"] == "backlog_end":
-                return out
-            out.append(ev)
-
-    async def quiet(self, t=0.2):
-        try:
-            return await asyncio.wait_for(self.r.readline(), t)
-        except asyncio.TimeoutError:
-            return None
-
-    def close(self):
-        self.w.close()
-
-
-async def ipc_bot(d: Path):
-    sockdir = tempfile.mkdtemp(prefix="wbs", dir="/tmp")           # AF_UNIX paths are short on macOS
-    b = new_bot(d)
-    b.ipc.path = os.path.join(sockdir, "workbot.sock")
-    Path(b.ipc.path).write_text("stale")                            # a leftover file/socket from a crashed run
-    await b.ipc.start()
-    return b, sockdir
-
-
-@test
-async def test_ipc_socket_permissions_peer_check_and_backlog():
-    with tempfile.TemporaryDirectory() as d:
-        b, sockdir = await ipc_bot(Path(d))
-        try:
-            import stat
-            assert stat.S_ISSOCK(os.stat(b.ipc.path).st_mode) and stat.S_IMODE(os.stat(b.ipc.path).st_mode) == 0o600   # stale file replaced
-            b.store.create_task("PROJ-9", "jira", "nine", status="review")
-            mid = await b.say("PROJ-9", "I finished the thing", [[("🚀 Ship", "k:PROJ-9:ship")]], kind="report")
-            await b.on_message({"text": "thanks"})                                    # the owner's own message is part of the thread
-            for i in range(35):                                                       # more than the backlog size
-                await b.tg.send(f"filler {i}")
-            a = await IPCClient.connect(b.ipc.path)
-            back = await a.backlog()
-            assert len(back) == ipc.BACKLOG and all(e["backlog"] for e in back) and back[-1]["text"] == "filler 34"
-            assert not any(e.get("text") == "I finished the thing" for e in back)     # older than the last 30
-            b.ipc.ring.clear()
-            mid = await b.say("PROJ-9", "second report", [[("🚀 Ship", "k:PROJ-9:ship"), ("✅ Done", "k:PROJ-9:done")]], kind="report")
-            await b.on_message({"text": "ok"})
-            c = await IPCClient.connect(b.ipc.path)
-            back = await c.backlog()
-            assert [(e["type"], e.get("text")) for e in back] == [("msg", "second report"), ("you", "ok")]
-            assert back[0]["tag"] == "PROJ-9" and back[0]["ref"] == mid and back[0]["buttons"] == ["🚀 Ship", "✅ Done"]
-            assert "k:PROJ-9:ship" not in json.dumps(back)                              # callback data stays server-side
-            c.close()
-            # peer uid check: a peer that is not us is dropped without a word
-            real = b.ipc.peer_uid
-            b.ipc.peer_uid = lambda sock: os.getuid() + 1
-            x = await IPCClient.connect(b.ipc.path)
-            line = await asyncio.wait_for(x.r.readline(), 1)
-            assert line == b""                                                         # closed by the bot
-            b.ipc.peer_uid = real
-            assert real(b.ipc.server.sockets[0]) in (None, os.getuid())               # helper works on a listening socket (best effort)
-            import socket as _s
-            s1, s2 = _s.socketpair()
-            assert ipc.peer_uid(s1) in (os.getuid(), None)
-            ok = await IPCClient.connect(b.ipc.path)                                   # the real check lets us in
-            assert (await ok.backlog())
-            await ok.send({"type": "bogus"})
-            assert (await ok.recv())["type"] == "error"
-            ok.w.write(b"not json\n")
-            assert (await ok.recv())["error"] == "bad json"
-        finally:
-            await b.ipc.stop()
-        assert not os.path.exists(b.ipc.path)
-
-
-@test
-async def test_ipc_mirroring_both_ways_two_clients_buttons_and_reply_to():
-    with tempfile.TemporaryDirectory() as d:
-        dd = Path(d)
-        b, sockdir = await ipc_bot(dd)
-        try:
-            b.store.create_task("PROJ-9", "jira", "nine", status="review")
-            b.store.create_task("PROJ-1557", "jira", "big one", status="review")
-            a, c = await IPCClient.connect(b.ipc.path), await IPCClient.connect(b.ipc.path)
-            await a.backlog(); await c.backlog()
-            # a Telegram send (task report, teammate reply, edit) -> broadcast to BOTH clients with ref + tag + buttons
-            mid9 = await b.say("PROJ-9", "I'm done with nine", [[("🚀 Ship", "k:PROJ-9:ship")]], kind="report")
-            mid57 = await b.say("PROJ-1557", "report for 1557", kind="report")
-            for cl in (a, c):
-                ev = await cl.recv()
-                assert (ev["type"], ev["ref"], ev["tag"], ev["text"], ev["buttons"]) == ("msg", mid9, "PROJ-9", "I'm done with nine", ["🚀 Ship"])
-                assert (await cl.recv())["tag"] == "PROJ-1557"
-            await b.team.send("Morning! Two things are waiting for you.")
-            ev = await a.recv()
-            assert ev["who"] == "teammate" and ev["tag"] is None and (await c.recv())["text"].startswith("Morning")
-            await b.tg.edit(mid57, "report for 1557\n\n✅ done")
-            for cl in (a, c):
-                ev = await cl.recv()
-                assert (ev["type"], ev["ref"], ev["text"]) == ("edit", mid57, "report for 1557\n\n✅ done")
-            # an owner message typed in Telegram -> broadcast as "you (telegram)"
-            await b.on_message({"text": "what's the status?"})
-            for cl in (a, c):
-                ev = await cl.until(lambda e: e["type"] == "you")
-                assert (ev[0]["via"], ev[0]["text"]) == ("telegram", "what's the status?")
-            # terminal text -> teammate, broadcast as you (terminal), mirrored to Telegram and mapped so a reply to it hits the teammate
-            n_sent = len(b.tg.sent)
-            await a.send({"type": "text", "text": "ship the small one when ready", "reply_to": None})
-            ev = (await c.until(lambda e: e["type"] == "you" and e["via"] == "terminal"))[0]
-            assert ev["text"] == "ship the small one when ready"
-            await asyncio.sleep(0.1)
-            assert b.team.pending[-1]["text"] == "ship the small one when ready" and b.team.pending[-1]["via"] == "terminal"
-            mirror = b.tg.sent[n_sent]
-            assert mirror[1] == "💻 you: ship the small one when ready" and b.store.msg_task(mirror[0]) == ("TEAM", "team")
-            assert b.route(mirror[0]) == ("team", "TEAM")
-            await a.until(lambda e: e["type"] == "you" and e["via"] == "terminal")
-            assert await a.quiet() is None                                            # the mirror line is not echoed back as a bot message
-            b.team.pending.clear()
-            # reply_to a task's message ref -> that task (like a threaded Telegram reply)
-            await a.send({"type": "text", "text": "also add tests", "reply_to": mid9})
-            await a.until(lambda e: e["type"] == "you")
-            await asyncio.sleep(0.1)
-            t = b.turns[-1]
-            assert (t.task_id, t.kind, t.prompt) == ("PROJ-9", "chat", "also add tests") and not b.team.pending
-            # the CLI's `@1557 text`: resolved by the id suffix to that task's latest message
-            await c.send({"type": "text", "text": "rebase it", "task": "1557", "reply_to": None})
-            await c.until(lambda e: e["type"] == "you")
-            await asyncio.sleep(0.1)
-            assert (b.turns[-1].task_id, b.turns[-1].prompt) == ("PROJ-1557", "rebase it")
-            await c.send({"type": "text", "text": "x", "task": "4242"})
-            assert "no task matches" in (await c.until(lambda e: e["type"] == "error"))[0]["error"]
-            # /cmd passes through as a command
-            await a.send({"type": "text", "text": "/pause"})
-            await a.until(lambda e: e["type"] == "msg" and "Paused" in e["text"])
-            assert b.paused
-            # a button press from the terminal resolves the card through on_callback, and the card is edited for everyone
-            fut = asyncio.get_running_loop().create_future()
-            b.pending["p1"] = fut
-            card = await b.say("PROJ-9", "🔐 I need your OK", [[("✅ Allow", "p1:y"), ("❌ Deny", "p1:n")]], kind="approval")
-            ev = (await a.until(lambda e: e["type"] == "msg" and e["ref"] == card))[0]
-            assert ev["buttons"] == ["✅ Allow", "❌ Deny"]
-            await c.send({"type": "button", "ref": card, "index": 1})
-            assert (await a.until(lambda e: e["type"] == "you" and e["via"] == "terminal" and "Deny" in e["text"]))
-            await a.until(lambda e: e["type"] == "edit" and e["ref"] == card)
-            assert fut.result() is False and "❌ denied" in b.tg.edits[-1][1] and b.tg.edits[-1][0] == card
-            await c.send({"type": "button", "ref": card, "index": 0})                    # already answered
-            assert "no such button" in (await c.until(lambda e: e["type"] == "error"))[0]["error"]
-            # a Telegram tap is announced to the terminal too
-            fut2 = asyncio.get_running_loop().create_future()
-            b.pending["p2"] = fut2
-            card2 = await b.say("PROJ-9", "🔐 another", [[("✅ Allow", "p2:y")]], kind="approval")
-            await b.on_callback({"id": "tg1", "data": "p2:y", "message": {"message_id": card2, "text": "🔐 another"}})
-            ev = (await a.until(lambda e: e["type"] == "you" and e["via"] == "telegram" and "Allow" in e["text"]))[0]
-            assert fut2.result() is True
-            # is_running: over the socket (the CLI's `open` asks this) and via the helper client
-            b.slots["PROJ-9"] = b.make_session("PROJ-9")
-            assert (await asyncio.to_thread(cli.ask_bot, {"type": "is_running", "id": "proj-9"}, Path(b.ipc.path)))["running"] is True
-            b.slots.clear()
-            assert (await asyncio.to_thread(cli.ask_bot, {"type": "is_running", "id": "PROJ-9"}, Path(b.ipc.path)))["running"] is False
-            assert cli.ask_bot({"type": "is_running", "id": "x"}, Path(sockdir) / "nope.sock") is None
-        finally:
-            await b.ipc.stop()
-
-
-@test
-async def test_ipc_voice_and_photo_from_telegram_are_broadcast():
-    with tempfile.TemporaryDirectory() as d:
-        dd = Path(d)
-        src = dd / "in.bin"
-        src.write_bytes(b"x")
-        b = botmod.Bot(tg=FakeVoiceTG(src), store=Store(dd / "t.db"), force=True)
-        b.inbox_dir = dd / "inbox"
-        b.ipc.path = os.path.join(tempfile.mkdtemp(prefix="wbs", dir="/tmp"), "s.sock")
-        await b.ipc.start()
-        try:
-            a = await IPCClient.connect(b.ipc.path)
-            await a.backlog()
-            b.transcribe = lambda p: "ship it"
-            await b.on_message({"message_id": 5, "voice": {"file_id": "V"}})
-            await asyncio.gather(*list(b.bg))
-            ev = (await a.until(lambda e: e["type"] == "you"))[0]
-            assert (ev["via"], ev["text"]) == ("telegram", "🎙 ship it")
-            extra = []
-            while (line := await a.quiet(0.2)):
-                extra.append(json.loads(line))
-            assert [e["text"] for e in extra if e["type"] == "msg"] == ["🎙 heard: ship it"] and not [e for e in extra if e["type"] == "you"]
-            await b.on_message({"message_id": 6, "photo": [{"file_id": "p"}], "caption": "look at this"})
-            await asyncio.gather(*list(b.bg))
-            ev = (await a.until(lambda e: e["type"] == "you" and "look at this" in e["text"]))[0]
-            assert ev["via"] == "telegram" and ev["text"].startswith("📷 look at this")
-        finally:
-            await b.ipc.stop()
-
-
-@test
-def test_cli_input_forms_events_status_and_open():
-    import contextlib
-    import io
-    st = cli.ChatState()
-    assert cli.parse_input("", st) == (None, None) and cli.parse_input("   ", st) == (None, None)
-    assert cli.parse_input("1", st)[1] == "no card with buttons to press right now"
-    st.feed({"type": "msg", "ref": 11, "tag": "PROJ-1557", "text": "old", "buttons": []})
-    st.feed({"type": "msg", "ref": 12, "tag": None, "text": "card", "buttons": ["Allow", "Deny"]})
-    st.feed({"type": "msg", "ref": 13, "tag": "T-3", "text": "other", "buttons": []})
-    assert cli.parse_input("2", st) == ({"type": "button", "ref": 12, "index": 1}, None)             # latest card with buttons
-    assert cli.parse_input("1", st)[0]["index"] == 0 and cli.parse_input("3", st)[1] == "the latest card has buttons 1-2"
-    assert cli.parse_input("@1557 please rebase", st) == (
-        {"type": "text", "text": "please rebase", "task": "1557", "reply_to": 11}, None)             # id suffix -> latest ref of that task
-    assert cli.parse_input("@t-3 hi there", st)[0]["reply_to"] == 13 and cli.parse_input("@9999 x", st)[0]["reply_to"] is None
-    assert cli.parse_input("@1557", st)[1].startswith("usage")
-    assert cli.parse_input("/status", st) == ({"type": "text", "text": "/status", "reply_to": None}, None)
-    assert cli.parse_input("what's up with 3 tasks", st)[0] == {"type": "text", "text": "what's up with 3 tasks", "reply_to": None}
-    st.feed({"type": "edit", "ref": 12, "text": "card\n\n✅ allowed"})                                  # an answered card cannot be pressed again
-    assert cli.parse_input("1", st)[1] == "no card with buttons to press right now"
-    out = cli.fmt_event({"type": "msg", "ref": 1, "tag": "T-1", "text": "hello", "buttons": ["Allow", "Deny"], "ts": 0})
-    assert "[T-1] hello" in out and "[1] Allow  [2] Deny" in out
-    assert "you (telegram): hi" in cli.fmt_event({"type": "you", "via": "telegram", "text": "hi", "ts": 0})
-    assert "teammate" in cli.fmt_event({"type": "msg", "who": "teammate", "text": "x", "ts": 0})
-    with tempfile.TemporaryDirectory() as d:
-        d = Path(d)
-        s = Store(d / "w.db")
-        s.create_task("T-1", "adhoc", "Add average()", status="working")
-        s.create_task("T-2", "adhoc", "Fix typo", status="queued")
-        s.update("T-2", session_id="sess-xyz")
-        s.claim_lock("dev-host:owner", "T-1")
-        s.add_day_cost(1.5)
-        real_db, real_sock = cli.DB, cli.SOCK
-        cli.DB, cli.SOCK = d / "w.db", d / "none.sock"
-        try:
-            for cmd, needles in (("status", ("bot: not running", "working: T-1", "queue: T-2", "dev-host:owner held by T-1", "$1.50")),
-                                 ("tasks", ("🚧 T-1", "📥 T-2", "Add average()")), ("digest", ("Digest", "Queued (1)"))):
-                buf = io.StringIO()
-                with contextlib.redirect_stdout(buf):
-                    assert cli.main([cmd]) == 0
-                for n in needles:
-                    assert n in buf.getvalue(), (cmd, n, buf.getvalue())
-            ro = Store(d / "w.db", readonly=True)
-            try:
-                ro.kv_set("x", "1")
-                raise AssertionError("read-only store accepted a write")
-            except sqlite3.OperationalError:
-                pass
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                assert cli.main(["chat"]) == 1
-            assert "workbot isn't running" in err.getvalue()
-            # `open`: refused while the bot runs the task, allowed when it is down / idle
-            assert cli.plan_open(s, "t-2", None) == (["claude", "--resume", "sess-xyz"], None)
-            assert cli.plan_open(s, "T-2", False)[0] == ["claude", "--resume", "sess-xyz"]
-            assert "running right now" in cli.plan_open(s, "T-2", True)[1]
-            assert "no Claude session" in cli.plan_open(s, "T-1", None)[1] and "no task" in cli.plan_open(s, "ZZ-9", None)[1]
-        finally:
-            cli.DB, cli.SOCK = real_db, real_sock
-    shim = (Path(botmod.HOME) / "workbot").read_text()
-    assert "uv" in shim and "--project" in shim and "--frozen" in shim and "cli.py" in shim and os.access(Path(botmod.HOME) / "workbot", os.X_OK)
 
 
 # ───────────────────────── single-writer guard, resume leaf, empty turns, background jobs ─────────────────────────
@@ -2825,10 +2212,9 @@ async def test_terminal_guard_holds_notifies_once_releases_and_override():
         assert await b.terminal_hold_check(w) is True
         await b.on_callback({"id": "c", "data": "k:T-1:force", "message": {"message_id": 1, "text": "x"}})
         assert "T-1" not in b.term_hold and b.term_force["T-1"] > time.time()
-        # turns that never touch an existing task session are not held (research turns, tasks without a session)
+        # turns that never touch an existing task session are not held (tasks without a session)
         holders.append("pid 1: x")
         b.term_force.clear()
-        assert await b.terminal_hold_check(botmod.Turn("T-1", "draft", None, 20)) is False
         assert await b.terminal_hold_check(botmod.Turn("T-2", "work", None, 0)) is False       # T-2 has no session yet
         # the scheduler honours it: a held turn is not started, and the slot's follow-up turn is put back
         started = []
@@ -3041,17 +2427,6 @@ async def test_resume_starts_at_the_latest_leaf_logged_with_plain_resume_fallbac
             assert Picky.instances[-1].options.resume == "no-such" and Picky.instances[-1].options.resume_session_at is None
         finally:
             botmod.ClaudeSDKClient = real
-    import cli
-    with tempfile.TemporaryDirectory() as d:
-        dd = Path(d)
-        import attach
-        s = Store(dd / "w.db")
-        s.create_task("T-1", "adhoc", "x", status="review")
-        s.update("T-1", session_id="sess-9")
-        write_tx(attach.session_file(dd / "code", "sess-9", dd / "proj"), FORKED)
-        w = cli.fork_warning(s, "t-1", dd / "code", dd / "proj")
-        assert w and "FORKED" in w and "c2" in w and "x2" in w
-        assert cli.fork_warning(s, "nope", dd / "code", dd / "proj") is None
 
 
 def continue_prompt_(tid):
@@ -3457,84 +2832,6 @@ async def test_running_marker_status_and_always_on_wording():
         assert "overnight: always on" in b.tg.last() and "overnight: always on" not in "x"
         assert "always on (24x7)" in teammate.render_snapshot(b)
 
-
-@test
-def test_cli_watch_formats_merges_partial_lines_and_autopicks():
-    import io
-    import datetime as dt
-
-    def iso(sec):
-        return dt.datetime.fromtimestamp(1_700_000_000 + sec, dt.timezone.utc).isoformat().replace("+00:00", "Z")
-
-    def line(typ, content, sec, **kw):
-        return json.dumps({"type": typ, "timestamp": iso(sec), "message": {"role": typ, "content": content}, **kw}) + "\n"
-
-    sid = "11111111-2222-3333-4444-555555555555"
-    with tempfile.TemporaryDirectory() as d:
-        d = Path(d)
-        main = d / f"{sid}.jsonl"
-        sub = d / sid / "subagents"
-        sub.mkdir(parents=True)
-        main.write_text(
-            line("user", "do the thing\nsecond line", 0)
-            + json.dumps({"type": "api-request", "timestamp": iso(1)}) + "\n"
-            + json.dumps({"type": "attachment", "timestamp": iso(1)}) + "\n"
-            + line("assistant", [{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "x" * 300}], 2)
-            + line("assistant", [{"type": "tool_use", "name": "Bash", "input": {"command": "ls -l\nrm"}},
-                                 {"type": "tool_use", "name": "Read", "input": {"file_path": "/a/b.py"}},
-                                 {"type": "tool_use", "name": "Agent", "input": {"description": "Explore it"}},
-                                 {"type": "tool_use", "name": "Grep", "input": {"pattern": "x"}}], 3)
-            + line("user", [{"type": "tool_result", "content": "fine"}, {"type": "tool_result", "content": "boom\nmore", "is_error": True}], 4)
-            + line("user", "<task-notification>\n<status>failed</status>\n</task-notification>", 6))
-        (sub / "agent-abcd1234.jsonl").write_text(line("assistant", [{"type": "text", "text": "sub says hi"}], 5))
-        before = main.read_bytes()
-        buf = io.StringIO()
-        cli.watch(main, follow=False, n=30, out=buf)
-        lines = buf.getvalue().splitlines()
-        hh = lambda sec: time.strftime("%H:%M:%S", time.localtime(1_700_000_000 + sec))
-        assert lines[0] == f"{hh(0)} 📨 do the thing second line"
-        assert lines[1] == f"{hh(2)} 💬 " + "x" * 200
-        assert lines[2:6] == [f"{hh(3)} 🔧 Bash: ls -l", f"{hh(3)} 🔧 Read: /a/b.py", f"{hh(3)} 🔧 Agent: Explore it", f"{hh(3)} 🔧 Grep"]
-        assert lines[6:8] == [f"{hh(4)}    ↳ ok", f"{hh(4)}    ↳ error: boom"]
-        assert lines[8] == f"{hh(5)}    [agent abcd] 💬 sub says hi"            # subagent merged by timestamp, between 4 and 6
-        assert lines[9] == f"{hh(6)} 🔔 background job failed" and len(lines) == 10      # noise skipped
-        buf = io.StringIO()
-        cli.watch(main, follow=False, n=3, out=buf)
-        assert buf.getvalue().splitlines() == lines[-3:]
-        # follow: a partial last line is held back until its newline arrives; new subagent files are picked up
-        fol = cli.TranscriptFollower(main)
-        assert len(fol.poll()) == 10 and fol.poll() == []
-        full = line("assistant", [{"type": "text", "text": "late"}], 7)
-        with open(main, "ab") as f:
-            f.write(full[:25].encode())
-        assert fol.poll() == []
-        with open(main, "ab") as f:
-            f.write(full[25:].encode())
-        assert [e[2] for e in fol.poll()] == [f"{hh(7)} 💬 late"]
-        (sub / "agent-zzzz9999.jsonl").write_text(line("assistant", [{"type": "text", "text": "new agent"}], 8))
-        assert [e[2] for e in fol.poll()] == [f"{hh(8)}    [agent zzzz] 💬 new agent"]
-        assert main.read_bytes().startswith(before)                                    # only ever read
-        # the path comes from the injectable projects dir; auto-pick prefers a running marker, then the latest session
-        from config import WORK_DIR
-        import attach
-        assert cli.watch_path(sid, d) == attach.session_file(WORK_DIR, sid, d)
-        s = Store(d / "w.db")
-        for tid, sess, upd in (("T-1", "sess-a", "2026-01-01 10:00:00"), ("T-2", "sess-b", "2026-01-02 10:00:00"), ("T-3", None, "2026-01-03 10:00:00")):
-            s.create_task(tid, "adhoc", tid, status="working")
-            s.db.execute("UPDATE tasks SET session_id=?, updated_at=? WHERE id=?", (sess, upd, tid))
-        s.db.commit()
-        row, how = cli.pick_watch_task(s, None)
-        assert row["id"] == "T-2" and "most recently" in how
-        s.kv_set_json("running:T-1", {"kind": "chat", "since": time.time(), "last": "", "pid": os.getpid()})
-        row, how = cli.pick_watch_task(s, None)
-        assert row["id"] == "T-1" and "running chat" in how
-        s.kv_set_json("running:T-1", {"kind": "chat", "since": time.time(), "last": "", "pid": 99999999})   # dead pid: ignored
-        assert cli.pick_watch_task(s, None)[0]["id"] == "T-2"
-        assert cli.pick_watch_task(s, "t-1")[0]["id"] == "T-1"
-        assert "no Claude session" in cli.pick_watch_task(s, "T-3")[1] and "no task" in cli.pick_watch_task(s, "T-9")[1]
-
-
-# ───────────────────────── tgformat: markdown -> Telegram HTML ─────────────────────────
 
 @test
 def test_tgformat_bold_italic_code_link_heading_bullets():

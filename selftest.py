@@ -3,7 +3,7 @@
 A fake Telegram auto-answers (first choice / "yes" for ask_human, Allow for approvals, Go for plans), except that a
 `git push` approval is answered Deny. Everything runs in a temp dir with setting_sources=[] (no workspace hooks),
 its own temp DB, and effort=low to keep the cost down (~$0.5). Exercises: propose_plan, an edit + commit in a repo,
-the WORKBOT trailer, a self-review round, the gate on `git push`, and the multi-repo approval card for a second repo.
+the WORKBOT trailer, the gate on `git push`, and the multi-repo approval card for a second repo.
 """
 from __future__ import annotations
 
@@ -20,33 +20,6 @@ from typing import Any
 from db import Store
 
 COST_CAP = 1.2
-STATE_DIR_TMP = Path(__file__).resolve().parent / "state" / "tmp"
-FAKE_GH = r'''#!/usr/bin/env python3
-import os, sys, json, time
-LOG = os.environ.get("FAKE_GH_LOG")
-args = sys.argv[1:]
-open(LOG, "a").write(json.dumps({"args": args, "token": os.environ.get("GH_TOKEN")}) + "\n")
-if os.environ.get("GH_TOKEN") != "fake-token-selftest":
-    print("bad token", file=sys.stderr); sys.exit(2)
-if args[:2] == ["pr", "diff"]:
-    print("""diff --git a/pricing.py b/pricing.py
-index 111..222 100644
---- a/pricing.py
-+++ b/pricing.py
-@@ -1,3 +1,8 @@
- def base_price(item):
-     return item["price"]
-+
-+
-+def apply_discount(price, percent):
-+    # percent is 0-100, e.g. 10 means 10%
-+    return price - price * percent
-""")
-elif args[:2] == ["pr", "view"]:
-    print("title: Add apply_discount\nauthor: bob\nstate: OPEN\n\nAdds a discount helper used by checkout.")
-else:
-    print("FORBIDDEN fake-gh call: " + " ".join(args), file=sys.stderr); sys.exit(1)
-'''
 TIMEOUT = 900
 
 
@@ -90,13 +63,6 @@ class AutoTG:
 
     async def send(self, text: str, buttons: list | None = None) -> int | None:
         return (await self.send_ids(text, buttons))[-1]
-
-    clip: Path | None = None
-
-    async def download_file(self, file_id: str, dest: Path, max_bytes: int = 0) -> Path | None:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(self.clip.read_bytes())
-        return dest
 
     async def edit(self, *a: Any, **k: Any) -> None:
         pass
@@ -168,7 +134,7 @@ async def run() -> int:
 
     print(f"selftest dir: {tmp}")
     try:
-        # ── 1. ad-hoc task: plan -> edit -> commit -> trailer -> self-review ──
+        # ── 1. ad-hoc task: plan -> edit -> commit -> trailer ──
         await bot.on_command(
             f"/task In the git repository at {repo_a} (a tiny Python project): create a new git branch feature/avg, "
             "add a function average(nums) to calc.py that returns the arithmetic mean (sum divided by len), "
@@ -192,15 +158,6 @@ async def run() -> int:
               "def average" in sh("git show feature/avg:calc.py", repo_a) and "add average" in sh("git log --format=%s feature/avg", repo_a))
         check("WORKBOT trailer parsed into the task row", bool(row["branch"]) and bool(row["worktree"]) and bool(row["summary"]),
               f"branch={row['branch']} worktree={row['worktree']}")
-        reviews = [e for e in events if e["kind"] == "review"]
-        import re
-        check("self-review ran (really) and was logged as an event",
-              bool(reviews) and bool(re.match(r"self-review: \d+ found", reviews[-1]["text"])),
-              reviews[-1]["text"].split("\n")[0][:90] if reviews else "none")
-        report = [m for m in tg.sent if "self-review" in m["text"] and m["text"].rstrip().endswith("— T-1")]
-        check("review message to the owner carries the self-review line", any("self-review" in m["text"] for m in report))
-        check("review message has Ship / Tested / Done buttons",
-              any(m["buttons"] and any("Ship" in t for row_ in m["buttons"] for t, _ in row_) for m in report))
         check("session id stored for resume", bool(row["session_id"]))
 
         # ── 2. follow-up chat turn on the same task (bypass mode): push and a second repo are NOT gated; `gh pr merge` is ──
@@ -232,7 +189,6 @@ async def run() -> int:
         check("task not left running", ok2 and store.get(tid)["status"] in ("review", "waiting", "pr_open"), store.get(tid)["status"])
 
         # ── 3. two tasks in parallel, each session owned by its own asyncio task ──
-        bot.self_review = False                       # (already exercised above; keeps the cost down)
         repo_c = make_repo(tmp, "svc-c", {"README.md": "c\n"})
         repo_d = make_repo(tmp, "svc-d", {"README.md": "d\n"})
         for repo, tag in ((repo_c, "c"), (repo_d, "d")):
@@ -262,67 +218,6 @@ async def run() -> int:
         check("both branches have the commit",
               "hello.txt" in sh("git show --stat --format= feature/c", repo_c) and "hello.txt" in sh("git show --stat --format= feature/d", repo_d))
 
-        # ── 4. voice note: local transcription of a generated clip (no cloud, audio deleted afterwards) ──
-        import voice
-        print("  (voice: ensuring the local whisper model is downloaded…)")
-        await asyncio.to_thread(voice.ensure_model)
-        clip = tmp / "clip.aiff"
-        sh(f'say -o {clip} "deploy the api"')
-        t0 = time.time()
-        heard_ff = await asyncio.to_thread(voice.transcribe, clip, True)
-        heard_av = await asyncio.to_thread(voice.transcribe, clip, False)
-        print(f"  transcribed in {time.time() - t0:.1f}s: ffmpeg path={heard_ff!r} PyAV path={heard_av!r}")
-        loose = lambda t: "deploy" in t.lower() and ("api" in t.lower() or "a.p.i" in t.lower() or "a p i" in t.lower())  # noqa: E731
-        check("voice: local mlx-whisper transcribes the clip (ffmpeg decode)", loose(heard_ff), heard_ff)
-        check("voice: same via PyAV decode (no ffmpeg needed)", loose(heard_av), heard_av)
-        tg.clip = clip
-        got: list[str] = []
-        real_on_message = bot.on_message
-
-        async def rec(msg: dict) -> None:
-            got.append(msg.get("text", ""))
-        bot.on_message = rec
-        await bot.on_voice({"message_id": 4242, "voice": {"file_id": "selftest"}})
-        bot.on_message = real_on_message
-        left = list((STATE_DIR_TMP).glob("voice-*")) if STATE_DIR_TMP.exists() else []
-        check("voice: bot echoed 'heard' and treated it as a typed message", any(m["text"].startswith("🎙 heard:") for m in tg.sent) and bool(got) and loose(got[0]), str(got))
-        check("voice: audio file deleted after transcription", not left, str(left))
-
-        # ── 5. PR pre-review against a fake gh on PATH (real read-only agent turn; nothing may be posted) ──
-        import os
-        bin_dir = tmp / "bin"
-        bin_dir.mkdir()
-        fake = bin_dir / "gh"
-        fake.write_text(FAKE_GH)
-        fake.chmod(0o755)
-        gh_log = tmp / "gh.log"
-        (tmp / "shop-api").mkdir()
-        sh("git init -q -b main", tmp / "shop-api")
-        (tmp / "shop-api" / "pricing.py").write_text("def base_price(item):\n    return item[\"price\"]\n")
-        bot.ro_env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_GH_LOG": str(gh_log)}
-
-        async def fake_list(acct: str) -> list[dict]:
-            return [{"url": "https://github.com/acme/shop-api/pull/12", "repo": "acme/shop-api", "number": 12,
-                     "title": "Add apply_discount", "author": "bob", "head_sha": "1" * 40, "account": acct}] if acct == "example-user-work" else []
-
-        async def fake_tok(acct: str) -> str:
-            return "fake-token-selftest"
-        bot.gh_review_requests, bot.gh_token = fake_list, fake_tok
-        queued = await bot.check_review_requests()
-        again = await bot.check_review_requests()
-        check("PR pre-review: new PR queued once (same head sha is not re-queued)", len(queued) == 1 and again == [], str(queued))
-        rid = queued[0] if queued else "RV-1"
-        ok5 = await wait_for(lambda: store.get(rid) and store.get(rid)["status"] == "done" and not bot.slots, "PR pre-review", bot)
-        draft = [m for m in tg.sent if "PR review draft" in m["text"]]
-        text = draft[-1]["text"] if draft else ""
-        calls = [json.loads(x) for x in gh_log.read_text().splitlines()] if gh_log.exists() else []
-        print("  gh calls:", [" ".join(c["args"][:2]) for c in calls])
-        check("PR pre-review: draft sent with file:line and ready-to-paste comment", ok5 and "pricing.py:" in text and "ready to paste:" in text, text.split("\n")[3][:80] if text else "no draft")
-        check("PR pre-review: Dismiss / Re-review buttons", bool(draft) and [t for t, _ in draft[-1]["buttons"][0]] == ["🙈 Dismiss", "🔁 Re-review"])
-        check("PR pre-review: only read-only gh calls (pr diff / pr view), with the per-call token",
-              bool(calls) and all(c["args"][:2] in (["pr", "diff"], ["pr", "view"]) and c["token"] == "fake-token-selftest" for c in calls))
-        check("PR pre-review: nothing posted (no review/comment/api call)", not any(c["args"][:2] not in (["pr", "diff"], ["pr", "view"]) for c in calls))
-        check("PR pre-review: event logged", any(e["kind"] == "review" and "PR pre-review" in e["text"] for e in store.recent_events(rid, 10)))
     finally:
         bot.stop_event.set()
         bot.wake.set()
@@ -495,7 +390,6 @@ async def run_resume() -> int:
     store.kv_set("overnight", "1")
     tg = TeamTG()
     bot = Bot(tg=tg, store=store, force=True, work_dir=tmp, setting_sources=[], effort="low")
-    bot.self_review = False
     bot.find_holders = lambda sid, path: []
     botmod.BG_POLL = 2.0
     checks: list[tuple[str, bool, str]] = []

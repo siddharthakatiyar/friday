@@ -16,6 +16,7 @@ PR_VIEW_FIELDS = "state,mergedAt,statusCheckRollup,reviews,comments,reviewDecisi
 FAIL_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
 FAIL_STATES = {"FAILURE", "ERROR"}
 ALT_GH_USER = "example-user-work"
+ACCOUNTS = ("example-user-work", "example-user")      # the owner's own gh accounts
 _URL = re.compile(r"github\.com/([^/\s]+)/([^/\s]+)/pull/(\d+)")
 
 

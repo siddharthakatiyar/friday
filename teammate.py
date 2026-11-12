@@ -28,8 +28,6 @@ from claude_agent_sdk import (
 
 import devpolicy
 import gate
-from ipc import WHO as ipc_who
-import prreview
 import prs
 from config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
 from prompts import team_rules
@@ -46,7 +44,7 @@ SNAPSHOT_MAX = 7000
 TEAM_TOOLS = (
     "list_tasks", "task_detail", "start_task", "create_task", "message_task", "answer_question", "decide_card",
     "ship", "mark_tested", "mark_done", "skip", "stop", "pause", "resume", "set_overnight", "triage_now", "digest",
-    "port", "attach", "release_lock", "focus", "resume_task", "fix_pr", "send_anyway",
+    "attach", "release_lock", "focus", "resume_task", "fix_pr", "send_anyway",
 )
 
 # ───────────────────────────── guard: what the teammate may run ─────────────────────────────
@@ -104,7 +102,7 @@ def _git_ok(toks: list[str]) -> bool:
 
 def _gh_ok(toks: list[str]) -> bool:
     if len(toks) >= 4 and toks[1:3] == ["auth", "switch"]:      # the owner's own two accounts (workspace memory)
-        return toks[3] == "--user" and len(toks) == 5 and toks[4] in prreview.ACCOUNTS
+        return toks[3] == "--user" and len(toks) == 5 and toks[4] in prs.ACCOUNTS
     if len(toks) >= 3 and (toks[1], toks[2]) in GH_READ:
         return not ({"--web", "-w"} & set(toks))
     if len(toks) >= 2 and toks[1] == "api":
@@ -485,16 +483,6 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
             return "sent the digest card to him."
         return text
 
-    async def port(a: dict) -> str:
-        tid, ed = _tid(a), str(a.get("edition") or "").strip().lower()
-        _, err = need(tid)
-        if err:
-            return err
-        if ed not in ("community", "enterprise"):
-            return "error: edition must be community or enterprise"
-        await bot.port_task(tid, ed)
-        return f"port task created for {ed}."
-
     async def attach(a: dict) -> str:
         await bot.attach_session(_tid(a), str(a.get("session_uuid") or ""))
         row = st.get(_tid(a))
@@ -578,8 +566,6 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "triage_now": ("Re-check Jira now and send a card for each new ticket.", _obj({}), triage_now),
         "digest": ("The digest text (done, waiting on him, PRs, locks, queue, usage). send=true posts the card instead.",
                    _obj({"send": Bo}), digest),
-        "port": ("Create a linked task that ports a finished task's change to the other edition (community or enterprise).",
-                 _obj({**idp, "edition": {**S, "enum": ["community", "enterprise"]}}, ("id", "edition")), port),
         "attach": ("Bind an existing Claude Code session (uuid) to a task so its agent continues that work.",
                    _obj({**idp, "session_uuid": S}, ("id", "session_uuid")), attach),
         "release_lock": ("Free a dev deploy slot (target like dev-env:owner); hands it to the oldest waiting task.",
@@ -702,11 +688,7 @@ class Teammate:
 
     # ── output ──
     async def send(self, text: str) -> None:
-        tok = ipc_who.set("teammate")
-        try:
-            ids = await self.bot.tg.send_ids(text)
-        finally:
-            ipc_who.reset(tok)
+        ids = await self.bot.tg.send_ids(text)
         for mid in ids:
             self.bot.store.map_msg(mid, TEAM_ID, "team")
 
@@ -781,8 +763,7 @@ class Teammate:
                 body += f"<replying_to>{m['quote']}</replying_to>\n"
             if m.get("path"):
                 body += f'<attachment kind="image" path="{m["path"]}"/>\n'
-            hint = " (transcribed from a voice note; names may be misheard)" if m["via"] == "voice" else ""
-            parts.append(f'<message via="{m["via"]}" at="{m["at"]:%H:%M}">{hint}\n{body}{m["text"]}\n</message>')
+            parts.append(f'<message via="{m["via"]}" at="{m["at"]:%H:%M}">\n{body}{m["text"]}\n</message>')
         return "\n\n".join(parts)
 
     async def _drop(self) -> None:
