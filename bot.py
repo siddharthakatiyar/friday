@@ -49,7 +49,9 @@ from claude_agent_sdk import (
     TaskUpdatedMessage,
     TextBlock,
     ToolPermissionContext,
+    ToolResultBlock,
     ToolUseBlock,
+    UserMessage,
     create_sdk_mcp_server,
     query,
     tool,
@@ -115,6 +117,7 @@ def estimate_cost(usage: dict | None, model: str = MODEL) -> float:
             + int(w5 or 0) * pin * 1.25 + int(w1 or 0) * pin * 2.0) / 1e6
 
 
+PR_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 BG_POLL = 30.0                         # how long one read of the stream lasts while a slot waits for background agents
 BG_GRACE = 20.0                        # after the last background job ends, how long to wait for the follow-up turn the CLI starts
 BG_CEILING = 6 * 3600                  # longest a slot waits for a session's background agents before giving up (and saying so)
@@ -237,6 +240,7 @@ class Session:
         self.permission_mode: str | None = None      # reported by the CLI's init message
         self.leaf_used = False                       # this client was resumed with resume_session_at
         self.epoch = 0                               # bot.account_epoch when this client connected (which Claude login it uses)
+        self.pr_create_ids: set[str] = set()         # tool_use ids of `gh pr create` calls: their output is the new PR's URL
         self.bg: dict[str, dict] = {}                # task id -> {type, desc, since}: background work the CLI reported and has not finished
         self.bg_waiting = False                      # the slot is kept open only to wait for background agents
         self.bg_since = 0.0
@@ -951,6 +955,15 @@ class Bot:
         log.info("claude account switched (epoch %d); usage pause lifted", self.account_epoch)
         await self.tg.send("🔁 Switched to your other Claude account" + (", so I'm picking work up again now." if was_paused else "."))
 
+    def add_prs(self, tid: str, urls: list[str]) -> None:
+        """Every PR a task has opened or reported (kv prs:<tid>, a list), shown per task on the portal."""
+        if tid in NO_TAG or not urls:
+            return
+        have = self.store.kv_json(f"prs:{tid}", None) or []
+        new = [u for u in dict.fromkeys(urls) if u not in have]
+        if new:
+            self.store.kv_set_json(f"prs:{tid}", have + new)
+
     def rl_paused(self) -> bool:
         return time.time() < self.rl_until
 
@@ -981,6 +994,8 @@ class Bot:
                     acc["text"], acc["saw"] = b.text, True
                 elif isinstance(b, ToolUseBlock):
                     acc["saw"] = True
+                    if b.name == "Bash" and "gh pr create" in str((b.input or {}).get("command", "")):
+                        sess.pr_create_ids.add(b.id)
                     sess.last_activity = short(describe_tool(b.name, b.input))
                     sess.last_activity_at = time.time()
                     if sess.turn is not None and sess.last_activity_at - sess.run_touch > 5:
@@ -990,6 +1005,11 @@ class Bot:
                     if calls is not None:
                         calls.append((b.name, b.input))
                         del calls[:-200]
+        elif isinstance(m, UserMessage) and sess.pr_create_ids and isinstance(m.content, list):
+            for b in m.content:
+                if isinstance(b, ToolResultBlock) and b.tool_use_id in sess.pr_create_ids:
+                    sess.pr_create_ids.discard(b.tool_use_id)
+                    self.add_prs(sess.tid, PR_URL_RE.findall(str(b.content)))
         elif isinstance(m, TaskStartedMessage):
             sess.bg[m.task_id] = {"type": m.task_type or "?", "desc": short(m.description, 100), "since": time.time()}
             self.save_bg(sess)
@@ -1414,6 +1434,7 @@ class Bot:
         if pr and pr != row["pr_url"]:
             upd["pr_url"], upd["pr_state_json"] = pr, None
             self.store.add_event(tid, "pr", pr)
+        self.add_prs(tid, ([pr] if pr else []) + PR_URL_RE.findall(cleaned))
         state = fields.get("state")
         have_pr = pr or row["pr_url"]
         if sess.stop_requested and turn.kind != "chat":

@@ -2339,6 +2339,26 @@ async def test_account_switch_lifts_usage_pause_and_reconnects():
 
 
 @test
+def test_task_prs_collected_from_pr_create_output_and_reports():
+    from claude_agent_sdk import ToolResultBlock, ToolUseBlock, UserMessage
+    import portal
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-1", "adhoc", "t", status="working")
+        sess = b.make_session("T-1")
+        acc = {"text": "", "saw": False}
+        b.absorb(sess, AssistantMessage([ToolUseBlock("u1", "Bash", {"command": "cd r; gh pr create --draft --title x"}),
+                                         ToolUseBlock("u2", "Bash", {"command": "gh pr list"})], "m"), acc)
+        b.absorb(sess, UserMessage([ToolResultBlock("u1", "https://github.com/o/r1/pull/5\n"),
+                                    ToolResultBlock("u2", "https://github.com/o/other/pull/99")]), acc)   # a list is not ours
+        b.add_prs("T-1", ["https://github.com/o/r2/pull/7", "https://github.com/o/r1/pull/5"])
+        assert b.store.kv_json("prs:T-1") == ["https://github.com/o/r1/pull/5", "https://github.com/o/r2/pull/7"]
+        b.store.add_event("T-1", "turn", "chat -> review: opened https://github.com/o/r3/pull/1")
+        v = portal.task_view(b, b.store.get("T-1"), dt.datetime.now())
+        assert set(v["prs"]) == {"https://github.com/o/r1/pull/5", "https://github.com/o/r2/pull/7", "https://github.com/o/r3/pull/1"}
+
+
+@test
 @with_fake_client
 async def test_stall_watchdog_waits_while_a_card_waits_on_the_owner():
     with tempfile.TemporaryDirectory() as d:

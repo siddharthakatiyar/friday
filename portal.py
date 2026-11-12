@@ -96,7 +96,9 @@ def task_view(bot: Any, row: Any, now: dt.datetime, events: int = 15) -> dict:
     started = _parse_ts(row["started_at"])
     wall = int((now - started).total_seconds() * 1000) if started else 0
     pct_shown = pct
-    urls = list(dict.fromkeys(([row["pr_url"]] if row["pr_url"] else []) + _PR_URL.findall(row["summary"] or "")))
+    ev_text = " ".join(r[0] for r in st.db.execute("SELECT text FROM events WHERE task_id = ? AND text LIKE '%/pull/%'", (tid,)))
+    urls = list(dict.fromkeys(([row["pr_url"]] if row["pr_url"] else []) + (st.kv_json(f"prs:{tid}", None) or [])
+                              + _PR_URL.findall(row["summary"] or "") + _PR_URL.findall(ev_text)))
     return {
         "id": tid, "title": row["title"] or "", "source": row["source"], "status": row["status"],
         "running": sess is not None, "percent": pct_shown, "done": prog.get("done") or [], "left": prog.get("left") or [],

@@ -79,6 +79,8 @@ section{display:flex;flex-direction:column;gap:12px;min-width:0}
 .now .pulse{width:8px;height:8px;position:relative;top:-1px}
 .prs{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
 .prs a{font-size:12.5px;font-weight:600;background:var(--sunk);padding:2px 9px;border-radius:6px}
+.prgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:6px}
+.prgrid a{font-size:13px;font-weight:600;background:var(--panel);border:1px solid var(--line);padding:5px 10px;border-radius:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .detail{border-top:1px solid var(--line);padding:18px 20px 20px;display:flex;flex-direction:column;gap:20px;background:var(--sunk)}
 .dl{display:grid;grid-template-columns:1fr 1fr;gap:20px}
 @media (max-width:640px){.dl{grid-template-columns:1fr}.task summary{grid-template-columns:1fr;gap:6px}}
@@ -194,7 +196,9 @@ function task(t,d){
   const spentS=t.active_ms/1000, leftS=t.eta_ms!=null?t.eta_ms/1000:null;
   const tb=leftS!=null&&spentS>0?`<div class="timebar" title="time spent vs estimated time left"><div class="sp" style="flex:${spentS}"></div><div class="lf" style="flex:${leftS}"></div></div>`:"";
   const pct=t.percent!=null?`<div class="pct">${t.percent}<small>%</small></div>`:`<div class="pct none">No progress report yet</div>`;
-  const prs=t.prs.length?`<div class="prs">${t.prs.map(u=>{const m=u.match(/github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/);return `<a href="${esc(u)}" target="_blank" rel="noopener">${m?esc(m[1])+" #"+m[2]:"PR"}</a>`}).join("")}</div>`:"";
+  const prLink=u=>{const m=u.match(/github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/);return `<a href="${esc(u)}" target="_blank" rel="noopener">${m?esc(m[1])+" #"+m[2]:"PR"}</a>`};
+  const prs=t.prs.length?`<div class="prs"><span class="chip mint">${t.prs.length} PR${t.prs.length>1?"s":""}</span>${t.prs.slice(0,4).map(prLink).join("")}${t.prs.length>4?`<span class="calm" style="font-size:12.5px;align-self:center">and ${t.prs.length-4} more, open the task to see all</span>`:""}</div>`:"";
+  const prAll=t.prs.length?`<div><h3>Pull requests (${t.prs.length})</h3><div class="prgrid">${t.prs.slice().sort().map(prLink).join("")}</div></div>`:"";
   const now=r?`<div class="now"><span class="pulse live"></span><span>${esc(KIND[r.kind]||r.kind)} for ${dur(r.elapsed_s)}${r.last?": "+esc(r.last):""}</span></div>`:"";
   const why=t.why_waiting&&!r?`<div class="now calm">${esc(t.why_waiting)}</div>`:"";
   const dl=(t.done.length||t.left.length)?`<div class="dl"><div><h3>Done</h3><ul class="done">${t.done.map(x=>`<li>${inline(x)}</li>`).join("")||"<li>Nothing reported yet</li>"}</ul></div>
@@ -209,7 +213,7 @@ function task(t,d){
       <div class="time"><span>Worked <b>${esc(t.spent)}</b></span><span>Left <b>${esc(t.eta.replace(/^~/,"about "))}</b></span><span>Open for <b>${esc(t.wall)}</b></span><span>Cost <b>$${t.cost.toFixed(2)}</b></span></div>
       ${tb}${now}${why}${prs}
     </div></summary>
-    <div class="detail">${dl}
+    <div class="detail">${dl}${prAll}
       ${t.note?`<div><h3>Note</h3><div class="report">${md(t.note)}</div></div>`:""}
       ${t.summary?`<div><h3>Latest report</h3><div class="report">${md(t.summary)}</div></div>`:""}
       <div><h3>Timeline</h3><ul class="tl">${t.events.slice().sort((x,y)=>y.ts.localeCompare(x.ts)).map(e=>`<li><span class="when" title="${esc(e.ts)}">${esc(e.ts.slice(11,16))}</span><span class="dot ${esc(e.kind)}"></span><span>${inline(e.text.replace(/^\w+ -> \w+: /,""))}</span></li>`).join("")}</ul></div>
