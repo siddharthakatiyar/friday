@@ -111,6 +111,22 @@ def task_view(bot: Any, row: Any, now: dt.datetime, events: int = 15) -> dict:
     }
 
 
+_acct_cache: dict[str, Any] = {"mtime": None, "email": None}
+
+
+def account_email() -> str | None:
+    """Email of the active Claude login (~/.claude.json oauthAccount), re-read only when the file changes."""
+    f = Path.home() / ".claude.json"
+    try:
+        mt = f.stat().st_mtime
+        if _acct_cache["mtime"] != mt:
+            d = json.loads(f.read_text())
+            _acct_cache.update(mtime=mt, email=(d.get("oauthAccount") or {}).get("emailAddress"))
+    except Exception:
+        return _acct_cache["email"]
+    return _acct_cache["email"]
+
+
 def bot_state_label(bot: Any) -> str:
     if bot.rl_paused():
         return f"usage limit until {dt.datetime.fromtimestamp(bot.rl_until):%H:%M}"
@@ -153,7 +169,7 @@ def snapshot(bot: Any) -> dict:
                         "reason": d.get("reason") or "", "question": d.get("question") or ""})
     return {
         "now": now.isoformat(timespec="seconds"),
-        "bot": {"state": bot_state_label(bot), "account": acct[:8] if acct else None, "spend_today": round(bot.cost_today, 2),
+        "bot": {"state": bot_state_label(bot), "account": acct[:8] if acct else None, "account_email": account_email(), "spend_today": round(bot.cost_today, 2),
                 "slots_used": len(bot.slots), "slots_total": bot.parallel, "teammate": "thinking" if bot.team.turn_active else "idle"},
         "needs_you": {"questions": needs_q, "cards": needs_c},
         "running": running, "tasks": tasks, "queue": queue, "locks": locks, "costs": costs, "triaged": triaged,

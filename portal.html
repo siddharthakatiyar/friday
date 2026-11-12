@@ -42,6 +42,7 @@ h2 .count{font-size:15px;color:var(--muted);font-weight:600}
 .stat{display:flex;flex-direction:column}
 .stat b{font-family:var(--display);font-size:28px;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.1}
 .stat span{font-size:13px;color:var(--muted)}
+.stat b.acct{font-family:var(--body);font-size:17px;font-weight:600;line-height:1.9;overflow-wrap:anywhere}
 
 /* layout */
 .cols{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:36px;margin-top:30px}
@@ -180,8 +181,8 @@ function hero(d){
     ["$"+b.spend_today.toFixed(2),"spent today"],
     [d.tasks.length,"open tasks"],
     [d.triaged.length,"tickets not started"],
-    [b.account?b.account.slice(0,4)+"…":"—","Claude account in use"],
-  ].map(([v,l])=>`<div class="stat"><b>${esc(v)}</b><span>${esc(l)}</span></div>`).join("");
+  ].map(([v,l])=>`<div class="stat"><b>${esc(v)}</b><span>${esc(l)}</span></div>`).join("")
+    +`<div class="stat"><b class="acct">${esc(b.account_email||b.account||"—")}</b><span>Claude account in use</span></div>`;
 }
 function needs(d){
   const q=d.needs_you.questions, c=d.needs_you.cards, el=$("needs");

@@ -3232,7 +3232,7 @@ async def test_portal_http_state_auth_and_write_endpoints():
             assert t7["percent"] == 40 and t7["left"] == ["b", "c"] and t7["eta"].startswith("~3h left") and t7["prs"] == ["https://github.com/o/r/pull/7"]
             assert next(t for t in st["tasks"] if t["id"] == "T-1")["eta"] == "—"
             assert st["triaged"][0]["id"] == "PROJ-8" and st["triaged"][0]["question"] == "which endpoint?"
-            assert st["bot"]["state"] == "running" and st["bot"]["slots_total"] == b.parallel and "@" not in json.dumps(st["bot"])
+            assert st["bot"]["state"] == "running" and st["bot"]["slots_total"] == b.parallel
             # open question and card show up as "needs you"
             b.ask_order.append("a1"); b.ask_info["a1"] = ("T-1", "use Go?"); b.pending["a1"] = asyncio.get_running_loop().create_future()
             st = json.loads((await http(p.port, "GET", "/api/state"))[1])
