@@ -765,6 +765,26 @@ def test_gate_ignores_heredoc_bodies():
 
 
 @test
+async def test_auth_failure_reconnects_and_retries():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("A-1", "jira", "a", status="working")
+        bad = botmod.Outcome(result("s", is_error=False, text="Failed to authenticate: OAuth session expired and could not be refreshed"),
+                             "Failed to authenticate: OAuth session expired and could not be refreshed", True)
+        assert b.is_auth_failed(bad)
+        assert not b.is_auth_failed(botmod.Outcome(result("s"), "I deployed it and got HTTP 200 everywhere. " * 20, True))
+        sess = botmod.Session(b, "A-1", mcp=object())
+        turn = botmod.Turn("A-1", "chat", "deploy all", 5)
+        await b.finish_turn(sess, turn, b.store.get("A-1"), "review", bad)
+        t = b.turns[-1]
+        assert (t.task_id, t.prompt, t.not_before) == ("A-1", "deploy all", 0.0)       # first retry is immediate
+        assert b.store.get("A-1")["status"] == "interrupted"
+        b.turns.clear()
+        await b.finish_turn(sess, turn, b.store.get("A-1"), "review", bad)
+        assert b.turns[-1].not_before > time.time() + 50                                 # then backs off
+
+
+@test
 async def test_deploy_locks_flow():
     import targets
     with tempfile.TemporaryDirectory() as d:

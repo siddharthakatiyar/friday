@@ -1006,6 +1006,36 @@ class Bot:
         r = f", resets {dt.datetime.fromtimestamp(rl['resets_at']):%a %H:%M}" if rl.get("resets_at") else ""
         return f"{rl['status']}{u}{r}"
 
+    AUTH_RE = re.compile(r"failed to authenticate|oauth (session|token) (expired|.*revoked)|could not be refreshed|"
+                         r"authentication_error|invalid (api key|bearer)|please run /login|\b401\b", re.I)
+
+    @classmethod
+    def is_auth_failed(cls, out: "Outcome") -> bool:
+        """The CLI lost its Claude login (an account switch swapped the token under a running process, or it expired)."""
+        r = out.result
+        blob = f"{r.subtype if r else ''} {r.errors if r and r.errors else ''} {r.api_error_status if r else ''} {out.text[:400]}"
+        return (not out.saw_output or len(out.text) < 300) and bool(cls.AUTH_RE.search(blob)) or bool(
+            r and r.api_error_status == 401)
+
+    async def requeue_auth(self, sess: "Session", turn: Turn) -> None:
+        """Reconnect (a fresh CLI process reads the current login) and retry: at once, then after 1, 2, 4... min. After 5
+        failures in a row he has to log in, so say so once and park it for 30 min."""
+        tid = turn.task_id
+        await self.close_session(sess)
+        n = int(self.store.kv_get(f"authfail:{tid}", "0") or 0) + 1
+        self.store.kv_set(f"authfail:{tid}", str(n))
+        delay = 0 if n == 1 else min(60 * 2 ** (n - 2), 1800)
+        if tid != "chat":
+            self.store.set_status(tid, "interrupted")
+            self.store.add_event(tid, "note", f"Claude login failed mid-step (try {n}); reconnecting and retrying"
+                                 + (f" in {delay // 60} min" if delay else ""))
+        if n == 5:
+            await self.say(tid, "🔑 My Claude login keeps failing (5 tries). Please check the account switcher or log in "
+                                "again; I'll keep retrying every 30 min and carry on by myself once it works.", kind="status")
+        self.enqueue_turn(tid, turn.kind, turn.prompt or continue_prompt(tid, "your last step was cut off by a login "
+                          "error; check what state it left and carry on"), turn.priority,
+                          not_before=time.time() + delay if delay else 0.0)
+
     @staticmethod
     def is_rate_limited(out: "Outcome") -> bool:
         r = out.result
@@ -1531,6 +1561,10 @@ class Bot:
         if self.is_rate_limited(out) and not sess.stop_requested:
             await self.requeue_rate_limited(sess, turn, out)
             return
+        if self.is_auth_failed(out) and not sess.stop_requested:
+            await self.requeue_auth(sess, turn)
+            return
+        self.store.kv_set(f"authfail:{tid}", None)
         status, text, ok = await self.record_outcome(sess, turn, task, prev, out)
         waiting = sess.blocking_bg()
         if not waiting and not self.sides.get(tid) and status not in ("queued", "working", "shipping"):

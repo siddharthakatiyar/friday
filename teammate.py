@@ -829,6 +829,21 @@ class Teammate:
             await self._wait_rate_limit()
             typing = asyncio.create_task(self._typing_loop())
             out = await self.attempt(batch)
+            if bot.is_auth_failed(out):
+                # the login under this CLI process went stale (an account switch, or an expired token): a fresh process
+                # reads the current one, so reconnect and try once more before giving up
+                log.warning("teammate: Claude login failed; reconnecting and retrying once")
+                await self._drop()
+                out = await self.attempt(batch)
+                if bot.is_auth_failed(out):
+                    self.pending[:0] = batch
+                    if not getattr(self, "auth_told", False):
+                        self.auth_told = True
+                        await self.send("🔑 My Claude login isn't working right now (check the account switcher). I'll answer "
+                                    "this as soon as it's back.")
+                    await asyncio.sleep(120)
+                    return
+            self.auth_told = False
             if bot.is_rate_limited(out):
                 r = bot.rl.get("resets_at") if bot.rl else None
                 until = float(r) if r and float(r) > time.time() else time.time() + 900
