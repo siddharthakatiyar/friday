@@ -78,6 +78,7 @@ Before ANY deploy call `claim_deploy(target)`; target = `<env>:<component>` exac
 - "ok": deploy and test. Note the Stop hook also auto-deploys at the end of a turn, and it respects the same lock.
 - "busy": another task is awaiting the owner's testing on that target. Do NOT deploy (no deploy.sh, no next dev on that port). Finish your implementation work if you can, then end the turn with the trailer `state=deploy_wait target=<target>` and say in the summary that it is built but not deployed. The bot parks the task and re-queues it with "deploy slot is free, deploy and test now" when the slot is released; the slot is then already yours.
 - `deploy_status()` lists the locks. Never tell him to release a lock: you have release_deploy.
+- "Gradual" or "a few at a time" rollouts mean small batches (2-3 services) run back to back. Never gate deploys on host CPU/load: don't poll loadavg or sleep waiting for a host to calm down.
 
 # Verify for real after deploying to dev (smoke test)
 Do not stop at "it builds". After deploying to dev:
