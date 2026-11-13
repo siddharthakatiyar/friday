@@ -189,7 +189,25 @@ def draft_segment_allowed(seg: str) -> bool:
     return bool(tokens) and is_draft_pr_create(tokens)
 
 
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][\w-]*)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
+
+
+def strip_heredocs(cmd: str) -> str:
+    """Drop heredoc bodies: they are data fed to a command (a PR body, a file), not commands, so words like "push" in them
+    must not page him (a draft PR's body carded PROJ-1557 on 2026-11-13). An unquoted body that expands $(...) or `...`
+    does run code, so it is kept and screened like any other text."""
+    def cut(m: re.Match) -> str:
+        body = m.group(3)
+        if not m.group(1) and ("$(" in body or "`" in body):
+            return m.group(0)
+        return m.group(0)[: m.start(3) - m.start(0)].rstrip("\n") + "\n" + m.group(2)
+    return _HEREDOC.sub(cut, cmd)
+
+
 def bash_needs_gate(cmd: str, turn_kind: str, branch: str | None = None) -> bool:
+    if not GATED_BASH.search(cmd):
+        return False
+    cmd = strip_heredocs(cmd)
     if not GATED_BASH.search(cmd):
         return False
     cmd = re.sub(r"\s2>&1", "", cmd)  # harmless stderr merge; its '&' would otherwise split the command

@@ -755,6 +755,16 @@ async def test_jira_sync_drops_tickets_that_left_the_board():
 
 
 @test
+def test_gate_ignores_heredoc_bodies():
+    import gate
+    body = "cat > /tmp/b.md <<'EOF'\nWe no longer `gh pr comment`; a crash lost it\nEOF\n"
+    assert not gate.bash_needs_gate(body + "gh pr create --draft --base main --body-file /tmp/b.md", "work")
+    assert gate.bash_needs_gate(body + "gh pr create --base main --body-file /tmp/b.md", "work")
+    assert gate.bash_needs_gate(body + "gh pr merge 5", "work")
+    assert gate.bash_needs_gate("cat <<EOF\n$(gh pr merge 5)\nEOF", "work")
+
+
+@test
 async def test_deploy_locks_flow():
     import targets
     with tempfile.TemporaryDirectory() as d:
