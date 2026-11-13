@@ -242,6 +242,8 @@ def render_snapshot(bot: Any, now: dt.datetime | None = None) -> str:
     L.append(f"Mode: {'PAUSED (no new work starts)' if bot.paused else 'running'} | overnight: "
              f"{'always on (24x7)' if bot.always_on else 'on' if bot.overnight else 'off'} | usage limit: {bot.rl_text()} | spent today: ${bot.cost_today:.2f} | "
              f"focus: {bot.focus or '-'} (the task he last focused or tapped Follow-up on)")
+    if bot.sides:
+        L.append("Parallel side jobs: " + ", ".join(f"{t} ({n})" for t, n in bot.sides.items()))
     L.append(f"Running ({len(bot.slots)}" + (f"/{bot.parallel}" if bot.parallel < 1000 else ", no limit") + " at once):" + ("" if bot.slots else " nothing"))
     for o in bot.slots.values():
         ago = f"{int(time.time() - o.last_activity_at)}s ago" if o.last_activity_at else "just started"
@@ -396,7 +398,9 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         if row["status"] == "triaged" and not (row["session_id"] or row["started_at"]):
             await bot.enqueue(tid, text)
             return f"{tid} had not started yet, so I queued it to start with that note." + wait_note(tid)
-        await bot.queue_chat(tid, text)
+        how = await bot.queue_chat(tid, text, parallel=bool(a.get("parallel")))
+        if how == "side":
+            return f"started on {tid} in parallel (a fork of its session); the main step keeps going and the result comes as its own message."
         pend = [q for q in bot.ask_order if bot.ask_info.get(q, ("",))[0] == tid]
         busy = tid in bot.slots
         return (f"passed to {tid}" + (" (it is mid-step and will see this right after)" if busy else "; its agent resumes to handle it.")
@@ -544,8 +548,11 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                         "wants in his words, what done looks like); repo_hint = the repo directory if known.",
                         _obj({"description": S, "repo_hint": S}, ("description",)), create_task),
         "message_task": ("Send an instruction or answer to one task's agent (queued as its next step; resumes it if idle). "
-                         "Same as him replying to that task's message. NOT for answering a pending question (use answer_question).",
-                         _obj({**idp, "text": S}, ("id", "text")), message_task),
+                         "Same as him replying to that task's message. NOT for answering a pending question (use answer_question). "
+                         "parallel=true while the task is busy runs it NOW in a fork of the task's session, alongside the running "
+                         "step: use it when he says parallel/meanwhile/alongside, or for an independent check or question that "
+                         "should not wait (not for steering the running step).",
+                         _obj({**idp, "text": S, "parallel": Bo}, ("id", "text")), message_task),
         "answer_question": ("Answer a question a task is waiting on, using the id from the state block's 'Questions waiting' list.",
                             _obj({"question_id": S, "answer": S}, ("question_id", "answer")), answer_question),
         "decide_card": ("Allow or deny an approval/plan card listed in the state block. Only when he clearly said yes or no.",

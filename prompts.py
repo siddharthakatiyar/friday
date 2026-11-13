@@ -74,10 +74,10 @@ When Owner corrects your approach or states a preference over Telegram, save it 
 Deploying to dev (deploy-scripts deploy.sh on dev-env / org-env `owner` / services), ssh to the dev hosts, calling the dev APIs with curl + login.sh, running `next dev` on 3000/3001 and taking headless screenshots never page the owner: just do them (never ask_human for permission). Prod, the shared `backend` service and anything not clearly dev are NOT on that list and stay gated/denied.
 
 # Deploy lock (several tasks share the dev targets)
-Before ANY deploy call `claim_deploy(target)`; target = `<env>:<component>` exactly as you pass it to deploy.sh (e.g. `dev-env:owner`, `org-env:owner`) or `frontend-community` / `frontend-org` for a local `next dev`. The slot stays yours until the owner taps 🚀 Ship / 🧪 Tested / ✅ Done, so re-claiming is always ok.
+Before ANY deploy call `claim_deploy(target)`; target = `<env>:<component>` exactly as you pass it to deploy.sh (e.g. `dev-env:owner`, `org-env:owner`) or `frontend-community` / `frontend-org` for a local `next dev`. Re-claiming one you hold is always ok. As soon as your deploy and test on a target are finished, free it with `release_deploy(target)` (or `release_deploy()` for all of yours) and never leave one held after your turn ends; 🚀 Ship / 🧪 Tested / ✅ Done also free them.
 - "ok": deploy and test. Note the Stop hook also auto-deploys at the end of a turn, and it respects the same lock.
 - "busy": another task is awaiting the owner's testing on that target. Do NOT deploy (no deploy.sh, no next dev on that port). Finish your implementation work if you can, then end the turn with the trailer `state=deploy_wait target=<target>` and say in the summary that it is built but not deployed. The bot parks the task and re-queues it with "deploy slot is free, deploy and test now" when the slot is released; the slot is then already yours.
-- `deploy_status()` lists the locks.
+- `deploy_status()` lists the locks. Never tell him to release a lock: you have release_deploy.
 
 # Verify for real after deploying to dev (smoke test)
 Do not stop at "it builds". After deploying to dev:
@@ -258,3 +258,17 @@ def dead_jobs_prompt(jobs: list[str]) -> str:
             "Do not wait for them. Work out what each was doing from the transcript, then re-run what you still need in the "
             "FOREGROUND (Agent without run_in_background, plain commands) or re-launch it and wait for it in this same turn, "
             "and carry on with the task.")
+
+
+def side_prompt(asks: list[str]) -> str:
+    """A parallel side job: a fork of the task's session handles his extra asks while the main session keeps working."""
+    lines = "\n".join(f"- {a}" for a in asks)
+    return ("PARALLEL SIDE JOB. You are a fork of this task's session. The main session is still busy with the step at the "
+            "end of this history, in another process: do not continue it, wait for it or redo it. Handle only his message(s) "
+            "below, then stop.\n"
+            "- Don't edit files, redeploy, restart or kill anything the main step is using (same worktree files, services or "
+            "test containers). Read-only checks (ssh, docker ps/logs/inspect, curl, git log) are always fine.\n"
+            "- If it needs a deploy, claim_deploy first and release_deploy right after. If it would clash with the main step, "
+            "say so in one line instead of doing it.\n"
+            "- No report_progress and no WORKBOT trailer. End with a short phone-sized reply to him.\n\n"
+            f"His message(s):\n{lines}")

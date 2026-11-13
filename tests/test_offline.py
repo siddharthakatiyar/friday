@@ -688,6 +688,35 @@ async def test_gate_hook_dev_allow_and_gated_wins():
 # ───────────────────────── v3: deploy locks ─────────────────────────
 
 @test
+async def test_agent_releases_and_parallel_side_job():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("A-1", "jira", "a", status="working")
+        b.store.create_task("B-2", "jira", "b", status="deploy_wait")
+        assert b.claim_deploy("dev-env:owner", "A-1").startswith("ok")
+        b.claim_deploy("dev-env:owner", "B-2")
+        b.store.kv_set("waiting_target:B-2", "dev-host:owner")
+        assert "don't hold" in await b.release_own("B-2", "dev-env:owner")
+        assert (await b.release_own("A-1", "dev-env:owner")).startswith("released")
+        assert b.store.lock_holder("dev-host:owner") == "B-2"          # handed to the waiter
+        # a message for a busy task: queued with a parallel button; "in parallel" forks a side job with all queued asks
+        b.store.update("A-1", session_id="s-a")
+        b.slots["A-1"] = botmod.Session(b, "A-1", mcp=object())
+        ran = []
+        async def fake_side(tid, asks):
+            ran.append((tid, asks))
+        b.run_side = fake_side
+        assert await b.queue_chat("A-1", "check why containers are unhealthy") == "queued"
+        assert "k:A-1:side" in str(b.tg.sent[-1])
+        assert await b.queue_chat("A-1", "you can do this as a parallel process") == "side"
+        await asyncio.sleep(0)
+        assert ran == [("A-1", ["check why containers are unhealthy", "you can do this as a parallel process"])]
+        assert not [t for t in b.turns if t.task_id == "A-1"]
+        b.store.kv_set_json("side_notes:A-1", [{"asks": ["x"], "result": "y"}])
+        assert "parallel copy of you" in b.take_side_notes("A-1") and b.take_side_notes("A-1") == ""
+
+
+@test
 async def test_deploy_locks_flow():
     import targets
     with tempfile.TemporaryDirectory() as d:
@@ -717,7 +746,8 @@ async def test_deploy_locks_flow():
         await fin(b, botmod.Turn("C-3", "work", None, 0), b.store.get("C-3"), "queued",
                             botmod.Outcome(result("sc"), "x\n" + trailer, True))
         txt = render_digest(b.store, open_questions=[])
-        assert "Deploy locks (2)" in txt and "waiting: B-2, C-3" in txt and "Waiting for a deploy slot (2)" in txt, txt
+        assert b.store.lock_holder("frontend-community:3000") is None   # a turn never ends holding a target
+        assert "Deploy locks (1)" in txt and "waiting: B-2, C-3" in txt and "Waiting for a deploy slot (2)" in txt, txt
         await b.on_command("/status")
         assert "dev-host:owner held by A-1" in b.tg.last()
         # A-1 goes to review; tapping 🧪 Tested releases and hands the slot to the OLDEST waiter (B-2)

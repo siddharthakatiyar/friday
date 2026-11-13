@@ -79,7 +79,7 @@ from gate import GATED_BASH, GATED_TOOL, needs_gate  # noqa: F401  (re-exported 
 from jira import list_open_tickets, ticket_details
 from prompts import (
     dead_jobs_prompt, TRIAGE_PROMPT, TRIAGE_SCHEMA, continue_prompt, fix_prompt, initial_prompt, seed_context,
-    ship_prompt, work_rules,
+    ship_prompt, side_prompt, work_rules,
 )
 from tgapi import Telegram
 from trailer import find_pr_url, parse_trailer
@@ -118,6 +118,7 @@ def estimate_cost(usage: dict | None, model: str = MODEL) -> float:
 
 
 PR_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
+PARALLEL_RE = re.compile(r"\b(in parallel|parallel(ly)?|parallel process|meanwhile|side by side|at the same time|simultaneous(ly)?|alongside)\b", re.I)
 BG_POLL = 30.0                         # how long one read of the stream lasts while a slot waits for background agents
 BG_GRACE = 20.0                        # after the last background job ends, how long to wait for the follow-up turn the CLI starts
 BG_CEILING = 6 * 3600                  # longest a slot waits for a session's background agents before giving up (and saying so)
@@ -291,6 +292,8 @@ class Bot:
         self.permission_mode = "bypassPermissions"   # owner: "we only use dangerously skip permissions"; gate_hook is the safety net
         self.parallel = PARALLEL
         self.turns: list[Turn] = []                 # in-memory work list (rebuilt from the DB at startup)
+        self.side_tasks: set[asyncio.Task] = set()
+        self.sides: dict[str, int] = {}             # task id -> parallel side jobs running on a fork of its session
         self.slots: dict[str, Session] = {}         # task id -> running session (at most self.parallel)
         self.seq = itertools.count(1)
         self.wake = asyncio.Event()
@@ -480,6 +483,15 @@ class Bot:
         async def claim_deploy(args: dict) -> dict:
             return {"content": [{"type": "text", "text": bot.claim_deploy(args.get("target", ""), sess.tid)}]}
 
+        @tool(
+            "release_deploy",
+            "Free a deploy target you hold as soon as your deploy and test on it are finished (or you no longer need it), so "
+            "other tasks can deploy there. target as in claim_deploy; empty = every target you hold.",
+            {"type": "object", "properties": {"target": {"type": "string"}}},
+        )
+        async def release_deploy(args: dict) -> dict:
+            return {"content": [{"type": "text", "text": await bot.release_own(sess.tid, args.get("target", ""))}]}
+
         @tool("deploy_status", "List the current deploy locks (target, holder task, since) and who is waiting.", {})
         async def deploy_status(args: dict) -> dict:
             return {"content": [{"type": "text", "text": bot.lock_summary() or "no deploy locks held"}]}
@@ -525,7 +537,8 @@ class Bot:
             return {"content": [{"type": "text", "text": text}]}
 
         return create_sdk_mcp_server(
-            "workbot", tools=[ask_human, notify, send_photo, send_file, claim_deploy, deploy_status, propose_plan])
+            "workbot", tools=[ask_human, notify, send_photo, send_file, claim_deploy, release_deploy, deploy_status,
+                   propose_plan, report_progress])
 
     async def send_media(self, args: dict, as_photo: bool, tid: str = "chat") -> dict:
         try:
@@ -552,7 +565,7 @@ class Bot:
         if ok:
             if tid != "chat":
                 self.store.add_event(tid, "note", f"deploy slot claimed: {target}")
-            return f"ok: you hold {target}. Deploy and test, then leave the review summary; the owner releases it."
+            return f"ok: you hold {target}. Deploy and test, then call release_deploy({target!r}) as soon as you are done with it."
         return (f"busy: {target} is held by {holder} since {since} (awaiting the owner's testing). Do NOT deploy. "
                 f"End this turn with a short summary and the trailer `state=deploy_wait target={target}`.")
 
@@ -574,6 +587,21 @@ class Bot:
         self.store.add_event(w["id"], "note", f"deploy slot {target} handed over{(' (' + why + ')') if why else ''}")
         self.enqueue_turn(w["id"], "work", continue_prompt(w["id"], "deploy slot is free, deploy and test now"), PRIO_NORMAL)
         await self.say(w["id"], f"🔓 Dev slot {target} is free now, so I've put this back in line to deploy and test.", kind="status")
+
+    async def release_own(self, tid: str, raw: str = "") -> str:
+        """The task agent frees a target it holds (or all of them) once its deploy + test there is finished."""
+        held = [lk["target"] for lk in self.store.locks() if lk["task_id"] == tid]
+        if (raw or "").strip():
+            target = targets.normalize_target(raw)[0] or raw.strip()
+            if target not in held:
+                return f"you don't hold {target}; you hold: {', '.join(held) or 'nothing'}"
+            held = [target]
+        for t in held:
+            self.store.release_lock(t)
+            if tid not in NO_TAG:
+                self.store.add_event(tid, "note", f"deploy slot {t} released by the agent")
+            await self.handoff_target(t, f"{tid} finished with it")
+        return f"released: {', '.join(held)}" if held else "you hold no deploy targets"
 
     async def release_task(self, tid: str, why: str) -> list[str]:
         """Release every deploy lock held by a task (Ship / Tested / Done / skip / merged)."""
@@ -793,7 +821,7 @@ class Bot:
         return Session(self, tid)
 
     def work_options(self, sess: "Session", resume: str | None = None, session_id: str | None = None,
-                     resume_at: str | None = None) -> ClaudeAgentOptions:
+                     resume_at: str | None = None, fork: bool = False) -> ClaudeAgentOptions:
         bypass = self.permission_mode == "bypassPermissions"
         return ClaudeAgentOptions(
             env={"WORKBOT_TASK": sess.tid, "WORKBOT_DB": str(self.store.path),
@@ -809,12 +837,13 @@ class Bot:
             mcp_servers={"workbot": sess.mcp},
             allowed_tools=[] if bypass else [
                 "mcp__workbot__ask_human", "mcp__workbot__notify", "mcp__workbot__send_photo", "mcp__workbot__send_file",
-                "mcp__workbot__claim_deploy", "mcp__workbot__deploy_status", "mcp__workbot__propose_plan",
+                "mcp__workbot__claim_deploy", "mcp__workbot__release_deploy", "mcp__workbot__deploy_status", "mcp__workbot__propose_plan",
                 "mcp__workbot__report_progress"],
             system_prompt={"type": "preset", "preset": "claude_code", "append": self.rules},
             model=MODEL,
             effort=self.effort,
             resume=resume,
+            fork_session=bool(fork and resume),
             resume_session_at=resume_at if resume else None,
             session_id=session_id,
             stderr=lambda line: log.debug("cli: %s", line),
@@ -1263,6 +1292,8 @@ class Bot:
                 if turn.kind == "work" and not task["session_id"]:
                     await self.say(tid, f"🚧 Starting on this now: {short(task['title'], 90)}", kind="status")
             prompt = self.default_prompt(task, turn, fresh) if task else (turn.prompt or "")
+            if task and turn.kind != "ship":
+                prompt = self.take_side_notes(tid) + prompt
             mode = await self.ensure_session(sess, task)
             seed = seed_context(task, self.store.details(tid), self.store.recent_events(tid, 10)) if (
                 task and mode == "seeded") else ""
@@ -1502,6 +1533,8 @@ class Bot:
             return
         status, text, ok = await self.record_outcome(sess, turn, task, prev, out)
         waiting = sess.blocking_bg()
+        if not waiting and not self.sides.get(tid) and status not in ("queued", "working", "shipping"):
+            await self.release_own(tid)              # a turn never ends holding a dev target (he hit a stuck one 2026-11-13)
         if waiting and ok and status in ("review", "done", "waiting") and not sess.stop_requested:
             status = "working"                       # not finished: background agents are still on it
             self.store.set_status(tid, "working")
@@ -2216,10 +2249,20 @@ class Bot:
         else:
             self.team.submit(text, via=via, quote=self.quote_of(msg), path=path)
 
-    async def queue_chat(self, tid: str, text: str) -> None:
+    async def queue_chat(self, tid: str, text: str, parallel: bool | None = None) -> str:
+        """Queue his message as the task's next step. While the task is busy, parallel=True (or None plus words like
+        "in parallel" / "meanwhile") runs it, and everything else he queued for it, NOW in a fork of the session instead."""
         if tid != "chat":
             self.store.add_event(tid, "answer", f"(chat) {short(text, 300)}")
         self.enqueue_turn(tid, "chat", text, PRIO_CHAT)
+        if tid != "chat" and tid in self.slots and not self.rl_paused():
+            if parallel or (parallel is None and PARALLEL_RE.search(text)):
+                if await self.start_side(tid) == "started":
+                    return "side"
+            elif parallel is None:
+                await self.say(tid, "⏳ Got it. I'll pass that on as soon as the current step finishes, or tap below to "
+                                    "start it alongside right now.", [[("⚡ Do it in parallel", f"k:{tid}:side")]], kind="status")
+                return "queued"
         if self.rl_paused():
             await self.say(tid, f"⏳ Got it, but the Claude usage limit is used up, so nothing runs until "
                                 f"{dt.datetime.fromtimestamp(self.rl_until):%H:%M}. I'll pass it on then.", kind="status")
@@ -2227,6 +2270,61 @@ class Bot:
             await self.say(tid, "⏳ Got it. I'll pass that on as soon as this step finishes (say stop if you'd rather interrupt).", kind="status")
         elif len(self.slots) >= self.parallel:
             await self.say(tid, f"⏳ Got it. All {self.parallel} of my workers are busy ({', '.join(self.slots)}), so I'll pass that on as soon as one frees up.", kind="status")
+        return "queued"
+
+    # ── side jobs: his extra asks for a busy task run in parallel, on a fork of the task's session ──
+    async def start_side(self, tid: str) -> str:
+        row = self.store.get(tid)
+        if row is None or not row["session_id"]:
+            return "it has no session to fork yet"
+        asks = [t.prompt for t in self.turns if t.task_id == tid and t.kind == "chat" and t.prompt]
+        if not asks:
+            return "nothing is waiting for it (already picked up)"
+        self.turns = [t for t in self.turns if not (t.task_id == tid and t.kind == "chat")]
+        self.store.kv_set(f"parked:{tid}", None)
+        self.sides[tid] = self.sides.get(tid, 0) + 1
+        self.store.add_event(tid, "note", f"side job started: {short(' / '.join(asks), 240)}")
+        # a fresh context: started from a teammate tool call, its status lines must not land in that call's capture buffer
+        t = asyncio.get_running_loop().create_task(self.run_side(tid, asks), context=contextvars.Context())
+        self.side_tasks.add(t)
+        t.add_done_callback(self.side_tasks.discard)
+        return "started"
+
+    async def run_side(self, tid: str, asks: list[str]) -> None:
+        sess = Session(self, tid)
+        sess.kind = "chat"
+        await self.say(tid, f"⚡ On it in parallel (the main step keeps going): {short(' / '.join(asks), 160)}", kind="status")
+        text, out = "", None
+        try:
+            await self._connect(sess, resume=self.store.get(tid)["session_id"], fork=True)
+            out = await self.run_prompt(sess, side_prompt(asks))
+            text = parse_trailer(out.text)[1]
+            self.add_prs(tid, PR_URL_RE.findall(text))
+            self.store.add_event(tid, "turn", f"side job -> {short(text, 400)}")
+            notes = self.store.kv_json(f"side_notes:{tid}", None) or []
+            notes.append({"asks": [short(a, 300) for a in asks], "result": short(text, 900)})
+            self.store.kv_set_json(f"side_notes:{tid}", notes[-5:])
+        except Exception as e:
+            log.exception("side job failed for %s", tid)
+            text = f"turn crashed: {type(e).__name__}: {short(e, 200)}"
+            self.store.add_event(tid, "error", f"side job: {text}")
+        finally:
+            await self.close_session(sess)
+            self.sides[tid] = max(0, self.sides.get(tid, 1) - 1)
+            if not self.sides[tid]:
+                self.sides.pop(tid, None)
+                if tid not in self.slots:
+                    await self.release_own(tid)
+        await self.report(sess, tid, out.result if out else None, "⚡ (parallel job) " + (text or "(no summary)"), None, "report")
+
+    def take_side_notes(self, tid: str) -> str:
+        notes = self.store.kv_json(f"side_notes:{tid}", None) or []
+        if not notes:
+            return ""
+        self.store.kv_set(f"side_notes:{tid}", None)
+        lines = [f"- he asked: {' / '.join(n['asks'])}\n  it did: {n['result']}" for n in notes]
+        return ("(While you were busy, a parallel copy of you handled these asks of his. Take them into account; don't "
+                "redo them:\n" + "\n".join(lines) + ")\n\n")
 
     async def on_callback(self, cb: dict) -> None:
         data = cb.get("data", "")
@@ -2265,6 +2363,9 @@ class Bot:
             elif action == "done":
                 ok = await self.done_task(tid)
                 await mark("✅ done" if ok else "not done", edit=ok)
+            elif action == "side":
+                r = await self.start_side(tid)
+                await mark("⚡ running in parallel" if r == "started" else r, edit=(r == "started"))
             elif action == "ship":
                 r = await self.start_ship(tid)
                 await mark("🚀 shipping" if r == "shipping" else r, edit=(r == "shipping"))
