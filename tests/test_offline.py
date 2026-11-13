@@ -717,6 +717,44 @@ async def test_agent_releases_and_parallel_side_job():
 
 
 @test
+async def test_jira_sync_drops_tickets_that_left_the_board():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("J-1", "jira", "gone, untouched", status="triaged")
+        b.store.create_task("J-2", "jira", "gone, started", status="review")
+        b.store.update("J-2", session_id="s2")
+        b.store.create_task("J-3", "jira", "still there", status="triaged")
+        b.store.create_task("C-1", "chat", "adhoc", status="review")
+        tri = []
+        async def fake_list():
+            return [{"key": "J-3"}]
+        async def fake_triage(announce_empty=True):
+            tri.append(1)
+        orig = botmod.list_open_tickets
+        botmod.list_open_tickets, b.triage = fake_list, fake_triage
+        try:
+            await b.sync_jira()
+            await b.sync_jira()
+            assert b.store.get("J-1")["status"] == "done"
+            assert b.store.get("J-2")["status"] == "review" and b.store.get("J-3")["status"] == "triaged"
+            assert b.store.get("C-1")["status"] == "review"
+            assert sum("isn't on your Jira board" in t for _, t, _ in b.tg.sent) == 1     # told once
+            assert not tri
+            async def fake_list2():
+                return [{"key": "J-3"}, {"key": "J-9"}]
+            botmod.list_open_tickets = fake_list2
+            await b.sync_jira()
+            assert tri == [1]
+            async def empty():
+                return []
+            botmod.list_open_tickets = empty
+            await b.sync_jira()
+            assert b.store.get("J-3")["status"] == "triaged"         # empty answer never mass-closes
+        finally:
+            botmod.list_open_tickets = orig
+
+
+@test
 async def test_deploy_locks_flow():
     import targets
     with tempfile.TemporaryDirectory() as d:

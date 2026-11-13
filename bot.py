@@ -69,7 +69,7 @@ import targets
 import teammate
 import termguard
 from config import (
-    ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
+    ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, JIRA_POLL_SECONDS, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
     PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, TOKEN, WORK_DIR,
     setup_logging, short,
 )
@@ -1968,6 +1968,36 @@ class Bot:
                 log.exception("terminal watcher failed")
 
     # ── ticket flow ──
+    async def jira_watcher(self) -> None:
+        """Every JIRA_POLL_SECONDS: tickets that left his board column drop off (never-started ones close quietly, started ones
+        get one heads-up), and new tickets on it get triaged. Jira stays read-only."""
+        while not self.stop_event.is_set():
+            await asyncio.sleep(JIRA_POLL_SECONDS)
+            try:
+                await self.sync_jira()
+            except Exception as e:
+                log.warning("jira poll failed: %s", type(e).__name__)
+
+    async def sync_jira(self) -> None:
+        on_board = {i["key"] for i in await list_open_tickets()}
+        if not on_board:
+            return          # an empty answer is more likely a glitch than an empty column: never mass-close on it
+        for r in self.store.by_status(*[st for st in NO_RETRIAGE if st not in CLOSED], "triaged", "error", "deploy_wait"):
+            tid = r["id"]
+            if r["source"] != "jira" or tid in on_board:
+                continue
+            if r["status"] == "triaged" and not (r["session_id"] or r["started_at"]):
+                self.store.set_status(tid, "done", priority=0)
+                self.store.add_event(tid, "note", "left his Jira board column before it was started; closed")
+                log.info("%s left the board; closed (never started)", tid)
+            elif not self.store.kv_get(f"offboard:{tid}"):
+                self.store.kv_set(f"offboard:{tid}", dt.date.today().isoformat())
+                self.store.add_event(tid, "note", "left his Jira board column")
+                await self.say(tid, f"📤 {tid} isn't on your Jira board any more, but I still have it open here "
+                                    f"({r['status']}). Tap Done if it's finished.", [[("✅ Done", f"k:{tid}:done")]], kind="status")
+        if any(self.store.get(k) is None for k in on_board):      # a brand-new ticket on the board
+            await self.triage(announce_empty=False)
+
     async def triage(self, announce_empty: bool = True) -> None:
         try:
             issues = await list_open_tickets()
@@ -2913,7 +2943,7 @@ class Bot:
             self.portal = None
         worker = asyncio.create_task(self.worker())
         tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(),
-                                                  self.team.run(), self.terminal_watcher(),
+                                                  self.team.run(), self.terminal_watcher(), self.jira_watcher(),
                                                   self.account_watcher())]
         await self.stop_event.wait()
         for t in tasks:

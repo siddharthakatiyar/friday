@@ -86,3 +86,5 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 def short(text: object, n: int = 80) -> str:
     text = " ".join(str(text).split())
     return text if len(text) <= n else text[: n - 1] + "…"
+
+JIRA_POLL_SECONDS = int(os.environ.get("WORKBOT_JIRA_POLL", "1200") or 1200)   # board check every 20 min
