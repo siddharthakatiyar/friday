@@ -1,4 +1,4 @@
-"""Jira access via the twg CLI. READ-ONLY."""
+"""Jira access via the twg CLI. Read-only, except the one write: the owner-tapped hand-off PR comment (add_comment)."""
 from __future__ import annotations
 
 import asyncio
@@ -76,3 +76,22 @@ async def ticket_details(keys: list[str]) -> dict[str, dict]:
             "url": it.get("url"),
         }
     return out
+
+
+async def comments_text(key: str) -> str:
+    """All existing comments on a ticket as one searchable string. The comment-query output shape is not pinned down, so
+    this is the raw JSON dump (URLs survive in ADF text, links and inlineCards) plus the flattened ADF of any `body`."""
+    p = await twg_json("jira", "workitem", "comment", "query", "--issue-id", key, "--first", "100")
+    return json.dumps(p) + "\n" + "\n".join(adf_text(b) for b in _bodies(p))
+
+
+def _bodies(node: Any) -> list[Any]:
+    if isinstance(node, dict):
+        return ([node["body"]] if "body" in node else []) + [b for v in node.values() for b in _bodies(v)]
+    if isinstance(node, list):
+        return [b for v in node for b in _bodies(v)]
+    return []
+
+
+async def add_comment(key: str, text: str) -> None:
+    await twg_json("jira", "workitem", "comment", "create", "--issue-id", key, "--body", text, "--body-format", "plain")

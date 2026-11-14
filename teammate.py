@@ -44,7 +44,7 @@ SNAPSHOT_MAX = 7000
 TEAM_TOOLS = (
     "list_tasks", "task_detail", "start_task", "create_task", "message_task", "answer_question", "decide_card",
     "ship", "mark_tested", "mark_done", "skip", "stop", "pause", "resume", "set_overnight", "triage_now", "digest",
-    "attach", "release_lock", "focus", "resume_task", "fix_pr", "send_anyway",
+    "attach", "release_lock", "focus", "resume_task", "fix_pr", "send_anyway", "handoff_task",
 )
 
 # ───────────────────────────── guard: what the teammate may run ─────────────────────────────
@@ -432,6 +432,15 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         r = await bot.start_ship(tid, (a.get("note") or "").strip())
         return "shipping: the agent pushes the branch and opens the PR." if r == "shipping" else f"error: {r}"
 
+    async def handoff_task(a: dict) -> str:
+        tid = _tid(a)
+        _, err = need(tid)
+        if err:
+            return err
+        r = bot.start_handoff(tid)
+        return ("hand-off started (Jira comment, PRs ready, Slack ping); the summary arrives as its own message." if r == "started"
+                else f"error: {r}")
+
     async def mark_tested(a: dict) -> str:
         tid = _tid(a)
         _, err = need(tid)
@@ -561,6 +570,9 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                  "Works from review, pr_open, waiting, error. Put any scope he gave (which repos, base branch) in note. Use this, "
                  "not message_task, whenever he asks for a push or PR.",
                  _obj({**idp, "note": S}, ("id",)), ship),
+        "handoff_task": ("Hand the task's PRs over for review: comments the PR links on the Jira ticket, marks draft PRs ready, pings "
+                         "the reviewer on Slack (each step skips what is already done). External writes: ONLY when he clearly "
+                         "asked for a hand-off / to send it for review.", _obj(idp, ("id",)), handoff_task),
         "mark_tested": ("He tested it on dev: release the task's deploy slot(s) so a waiting task can deploy.",
                         _obj(idp, ("id",)), mark_tested),
         "mark_done": ("Close a task as done (also releases its deploy slots).", _obj(idp, ("id",)), mark_done),

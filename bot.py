@@ -59,6 +59,7 @@ from claude_agent_sdk import (
 
 import attach
 import devpolicy
+import handoff
 import morning
 import netcheck
 import portal
@@ -293,6 +294,7 @@ class Bot:
         self.parallel = PARALLEL
         self.turns: list[Turn] = []                 # in-memory work list (rebuilt from the DB at startup)
         self.side_tasks: set[asyncio.Task] = set()
+        self.handing_off: set[str] = set()          # task ids with a hand-off in flight (double-tap guard)
         self.sides: dict[str, int] = {}             # task id -> parallel side jobs running on a fork of its session
         self.slots: dict[str, Session] = {}         # task id -> running session (at most self.parallel)
         self.seq = itertools.count(1)
@@ -397,6 +399,12 @@ class Bot:
             self._capture.reset(tok)
 
     def task_buttons(self, tid: str, status: str) -> list[list[tuple[str, str]]] | None:
+        rows = self._status_buttons(tid, status)
+        if rows is not None and status in ("pr_open", "review") and self.store.pr_urls(tid):
+            rows.append([("📣 Hand off for review", f"k:{tid}:handoff")])
+        return rows
+
+    def _status_buttons(self, tid: str, status: str) -> list[list[tuple[str, str]]] | None:
         if status == "review":
             return [[("🚀 Ship", f"k:{tid}:ship"), ("🧪 Tested", f"k:{tid}:tested")],
                     [("💬 Follow-up", f"k:{tid}:hint"), ("✅ Done", f"k:{tid}:done")]]
@@ -2171,6 +2179,29 @@ class Bot:
     async def release_command(self, arg: str) -> None:
         await self.reply(await self.release_lock(arg))
 
+    def start_handoff(self, tid: str) -> str:
+        """Hand the task's PRs to review in the background (Jira comment, PRs ready, Slack). One at a time per task."""
+        if self.store.get(tid) is None:
+            return "unknown task"
+        if not self.store.pr_urls(tid):
+            return "no PRs on this task"
+        if tid in self.handing_off:
+            return "already handing off"
+        self.handing_off.add(tid)
+        self.spawn(self._handoff(tid))
+        return "started"
+
+    async def _handoff(self, tid: str) -> None:
+        try:
+            links, res = await handoff.run_handoff(self.store, tid)
+            text = handoff.summary(tid, links, res)
+        except Exception as e:  # noqa: BLE001
+            log.warning("handoff %s crashed: %s", tid, type(e).__name__)
+            text = f"⚠️ Hand-off for {tid} crashed ({type(e).__name__}); tap again to retry."
+        finally:
+            self.handing_off.discard(tid)
+        await self.say(tid, text, kind="report")
+
     async def start_ship(self, tid: str, note: str = "") -> str:
         row = self.store.get(tid)
         if row is None:
@@ -2458,6 +2489,9 @@ class Bot:
             elif action == "ignore":
                 self.store.add_event(tid, "note", "PR feedback ignored")
                 await mark("🙈 ignored")
+            elif action == "handoff":
+                r = self.start_handoff(tid)
+                await mark("📣 handing off…" if r == "started" else r, edit=False)
             elif action == "hint":
                 self.store.kv_set("focus", tid)
                 await mark("💬 reply to the next message", edit=False)

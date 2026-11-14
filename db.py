@@ -111,6 +111,11 @@ class Store:
     def kv_set_json(self, k: str, obj: Any) -> None:
         self.kv_set(k, json.dumps(obj))
 
+    def pr_urls(self, tid: str) -> list[str]:
+        """The task's PR URLs, primary first, de-duplicated."""
+        row = self.get(tid)
+        return list(dict.fromkeys(([row["pr_url"]] if row and row["pr_url"] else []) + (self.kv_json(f"prs:{tid}", None) or [])))
+
     # ── tasks ──
     def next_adhoc_id(self) -> str:
         n = int(self.kv_get("adhoc_seq", "0") or 0) + 1

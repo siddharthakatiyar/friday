@@ -1,4 +1,4 @@
-"""PR watcher helpers: pure-Python `gh` reads, fingerprinting, change detection. No LLM, no writes."""
+"""PR watcher helpers: pure-Python `gh` reads, fingerprinting, change detection. No LLM. Only write: mark_ready (owner-tapped hand-off)."""
 from __future__ import annotations
 
 import asyncio
@@ -52,6 +52,18 @@ async def _gh_read(args: list[str]) -> str:
     if rc != 0:
         raise RuntimeError(f"gh {' '.join(args[:2])} failed: {short(err, 200)}")
     return out
+
+
+async def draft_state(url: str) -> tuple[str, bool]:
+    """(state, isDraft) of a PR."""
+    d = json.loads(await _gh_read(["pr", "view", url, "--json", "isDraft,state"]))
+    return d.get("state") or "", bool(d.get("isDraft"))
+
+
+async def mark_ready(url: str) -> None:
+    rc, _, err = await _gh(["pr", "ready", url])
+    if rc != 0:
+        raise RuntimeError(f"gh pr ready failed: {short(err, 200)}")
 
 
 async def fetch_pr(url: str) -> tuple[dict, list[dict]]:

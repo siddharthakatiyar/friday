@@ -3413,6 +3413,104 @@ async def test_portal_busy_port_is_a_warning_not_a_crash():
         assert portal.PORTAL_PORT == 47821 or os.environ.get("WORKBOT_PORTAL_PORT")
 
 
+@test
+def test_handoff_button_only_with_prs():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("PROJ-1", "jira", "x", status="pr_open")
+        for st in ("pr_open", "review"):
+            assert not any("handoff" in cb for r in b.task_buttons("PROJ-1", st) for _, cb in r)
+        b.store.kv_set_json("prs:PROJ-1", ["https://github.com/o/r/pull/1"])
+        for st in ("pr_open", "review"):
+            assert ("📣 Hand off for review", "k:PROJ-1:handoff") in [x for r in b.task_buttons("PROJ-1", st) for x in r]
+        assert not any("handoff" in cb for r in b.task_buttons("PROJ-1", "waiting") for _, cb in r)
+
+
+@test
+async def test_handoff_idempotent_and_partial():
+    import handoff
+    import jira
+    A, B_, C = (f"https://github.com/o/r/pull/{n}" for n in (11, 12, 13))
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("PROJ-1581", "jira", "x", status="pr_open")
+        b.store.kv_set_json("prs:PROJ-1581", [A, B_, C])      # A draft+open, B already ready, C merged
+        calls = {"comment": [], "ready": [], "post": [], "history": []}
+        comments = {"text": ""}
+        state = {A: ("OPEN", True), B_: ("OPEN", False), C: ("MERGED", False)}
+        slack_hist = {"text": ""}
+
+        async def c_text(key): return comments["text"]
+        async def c_add(key, text): calls["comment"].append(text); comments["text"] += text
+        async def p_state(u): return state[u]
+        async def p_ready(u): calls["ready"].append(u); state[u] = ("OPEN", False)
+        async def s_call(method, params=None, *, post=False):
+            if method == "conversations.history":
+                return {"ok": True, "messages": [{"text": slack_hist["text"]}]}
+            if method == "chat.postMessage":
+                assert params["unfurl_links"] is False
+                calls["post"].append(params["text"]); slack_hist["text"] += params["text"]
+                return {"ok": True}
+            raise AssertionError(method)
+        jira.comments_text, jira.add_comment = c_text, c_add
+        prs.draft_state, prs.mark_ready = p_state, p_ready
+        handoff.slack_call = s_call
+        handoff.config.SLACK_BOT_TOKEN, handoff.config.SLACK_HANDOFF_CHANNEL, handoff.config.SLACK_REVIEWER = "x", "C0123456", "U999"
+
+        links, res = await handoff.run_handoff(b.store, "PROJ-1581")
+        assert calls["comment"] == [f"PR:\n{A}\n{B_}\n{C}"], calls
+        assert calls["ready"] == [A]
+        assert calls["post"] == [f"<@U999> PR PROJ-1581:\n{A}\n{B_}\n{C}"], calls
+        assert [r[0] for r in res.values()] == ["done"] * 3, res
+        rec = b.store.kv_json("handoff:PROJ-1581")
+        assert rec["links"] == [A, B_, C] and rec["steps"]["slack"]["status"] == "done"
+        assert sum(1 for e in b.store.recent_events("PROJ-1581", 20) if "hand-off" in e["text"]) == 3
+
+        _, res = await handoff.run_handoff(b.store, "PROJ-1581")     # second tap: nothing new
+        assert len(calls["comment"]) == 1 and calls["ready"] == [A] and len(calls["post"]) == 1
+        assert [r[0] for r in res.values()] == ["already done"] * 3, res
+
+        # partial: comment has 1 of 2 links (pull/1 must not match pull/12), slack has 1
+        D, E = "https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2"
+        comments["text"], slack_hist["text"] = f"PR: {D}", f"<@U999> PR PROJ-1581:\n{E}"
+        state.update({D: ("OPEN", False), E: ("OPEN", False)})
+        b.store.kv_set_json("prs:PROJ-1581", [D, E])
+        calls["comment"].clear(); calls["post"].clear()
+        await handoff.run_handoff(b.store, "PROJ-1581")
+        assert calls["comment"] == [f"PR: {E}"] and calls["post"] == [f"<@U999> PR PROJ-1581:\n{D}"], calls
+
+        # a failing step does not stop the next ones; unconfigured Slack is skipped
+        async def boom(key): raise RuntimeError("twg down")
+        jira.comments_text = boom
+        handoff.config.SLACK_BOT_TOKEN = ""
+        _, res = await handoff.run_handoff(b.store, "PROJ-1581")
+        assert res["jira"][0] == "failed" and res["ready"][0] == "already done" and res["slack"][0] == "skipped", res
+        assert "failed" in handoff.summary("PROJ-1581", links, res)
+
+
+@test
+async def test_handoff_tap_runs_in_background_once():
+    import handoff
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("PROJ-2", "jira", "x", status="pr_open")
+        b.store.kv_set_json("prs:PROJ-2", ["https://github.com/o/r/pull/5"])
+        gate = asyncio.Event()
+        runs = []
+
+        async def fake(store, tid):
+            runs.append(tid); await gate.wait()
+            return store.pr_urls(tid), {"jira": ("done", "ok"), "ready": ("skipped", "-"), "slack": ("skipped", "-")}
+        handoff.run_handoff = fake
+        assert b.start_handoff("PROJ-2") == "started"
+        assert b.start_handoff("PROJ-2") == "already handing off"
+        gate.set()
+        await asyncio.gather(*b.bg)
+        assert runs == ["PROJ-2"] and "PROJ-2" not in b.handing_off
+        assert "Hand-off for PROJ-2" in b.tg.sent[-1][1]
+        assert b.start_handoff("NOPE") == "unknown task"
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)
