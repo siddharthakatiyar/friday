@@ -109,7 +109,7 @@ async def step_jira(tid: str, links: list[str]) -> tuple[str, str]:
         todo = missing_links(await jira.comments_text(tid), links)
         if not todo:
             return ALREADY, "all links already in a comment"
-        await jira.add_comment(tid, f"PR: {todo[0]}" if len(todo) == 1 else "PR:\n" + "\n".join(todo))
+        await jira.add_comment(tid, f"PR: {todo[0]}" if len(todo) == 1 else "PRs:\n" + "\n".join(todo))
         return DONE, f"commented {len(todo)} link(s)"
     except Exception as e:  # noqa: BLE001
         log.warning("handoff jira %s: %s", tid, type(e).__name__)

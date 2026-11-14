@@ -3458,7 +3458,7 @@ async def test_handoff_idempotent_and_partial():
         handoff.config.SLACK_BOT_TOKEN, handoff.config.SLACK_HANDOFF_CHANNEL, handoff.config.SLACK_REVIEWER = "x", "C0123456", "U999"
 
         links, res = await handoff.run_handoff(b.store, "PROJ-1581")
-        assert calls["comment"] == [f"PR:\n{A}\n{B_}\n{C}"], calls
+        assert calls["comment"] == [f"PRs:\n{A}\n{B_}\n{C}"], calls
         assert calls["ready"] == [A]
         assert calls["post"] == [f"<@U999> PR PROJ-1581:\n{A}\n{B_}\n{C}"], calls
         assert [r[0] for r in res.values()] == ["done"] * 3, res
