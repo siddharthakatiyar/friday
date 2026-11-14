@@ -15,7 +15,7 @@ COMPONENTS_JSON = DEPLOY_DIR / "config" / "components.json"
 API_TESTING_JSON = DEPLOY_DIR / "config" / "api-testing.json"
 
 # Environments deploy-scripts knows about that are DEV. `freetier` is the free-scans PROD host: never.
-DEV_ENVS = ("dev-env", "org-env", "services")
+DEV_ENVS = ("dev-env", "org-env")
 # Per memory feedback_api_org_deploy_scope: on org-env only `owner` (the shared `backend`, and shared
 # workers such as httpx, are off-limits). Other dev envs: every configured component except `backend`.
 ENV_COMPONENT_ONLY = {"org-env": {"owner"}}
