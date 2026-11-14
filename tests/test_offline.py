@@ -1542,6 +1542,27 @@ async def test_attached_oneoff_startup_step_and_resume_fallback():
 
 
 @test
+async def test_chat_on_triaged_ticket_marks_it_working():
+    # 2026-11-14: a message to an untouched ticket ran a full step while the task stayed "triaged" (portal: "ready to start")
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d).resolve())
+        b.store.create_task("PROJ-1581", "jira", "severity", status="triaged")
+        seen = []
+
+        async def fake_connect(sess, **kw):
+            sess.client = object()
+
+        async def fake_run(sess, prompt):
+            seen.append(b.store.get("PROJ-1581")["status"])
+            return botmod.Outcome(result("sid-x"), "on it", True)
+        b.permission_mode = "bypassPermissions"
+        b._connect, b.run_prompt = fake_connect, fake_run  # type: ignore[assignment]
+        await b.execute(b.make_session("PROJ-1581"), botmod.Turn("PROJ-1581", "chat", "do it for community", 50))
+        assert seen == ["working"], seen
+        assert b.store.get("PROJ-1581")["status"] not in ("triaged", "working"), b.store.get("PROJ-1581")["status"]
+
+
+@test
 def test_turn_cost_is_delta_of_cumulative_total():
     # ResultMessage.total_cost_usd is cumulative per CLI process (measured live: 0.000249 -> 0.000667 -> 0.000745)
     with tempfile.TemporaryDirectory() as td:

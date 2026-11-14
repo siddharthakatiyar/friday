@@ -1316,6 +1316,10 @@ class Bot:
                     self.store.set_status(tid, "working", priority=0)
                 elif turn.kind == "ship":
                     self.store.set_status(tid, "shipping", priority=0)
+                elif turn.kind == "chat" and prev == "triaged":
+                    # A message to an untouched ticket starts real work on it: without this it stayed "triaged" all
+                    # turn and the portal kept it under "Up next / ready to start" while it was running (2026-11-14).
+                    self.store.set_status(tid, "working", priority=0)
                 if turn.kind == "work":
                     await self.ensure_details(task)
                     task = self.store.get(tid)
