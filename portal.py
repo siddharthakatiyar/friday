@@ -306,7 +306,11 @@ class Portal:
         tid, text = self.resolve(str(data.get("task") or "")), str(data.get("text") or "").strip()
         if not tid or not text:
             return self._json(400, {"error": "say needs a known task and text"})
-        ref = await self.bot.say(tid, text, kind="report")
+        btns = None
+        if data.get("buttons") == "task":           # attach the task's normal buttons (e.g. 📣 Hand off for review)
+            row = self.bot.store.get(tid)
+            btns = self.bot.task_buttons(tid, row["status"]) if row else None
+        ref = await self.bot.say(tid, text, btns, kind="report")
         return self._json(200, {"ref": ref, "task": tid})
 
     async def text(self, data: dict) -> bytes:
