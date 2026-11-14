@@ -221,6 +221,9 @@ class SlackIO:
                         if env.get("envelope_id"):
                             await ws.send(json.dumps({"envelope_id": env["envelope_id"]}))     # ack first, always
                         if env.get("type") == "hello":
+                            if delay != 1.0 or not getattr(self, "_told_up", False):
+                                log.info("slack socket connected")
+                                self._told_up = True
                             delay = 1.0
                         elif env.get("type") == "disconnect":
                             break
