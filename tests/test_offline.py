@@ -1619,6 +1619,14 @@ async def test_power_guard_lid_awake_and_low_battery():
 
 
 @test
+async def test_handoff_upload_is_off_by_default():
+    import handoff
+    import config as _cfg
+    assert _cfg.SLACK_TEST_NOTES is False
+    assert await handoff.upload_notes(None, "PROJ-1", {"channel": "C1", "ts": "1.2"}) is False
+
+
+@test
 def test_turn_cost_is_delta_of_cumulative_total():
     # ResultMessage.total_cost_usd is cumulative per CLI process (measured live: 0.000249 -> 0.000667 -> 0.000745)
     with tempfile.TemporaryDirectory() as td:
@@ -3621,10 +3629,7 @@ async def _c_text_all(k): return "https://github.com/o/r/pull/21 https://github.
 async def _p_open(u): return ("OPEN", False)
 
 
-@test
-async def test_handoff_records_post_username_upload_and_stays_idempotent():
-    import handoff
-    import jira
+async def _handoff_upload_body(handoff, jira):
     A, B_ = "https://github.com/o/r/pull/21", "https://github.com/o/r/pull/22"
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); fs = FakeSlack()
@@ -3652,6 +3657,18 @@ async def test_handoff_records_post_username_upload_and_stays_idempotent():
             await handoff.run_handoff(b.store, "PROJ-5")
             assert "username" not in fs.of("chat.postMessage")[-1]
 
+
+
+@test
+async def test_handoff_records_post_username_upload_and_stays_idempotent():
+    import handoff
+    import jira
+    import config as _cfg
+    _old_notes, _cfg.SLACK_TEST_NOTES = _cfg.SLACK_TEST_NOTES, True       # upload is opt-in; this test covers it
+    try:
+        await _handoff_upload_body(handoff, jira)
+    finally:
+        _cfg.SLACK_TEST_NOTES = _old_notes
 
 @test
 async def test_handoff_dedupe_remembers_existing_post_ts_and_skips_upload_without_text():

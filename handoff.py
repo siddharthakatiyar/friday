@@ -204,8 +204,9 @@ async def _upload_bytes(url: str, data: bytes) -> None:
 
 async def upload_notes(store: Any, tid: str, rec: dict) -> bool:
     """Once per post: the testing notes as `<TID>-testing.md` into the post's thread (getUploadURLExternal -> POST bytes ->
-    completeUploadExternal). No text, or already uploaded: nothing happens. Never raises."""
-    if rec.get("uploaded") or not rec.get("ts"):
+    completeUploadExternal). No text, or already uploaded: nothing happens. Never raises.
+    OFF unless WORKBOT_SLACK_TEST_NOTES=1: he doesn't want the file in the thread (2026-11-14)."""
+    if not config.SLACK_TEST_NOTES or rec.get("uploaded") or not rec.get("ts"):
         return False
     try:
         notes = pick_notes(store, tid)
