@@ -7,3 +7,4 @@ FORCE_ON
 FORCE_OFF
 .env*
 *.swp
+.DS_Store
