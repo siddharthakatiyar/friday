@@ -611,7 +611,7 @@ def test_dev_autoallow_list():
     A = lambda c, cwd=None: devpolicy.dev_allowed("Bash", {"command": c}, cwd)  # noqa: E731
     allowed = [
         f"{DS}/deploy.sh dev-env owner feature/x build", f"cd {DS} && ./deploy.sh org-env owner feature/x",
-        f"{DS}/deploy.sh dev-env chunksworker main up --dry-run", f"{DS}/deploy.sh services autofile",
+        f"{DS}/deploy.sh dev-env chunksworker main up --dry-run", f"{DS}/deploy.sh dev-env autofile",
         f"{DS}/list.sh dev-env",
         f'TOKEN=$({DS}/login.sh user) && curl -s https://dev-owner.example.com/api/v2/viewProfile -H "Authorization: Bearer $TOKEN" | jq .',
         f"{DS}/login.sh org --json | jq -r .token | head -c 5",
@@ -619,7 +619,7 @@ def test_dev_autoallow_list():
         "curl -s http://localhost:3001/", "curl -s 127.0.0.1:3000/api/health",
         "ssh dev-host 'docker logs owner --tail 50'",
         "ssh -o BatchMode=yes org-host 'docker compose -f ~/enterprise/docker-compose.yml logs owner --since 10m'",
-        "ssh org-host 'docker compose restart owner'", "ssh services 'docker ps'",
+        "ssh org-host 'docker compose restart owner'", "ssh dev-host 'docker ps'",
         "npx next dev -p 3001", "NEXT_PUBLIC_BASE_URL=https://dev-owner.example.com/api/v2 NEXT_PUBLIC_ENTERPRISE=false npx next dev --port 3000",
         "cd /Users/user/code/acme-frontend && NEXT_PUBLIC_BASE_URL=https://org-dev-owner.example.com/api/v2 NEXT_PUBLIC_ENTERPRISE=true NEXTAUTH_URL=http://127.0.0.1:3001 PORT=3001 nohup npm run dev > /tmp/next.log 2>&1 &",
         "lsof -ti :3001 | xargs kill -9", "kill -9 $(lsof -ti tcp:3000)", "lsof -ti:3001",
@@ -1560,6 +1560,16 @@ async def test_chat_on_triaged_ticket_marks_it_working():
         await b.execute(b.make_session("PROJ-1581"), botmod.Turn("PROJ-1581", "chat", "do it for community", 50))
         assert seen == ["working"], seen
         assert b.store.get("PROJ-1581")["status"] not in ("triaged", "working"), b.store.get("PROJ-1581")["status"]
+
+
+@test
+def test_gate_draft_pr_with_quoted_heredoc_body():
+    import gate
+    body = "--body \"$(cat <<'EOF'\n## Fix\nuse `x` (a; b) | c\nEOF\n)\""
+    cmd = f"cd wt && gh pr list --head b --json url | cat; gh pr create --draft --base main --title \"T\" {body} 2>&1 | tail -2"
+    assert not gate.bash_needs_gate(cmd, "chat")
+    assert gate.bash_needs_gate(cmd.replace("--draft ", ""), "chat")
+    assert gate.bash_needs_gate("gh pr create --draft --title x --body \"$(cat <<EOF\n$(rm -rf ~)\nEOF\n)\"", "chat")
 
 
 @test

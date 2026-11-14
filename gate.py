@@ -204,9 +204,15 @@ def strip_heredocs(cmd: str) -> str:
     return _HEREDOC.sub(cut, cmd)
 
 
+# `"$(cat <<'EOF' ... EOF)"` with a QUOTED delimiter only prints literal text (the usual way a PR body is passed), so it is
+# data, not code. Unquoted delimiters can expand $(...) inside and are left for the normal screening.
+_CAT_QUOTED_HEREDOC = re.compile(r"""\$\(\s*cat\s+<<-?\s*(['"])([A-Za-z_][\w-]*)\1[ \t]*\n.*?\n[ \t]*\2[ \t]*\n?\s*\)""", re.S)
+
+
 def bash_needs_gate(cmd: str, turn_kind: str, branch: str | None = None) -> bool:
     if not GATED_BASH.search(cmd):
         return False
+    cmd = _CAT_QUOTED_HEREDOC.sub("HEREDOC_TEXT", cmd)   # a draft PR with such a --body carded PROJ-1581 twice (2026-11-14)
     cmd = strip_heredocs(cmd)
     if not GATED_BASH.search(cmd):
         return False
