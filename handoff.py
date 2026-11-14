@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -93,13 +94,228 @@ async def resolve_reviewer(store: Any) -> str:
     raise RuntimeError("reviewer not found on Slack (set WORKBOT_SLACK_REVIEWER)")
 
 
+async def channel_messages(channel: str) -> list[dict]:
+    msgs = await slack_retry("conversations.history", {"channel": channel, "limit": HISTORY_WANTED}, want=HISTORY_WANTED)
+    return msgs[:HISTORY_WANTED]
+
+
 async def channel_text(channel: str) -> str:
-    msgs = await _paged("conversations.history", "messages", {"channel": channel, "limit": HISTORY_WANTED}, HISTORY_WANTED)
-    return "\n".join(m.get("text") or "" for m in msgs[:HISTORY_WANTED])
+    return "\n".join(m.get("text") or "" for m in await channel_messages(channel))
+
+
+async def slack_retry(method: str, params: dict, *, post: bool = False, want: int | None = None) -> Any:
+    """History read / post that, on `not_in_channel` for a PUBLIC channel (C...), joins it once (channels:join) and retries.
+    Returns the messages list for conversations.history, else the response dict."""
+    async def go() -> Any:
+        return (await _paged(method, "messages", params, want)) if method == "conversations.history" else await slack_call(method, params, post=post)
+    try:
+        return await go()
+    except RuntimeError as e:
+        if "not_in_channel" not in str(e) or not str(params.get("channel", "")).startswith("C"):
+            raise
+    await slack_call("conversations.join", {"channel": params["channel"]}, post=True)
+    return await go()
+
+
+async def resolve_target(store: Any) -> str:
+    """Where the hand-off goes: the configured channel, or (WORKBOT_SLACK_TARGET=dm) a DM with the reviewer."""
+    if config.SLACK_TARGET != "dm":
+        return await resolve_channel(store)
+    rev = await resolve_reviewer(store)
+    if cached := store.kv_get(f"slack:dm:{rev}"):
+        return cached
+    d = await slack_call("conversations.open", {"users": rev}, post=True)
+    store.kv_set(f"slack:dm:{rev}", d["channel"]["id"])
+    return d["channel"]["id"]
 
 
 def slack_text(reviewer: str, tid: str, links: list[str]) -> str:
     return f"<@{reviewer}> PR {tid}:\n" + "\n".join(links)
+
+
+def _who(tid: str) -> dict:
+    return {"username": f"Owner (bot) · {tid}"} if config.SLACK_CUSTOM_NAME else {}
+
+
+# ── post records (kv slack_post:<tid>), live status, reactions ──
+
+SUFFIX = {"approved": "✅ approved", "merged": "🔀 merged", "changes": "✏️ changes requested", "closed": "❌ closed"}
+TERMINAL = ("merged", "closed")
+EMOJI = {"eyes": "👀", "white_check_mark": "✅", "+1": "👍", "tada": "🎉", "rocket": "🚀", "heart": "❤️"}
+WATCH_AFTER_TERMINAL = 3 * 86400
+
+
+def post_text(rec: dict) -> str:
+    st = rec.get("states") or {}
+    return rec["head"] + "\n" + "\n".join(u + (f" · {SUFFIX[st[u]]}" if st.get(u) in SUFFIX else "") for u in rec["links"])
+
+
+def find_post(msgs: list[dict], links: list[str]) -> dict | None:
+    """Newest history message that already carries any of the links (the dedupe case)."""
+    for m in msgs:
+        if m.get("ts") and any(has_link(m.get("text") or "", u) for u in links):
+            return m
+    return None
+
+
+def _first_line(text: str) -> str:
+    return (text or "").split("\n", 1)[0]
+
+
+def testing_section(text: str) -> str:
+    """The "Testing"/"Tests" section of a report (markdown heading, bold line or `Testing:` line) up to the next heading."""
+    lines = text.splitlines()
+    head = re.compile(r"^\s*(#{1,6}\s*|\*\*|__)?[^\n]{0,30}\btest(s|ing)?\b[^\n]{0,30}\s*$", re.I)
+    for i, ln in enumerate(lines):
+        if head.match(ln) and (ln.lstrip().startswith(("#", "**", "__")) or ln.rstrip().endswith(":")):
+            lvl = len(re.match(r"\s*(#*)", ln).group(1)) or 7
+            out = [ln]
+            for nx in lines[i + 1:]:
+                m = re.match(r"\s*(#{1,6})\s", nx)
+                if m and len(m.group(1)) <= min(lvl, 6):
+                    break
+                out.append(nx)
+            return "\n".join(out).strip()
+    return ""
+
+
+def pick_notes(store: Any, tid: str) -> str:
+    """The task's testing notes: a "Testing" section of the latest report (then of earlier turn events) if any has one, else the
+    latest report/summary. Empty string when the bot has nothing."""
+    row = store.get(tid)
+    texts = [store.kv_get(f"lastreport:{tid}") or ""]
+    texts += [re.sub(r"^[^:]*:\s*", "", e["text"], count=1) for e in reversed(store.recent_events(tid, 30)) if e["kind"] == "turn"]
+    texts.append((row["summary"] if row else "") or "")
+    texts = [t.strip() for t in texts if t.strip() and t.strip() != "(no summary)"]
+    for t in texts:
+        if sec := testing_section(t):
+            return sec
+    return texts[0] if texts else ""
+
+
+async def _upload_bytes(url: str, data: bytes) -> None:
+    try:
+        async with httpx.AsyncClient(timeout=60) as c:
+            r = await c.post(url, content=data)
+        r.raise_for_status()
+    except Exception as e:  # noqa: BLE001  (type name only)
+        raise RuntimeError(f"slack upload: {type(e).__name__}") from None
+
+
+async def upload_notes(store: Any, tid: str, rec: dict) -> bool:
+    """Once per post: the testing notes as `<TID>-testing.md` into the post's thread (getUploadURLExternal -> POST bytes ->
+    completeUploadExternal). No text, or already uploaded: nothing happens. Never raises."""
+    if rec.get("uploaded") or not rec.get("ts"):
+        return False
+    try:
+        notes = pick_notes(store, tid)
+        if not notes:
+            return False
+        data, name = f"# {tid} testing notes\n\n{notes}\n".encode(), f"{tid}-testing.md"
+        d = await slack_call("files.getUploadURLExternal", {"filename": name, "length": len(data)})
+        await _upload_bytes(d["upload_url"], data)
+        await slack_call("files.completeUploadExternal", {"files": [{"id": d["file_id"], "title": name}], "channel_id": rec["channel"],
+                                                           "thread_ts": rec["ts"]}, post=True)
+        rec["uploaded"] = True
+        store.kv_set_json(f"slack_post:{tid}", rec)
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning("handoff upload %s: %s", tid, type(e).__name__)
+        return False
+
+
+async def _react(rec: dict, name: str) -> None:
+    if name in rec["reacted"]:
+        return
+    try:
+        await slack_call("reactions.add", {"channel": rec["channel"], "timestamp": rec["ts"], "name": name}, post=True)
+    except RuntimeError as e:
+        if "already_reacted" not in str(e):
+            raise
+    rec["reacted"].append(name)
+
+
+async def user_label(store: Any, uid: str) -> str:
+    if cached := store.kv_get(f"slack:name:{uid}"):
+        return cached
+    try:
+        u = (await slack_call("users.info", {"user": uid})).get("user") or {}
+        name = ((u.get("profile") or {}).get("real_name") or u.get("real_name") or "").split(" ")[0] or "The reviewer"
+    except Exception:  # noqa: BLE001
+        return "The reviewer"
+    store.kv_set(f"slack:name:{uid}", name)
+    return name
+
+
+async def sync_post(store: Any, tid: str, notify: Any = None) -> list[str]:
+    """One watcher pass over a stored hand-off post: status suffixes + one thread note on a real state change, 👀 on the first
+    feedback, ✅ when everything is merged, and notify(text) when the reviewer reacts. Returns what it did. Never raises."""
+    rec = store.kv_json(f"slack_post:{tid}")
+    done: list[str] = []
+    if not rec or not rec.get("ts") or not config.SLACK_BOT_TOKEN or rec.get("done"):
+        return done
+    rec.setdefault("states", {}); rec.setdefault("reacted", []); rec.setdefault("seen", [])
+    try:
+        new, fb = {}, 0
+        for u in rec["links"]:
+            try:
+                v = await prs.slack_view(u)
+            except Exception as e:  # noqa: BLE001
+                log.warning("slack sync pr read: %s", type(e).__name__)
+                continue
+            new[u], fb = v["state"], fb + v["feedback"]
+        old = rec["states"]
+        changed = {u: s for u, s in new.items() if s != old.get(u, "open")}
+        if changed:
+            merged = {**old, **new}
+            ok = False
+            if not rec.get("noedit"):
+                try:
+                    await slack_call("chat.update", {"channel": rec["channel"], "ts": rec["ts"], "text": post_text({**rec, "states": merged}),
+                                                     "unfurl_links": False, "unfurl_media": False}, post=True)
+                    ok = True
+                except RuntimeError as e:
+                    log.warning("slack sync update: %s", short(str(e), 80))
+                    rec["noedit"] = "cant_update" in str(e) or "message_not_found" in str(e)
+            note = ", ".join(f"PR #{p[2] if (p := prs.parse_pr_url(u)) else '?'} {SUFFIX.get(s, 'back to open')}" for u, s in changed.items())
+            try:
+                await slack_call("chat.postMessage", {"channel": rec["channel"], "thread_ts": rec["ts"], "text": f"{tid}: {note}",
+                                                      "unfurl_links": False, "unfurl_media": False, **_who(tid)}, post=True)
+                ok = True
+            except RuntimeError as e:
+                log.warning("slack sync note: %s", short(str(e), 80))
+            if ok:
+                rec["states"] = merged
+                done.append("status: " + note)
+        states = rec["states"]
+        if fb and "eyes" not in rec["reacted"]:
+            await _react(rec, "eyes"); done.append("eyes")
+        if rec["links"] and all(states.get(u) == "merged" for u in rec["links"]) and "white_check_mark" not in rec["reacted"]:
+            await _react(rec, "white_check_mark"); done.append("check")
+        if rec["links"] and all(states.get(u) in TERMINAL for u in rec["links"]):
+            rec["terminal_at"] = rec.get("terminal_at") or time.time()
+            rec["done"] = time.time() - rec["terminal_at"] > WATCH_AFTER_TERMINAL
+        rev = rec.get("reviewer")
+        if rev and notify:
+            msg = (await slack_call("reactions.get", {"channel": rec["channel"], "timestamp": rec["ts"], "full": "true"})).get("message") or {}
+            for r in msg.get("reactions") or []:
+                if rev in (r.get("users") or []) and r.get("name") not in rec["seen"]:
+                    rec["seen"].append(r["name"])
+                    await notify(f"{EMOJI.get(r['name'], '💬')} {await user_label(store, rev)} reacted :{r['name']}: on the {tid} hand-off")
+                    done.append("reaction " + r["name"])
+    except Exception as e:  # noqa: BLE001
+        log.warning("slack sync %s: %s", tid, short(str(e), 80) if isinstance(e, RuntimeError) else type(e).__name__)
+    store.kv_set_json(f"slack_post:{tid}", rec)
+    return done
+
+
+async def sync_all(store: Any, notify: Any = None) -> None:
+    """notify(tid, text). Off when there is no bot token."""
+    if not config.SLACK_BOT_TOKEN:
+        return
+    for k in store.kv_keys("slack_post:"):
+        tid = k.split(":", 1)[1]
+        await sync_post(store, tid, (lambda t, tid=tid: notify(tid, t)) if notify else None)
 
 
 # ── steps: each returns (status, detail) and never raises ──
@@ -139,16 +355,39 @@ async def step_ready(links: list[str]) -> tuple[str, str]:
 
 
 async def step_slack(store: Any, tid: str, links: list[str]) -> tuple[str, str]:
-    if not config.SLACK_BOT_TOKEN or not config.SLACK_HANDOFF_CHANNEL.strip():
+    dm = config.SLACK_TARGET == "dm"
+    if not config.SLACK_BOT_TOKEN or (not dm and not config.SLACK_HANDOFF_CHANNEL.strip()):
         return SKIPPED, "Slack not set up yet (WORKBOT_SLACK_BOT_TOKEN / WORKBOT_SLACK_CHANNEL)"
     try:
-        channel = await resolve_channel(store)
-        todo = missing_links(await channel_text(channel), links)
+        channel = await resolve_target(store)
+        msgs = await channel_messages(channel)
+        todo = missing_links("\n".join(m.get("text") or "" for m in msgs), links)
+        where = "DM to the reviewer" if dm else "the channel"
+        key = f"slack_post:{tid}"
         if not todo:
-            return ALREADY, "links already posted in the channel"
-        await slack_call("chat.postMessage", {"channel": channel, "text": slack_text(await resolve_reviewer(store), tid, todo),
-                                              "unfurl_links": False, "unfurl_media": False}, post=True)
-        return DONE, f"posted {len(todo)} link(s)"
+            rec = store.kv_json(key)
+            if not rec and (m := find_post(msgs, links)):         # posted earlier, not by this record: remember where
+                try:
+                    rev = await resolve_reviewer(store)
+                except Exception:  # noqa: BLE001
+                    rev = ""
+                rec = {"channel": channel, "ts": m["ts"], "links": links, "head": _first_line(m.get("text") or "") or f"PR {tid}:",
+                       "states": {}, "reacted": [], "seen": [], "reviewer": rev}
+                store.kv_set_json(key, rec)
+            extra = ", testing notes attached in its thread" if rec and await upload_notes(store, tid, rec) else ""
+            return ALREADY, f"links already posted in {where}{extra}"
+        reviewer = await resolve_reviewer(store)
+        head = slack_text(reviewer, tid, []).rstrip("\n")
+        d = await slack_retry("chat.postMessage", {"channel": channel, "text": slack_text(reviewer, tid, todo), "unfurl_links": False,
+                                                    "unfurl_media": False, **_who(tid)}, post=True)
+        detail = f"posted {len(todo)} link(s)" + (" as a DM to the reviewer" if dm else "")
+        if d.get("ts"):
+            rec = {"channel": d.get("channel") or channel, "ts": d["ts"], "links": todo, "head": head, "states": {}, "reacted": [],
+                   "seen": [], "reviewer": reviewer}
+            store.kv_set_json(key, rec)
+            if await upload_notes(store, tid, rec):
+                detail += ", testing notes attached in its thread"
+        return DONE, detail
     except Exception as e:  # noqa: BLE001
         log.warning("handoff slack %s: %s", tid, type(e).__name__)
         return FAILED, short(str(e), 160) if isinstance(e, RuntimeError) else type(e).__name__

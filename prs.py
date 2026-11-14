@@ -60,6 +60,18 @@ async def draft_state(url: str) -> tuple[str, bool]:
     return d.get("state") or "", bool(d.get("isDraft"))
 
 
+async def slack_view(url: str) -> dict:
+    """Light read for the Slack post: {state: open|approved|changes|merged|closed, feedback: n}. `feedback` counts reviews and
+    comments by anyone but the owner's own accounts (the first one is what earns the 👀)."""
+    d = json.loads(await _gh_read(["pr", "view", url, "--json", "state,reviewDecision,mergedAt,isDraft,reviews,comments"]))
+    st, dec = (d.get("state") or "").upper(), (d.get("reviewDecision") or "").upper()
+    state = ("merged" if d.get("mergedAt") or st == "MERGED" else "closed" if st == "CLOSED" else
+             "changes" if dec == "CHANGES_REQUESTED" else "approved" if dec == "APPROVED" else "open")
+    fb = [x for x in (d.get("reviews") or []) if (x.get("state") or "").upper() != "PENDING"] + (d.get("comments") or [])
+    return {"state": state, "draft": bool(d.get("isDraft")),
+            "feedback": sum(1 for x in fb if _login(x.get("author")).lower() not in ACCOUNTS)}
+
+
 async def mark_ready(url: str) -> None:
     rc, _, err = await _gh(["pr", "ready", url])
     if rc != 0:

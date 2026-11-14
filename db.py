@@ -101,6 +101,9 @@ class Store:
         else:
             self.db.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
 
+    def kv_keys(self, prefix: str) -> list[str]:
+        return [r["k"] for r in self.db.execute("SELECT k FROM kv WHERE k LIKE ? ESCAPE '\\'", (prefix.replace("_", "\\_") + "%",))]
+
     def kv_json(self, k: str, default: Any = None) -> Any:
         v = self.kv_get(k)
         try:

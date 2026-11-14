@@ -692,8 +692,10 @@ class Teammate:
         return self.turn_active or bool(self.pending)
 
     # ── input ──
-    def submit(self, text: str, via: str = "text", quote: str | None = None, path: str | None = None) -> None:
-        self.pending.append({"text": text, "via": via, "quote": quote, "path": path, "at": dt.datetime.now()})
+    def submit(self, text: str, via: str = "text", quote: str | None = None, path: str | None = None,
+               origin: dict | None = None) -> None:
+        """origin = {channel, thread_ts} for a message that came from Slack: the reply is mirrored back there."""
+        self.pending.append({"text": text, "via": via, "quote": quote, "path": path, "at": dt.datetime.now(), "origin": origin})
         self.wake.set()
 
     def start(self) -> asyncio.Task:
@@ -710,6 +712,9 @@ class Teammate:
         ids = await self.bot.tg.send_ids(text)
         for mid in ids:
             self.bot.store.map_msg(mid, TEAM_ID, "team")
+        sio, origin = getattr(self.bot, "slackio", None), getattr(self, "origin", None)
+        if sio and origin:                      # the turn answers a Slack message: answer there too
+            await sio.mirror(origin, text)
 
     async def _typing_loop(self) -> None:
         ping = getattr(self.bot.tg, "typing", None)
@@ -836,6 +841,7 @@ class Teammate:
     async def run_turn(self, batch: list[dict]) -> None:
         bot = self.bot
         self.turn_active = True
+        self.origin = next((m["origin"] for m in reversed(batch) if m.get("origin")), None)
         typing: asyncio.Task | None = None
         try:
             await self._wait_rate_limit()
@@ -888,6 +894,7 @@ class Teammate:
                 typing.cancel()
                 await asyncio.gather(typing, return_exceptions=True)
             self.turn_active = False
+            self.origin = None
 
     async def run(self) -> None:
         bot = self.bot

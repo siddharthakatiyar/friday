@@ -65,6 +65,7 @@ import netcheck
 import portal
 import prs
 import repoguard
+import slackio
 import sessions
 import targets
 import teammate
@@ -341,6 +342,7 @@ class Bot:
         self.term_force: dict[str, float] = {}      # task id -> epoch until which the terminal guard is overridden ("send it anyway")
         self.find_holders = termguard.find_holders  # (sid, jsonl path) -> [description]; injectable for tests
         self.inbox_dir = INBOX_DIR                  # photos he sends (tests/selftest point this at a temp dir)
+        self.slackio = slackio.SlackIO(self)       # Socket Mode (off without WORKBOT_SLACK_APP_TOKEN)
         self.team = teammate.Teammate(self)         # the conversational teammate (started by run())
 
     # ── convenience ──
@@ -1539,6 +1541,7 @@ class Bot:
             elif self.store.lock_holder(wait_target) in (None, tid):
                 status = "queued"   # the slot was freed while we finished: go again right away
         self.store.add_event(tid, "turn", f"{turn.kind} -> {status}: {short(cleaned, 500)}")
+        self.store.kv_set(f"lastreport:{tid}", cleaned[:20000])    # full text, for the hand-off's testing snippet
         self.store.set_status(tid, status, **upd)
         if status == "queued":
             self.store.handoff_lock(wait_target, tid)
@@ -2253,6 +2256,14 @@ class Bot:
                 continue
             self.pr_failures.pop(t["id"], None)
             await self.apply_pr_snapshot(t["id"], view, inline)
+        await self.slack_sync()
+
+    async def slack_sync(self) -> None:
+        """Hand-off posts on Slack: status suffix + thread note, reactions (handoff.sync_all). Off without a bot token."""
+        try:
+            await handoff.sync_all(self.store, lambda tid, text: self.say(tid, text, kind="pr"))
+        except Exception as e:  # noqa: BLE001
+            log.warning("slack sync failed: %s", type(e).__name__)
 
     async def apply_pr_snapshot(self, tid: str, view: dict, inline: list[dict] | None = None) -> list[str]:
         t = self.store.get(tid)
@@ -3016,7 +3027,7 @@ class Bot:
         worker = asyncio.create_task(self.worker())
         tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(),
                                                   self.team.run(), self.terminal_watcher(), self.jira_watcher(),
-                                                  self.account_watcher())]
+                                                  self.account_watcher(), self.slackio.run())]
         await self.stop_event.wait()
         for t in tasks:
             t.cancel()

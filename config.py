@@ -51,6 +51,10 @@ PORTAL_PORT = int(os.environ.get("WORKBOT_PORTAL_PORT", "47821") or 47821)   # l
 SLACK_BOT_TOKEN = os.environ.get("WORKBOT_SLACK_BOT_TOKEN", "")                 # "Owner (bot)" app token; never logged
 SLACK_HANDOFF_CHANNEL = os.environ.get("WORKBOT_SLACK_CHANNEL", "")            # channel ID (C0123) or name (#dev-prs)
 SLACK_REVIEWER = os.environ.get("WORKBOT_SLACK_REVIEWER", "")                  # Slack user ID; unset = look up "Reviewer Name"
+SLACK_APP_TOKEN = os.environ.get("WORKBOT_SLACK_APP_TOKEN", "")                # xapp- token (connections:write) for Socket Mode; never logged
+SLACK_OWNER = os.environ.get("WORKBOT_SLACK_OWNER", "")                        # Owner's Slack user ID; unset = look up "Owner Name"
+SLACK_TARGET = os.environ.get("WORKBOT_SLACK_TARGET", "channel").strip().lower()   # "channel" (default) | "dm" (DM the reviewer)
+SLACK_CUSTOM_NAME = os.environ.get("WORKBOT_SLACK_CUSTOM_NAME", "1").strip().lower() not in ("0", "false", "no", "off")
 PORTAL_TOKEN_PATH = STATE_DIR / "portal.token"                                # bearer token for the portal's write endpoints
 
 # priorities (higher runs first)

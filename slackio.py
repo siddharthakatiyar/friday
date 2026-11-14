@@ -1,0 +1,234 @@
+"""Slack Socket Mode (two-way). The OWNER (Owner) is routed to the teammate as if he typed on Telegram, and the teammate's
+reply is mirrored back to where he asked; everyone else only gets read-only `status` / `help`. Fail-closed: no resolvable owner id
+= nobody is the owner. Slack text is untrusted. Off unless both WORKBOT_SLACK_APP_TOKEN and the bot token are set. Secrets are never
+logged; connection errors log the exception type only."""
+from __future__ import annotations
+
+import asyncio
+import collections
+import json
+import logging
+import re
+from typing import Any
+
+import httpx
+
+import config
+import handoff
+from config import short
+
+log = logging.getLogger("workbot")
+
+OWNER_NAME = "owner name"
+NOT_OWNER = "I only take instructions from Owner."
+HELP = ("I'm Owner's work bot. Anyone can ask `status PROJ-123` (title, state and PR links) or `help`. "
+        "Everything else only Owner can ask.")
+_TICKET = re.compile(r"\b([A-Za-z][A-Za-z0-9]{1,9}-\d+)\b")
+_MENTION = re.compile(r"<@[A-Z0-9]+(\|[^>]*)?>")
+HOOKS = "https://hooks.slack.com/"
+
+
+def clean_text(text: str) -> str:
+    return _MENTION.sub("", text or "").strip()
+
+
+def parse(text: str) -> tuple[str, str]:
+    """(command word lowercased, rest) of a mention-free message."""
+    w, _, rest = clean_text(text).partition(" ")
+    return w.lower().lstrip("/"), rest.strip()
+
+
+def public_status(store: Any, arg: str) -> str:
+    """Public-safe: task title, status word and PR links only."""
+    m = _TICKET.search(arg or "") or re.search(r"\b(T-\d+)\b", arg or "")
+    if not m:
+        return "Usage: `status PROJ-123`"
+    tid = m.group(1).upper()
+    row = store.get(tid)
+    if row is None:
+        return f"I don't know a task called {tid}."
+    links = store.pr_urls(tid)
+    return f"{tid}: {short(row['title'] or '(untitled)', 120)} · {row['status']}" + ("\n" + "\n".join(links) if links else "")
+
+
+def event_of(ev: dict, bot_user: str) -> dict | None:
+    """The actionable part of an events_api event, or None (bots, subtypes, own messages, other channel types)."""
+    if ev.get("type") not in ("app_mention", "message") or ev.get("bot_id") or ev.get("subtype"):
+        return None
+    if not ev.get("user") or ev["user"] == bot_user or not ev.get("text"):
+        return None
+    if ev["type"] == "message" and ev.get("channel_type") != "im":
+        return None
+    return {"user": ev["user"], "text": ev["text"], "channel": ev["channel"], "dm": ev["type"] == "message",
+            "thread_ts": ev.get("thread_ts") or (None if ev["type"] == "message" else ev.get("ts"))}
+
+
+class SlackIO:
+    def __init__(self, bot: Any):
+        self.bot = bot
+        self.seen: collections.deque = collections.deque(maxlen=200)
+        self.stop = False
+
+    # ── identity ──
+    async def owner_id(self) -> str | None:
+        st = self.bot.store
+        if config.SLACK_OWNER.strip():
+            return config.SLACK_OWNER.strip()
+        if c := st.kv_get("slack:owner"):
+            return c
+        try:
+            for u in await handoff._paged("users.list", "members", {"limit": 200}):
+                p = u.get("profile") or {}
+                if OWNER_NAME in {(u.get("real_name") or "").lower(), (p.get("real_name") or "").lower(),
+                                  (p.get("display_name") or "").lower()} and not u.get("deleted") and not u.get("is_bot"):
+                    st.kv_set("slack:owner", u["id"])
+                    return u["id"]
+        except Exception as e:  # noqa: BLE001
+            log.warning("slack owner lookup: %s", type(e).__name__)
+        return None
+
+    async def bot_user(self) -> str:
+        st = self.bot.store
+        if c := st.kv_get("slack:bot_user"):
+            return c
+        try:
+            uid = (await handoff.slack_call("auth.test", post=True)).get("user_id") or ""
+        except Exception as e:  # noqa: BLE001
+            log.warning("slack auth.test: %s", type(e).__name__)
+            return ""
+        st.kv_set("slack:bot_user", uid)
+        return uid
+
+    async def is_owner(self, uid: str) -> bool:
+        o = await self.owner_id()
+        return bool(o) and uid == o
+
+    # ── output ──
+    async def post(self, channel: str, text: str, thread_ts: str | None = None) -> None:
+        try:
+            await handoff.slack_call("chat.postMessage", {"channel": channel, "text": text[:3900], "unfurl_links": False,
+                                                           **({"thread_ts": thread_ts} if thread_ts else {})}, post=True)
+        except Exception as e:  # noqa: BLE001
+            log.warning("slack post: %s", type(e).__name__)
+
+    async def respond(self, url: str, text: str) -> None:
+        if not url.startswith(HOOKS):
+            return
+        try:
+            async with httpx.AsyncClient(timeout=15) as c:
+                await c.post(url, json={"response_type": "ephemeral", "text": text[:3900]})
+        except Exception as e:  # noqa: BLE001
+            log.warning("slack respond: %s", type(e).__name__)
+
+    async def mirror(self, origin: dict, text: str) -> None:
+        """The teammate's reply to a Slack-origin message, posted back where it came from."""
+        if origin.get("channel"):
+            await self.post(origin["channel"], text, origin.get("thread_ts"))
+
+    async def owner_dm(self, owner: str) -> str | None:
+        try:
+            return (await handoff.slack_call("conversations.open", {"users": owner}, post=True))["channel"]["id"]
+        except Exception as e:  # noqa: BLE001
+            log.warning("slack dm open: %s", type(e).__name__)
+            return None
+
+    # ── routing ──
+    def to_teammate(self, text: str, origin: dict) -> None:
+        self.bot.team.submit(clean_text(text), via="slack", origin=origin)
+
+    async def on_message(self, m: dict) -> str:
+        """Event from events_api. Returns what happened (for tests): ignored|owner|status|help|refused."""
+        owner = await self.is_owner(m["user"])
+        where = {"channel": m["channel"], "thread_ts": m["thread_ts"]}
+        cmd, rest = parse(m["text"])
+        if owner and cmd in ("", "help"):
+            await self.post(m["channel"], HELP if cmd else "Yes?", m["thread_ts"])
+            return "help"
+        if owner:
+            self.to_teammate(m["text"], where)
+            return "owner"
+        if cmd == "status":
+            await self.post(m["channel"], public_status(self.bot.store, rest), m["thread_ts"])
+            return "status"
+        if cmd == "help":
+            await self.post(m["channel"], HELP, m["thread_ts"])
+            return "help"
+        await self.post(m["channel"], NOT_OWNER, m["thread_ts"])
+        return "refused"
+
+    async def on_slash(self, p: dict) -> str:
+        """`/workbot ...`. Replies go back ephemerally (response_url); the owner's free text goes to the teammate and its answer to his DM."""
+        if p.get("command") != "/workbot":
+            return "ignored"
+        text, url = p.get("text") or "", p.get("response_url") or ""
+        cmd, rest = parse(text)
+        owner = await self.is_owner(p.get("user_id") or "")
+        if cmd in ("", "help"):
+            await self.respond(url, HELP)
+            return "help"
+        if owner and cmd != "status":
+            dm = await self.owner_dm(p["user_id"])
+            if not dm:
+                await self.respond(url, "I couldn't open a DM with you to answer in.")
+                return "dm-failed"
+            self.to_teammate(text, {"channel": dm, "thread_ts": None})
+            await self.respond(url, "On it. I'll answer in our DM.")
+            return "owner"
+        if cmd == "status":
+            await self.respond(url, public_status(self.bot.store, rest))
+            return "status"
+        await self.respond(url, NOT_OWNER)
+        return "refused"
+
+    async def handle(self, env: dict) -> str:
+        t, p = env.get("type"), env.get("payload") or {}
+        try:
+            if t == "slash_commands":
+                return await self.on_slash(p)
+            if t == "events_api":
+                key = p.get("event_id") or env.get("envelope_id")
+                if key in self.seen:
+                    return "duplicate"
+                self.seen.append(key)
+                m = event_of(p.get("event") or {}, await self.bot_user())
+                return await self.on_message(m) if m else "ignored"
+        except Exception as e:  # noqa: BLE001
+            log.warning("slack handle: %s", type(e).__name__)
+        return "ignored"
+
+    # ── socket ──
+    async def open_url(self) -> str:
+        try:
+            async with httpx.AsyncClient(timeout=20) as c:
+                d = (await c.post("https://slack.com/api/apps.connections.open",
+                                  headers={"Authorization": f"Bearer {config.SLACK_APP_TOKEN}"})).json()
+        except Exception as e:  # noqa: BLE001  (type name only: the text can carry the token)
+            raise RuntimeError(f"apps.connections.open: {type(e).__name__}") from None
+        if not d.get("ok"):
+            raise RuntimeError(f"apps.connections.open: {d.get('error', 'unknown_error')}")
+        return d["url"]
+
+    async def run(self) -> None:
+        if not (config.SLACK_APP_TOKEN and config.SLACK_BOT_TOKEN):
+            return
+        import websockets
+        delay = 1.0
+        while not self.stop:
+            try:
+                async with websockets.connect(await self.open_url(), open_timeout=30, max_size=2**22) as ws:
+                    async for raw in ws:
+                        env = json.loads(raw)
+                        if env.get("envelope_id"):
+                            await ws.send(json.dumps({"envelope_id": env["envelope_id"]}))     # ack first, always
+                        if env.get("type") == "hello":
+                            delay = 1.0
+                        elif env.get("type") == "disconnect":
+                            break
+                        elif env.get("envelope_id"):
+                            self.bot.spawn(self.handle(env))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.warning("slack socket: %s", short(str(e), 60) if isinstance(e, RuntimeError) else type(e).__name__)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60.0)

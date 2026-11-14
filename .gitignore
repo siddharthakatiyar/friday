@@ -5,3 +5,5 @@ logs/
 __pycache__/
 FORCE_ON
 FORCE_OFF
+.env*
+*.swp
