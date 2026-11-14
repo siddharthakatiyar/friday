@@ -95,3 +95,5 @@ def short(text: object, n: int = 80) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 JIRA_POLL_SECONDS = int(os.environ.get("WORKBOT_JIRA_POLL", "1200") or 1200)   # board check every 20 min
+LID_AWAKE = os.environ.get("WORKBOT_LID_AWAKE", "1") != "0"                      # keep awake with the lid closed (power.py)
+LID_AWAKE_MIN_BATTERY = int(os.environ.get("WORKBOT_LID_AWAKE_MIN_BATTERY", "20") or 20)  # on battery at/below this %, allow sleep

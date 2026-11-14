@@ -66,12 +66,13 @@ import portal
 import prs
 import repoguard
 import slackio
+import power
 import sessions
 import targets
 import teammate
 import termguard
 from config import (
-    ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, JIRA_POLL_SECONDS, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
+    ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, JIRA_POLL_SECONDS, LID_AWAKE, LID_AWAKE_MIN_BATTERY, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
     PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, TOKEN, WORK_DIR,
     setup_logging, short,
 )
@@ -342,6 +343,7 @@ class Bot:
         self.term_force: dict[str, float] = {}      # task id -> epoch until which the terminal guard is overridden ("send it anyway")
         self.find_holders = termguard.find_holders  # (sid, jsonl path) -> [description]; injectable for tests
         self.inbox_dir = INBOX_DIR                  # photos he sends (tests/selftest point this at a temp dir)
+        self.lid_awake = False                     # power_guard: pmset disablesleep currently on (set by us)
         self.slackio = slackio.SlackIO(self)       # Socket Mode (off without WORKBOT_SLACK_APP_TOKEN)
         self.team = teammate.Teammate(self)         # the conversational teammate (started by run())
 
@@ -962,6 +964,31 @@ class Bot:
             return (d.get("oauthAccount") or {}).get("accountUuid") or None
         except Exception:
             return None
+
+    async def power_guard(self) -> None:
+        """Keep the Mac awake with the lid closed (power.py); let it sleep on low battery. Checks once a minute."""
+        if not LID_AWAKE:
+            return
+        told = False
+        while True:
+            try:
+                on_ac, pct = await power.battery()
+                want = power.want_awake(on_ac, pct, LID_AWAKE_MIN_BATTERY)
+                if want != self.lid_awake or (want and await power.lid_sleep_disabled() is False):
+                    if await power.set_lid_awake(want):
+                        if want != self.lid_awake:
+                            log.info("lid-closed awake %s (%s, battery %s%%)", "on" if want else "off",
+                                     "AC" if on_ac else "battery", pct)
+                            if not want:
+                                await self.say("chat", f"🔋 Battery at {pct}%: I'm letting the Mac sleep when the lid is "
+                                                       "closed until it's charging again.", kind="status")
+                        self.lid_awake, told = want, False
+                    elif not told:
+                        told = True
+                        log.warning("lid-closed awake: pmset not allowed (sudoers rule missing)")
+            except Exception as e:  # noqa: BLE001
+                log.warning("power guard: %s", type(e).__name__)
+            await asyncio.sleep(60)
 
     async def account_watcher(self) -> None:
         self.account_id = await asyncio.to_thread(self.read_account_id)
@@ -3027,7 +3054,7 @@ class Bot:
         worker = asyncio.create_task(self.worker())
         tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(),
                                                   self.team.run(), self.terminal_watcher(), self.jira_watcher(),
-                                                  self.account_watcher(), self.slackio.run())]
+                                                  self.account_watcher(), self.slackio.run(), self.power_guard())]
         await self.stop_event.wait()
         for t in tasks:
             t.cancel()
@@ -3035,6 +3062,11 @@ class Bot:
         await asyncio.gather(worker, *tasks, return_exceptions=True)
         if self.portal:
             await self.portal.stop()
+        if self.lid_awake:                       # give the Mac its normal lid-close sleep back when the bot stops
+            try:
+                await power.set_lid_awake(False)
+            except Exception as e:  # noqa: BLE001
+                log.warning("lid awake off: %s", type(e).__name__)
         for t in self.store.by_status("working", "shipping"):  # cut off mid-turn by shutdown
             self.store.kv_set(f"interrupted_from:{t['id']}", t["status"])
             self.store.set_status(t["id"], "interrupted")

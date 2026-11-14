@@ -1573,6 +1573,52 @@ def test_gate_draft_pr_with_quoted_heredoc_body():
 
 
 @test
+async def test_power_guard_lid_awake_and_low_battery():
+    import power
+    assert power.parse_batt("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t80%; charging") == (True, 80)
+    assert power.parse_batt("Now drawing from 'Battery Power'\n -InternalBattery-0\t44%; discharging") == (False, 44)
+    assert power.want_awake(False, 44, 20) and not power.want_awake(False, 20, 20) and power.want_awake(True, 5, 20)
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d).resolve())
+        calls, batt, said = [], [(False, 50)], []
+        orig = (power.battery, power.set_lid_awake, power.lid_sleep_disabled, botmod.asyncio.sleep)
+
+        async def fake_batt():
+            return batt[0]
+
+        async def fake_set(on):
+            calls.append(on)
+            return True
+
+        async def fake_dis():
+            return bool(calls and calls[-1])
+        ticks = [0]
+
+        async def fake_sleep(s):
+            ticks[0] += 1
+            if ticks[0] == 1:
+                batt[0] = (False, 15)
+            elif ticks[0] == 2:
+                batt[0] = (True, 16)
+            else:
+                raise asyncio.CancelledError
+
+        async def fake_say(tid, text, buttons=None, kind="msg"):
+            said.append(text)
+        power.battery, power.set_lid_awake, power.lid_sleep_disabled = fake_batt, fake_set, fake_dis
+        botmod.asyncio.sleep, b.say = fake_sleep, fake_say
+        try:
+            try:
+                await b.power_guard()
+            except asyncio.CancelledError:
+                pass
+        finally:
+            power.battery, power.set_lid_awake, power.lid_sleep_disabled, botmod.asyncio.sleep = orig
+        assert calls == [True, False, True], calls
+        assert b.lid_awake and len(said) == 1 and "15%" in said[0], said
+
+
+@test
 def test_turn_cost_is_delta_of_cumulative_total():
     # ResultMessage.total_cost_usd is cumulative per CLI process (measured live: 0.000249 -> 0.000667 -> 0.000745)
     with tempfile.TemporaryDirectory() as td:
