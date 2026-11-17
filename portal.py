@@ -3,6 +3,10 @@
   GET  /                 the page (inline CSS/JS, polls /api/state every 10 s)
   GET  /api/state        everything the page shows (read-only, open on localhost)
   GET  /api/running?id=X is task X running or queued (read-only)
+  GET  /trace?task=X     live view of what Claude is doing on task X (page); /api/trace?id=X&since=N is its data feed, which needs
+                         `Authorization: Bearer` with the portal token or the read-only trace key (see Portal.trace_token)
+  POST /api/act          {task?, action}       dashboard buttons: start | stop | done | reopen | skip | handoff | pause | unpause. Allowed with the
+                         bearer token OR as a same-origin click from the dashboard page (see Portal.ui_authed)
   POST /api/say          {task, text}          post about a task through the bot (replies route to that task) -> {ref}
   POST /api/text         {text, task?}         send text as the owner: to a task (queue_chat), a "/command", or the teammate
 POST needs `Authorization: Bearer <state/portal.token>`. The token is created on first start (mode 0600).
@@ -11,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import hashlib
 import hmac
 import json
 import logging
@@ -23,6 +28,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from config import PORTAL_PORT, PORTAL_TOKEN_PATH, short
+import attach
+import claudetrace as trace
 
 log = logging.getLogger("workbot")
 
@@ -84,6 +91,31 @@ def _parse_ts(s: str | None) -> dt.datetime | None:
         return None
 
 
+_TURN_END = re.compile(r"^(\w+) -> (\w+): ?(.*)$", re.S)
+_STEP_STATE = {"done": "done", "review": "done", "pr_open": "done", "waiting": "waiting", "error": "error", "interrupted": "error"}
+
+
+def steps_of(st: Any, row: Any, running: bool, limit: int = 12) -> list[dict]:
+    """The task's steps as the owner experienced them, from the event log (not from what the agent chose to report): step 1 is the
+    original work, every later one is an instruction he sent ("(chat) yes go ahead ..."). A `turn` event ends the latest open step.
+    state: running | done | waiting (it asked him something) | error | open (not finished and nothing is running)."""
+    steps: list[dict] = [{"title": row["title"] or "First pass", "ts": row["created_at"] or "", "state": "open", "result": ""}]
+    for e in st.db.execute("SELECT ts, kind, text FROM events WHERE task_id = ? AND kind IN ('answer','turn') ORDER BY id", (row["id"],)):
+        if e["kind"] == "answer" and e["text"].startswith("(chat) "):
+            if steps[-1]["state"] == "open" and not steps[-1]["result"] and len(steps) == 1 and not steps[0]["ts"]:
+                steps.pop()
+            steps.append({"title": short(re.sub(r"^Owner says: ?", "", e["text"][7:]), 160), "ts": e["ts"], "state": "open", "result": ""})
+        elif e["kind"] == "turn":
+            m = _TURN_END.match(e["text"])
+            op = next((x for x in reversed(steps) if x["state"] == "open"), None)
+            if op is not None:
+                op["state"] = _STEP_STATE.get(m.group(2), "done") if m else "done"
+                op["result"] = short((m.group(3) if m else e["text"]).strip(), 220)
+    if running and steps[-1]["state"] == "open":
+        steps[-1]["state"] = "running"
+    return steps[-limit:]
+
+
 def task_view(bot: Any, row: Any, now: dt.datetime, events: int = 15) -> dict:
     st = bot.store
     tid = row["id"]
@@ -107,6 +139,8 @@ def task_view(bot: Any, row: Any, now: dt.datetime, events: int = 15) -> dict:
         "wall": fmt_ms(wall) if started else "—", "eta": eta_text(pct_shown, active),
         "eta_ms": eta_ms(pct_shown, active), "prs": urls, "updated": row["updated_at"], "cost": round(row["cost_usd"] or 0, 2),
         "summary": (row["summary"] or "")[:3000], "why_waiting": bot.wait_reason(tid),
+        "steps": steps_of(st, row, sess is not None and sess.turn is not None),
+        "handed_off": ((st.kv_json(f"handoff:{tid}", None) or {}).get("steps", {}).get("slack", {}).get("status") in ("done", "already done")),
         "events": [{"ts": e["ts"], "kind": e["kind"], "text": short(e["text"], 300)} for e in st.recent_events(tid, events)][::-1],
     }
 
@@ -135,6 +169,25 @@ def bot_state_label(bot: Any) -> str:
     if bot.paused:
         return "paused"
     return "running"
+
+
+def done_open_view(bot: Any, now: dt.datetime, days: int = 30, limit: int = 20) -> list[dict]:
+    """Done tasks that still have open PRs, from the states the PR watcher keeps in kv (no GitHub call here)."""
+    st = bot.store
+    cutoff = (now - dt.timedelta(days=days)).isoformat(sep=" ", timespec="seconds")
+    out = []
+    for t in st.by_status("done"):
+        when = t["done_at"] or t["updated_at"] or ""
+        if when < cutoff:
+            continue
+        prs_open = []
+        for u in st.pr_urls(t["id"]):
+            rec = st.kv_json(f"pr_state:{u}", None)
+            if rec and rec.get("state") == "OPEN":
+                prs_open.append({"url": u, "draft": bool(rec.get("draft"))})
+        if prs_open:
+            out.append({"id": t["id"], "title": t["title"] or "", "done_at": when, "prs": prs_open})
+    return sorted(out, key=lambda x: x["done_at"], reverse=True)[:limit]
 
 
 def snapshot(bot: Any) -> dict:
@@ -173,6 +226,7 @@ def snapshot(bot: Any) -> dict:
                 "slots_used": len(bot.slots), "slots_total": bot.parallel, "teammate": "thinking" if bot.team.turn_active else "idle"},
         "needs_you": {"questions": needs_q, "cards": needs_c},
         "running": running, "tasks": tasks, "queue": queue, "locks": locks, "costs": costs, "triaged": triaged,
+        "done_open": done_open_view(bot, now),
     }
 
 
@@ -264,6 +318,26 @@ class Portal:
         got = headers.get("authorization") or ""
         return got.startswith("Bearer ") and bool(self.token) and hmac.compare_digest(got[7:].strip(), self.token)
 
+    def trace_token(self) -> str:
+        """Read-only key for /api/trace, derived from the portal token. It is what the Telegram /trace link carries, so the
+        write token (which can send text as the owner) never leaves this machine."""
+        return hmac.new(self.token.encode(), b"workbot-trace-v1", hashlib.sha256).hexdigest()
+
+    def trace_authed(self, headers: dict[str, str]) -> bool:
+        got = (headers.get("authorization") or "")[7:].strip() if (headers.get("authorization") or "").startswith("Bearer ") else ""
+        return bool(self.token) and bool(got) and (hmac.compare_digest(got, self.token) or hmac.compare_digest(got, self.trace_token()))
+
+    def trace_url(self, tid: str) -> str:
+        return f"http://127.0.0.1:{self.port}/trace?task={tid}#t={self.trace_token()}"
+
+    def ui_authed(self, headers: dict[str, str]) -> bool:
+        """A click on the dashboard itself: the browser says the request came from this same origin (Sec-Fetch-Site; a web page on
+        another site cannot forge it and cannot add the custom header without a CORS preflight, which we never grant) and the Host is
+        loopback. Only the whitelisted /api/act actions accept this; sending text as the owner still needs the bearer token."""
+        origin = headers.get("origin")
+        host_ok = (not origin) or urlsplit(origin).netloc == headers.get("host", "")
+        return headers.get("sec-fetch-site") == "same-origin" and headers.get("x-workbot-ui") == "1" and host_ok
+
     async def route(self, method: str, target: str, headers: dict[str, str], body: bytes) -> bytes:
         if not self.host_ok(headers):
             return self._json(403, {"error": "forbidden host"})
@@ -276,6 +350,13 @@ class Portal:
                 return self._json(200, snapshot(self.bot))
             if path == "/api/running":
                 return self._json(200, self.running((q.get("id") or [""])[0]))
+            if path == "/trace":
+                return self._resp(200, TRACE_HTML.encode(), "text/html")
+            if path == "/api/trace":      # raw transcript of what Claude did: token required (tool output can hold secrets)
+                if not self.trace_authed(headers):
+                    return self._resp(401, json.dumps({"error": "bearer token required"}).encode(),
+                                      extra='WWW-Authenticate: Bearer realm="workbot"\r\n')
+                return self._json(200, self.trace_api(q))
             return self._json(404, {"error": "not found"})
         if method == "POST" and path in ("/api/say", "/api/text"):
             if not self.authed(headers):
@@ -288,7 +369,17 @@ class Portal:
             except ValueError:
                 return self._json(400, {"error": "bad json"})
             return await (self.say(data) if path == "/api/say" else self.text(data))
-        if path in ("/", "/api/state", "/api/running", "/api/say", "/api/text"):
+        if method == "POST" and path == "/api/act":
+            if not (self.authed(headers) or self.ui_authed(headers)):
+                return self._resp(401, json.dumps({"error": "not allowed"}).encode())
+            try:
+                data = json.loads(body or b"{}")
+                if not isinstance(data, dict):
+                    raise ValueError
+            except ValueError:
+                return self._json(400, {"error": "bad json"})
+            return self._json(200, await self.act(data))
+        if path in ("/", "/api/state", "/api/running", "/api/say", "/api/text", "/trace", "/api/trace", "/api/act"):
             return self._json(405, {"error": "method not allowed"})
         return self._json(404, {"error": "not found"})
 
@@ -296,6 +387,64 @@ class Portal:
     def resolve(self, raw: str) -> str | None:
         row = self.bot.store.resolve(raw)
         return row["id"] if row else None
+
+    ACTIONS = ("start", "stop", "done", "reopen", "skip", "handoff", "pause", "unpause")
+
+    async def act(self, data: dict) -> dict:
+        """Dashboard buttons. start = queue or resume work; stop = interrupt the running turn; done / reopen / skip change the task's
+        status; handoff = the Jira + PRs ready + Slack step (same as the Telegram button); pause / unpause = the whole bot."""
+        action = str(data.get("action") or "")
+        bot = self.bot
+        if action not in self.ACTIONS:
+            return {"ok": False, "message": "unknown action"}
+        if action in ("pause", "unpause"):
+            await bot.set_paused(action == "pause")
+            return {"ok": True, "message": "paused: nothing new starts" if action == "pause" else "resumed"}
+        tid = self.resolve(str(data.get("task") or ""))
+        if not tid:
+            return {"ok": False, "message": "no task matches"}
+        row = bot.store.get(tid)
+        running = tid in bot.slots or any(t.task_id == tid and t.kind != "chat" for t in bot.turns)
+        if action == "stop":
+            done = await bot.stop_sessions(tid)
+            return {"ok": bool(done), "message": f"stopping {tid}" if done else f"{tid} is not running"}
+        if action == "done":
+            ok = await bot.done_task(tid)
+            return {"ok": ok, "message": f"{tid} marked done" if ok else f"{tid} is still working: stop it first"}
+        if action == "reopen":
+            why = await bot.reopen_task(tid)
+            return {"ok": not why, "message": f"{tid} reopened" if not why else why}
+        if action == "skip":
+            if running:
+                return {"ok": False, "message": f"{tid} is running: stop it first"}
+            await bot.skip_task(tid)
+            return {"ok": True, "message": f"{tid} skipped"}
+        if action == "handoff":
+            r = bot.start_handoff(tid)
+            return {"ok": r == "started", "message": "hand-off started: the result comes on Telegram" if r == "started" else r}
+        if action == "start":
+            if running:
+                return {"ok": False, "message": f"{tid} is already {row['status']}"}
+            if row["status"] in ("done", "skipped"):
+                return {"ok": False, "message": "it is done: reopen it first"}
+            if row["status"] == "triaged" and not (row["session_id"] or row["started_at"]):
+                await bot.enqueue(tid)
+            else:
+                await bot.resume_task(tid)
+            return {"ok": True, "message": f"{tid} queued"}
+        return {"ok": False, "message": "unknown action"}
+
+    def trace_api(self, q: dict) -> dict:
+        tid = self.resolve((q.get("id") or [""])[0])
+        if not tid:
+            return {"error": "no task matches"}
+        row = self.bot.store.get(tid)
+        since = (q.get("since") or [""])[0]
+        frm = (q.get("from") or [""])[0]
+        out = trace.page(trace_file(self.bot, row), int(since) if since.lstrip("-").isdigit() else None,
+                         from_ts=frm if re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:.]+Z?", frm) else None)
+        return {"id": tid, "status": row["status"], "running": self.running(tid)["running"],
+                "session": bool(row["session_id"]), **out}
 
     def running(self, raw: str) -> dict:
         tid = self.resolve(raw) or raw.strip().upper()
@@ -334,6 +483,44 @@ class Portal:
 # ───────────── the page ─────────────
 
 PAGE_FILE = Path(__file__).resolve().parent / "portal.html"
+
+
+def trace_file(bot: Any, row: Any) -> Path:
+    """The session transcript of a task ('' session id -> a path that does not exist, so the viewer shows nothing yet)."""
+    sid = row["session_id"] or "none"
+    return attach.session_file(bot.work_dir, sid, bot.projects_root)
+
+
+TRACE_HTML = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Task trace</title><style>
+:root{--bg:#fff;--fg:#1c1e21;--mut:#6b7280;--card:#f4f5f7;--line:#e2e5ea;--acc:#2f6fed;--bad:#c62828}
+@media (prefers-color-scheme:dark){:root{--bg:#14161a;--fg:#e6e8eb;--mut:#8b93a1;--card:#1d2026;--line:#2b2f37;--acc:#6ea0ff;--bad:#ff7b72}}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 ui-sans-serif,system-ui,sans-serif}
+header{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+h1{font-size:16px;margin:0}.mut{color:var(--mut)}label{cursor:pointer;user-select:none}
+main{padding:8px 16px 80px;max-width:1000px;margin:0 auto}
+.e{display:grid;grid-template-columns:62px 22px 1fr;gap:6px;padding:5px 0;border-bottom:1px solid var(--line)}
+.e time{color:var(--mut);font:12px ui-monospace,monospace}pre{margin:0;white-space:pre-wrap;word-break:break-word;font:13px ui-monospace,monospace}
+.tool pre{color:var(--acc)}.result pre{color:var(--mut)}.think pre{color:var(--mut);font-style:italic}.bad pre{color:var(--bad)}
+.say pre{font:14px/1.45 ui-sans-serif,system-ui,sans-serif}.you{background:var(--card);padding-left:6px}
+</style></head><body><header><h1 id="t">Task trace</h1><span id="st" class="mut"></span>
+<label><input type="checkbox" id="th"> thinking</label><label><input type="checkbox" id="rs" checked> tool output</label>
+<label><input type="checkbox" id="fl" checked> follow</label></header><main id="m"></main><script>
+const $=i=>document.getElementById(i),p=new URLSearchParams(location.search),id=p.get("task")||"";
+let tok=localStorage.getItem("wbtok")||"";const h=new URLSearchParams(location.hash.slice(1)).get("t");
+if(h){tok=h;localStorage.setItem("wbtok",h);history.replaceState(null,"",location.pathname+location.search)}
+const ICON={say:"💬",think:"🧠",tool:"🔧",result:"↳",you:"🧑"};let next=null,seen=0;const from=p.get("from")||"";if(from)$("fl").checked=false;$("t").textContent=id||"Task trace";
+function esc(s){return String(s).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))}
+function vis(){document.querySelectorAll(".e.think").forEach(e=>e.hidden=!$("th").checked);document.querySelectorAll(".e.result").forEach(e=>e.hidden=!$("rs").checked)}
+$("th").onchange=$("rs").onchange=vis;
+async function poll(){try{const r=await fetch("/api/trace?id="+encodeURIComponent(id)+(next===null?(from?"&from="+encodeURIComponent(from):""):"&since="+next),{headers:{Authorization:"Bearer "+tok},cache:"no-store"});
+ if(r.status===401){$("st").textContent="needs the key";$("m").innerHTML='<div class="e"><span></span><span>🔑</span><pre>This page needs its read-only key, and this browser does not have it yet.\n\nSend /trace '+esc(id)+' to the bot on Telegram and tap the link it replies with. Do that once: this browser remembers the key, and after that every trace link on the dashboard works.</pre></div>';return}
+ const d=await r.json();if(d.error){$("st").textContent=d.error;return}
+ $("st").textContent=d.status+(d.running?" · running":"")+" · "+d.total+" steps"+(d.session?"":" · no session yet");
+ let html="";for(const e of d.events){html+=`<div class="e ${e.kind}${e.ok===false?" bad":""}" data-n="${e.n}"><time>${esc(e.ts?new Date(e.ts).toLocaleTimeString([],{hour12:false}):"")}</time><span>${ICON[e.kind]||"•"}</span><pre>${esc(e.text)}</pre></div>`}
+ const first=next===null;if(html){$("m").insertAdjacentHTML("beforeend",html);vis();if($("fl").checked)window.scrollTo(0,document.body.scrollHeight);else if(first&&from)window.scrollTo(0,0)}next=d.next}
+ catch(x){$("st").textContent="bot unreachable, retrying…"}}
+poll();setInterval(poll,3000);</script></body></html>"""
 
 
 def page_html() -> str:
@@ -401,6 +588,7 @@ function render(d){
    (t.note?`<div class="mut">${esc(t.note)} ${t.progress_at?"("+esc(t.progress_at.slice(11,16))+")":""}</div>`:"")+
    (t.why_waiting?`<div class="mut">waiting: ${esc(t.why_waiting)}</div>`:"")+
    (t.summary?`<b>Latest summary</b><pre>${esc(t.summary)}</pre>`:"")+
+   `<div><a href="/trace?task=${encodeURIComponent(t.id)}" target="_blank" rel="noreferrer">🔍 live trace</a> <span class="mut">(open it from /trace in Telegram, which carries the token)</span></div>`+
    `<b>Recent events</b><div class="ev">${t.events.map(e=>`<div><span>${esc(e.ts.slice(5,16))} ${esc(e.kind)}</span> ${esc(e.text)}</div>`).join("")||"—"}</div><div class="mut">cost $${t.cost.toFixed(2)}</div></td></tr>`;
  }
  $("tasks").innerHTML=h||'<tr><td colspan="7" class="mut">No open tasks.</td></tr>';

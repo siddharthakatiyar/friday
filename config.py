@@ -45,7 +45,7 @@ JQL = os.environ.get(
 )
 ASK_TIMEOUT = 4 * 3600
 PERM_TIMEOUT = 2 * 3600
-PR_POLL_SECONDS = 600
+PR_POLL_SECONDS = 120
 DB_PATH = STATE_DIR / "workbot.db"
 PORTAL_PORT = int(os.environ.get("WORKBOT_PORTAL_PORT", "47821") or 47821)   # local web portal (127.0.0.1 only)
 SLACK_BOT_TOKEN = os.environ.get("WORKBOT_SLACK_BOT_TOKEN", "")                 # "Owner (bot)" app token; never logged
@@ -94,7 +94,12 @@ def short(text: object, n: int = 80) -> str:
     text = " ".join(str(text).split())
     return text if len(text) <= n else text[: n - 1] + "…"
 
-JIRA_POLL_SECONDS = int(os.environ.get("WORKBOT_JIRA_POLL", "1200") or 1200)   # board check every 20 min
+MENTION_POLL_SECONDS = int(os.environ.get("WORKBOT_MENTION_POLL", "300") or 300)   # Slack mentions of the owner, every 5 min (0 = off)
+MENTION_BACKFILL_HOURS = float(os.environ.get("WORKBOT_MENTION_BACKFILL_HOURS", "2") or 2)   # first look at a channel goes this far back
+JIRA_REVIEW_MOVE = os.environ.get("WORKBOT_JIRA_REVIEW_MOVE", "1").strip().lower() not in ("0", "false", "no", "off")   # hand-off also moves the ticket
+JIRA_REVIEW_STATUS = os.environ.get("WORKBOT_JIRA_REVIEW_STATUS", "PR Reviewing")          # the status a ticket moves to on hand-off
+JIRA_REVIEWER_ID = os.environ.get("WORKBOT_JIRA_REVIEWER_ID", "712020:00000000-0000-0000-0000-000000000000")   # Reviewer Name (Atlassian account id)
+JIRA_POLL_SECONDS = int(os.environ.get("WORKBOT_JIRA_POLL", "300") or 300)   # board check every 5 min
 LID_AWAKE = os.environ.get("WORKBOT_LID_AWAKE", "1") != "0"                      # keep awake with the lid closed (power.py)
 LID_AWAKE_MIN_BATTERY = int(os.environ.get("WORKBOT_LID_AWAKE_MIN_BATTERY", "20") or 20)  # on battery at/below this %, allow sleep
 SLACK_TEST_NOTES = os.environ.get("WORKBOT_SLACK_TEST_NOTES", "0") == "1"            # attach <TID>-testing.md in the hand-off thread

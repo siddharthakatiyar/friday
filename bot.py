@@ -60,6 +60,8 @@ from claude_agent_sdk import (
 import attach
 import devpolicy
 import handoff
+import mentions
+import claudetrace as trace
 import morning
 import netcheck
 import portal
@@ -344,6 +346,7 @@ class Bot:
         self.find_holders = termguard.find_holders  # (sid, jsonl path) -> [description]; injectable for tests
         self.inbox_dir = INBOX_DIR                  # photos he sends (tests/selftest point this at a temp dir)
         self.lid_awake = False                     # power_guard: pmset disablesleep currently on (set by us)
+        self.mentions = mentions.MentionWatcher(self)   # Slack mentions of the owner -> nudges (never starts work by itself)
         self.slackio = slackio.SlackIO(self)       # Socket Mode (off without WORKBOT_SLACK_APP_TOKEN)
         self.team = teammate.Teammate(self)         # the conversational teammate (started by run())
 
@@ -2167,6 +2170,39 @@ class Bot:
             t = self.enqueue_turn(tid, "work", continue_prompt(tid, extra), PRIO_NORMAL)
             await self.say(tid, f"▶️ Picking this back up: number {self.position(t)} in line.", kind="status")
 
+    async def show_trace(self, arg: str) -> None:
+        """/trace ID [n]: the last n things Claude actually did on a task, read from its session transcript (not the bot's own
+        summaries), plus a link to the live view. Read-only."""
+        parts = arg.split()
+        raw = parts[0] if parts else (self.focus or "")
+        n = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 15
+        row = self.store.resolve(raw) if raw else None
+        if row is None:
+            await self.tg.send("Usage: /trace TASK [n]  (e.g. /trace PROJ-1557 25)")
+            return
+        tid = row["id"]
+        if not row["session_id"]:
+            await self.tg.send(f"{tid} has no Claude session yet, so there is nothing to show.")
+            return
+        ev = trace.page(portal.trace_file(self, row), None, tail=min(max(n, 1), 60))["events"]
+        ev = [e for e in ev if e["kind"] != "think"]
+        link = f"\n\n🔍 Live view (this Mac only): {self.portal.trace_url(tid)}" if self.portal else ""
+        body = trace.render_text(ev) or "(no activity recorded yet)"
+        live = " · running" if tid in self.slots else ""
+        await self.tg.send(f"🔍 {tid} · {row['status']}{live}: last {len(ev)} steps\n\n{body}{link}")
+
+    async def reopen_task(self, tid: str) -> str:
+        """Bring a done/skipped task back (pr_open if it has PRs, else review) without running anything. Returns '' or why not."""
+        row = self.store.get(tid)
+        if row is None:
+            return "unknown task"
+        if row["status"] not in ("done", "skipped"):
+            return f"it is already {row['status']}"
+        self.store.update(tid, done_at=None)
+        self.store.set_status(tid, "pr_open" if self.store.pr_urls(tid) else "review")
+        self.store.add_event(tid, "note", "reopened from the dashboard")
+        return ""
+
     async def done_task(self, tid: str) -> bool:
         row = self.store.get(tid)
         if row is None:
@@ -2283,7 +2319,73 @@ class Bot:
                 continue
             self.pr_failures.pop(t["id"], None)
             await self.apply_pr_snapshot(t["id"], view, inline)
+        try:
+            await self.scan_done_prs()
+        except Exception as e:  # noqa: BLE001
+            log.warning("done-task PR scan failed: %s", short(e, 160))
+        for t in self.store.by_status("pr_open", "review"):
+            if len(self.store.pr_urls(t["id"])) > 1:
+                try:
+                    await self.close_if_all_prs_merged(t["id"])
+                except Exception as e:  # noqa: BLE001
+                    log.warning("multi-PR close check %s failed: %s", t["id"], short(e, 160))
         await self.slack_sync()
+
+    async def scan_done_prs(self, budget: int = 40, days: int = 30) -> int:
+        """Tasks marked done whose PRs are not merged or closed yet. Each PR's state is kept in kv `pr_state:<url>` so the portal can list
+        them without calling GitHub; merged/closed PRs are never read again, the rest are re-read each pass (oldest reading first, at most
+        `budget` per pass). Returns how many PRs were read."""
+        cutoff = (dt.datetime.now() - dt.timedelta(days=days)).isoformat(sep=" ", timespec="seconds")
+        todo: list[tuple[float, str]] = []
+        for t in self.store.by_status("done"):
+            if (t["done_at"] or t["updated_at"] or "") < cutoff:
+                continue
+            for u in self.store.pr_urls(t["id"]):
+                rec = self.store.kv_json(f"pr_state:{u}", None)
+                if rec and rec.get("state") in ("MERGED", "CLOSED"):
+                    continue
+                todo.append((rec.get("at", 0) if rec else 0, u))
+        n = 0
+        for _, u in sorted(dict.fromkeys(todo))[:budget]:
+            try:
+                state, draft = await prs.draft_state(u)
+            except Exception as e:  # noqa: BLE001
+                log.warning("pr state %s: %s", u, type(e).__name__)
+                continue
+            self.store.kv_set_json(f"pr_state:{u}", {"state": (state or "").upper(), "draft": bool(draft), "at": time.time()})
+            n += 1
+        return n
+
+    async def close_if_all_prs_merged(self, tid: str) -> bool:
+        """A task with several PRs is done only when every one is merged (a PR closed without merging counts as settled so
+        it can't block forever, but at least one must have merged). Cheap: settled PRs are remembered in kv, and the scan
+        stops at the first PR still open, so a pass costs one `gh` call until that one merges."""
+        urls = self.store.pr_urls(tid)
+        t = self.store.get(tid)
+        if len(urls) < 2 or t is None or t["status"] in CLOSED:
+            return False
+        key = f"prs_settled:{tid}"
+        settled: dict = self.store.kv_json(key, None) or {}
+        for u in urls:
+            if u in settled:
+                continue
+            state, _ = await prs.draft_state(u)
+            state = (state or "").upper()
+            if state not in ("MERGED", "CLOSED"):
+                self.store.kv_set_json(key, settled)
+                return False
+            settled[u] = state.lower()
+        self.store.kv_set_json(key, settled)
+        merged = [u for u, s in settled.items() if s == "merged" and u in urls]
+        if not merged:
+            return False
+        closed = len(urls) - len(merged)
+        self.store.set_status(tid, "done")
+        self.store.add_event(tid, "pr", f"all {len(urls)} PRs settled ({len(merged)} merged, {closed} closed without merge)")
+        await self.release_task(tid, "merged")
+        await self.say(tid, f"🎉 All {len(urls)} PRs are in ({len(merged)} merged"
+                            + (f", {closed} closed without merge" if closed else "") + "). I've marked the task done.", kind="pr")
+        return True
 
     async def slack_sync(self) -> None:
         """Hand-off posts on Slack: status suffix + thread note, reactions (handoff.sync_all). Off without a bot token."""
@@ -2305,7 +2407,10 @@ class Bot:
         new["green_notified"] = d["green_notified"]
         self.store.update(tid, pr_state_json=json.dumps(new))
         ev, url = d["events"], t["pr_url"]
-        if "merged" in ev:
+        if "merged" in ev and len(self.store.pr_urls(tid)) > 1:
+            # several PRs: the primary merging does not finish the task; close_if_all_prs_merged (run by check_prs) does
+            self.store.add_event(tid, "pr", f"primary PR merged: {url}; waiting for the task's other PRs")
+        elif "merged" in ev:
             self.store.set_status(tid, "done")
             self.store.add_event(tid, "pr", "merged")
             await self.release_task(tid, "merged")
@@ -2474,6 +2579,11 @@ class Bot:
             if mid and edit:
                 await self.tg.edit(mid, f"{orig}\n\n{label}")
 
+        if data.startswith("mn:"):                       # a Slack-mention card: Start / Later / Ignore (Start is the only thing that creates work)
+            _, mid, action = data.split(":", 2)
+            label = await self.mentions.on_tap(mid, action)
+            await mark(label, edit=not label.startswith(("unknown", "already")))
+            return
         if data.startswith("t:"):
             _, key, action = data.split(":", 2)
             if action == "go":
@@ -2592,7 +2702,7 @@ class Bot:
                 "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work KEY [context] – queue a ticket\n/skip KEY – drop a ticket\n"
                 "/queue – show queue\n"
                 "/progress [ID] – last steps of a task (default: all running)\n/live on|off – the self-updating \"working\" message per turn\n"
-                "/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – start our chat over (tasks are untouched)\n/quit – shut down\n\n"
+                "/mentions – check Slack for mentions of you now\n/trace ID [n] – what Claude is really doing on a task (its own transcript, plus a live view link)\n/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – start our chat over (tasks are untouched)\n/quit – shut down\n\n"
                 "I never post anywhere for you. Progress for all tasks: the local portal."
             )
         elif cmd == "/status":
@@ -2637,6 +2747,11 @@ class Bot:
                 await self.tg.send(f"I don't have a task called {tid}.")
         elif cmd == "/done" and arg:
             await self.done_task(arg.split()[0].upper())
+        elif cmd == "/mentions":
+            r = await self.mentions.poll_once()
+            await self.tg.send(f"👀 Checked {r['channels']} Slack channel(s) the bot is in: {r['new']} new mention(s) of you.")
+        elif cmd == "/trace":
+            await self.show_trace(arg)
         elif cmd == "/log" and arg:
             tid = arg.split()[0].upper()
             ev = self.store.recent_events(tid, 10)
@@ -3054,7 +3169,7 @@ class Bot:
         worker = asyncio.create_task(self.worker())
         tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(),
                                                   self.team.run(), self.terminal_watcher(), self.jira_watcher(),
-                                                  self.account_watcher(), self.slackio.run(), self.power_guard())]
+                                                  self.account_watcher(), self.slackio.run(), self.mentions.run(), self.power_guard())]
         await self.stop_event.wait()
         for t in tasks:
             t.cancel()

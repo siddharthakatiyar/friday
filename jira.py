@@ -1,4 +1,5 @@
-"""Jira access via the twg CLI. Read-only, except the one write: the owner-tapped hand-off PR comment (add_comment)."""
+"""Jira access via the twg CLI. Read-only, except the owner-tapped hand-off: the PR comment (add_comment) and moving the ticket to review
+(move_for_review). The agent itself never writes to Jira."""
 from __future__ import annotations
 
 import asyncio
@@ -95,3 +96,28 @@ def _bodies(node: Any) -> list[Any]:
 
 async def add_comment(key: str, text: str) -> None:
     await twg_json("jira", "workitem", "comment", "create", "--issue-id", key, "--body", text, "--body-format", "plain")
+
+
+def _one(payload: dict) -> dict:
+    items = _issues(payload)
+    it = items[0] if items else {}
+    return it.get("fields", it) if isinstance(it, dict) else {}
+
+
+async def review_state(key: str) -> tuple[str, str]:
+    """(status name, assignee accountId) of a ticket right now."""
+    f = _one(await twg_json("jira", "workitem", "get", key))
+    return (f.get("status") or {}).get("name") or "", (f.get("assignee") or {}).get("accountId") or ""
+
+
+async def move_for_review(key: str, status: str, assignee: str) -> list[str]:
+    """Put the ticket in `status` and assign it to `assignee` (accountId), doing only what differs. Returns what it changed."""
+    cur_status, cur_assignee = await review_state(key)
+    args, did = [], []
+    if cur_status.lower() != status.lower():
+        args += ["--status", status]; did.append(f"status {cur_status or '?'} -> {status}")
+    if cur_assignee != assignee:
+        args += ["--assignee", assignee]; did.append("assignee")
+    if args:
+        await twg_json("jira", "workitem", "update", "--id", key, *args)
+    return did

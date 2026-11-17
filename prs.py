@@ -36,19 +36,39 @@ async def _gh(args: list[str], env: dict[str, str] | None = None) -> tuple[int, 
     return proc.returncode or 0, out.decode(), err.decode()
 
 
-async def _alt_env() -> dict[str, str] | None:
-    """For 'Repository not found' on example-org repos: use the other gh account's token for this one call
-    (no global `gh auth switch`). The token is never logged."""
-    rc, out, _ = await _gh(["auth", "token", "--user", ALT_GH_USER])
-    return {"GH_TOKEN": out.strip()} if rc == 0 and out.strip() else None
+NOT_VISIBLE = re.compile(r"not found|Could not resolve to a Repository|HTTP 404", re.I)
+
+
+async def _alt_envs() -> list[dict[str, str]]:
+    """For 'Repository not found' (the active gh account can't see a example-org repo): one env per OTHER logged-in account, each carrying
+    that account's token for a single call. Never a global `gh auth switch` (it would change what every other process uses).
+    Tokens are never logged."""
+    accounts = list(dict.fromkeys((ALT_GH_USER, *ACCOUNTS)))
+    rc, out, err = await _gh(["auth", "status"])
+    active = re.search(r"Logged in to \S+ account (\S+)[^\n]*\n(?:[^\n]*\n)*?\s*- Active account: true", out + err)
+    envs = []
+    for acct in accounts:
+        if active and acct == active.group(1):
+            continue
+        rc, tok, _ = await _gh(["auth", "token", "--user", acct])
+        if rc == 0 and tok.strip():
+            envs.append({"GH_TOKEN": tok.strip()})
+    return envs
+
+
+async def _gh_retry(args: list[str]) -> tuple[int, str, str]:
+    """Run gh; when the repo is not visible to the active account, retry with each other logged-in account's token (reads AND writes)."""
+    rc, out, err = await _gh(args)
+    if rc != 0 and NOT_VISIBLE.search(err):
+        for env in await _alt_envs():
+            rc, out, err = await _gh(args, env)
+            if rc == 0 or not NOT_VISIBLE.search(err):
+                break
+    return rc, out, err
 
 
 async def _gh_read(args: list[str]) -> str:
-    rc, out, err = await _gh(args)
-    if rc != 0 and re.search(r"not found|Could not resolve to a Repository|HTTP 404", err, re.I):
-        env = await _alt_env()
-        if env:
-            rc, out, err = await _gh(args, env)
+    rc, out, err = await _gh_retry(args)
     if rc != 0:
         raise RuntimeError(f"gh {' '.join(args[:2])} failed: {short(err, 200)}")
     return out
@@ -72,8 +92,13 @@ async def slack_view(url: str) -> dict:
             "feedback": sum(1 for x in fb if _login(x.get("author")).lower() not in ACCOUNTS)}
 
 
+async def pr_title(url: str) -> str:
+    """The PR's title (used as a few-word description when a task has no ticket id)."""
+    return str(json.loads(await _gh_read(["pr", "view", url, "--json", "title"])).get("title") or "")
+
+
 async def mark_ready(url: str) -> None:
-    rc, _, err = await _gh(["pr", "ready", url])
+    rc, _, err = await _gh_retry(["pr", "ready", url])
     if rc != 0:
         raise RuntimeError(f"gh pr ready failed: {short(err, 200)}")
 

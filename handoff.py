@@ -21,7 +21,7 @@ log = logging.getLogger("workbot")
 
 DONE, ALREADY, SKIPPED, FAILED = "done", "already done", "skipped", "failed"
 ICONS = {DONE: "✅", ALREADY: "☑️", SKIPPED: "⏭", FAILED: "⚠️"}
-STEP_NAMES = {"jira": "Jira comment", "ready": "PRs ready for review", "slack": "Slack message"}
+STEP_NAMES = {"jira": "Jira comment", "ready": "PRs ready for review", "slack": "Slack message", "move": "Jira status & assignee", "closed": "Closed PRs"}
 HISTORY_WANTED = 200
 REVIEWER_NAME = "reviewer name"
 _ID = re.compile(r"^[CGD][A-Z0-9]{6,}$")
@@ -129,12 +129,70 @@ async def resolve_target(store: Any) -> str:
     return d["channel"]["id"]
 
 
-def slack_text(reviewer: str, tid: str, links: list[str]) -> str:
-    return f"<@{reviewer}> PR {tid}:\n" + "\n".join(links)
+def describe(text: str, words: int = 8) -> str:
+    """A few words for a task with no ticket id: the title, minus a trailing "(PROJ-1 follow-up)" note and colons, cut to `words`."""
+    t = re.sub(r"\s*\([^)]*\)\s*$", "", text or "").replace(": ", ", ").replace(":", " ").strip(" -.,")
+    w = t.split()
+    return " ".join(w[:words]) + ("…" if len(w) > words else "")
 
 
-def _who(tid: str) -> dict:
-    return {"username": f"Owner (bot) · {tid}"} if config.SLACK_CUSTOM_NAME else {}
+_KEY = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
+
+
+async def ticket_key(store: Any, tid: str, links: list[str]) -> str:
+    """The Jira ticket a task belongs to: its own id for a Jira task; for an ad-hoc task (T-5) the key found in its first PR's title or its
+    description, but only if that ticket really exists. '' when there is none. Remembered per task."""
+    row = store.get(tid)
+    if row is not None and row["source"] == "jira":
+        return tid
+    if cached := store.kv_get(f"jira_key:{tid}"):
+        return cached
+    texts = []
+    for u in links[:1]:
+        try:
+            texts.append(await prs.pr_title(u))
+        except Exception as e:  # noqa: BLE001
+            log.warning("handoff pr title: %s", type(e).__name__)
+    if row is not None:
+        texts += [row["title"] or "", str(store.details(tid).get("description") or "")]
+    for key in dict.fromkeys(k for t in texts for k in _KEY.findall(t or "")):
+        try:
+            await jira.review_state(key)            # raises when the ticket does not exist / is not visible
+        except Exception:  # noqa: BLE001
+            continue
+        store.kv_set(f"jira_key:{tid}", key)
+        return key
+    return ""
+
+
+async def label(store: Any, tid: str, links: list[str]) -> str:
+    """How a task is named in Slack: its Jira key when it has one; otherwise a few words (the first PR's title, else the task's own
+    title), because an internal id like T-3 means nothing to the reviewer. Remembered per task so every later message agrees."""
+    if key := await ticket_key(store, tid, links):
+        return key
+    row = store.get(tid)
+    if cached := store.kv_get(f"slack_label:{tid}"):
+        return cached
+    text = ""
+    for u in links[:1]:
+        try:
+            text = await prs.pr_title(u)
+        except Exception as e:  # noqa: BLE001
+            log.warning("handoff pr title: %s", type(e).__name__)
+    lab = describe(text) or describe((row["title"] if row is not None else "") or "")
+    if lab:
+        store.kv_set(f"slack_label:{tid}", lab)
+    return lab or tid
+
+
+def slack_text(reviewer: str, tid: str, links: list[str], desc: str = "") -> str:
+    """`desc` (from `label`) replaces an internal task id in the heading."""
+    head = f"PR for {desc}:" if desc and desc != tid else f"PR {tid}:"
+    return f"<@{reviewer}> {head}\n" + "\n".join(links)
+
+
+def _who(tid: str, desc: str = "") -> dict:
+    return {"username": f"Owner (bot) · {desc or tid}"[:80]} if config.SLACK_CUSTOM_NAME else {}
 
 
 # ── post records (kv slack_post:<tid>), live status, reactions ──
@@ -212,7 +270,7 @@ async def upload_notes(store: Any, tid: str, rec: dict) -> bool:
         notes = pick_notes(store, tid)
         if not notes:
             return False
-        data, name = f"# {tid} testing notes\n\n{notes}\n".encode(), f"{tid}-testing.md"
+        data, name = f"# {rec.get('label') or tid} testing notes\n\n{notes}\n".encode(), f"{tid}-testing.md"
         d = await slack_call("files.getUploadURLExternal", {"filename": name, "length": len(data)})
         await _upload_bytes(d["upload_url"], data)
         await slack_call("files.completeUploadExternal", {"files": [{"id": d["file_id"], "title": name}], "channel_id": rec["channel"],
@@ -280,8 +338,8 @@ async def sync_post(store: Any, tid: str, notify: Any = None) -> list[str]:
                     rec["noedit"] = "cant_update" in str(e) or "message_not_found" in str(e)
             note = ", ".join(f"PR #{p[2] if (p := prs.parse_pr_url(u)) else '?'} {SUFFIX.get(s, 'back to open')}" for u, s in changed.items())
             try:
-                await slack_call("chat.postMessage", {"channel": rec["channel"], "thread_ts": rec["ts"], "text": f"{tid}: {note}",
-                                                      "unfurl_links": False, "unfurl_media": False, **_who(tid)}, post=True)
+                await slack_call("chat.postMessage", {"channel": rec["channel"], "thread_ts": rec["ts"], "text": f"{rec.get('label') or tid}: {note}",
+                                                      "unfurl_links": False, "unfurl_media": False, **_who(tid, rec.get("label", ""))}, post=True)
                 ok = True
             except RuntimeError as e:
                 log.warning("slack sync note: %s", short(str(e), 80))
@@ -321,15 +379,29 @@ async def sync_all(store: Any, notify: Any = None) -> None:
 
 # ── steps: each returns (status, detail) and never raises ──
 
-async def step_jira(tid: str, links: list[str]) -> tuple[str, str]:
+async def step_jira(key: str, links: list[str]) -> tuple[str, str]:
+    if not key:
+        return SKIPPED, "no Jira ticket found for this task"
     try:
-        todo = missing_links(await jira.comments_text(tid), links)
+        todo = missing_links(await jira.comments_text(key), links)
         if not todo:
-            return ALREADY, "all links already in a comment"
-        await jira.add_comment(tid, f"PR: {todo[0]}" if len(todo) == 1 else "PRs:\n" + "\n".join(todo))
-        return DONE, f"commented {len(todo)} link(s)"
+            return ALREADY, f"all links already in a comment on {key}"
+        await jira.add_comment(key, f"PR: {todo[0]}" if len(todo) == 1 else "PRs:\n" + "\n".join(todo))
+        return DONE, f"commented {len(todo)} link(s) on {key}"
     except Exception as e:  # noqa: BLE001
-        log.warning("handoff jira %s: %s", tid, type(e).__name__)
+        log.warning("handoff jira %s: %s", key, type(e).__name__)
+        return FAILED, short(str(e), 160) if isinstance(e, RuntimeError) else type(e).__name__
+
+
+async def step_move(key: str) -> tuple[str, str]:
+    """Move the ticket to the review status and assign the reviewer. Only when there is a Jira ticket; idempotent."""
+    if not key:
+        return SKIPPED, "no Jira ticket found for this task"
+    try:
+        did = await jira.move_for_review(key, config.JIRA_REVIEW_STATUS, config.JIRA_REVIEWER_ID)
+        return (DONE, f"{key}: " + ", ".join(did)) if did else (ALREADY, f"{key} already {config.JIRA_REVIEW_STATUS} and assigned to the reviewer")
+    except Exception as e:  # noqa: BLE001
+        log.warning("handoff move %s: %s", key, type(e).__name__)
         return FAILED, short(str(e), 160) if isinstance(e, RuntimeError) else type(e).__name__
 
 
@@ -378,13 +450,14 @@ async def step_slack(store: Any, tid: str, links: list[str]) -> tuple[str, str]:
             extra = ", testing notes attached in its thread" if rec and await upload_notes(store, tid, rec) else ""
             return ALREADY, f"links already posted in {where}{extra}"
         reviewer = await resolve_reviewer(store)
-        head = slack_text(reviewer, tid, []).rstrip("\n")
-        d = await slack_retry("chat.postMessage", {"channel": channel, "text": slack_text(reviewer, tid, todo), "unfurl_links": False,
-                                                    "unfurl_media": False, **_who(tid)}, post=True)
+        lab = await label(store, tid, links)
+        head = slack_text(reviewer, tid, [], lab).rstrip("\n")
+        d = await slack_retry("chat.postMessage", {"channel": channel, "text": slack_text(reviewer, tid, todo, lab), "unfurl_links": False,
+                                                    "unfurl_media": False, **_who(tid, lab)}, post=True)
         detail = f"posted {len(todo)} link(s)" + (" as a DM to the reviewer" if dm else "")
         if d.get("ts"):
             rec = {"channel": d.get("channel") or channel, "ts": d["ts"], "links": todo, "head": head, "states": {}, "reacted": [],
-                   "seen": [], "reviewer": reviewer}
+                   "seen": [], "reviewer": reviewer, "label": lab}
             store.kv_set_json(key, rec)
             if await upload_notes(store, tid, rec):
                 detail += ", testing notes attached in its thread"
@@ -394,12 +467,36 @@ async def step_slack(store: Any, tid: str, links: list[str]) -> tuple[str, str]:
         return FAILED, short(str(e), 160) if isinstance(e, RuntimeError) else type(e).__name__
 
 
+async def drop_closed(links: list[str]) -> tuple[list[str], list[str]]:
+    """(kept, dropped): a PR closed without merging is nothing to review, so it is left out of the Jira comment and the Slack message.
+    A PR whose state can't be read is kept (never drop on doubt); merged PRs are kept."""
+    kept, dropped = [], []
+    for u in links:
+        try:
+            state, _ = await prs.draft_state(u)
+        except Exception as e:  # noqa: BLE001
+            log.warning("handoff closed check: %s", type(e).__name__)
+            state = ""
+        (dropped if (state or "").upper() == "CLOSED" else kept).append(u)
+    return kept, dropped
+
+
 async def run_handoff(store: Any, tid: str) -> tuple[list[str], dict]:
     """Runs the three steps, records an event per step + kv `handoff:<tid>`. Returns (links, {step: (status, detail)})."""
     links = store.pr_urls(tid)
     if not links:
         return links, {}
-    res = {"jira": await step_jira(tid, links), "ready": await step_ready(links), "slack": await step_slack(store, tid, links)}
+    links, dropped = await drop_closed(links)
+    nums = ", ".join(f"#{p[2] if (p := prs.parse_pr_url(u)) else '?'}" for u in dropped)
+    if not links:
+        res = {"closed": (SKIPPED, f"all {len(dropped)} PR(s) are closed ({nums}); nothing to hand off")}
+    else:
+        key = await ticket_key(store, tid, links)
+        res = {"jira": await step_jira(key, links), "ready": await step_ready(links), "slack": await step_slack(store, tid, links)}
+        if config.JIRA_REVIEW_MOVE:
+            res["move"] = await step_move(key)
+        if dropped:
+            res["closed"] = (SKIPPED, f"left out {len(dropped)} closed PR(s): {nums}")
     now = dt.datetime.now().isoformat(timespec="seconds")
     for k, (st, why) in res.items():
         store.add_event(tid, "note", f"hand-off · {STEP_NAMES[k]}: {st} ({why})")

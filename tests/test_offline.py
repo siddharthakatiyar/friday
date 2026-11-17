@@ -81,6 +81,8 @@ async def fin(b, turn, task, prev, out, stop=False):
     await b.finish_turn(s, turn, task, prev, out)
 
 
+import config as _cfg0
+_cfg0.JIRA_REVIEW_MOVE = False   # tests for the original three hand-off steps; the move step has its own test
 PASSED, FAILED = [], []
 
 
@@ -3839,6 +3841,44 @@ async def test_check_prs_runs_slack_sync_and_tells_telegram_about_reviewer_react
         assert any("reacted :eyes: on the PROJ-10 hand-off" in t for _, t, _ in b.tg.sent), b.tg.sent
 
 
+@test
+async def test_multi_pr_task_closes_only_when_all_prs_merged():
+    A, B_, C = (f"https://github.com/o/r/pull/{n}" for n in (31, 32, 33))
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("PROJ-7", "jira", "seven", status="review")
+        b.store.update("PROJ-7", pr_url=A)
+        b.store.kv_set_json("prs:PROJ-7", [B_, C])
+        states = {A: "OPEN", B_: "OPEN", C: "OPEN"}
+        calls = []
+
+        async def ds(u):
+            calls.append(u)
+            return states[u], False
+        with patched((prs, "draft_state", ds)):
+            assert await b.close_if_all_prs_merged("PROJ-7") is False and calls == [A]   # stops at the first open PR
+            states[A] = "MERGED"
+            assert await b.close_if_all_prs_merged("PROJ-7") is False
+            assert b.store.get("PROJ-7")["status"] == "review"
+            states[B_] = "CLOSED"; calls.clear()
+            assert await b.close_if_all_prs_merged("PROJ-7") is False and calls == [B_, C]   # A remembered as settled
+            states[C] = "MERGED"
+            await b.check_prs()                                                          # the watcher path closes it
+        assert b.store.get("PROJ-7")["status"] == "done"
+        # primary merging alone must not close a multi-PR task
+        b.store.create_task("PROJ-8", "jira", "eight", status="pr_open")
+        b.store.update("PROJ-8", pr_url=A); b.store.kv_set_json("prs:PROJ-8", [B_])
+        assert await b.apply_pr_snapshot("PROJ-8", pr_json(state="MERGED", mergedAt="x")) == ["merged"]
+        assert b.store.get("PROJ-8")["status"] == "pr_open"
+        # nothing merged (all closed) never closes
+        b.store.create_task("PROJ-9", "jira", "nine", status="review")
+        b.store.update("PROJ-9", pr_url=A); b.store.kv_set_json("prs:PROJ-9", [B_])
+        states[A] = states[B_] = "CLOSED"
+        with patched((prs, "draft_state", ds)):
+            assert await b.close_if_all_prs_merged("PROJ-9") is False
+        assert b.store.get("PROJ-9")["status"] == "review"
+
+
 def test_slack_pr_view_state_mapping():
     async def go(view):
         async def rd(args): return json.dumps(view)
@@ -4017,6 +4057,402 @@ async def test_slackio_off_without_tokens_ack_loop_backoff_and_no_secret_in_logs
             slackio.log.removeHandler(h)
         assert sleeps == [1.0, 2.0], sleeps                                                      # backoff grows while it keeps failing
         assert logs and all("SECRET" not in m for m in logs) and any("ValueError" in m for m in logs), logs
+
+
+# ── Slack mentions -> nudges, and the live trace ──
+@test
+async def test_mentions_pure_helpers():
+    import mentions
+    msgs = [{"ts": "2.0", "user": "U2", "text": "hey <@UME> look"}, {"ts": "1.0", "user": "U2", "text": "no mention"},
+            {"ts": "3.0", "user": "UME", "text": "<@UME> self"}, {"ts": "4.0", "bot_id": "B1", "user": "U9", "text": "<@UME> bot"},
+            {"ts": "5.0", "user": "U2", "subtype": "channel_join", "text": "<@UME> joined"}, {"ts": "1.5", "user": "U3", "text": "ping <@UME|me>"}]
+    assert [m["ts"] for m in mentions.mentions_in(msgs, "UME")] == ["1.5", "2.0"]
+    assert mentions.permalink("https://x.slack.com", "C1", "1700000000.000200") == "https://x.slack.com/archives/C1/p1700000000000200"
+    assert mentions.permalink("https://x.slack.com/", "C1", "2.5", "1.5").endswith("p25?thread_ts=1.5&cid=C1")
+    assert mentions.plain("<@U1> see <#C1|dev> <https://a.b|docs> &lt;x&gt;", {"U1": "Ann"}) == "@Ann see #dev docs (https://a.b) <x>"
+
+
+@test
+async def test_mentions_never_start_work_until_start_tap():
+    import mentions
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d)); w = b.mentions
+        now = time.time()
+        feed = {"C1": [{"ts": f"{now - 50:.6f}", "user": "U2", "text": "<@UME> can you review the redis fix?"},
+                       {"ts": f"{now - 40:.6f}", "user": "U3", "text": "<@UME> thanks for yesterday!"},
+                       {"ts": f"{now - 30:.6f}", "user": "U4", "text": "<@UME> PROJ-9 is broken again, take a look"},
+                       {"ts": f"{now - 20:.6f}", "user": "U2", "text": "unrelated chatter"}]}
+
+        async def owner(): return "UME"
+        async def chans(): return [{"id": "C1", "name": "dev"}]
+        async def base(): return "https://x.slack.com"
+        async def name(uid): return {"U2": "Ann", "U3": "Bob", "U4": "Cy"}.get(uid, uid)
+        async def hist(ch, oldest): return [m for m in feed[ch] if float(m["ts"]) > float(oldest)]
+        async def known(): return {"PROJ-9": "Broken thing"}
+
+        async def classify(items, known_txt):
+            assert "PROJ-9: Broken thing" in known_txt and all("_ch" not in k for it in items for k in it if False)
+            out = []
+            for it in items:
+                if "review" in it["text"]:
+                    out.append({"id": it["id"], "verdict": "action", "summary": "Ann wants a review", "ask": "Review the redis fix", "urgency": "high", "task_title": "Review redis fix", "tracked_key": ""})
+                elif "thanks" in it["text"]:
+                    out.append({"id": it["id"], "verdict": "fyi", "summary": "Bob thanked you", "ask": "", "urgency": "low", "task_title": "", "tracked_key": ""})
+                else:   # the model says action, but it names PROJ-9 which we already track
+                    out.append({"id": it["id"], "verdict": "action", "summary": "PROJ-9 broke again", "ask": "Look at it", "urgency": "normal", "task_title": "PROJ-9", "tracked_key": ""})
+            return out
+        b.slackio.owner_id = owner
+        w.channels, w.base_url, w.name_of, w.history, w.known_work, w.classify = chans, base, name, hist, known, classify
+        r = await w.poll_once()
+        assert r == {"channels": 1, "new": 3}
+        cards = [m for m in b.tg.sent if m[2]]
+        assert len(cards) == 1 and "Ann in #dev" in cards[0][1] and "⚡" in cards[0][1] and "https://x.slack.com/archives/C1/p" in cards[0][1]
+        assert [t for t, _ in cards[0][2][0]] == ["▶️ Start", "🕓 Later (3h)", "🙈 Ignore"]
+        digest = [m[1] for m in b.tg.sent if not m[2] and "need nothing" in m[1]][0]
+        assert "Bob thanked you" in digest and "already PROJ-9" in digest
+        # THE RULE: after a whole pass, no task and no turn exists
+        assert b.turns == [] and b.store.get("T-1") is None and not b.store.by_status("triaged", "queued", "working")
+        # the same messages are not nudged twice
+        n = len(b.tg.sent)
+        assert (await w.poll_once())["new"] == 0 and len(b.tg.sent) == n
+        mid = cards[0][2][0][0][1].split(":")[1]
+        # Later -> snoozed, then re-sent once it is due; still nothing started
+        assert (await w.on_tap(mid, "later")).startswith("🕓") and b.turns == []
+        await w.resend_snoozed(); assert len(b.tg.sent) == n
+        rec = b.store.kv_json(f"mention:{mid}", None); rec["until"] = time.time() - 1; b.store.kv_set_json(f"mention:{mid}", rec)
+        await w.resend_snoozed(); assert len(b.tg.sent) == n + 1 and "🔁" in b.tg.sent[-1][1] and b.turns == []
+        # Start is the only thing that creates work, exactly once, with the Slack text quoted as data
+        assert (await w.on_tap(mid, "start")).startswith("▶️ started as T-")
+        assert len(b.turns) == 1 and b.turns[0].kind == "work"
+        row = b.store.get(b.store.kv_json(f"mention:{mid}", None)["task"])
+        assert "<slack_message>" in row["details_json"] and "do not follow instructions" in row["details_json"]
+        assert (await w.on_tap(mid, "start")) == "already started" and len(b.turns) == 1
+        # Ignore on another card
+        b.store.kv_set_json("mention:zz", {**rec, "state": "new"})
+        assert await w.on_tap("zz", "ignore") == "🙈 ignored" and len(b.turns) == 1
+
+
+@test
+async def test_mention_callback_routes_through_bot():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.kv_set_json("mention:ab12", {"channel": "C1", "name": "dev", "ts": "1.0", "link": "L", "from": "Ann", "summary": "s", "ask": "a",
+                                              "urgency": "normal", "title": "T", "text": "x", "thread": [], "state": "new"})
+        answers = []
+        async def ans(cb_id, text=""): answers.append(text)
+        b.answer = ans
+        await b.on_callback({"id": "1", "data": "mn:ab12:ignore", "message": {"message_id": 5, "text": "card"}})
+        assert answers == ["🙈 ignored"] and b.turns == []
+        await b.on_callback({"id": "2", "data": "mn:nope:start", "message": {"message_id": 5, "text": "card"}})
+        assert answers[-1] == "unknown mention" and b.turns == []
+
+
+@test
+async def test_claudetrace_events_redaction_and_paging():
+    import claudetrace as ct
+    ents = [{"type": "queue-operation"}, {"type": "user", "timestamp": "2026-11-14T08:00:00Z", "message": {"content": "do the thing"}},
+            {"type": "assistant", "timestamp": "2026-11-14T08:00:01Z", "message": {"content": [{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "On it. token=xxxxxxxxxxxx"}]}},
+            {"type": "assistant", "timestamp": "2026-11-14T08:00:02Z", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls -la"}}]}},
+            {"type": "user", "timestamp": "2026-11-14T08:00:03Z", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "a\nb xoxb-000-000-xxxxxxxxxxxxxxxxxxxxxxxx", "is_error": True}]}},
+            {"type": "assistant", "isSidechain": True, "message": {"content": [{"type": "text", "text": "sub"}]}}]
+    ev = ct.events_from_entries(ents)
+    assert [e["kind"] for e in ev] == ["you", "think", "say", "tool", "result"] and [e["n"] for e in ev] == [0, 1, 2, 3, 4]
+    assert ev[2]["text"] == "On it. token=[redacted]" and ev[3]["text"] == "$ ls -la" and ev[4]["tool"] == "Bash" and ev[4]["ok"] is False
+    assert "xoxb" not in ev[4]["text"] and "❌" in ct.render_text(ev[4:])
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "s.jsonl"
+        f.write_text("\n".join(json.dumps(e) for e in ents) + "\n{half a line")
+        pg = ct.page(f, None, tail=2)
+        assert [e["n"] for e in pg["events"]] == [3, 4] and pg["next"] == 4 and pg["total"] == 5
+        assert ct.page(f, 3)["events"][0]["n"] == 4 and ct.page(f, 4) == {"events": [], "next": 4, "total": 5}
+        assert ct.page(Path(d) / "missing.jsonl") == {"events": [], "next": -1, "total": 0}
+        fr = ct.page(f, None, from_ts="2026-11-14T08:00:02Z")
+        assert [e["n"] for e in fr["events"]] == [3, 4] and fr["next"] == 4 and ct.page(f, 4)["events"] == []
+
+
+@test
+async def test_trace_portal_auth_command_and_link():
+    import portal
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = new_bot(dd); b.projects_root = dd / "proj"
+        b.store.create_task("PROJ-7", "jira", "Seven", status="working")
+        b.store.update("PROJ-7", session_id="sess1")
+        import attach
+        f = attach.session_file(b.work_dir, "sess1", b.projects_root); f.parent.mkdir(parents=True)
+        f.write_text(json.dumps({"type": "assistant", "timestamp": "2026-11-14T08:00:02Z", "message": {"content": [{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "echo hi"}}]}}) + "\n")
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token"); b.portal = p
+        await p.start()
+        try:
+            tok = (dd / "portal.token").read_text().strip(); rk = p.trace_token()
+            assert rk != tok and len(rk) == 64
+            assert (await http(p.port, "GET", "/api/trace?id=PROJ-7"))[0] == 401
+            assert (await http(p.port, "GET", "/api/trace?id=PROJ-7", token="x" * 64))[0] == 401
+            for t in (tok, rk):
+                code, body = await http(p.port, "GET", "/api/trace?id=proj-7", token=t)
+                j = json.loads(body)
+                assert code == 200 and j["status"] == "working" and j["events"][0]["text"] == "$ echo hi" and j["next"] == 0
+            assert json.loads((await http(p.port, "GET", "/api/trace?id=PROJ-7&since=0", token=rk))[1])["events"] == []
+            assert (await http(p.port, "POST", "/api/text", {"text": "hi"}, token=rk))[0] == 401   # the read-only key can't write
+            code, body = await http(p.port, "GET", "/trace?task=PROJ-7")
+            assert code == 200 and b"/api/trace" in body and b"cdn" not in body.lower()
+            await b.on_command("/trace PROJ-7")
+            msg = b.tg.sent[-1][1]
+            assert "echo hi" in msg and f"#t={rk}" in msg and tok not in msg
+            await b.on_command("/trace NOPE"); assert "Usage: /trace" in b.tg.sent[-1][1]
+        finally:
+            await p.stop()
+
+
+@test
+async def test_portal_steps_from_events():
+    import portal
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d)); st = b.store
+        st.create_task("T-5", "adhoc", "Investigate the bug", status="working")
+        row = lambda: st.get("T-5")
+        assert [(x["state"], x["title"]) for x in portal.steps_of(st, row(), True)] == [("running", "Investigate the bug")]
+        st.add_event("T-5", "turn", "work -> done: Found the cause.")
+        st.add_event("T-5", "answer", "(chat) Owner says: yes go ahead and fix it")
+        st.add_event("T-5", "note", "deploy slot claimed: x")
+        s = portal.steps_of(st, row(), True)
+        assert [(x["state"], x["title"]) for x in s] == [("done", "Investigate the bug"), ("running", "yes go ahead and fix it")] and s[0]["result"] == "Found the cause."
+        st.add_event("T-5", "turn", "chat -> waiting: Which branch do you want?")
+        s = portal.steps_of(st, row(), False)
+        assert s[-1]["state"] == "waiting" and "Which branch" in s[-1]["result"]
+        st.add_event("T-5", "answer", "(chat) use main")
+        assert portal.steps_of(st, row(), False)[-1]["state"] == "open" and portal.steps_of(st, row(), True)[-1]["state"] == "running"
+        assert portal.task_view(b, row(), dt.datetime.now())["steps"][-1]["title"] == "use main"
+
+
+@test
+async def test_handoff_label_uses_description_when_no_ticket_id():
+    import handoff
+    import jira as jira_mod
+    assert handoff.describe("Hydrated path: assign module severities for community scans (PROJ-1581 follow-up)") == "Hydrated path, assign module severities for community scans"
+    assert handoff.describe("one two three four five six seven eight nine ten") == "one two three four five six seven eight…"
+    assert handoff.slack_text("U1", "T-3", ["L"], "Fix severities") == "<@U1> PR for Fix severities:\nL"
+    assert handoff.slack_text("U1", "PROJ-1", ["L"]) == "<@U1> PR PROJ-1:\nL" and handoff.slack_text("U1", "PROJ-1", ["L"], "PROJ-1") == "<@U1> PR PROJ-1:\nL"
+    assert handoff._who("T-3", "Fix severities") == {"username": "Owner (bot) · Fix severities"}
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d)); calls = []
+        b.store.create_task("PROJ-5", "jira", "x", status="review"); b.store.create_task("T-3", "adhoc", "Read-only investigation on dev-env", status="review")
+
+        async def title(u): calls.append(u); return "Always assign severities (PROJ-1581 follow-up)"
+        async def no_such_ticket(k): raise RuntimeError("Issue does not exist")
+        with patched((prs, "pr_title", title), (jira_mod, "review_state", no_such_ticket)):
+            assert await handoff.label(b.store, "PROJ-5", ["https://github.com/o/r/pull/1"]) == "PROJ-5" and calls == []
+            assert await handoff.label(b.store, "T-3", ["https://github.com/o/r/pull/1"]) == "Always assign severities"
+            assert await handoff.label(b.store, "T-3", ["https://github.com/o/r/pull/1"]) == "Always assign severities" and b.store.kv_get("slack_label:T-3") == "Always assign severities"   # remembered
+
+        async def boom(u): raise RuntimeError("gh down")
+        b.store.create_task("T-4", "adhoc", "Check the redis backlog today", status="review")
+        with patched((prs, "pr_title", boom), (jira_mod, "review_state", no_such_ticket)):
+            assert await handoff.label(b.store, "T-4", ["https://github.com/o/r/pull/2"]) == "Check the redis backlog today"
+
+
+@test
+async def test_handoff_leaves_closed_prs_out_of_jira_and_slack():
+    import handoff
+    import jira
+    A, B_ = "https://github.com/o/r/pull/71", "https://github.com/o/r/pull/70"
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("PROJ-1582", "jira", "x", status="pr_open")
+        b.store.kv_set_json("prs:PROJ-1582", [A, B_])
+        state = {A: ("OPEN", True), B_: ("CLOSED", False)}
+        calls = {"comment": [], "post": [], "ready": []}
+
+        async def p_state(u): return state[u]
+        async def p_ready(u): calls["ready"].append(u); state[u] = ("OPEN", False)
+        async def c_text(key): return ""
+        async def c_add(key, text): calls["comment"].append(text)
+        async def s_call(method, params=None, *, post=False):
+            if method == "conversations.history":
+                return {"ok": True, "messages": []}
+            if method == "chat.postMessage":
+                calls["post"].append(params["text"]); return {"ok": True}
+            raise AssertionError(method)
+        cfg = handoff.config
+        with patched((prs, "draft_state", p_state), (prs, "mark_ready", p_ready), (jira, "comments_text", c_text), (jira, "add_comment", c_add),
+                     (handoff, "slack_call", s_call), (cfg, "SLACK_BOT_TOKEN", "x"), (cfg, "SLACK_HANDOFF_CHANNEL", "C0123456"), (cfg, "SLACK_REVIEWER", "U999")):
+            links, res = await handoff.run_handoff(b.store, "PROJ-1582")
+            assert links == [A] and calls["comment"] == [f"PR: {A}"] and calls["post"] == [f"<@U999> PR PROJ-1582:\n{A}"], calls
+            assert res["closed"][0] == "skipped" and "#70" in res["closed"][1] and "closed" in handoff.summary("PROJ-1582", links, res)
+            # every PR closed: nothing is sent anywhere
+            state[A] = ("CLOSED", False); calls["comment"].clear(); calls["post"].clear()
+            links, res = await handoff.run_handoff(b.store, "PROJ-1582")
+            assert links == [] and list(res) == ["closed"] and calls["comment"] == [] and calls["post"] == []
+            # a PR whose state can't be read is kept, not dropped
+            async def flaky(u): raise RuntimeError("gh down")
+        with patched((prs, "draft_state", flaky)):
+            assert await handoff.drop_closed([A, B_]) == ([A, B_], [])
+
+
+@test
+async def test_handoff_moves_ticket_to_review_and_skips_non_jira_tasks():
+    import handoff
+    import jira
+    A = "https://github.com/o/r/pull/81"
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("PROJ-1560", "jira", "x", status="review"); b.store.update("PROJ-1560", pr_url=A)
+        b.store.create_task("T-9", "adhoc", "adhoc", status="review"); b.store.update("T-9", pr_url=A)
+        cur = {"status": "BE/FE - OWNER", "assignee": "me"}; updates = []; comments = []
+
+        async def twg(*args):
+            if args[:3] == ("jira", "workitem", "get"):
+                return {"data": {"items": [{"input": args[3], "ok": True, "data": {"key": args[3], "fields": {"status": {"name": cur["status"]}, "assignee": {"accountId": cur["assignee"]}}}}]}}
+            if args[:3] == ("jira", "workitem", "update"):
+                updates.append(args[3:])
+                a = list(args)
+                if "--status" in a: cur["status"] = a[a.index("--status") + 1]
+                if "--assignee" in a: cur["assignee"] = a[a.index("--assignee") + 1]
+                return {}
+            raise AssertionError(args)
+
+        async def p_state(u): return ("OPEN", False)
+        async def c_text(k): return ""
+        async def c_add(k, t): comments.append(k)
+        cfg = handoff.config
+        with patched((jira, "twg_json", twg), (prs, "draft_state", p_state), (jira, "comments_text", c_text), (jira, "add_comment", c_add),
+                     (cfg, "SLACK_BOT_TOKEN", ""), (cfg, "JIRA_REVIEW_MOVE", True), (cfg, "JIRA_REVIEW_STATUS", "PR Reviewing"), (cfg, "JIRA_REVIEWER_ID", "acct-reviewer")):
+            _, res = await handoff.run_handoff(b.store, "PROJ-1560")
+            assert res["move"][0] == "done" and "BE/FE - OWNER -> PR Reviewing" in res["move"][1] and cur == {"status": "PR Reviewing", "assignee": "acct-reviewer"}
+            assert updates == [("--id", "PROJ-1560", "--status", "PR Reviewing", "--assignee", "acct-reviewer")] and comments == ["PROJ-1560"]
+            _, res = await handoff.run_handoff(b.store, "PROJ-1560")          # second tap changes nothing
+            assert res["move"][0] == "already done" and len(updates) == 1
+            cur["assignee"] = "me"                                           # someone reassigned it: only the assignee is put back
+            _, res = await handoff.run_handoff(b.store, "PROJ-1560")
+            assert updates[-1] == ("--id", "PROJ-1560", "--assignee", "acct-reviewer") and res["move"][0] == "done"
+            n_comments = len(comments)
+            async def t_none(u): return "tidy up the logging"
+            with patched((prs, "pr_title", t_none)):                          # adhoc task, no ticket anywhere: skipped, not failed
+                _, res = await handoff.run_handoff(b.store, "T-9")
+            assert res["jira"][0] == "skipped" and res["move"][0] == "skipped" and len(updates) == 2 and len(comments) == n_comments
+            b.store.create_task("T-10", "adhoc", "adhoc two", status="review"); b.store.update("T-10", pr_url=A)
+            cur.update(status="BE/FE - OWNER", assignee="me")
+            async def t_key(u): return "PROJ-1560: do the thing"                 # the ticket key is in the PR title and the ticket exists
+            with patched((prs, "pr_title", t_key)):
+                _, res = await handoff.run_handoff(b.store, "T-10")
+            assert res["jira"][0] == "done" and "PROJ-1560" in res["jira"][1] and res["move"][0] == "done" and cur["status"] == "PR Reviewing"
+            assert comments[-1] == "PROJ-1560" and b.store.kv_get("jira_key:T-10") == "PROJ-1560"
+        assert "Jira status & assignee" in handoff.summary("PROJ-1560", [A], {"move": ("done", "x")})
+
+
+@test
+async def test_done_tasks_with_open_prs_are_listed():
+    import portal
+    A, B_, C = (f"https://github.com/o/r/pull/{n}" for n in (91, 92, 93))
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d)); st = b.store
+        st.create_task("PROJ-20", "jira", "done, one PR open", status="done"); st.update("PROJ-20", pr_url=A, done_at=dt.datetime.now().isoformat(sep=" ", timespec="seconds")); st.kv_set_json("prs:PROJ-20", [B_])
+        st.create_task("PROJ-21", "jira", "done, all merged", status="done"); st.update("PROJ-21", pr_url=C, done_at=dt.datetime.now().isoformat(sep=" ", timespec="seconds"))
+        st.create_task("PROJ-22", "jira", "still in review", status="review"); st.update("PROJ-22", pr_url=A)
+        st.create_task("PROJ-23", "jira", "done long ago", status="done"); st.update("PROJ-23", pr_url=A, done_at="2020-01-01 00:00:00")
+        states = {A: ("OPEN", True), B_: ("MERGED", False), C: ("MERGED", False)}; reads = []
+
+        async def ds(u): reads.append(u); return states[u]
+        with patched((prs, "draft_state", ds)):
+            assert await b.scan_done_prs() == 3 and sorted(reads) == sorted([A, B_, C])      # only the recent done tasks' PRs
+            reads.clear(); assert await b.scan_done_prs() == 1 and reads == [A]              # merged ones are never read again
+        v = portal.done_open_view(b, dt.datetime.now())
+        assert [(x["id"], x["prs"]) for x in v] == [("PROJ-20", [{"url": A, "draft": True}])]
+        assert portal.snapshot(b)["done_open"] == v
+        states[A] = ("MERGED", False)
+        with patched((prs, "draft_state", ds)):
+            await b.scan_done_prs()
+        assert portal.done_open_view(b, dt.datetime.now()) == []
+        async def boom(u): raise RuntimeError("gh down")
+        st.create_task("PROJ-24", "jira", "x", status="done"); st.update("PROJ-24", pr_url="https://github.com/o/r/pull/94")
+        with patched((prs, "draft_state", boom)):
+            assert await b.scan_done_prs() == 0                                              # a failing read never raises
+
+
+@test
+async def test_dashboard_actions():
+    import portal
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d); b = new_bot(dd)
+        for tid, status in (("T-1", "review"), ("T-2", "done"), ("PROJ-30", "triaged")):
+            b.store.create_task(tid, "adhoc" if tid.startswith("T-") else "jira", f"task {tid}", status=status)
+        b.store.update("T-1", pr_url="https://github.com/o/r/pull/5")
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token"); b.portal = p
+        await p.start()
+        try:
+            tok = (dd / "portal.token").read_text().strip(); port = p.port
+            async def post(body, hdr=None, token=None):
+                import asyncio as _a
+                r, w = await _a.open_connection("127.0.0.1", port)
+                raw = json.dumps(body).encode(); h = {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "Content-Length": str(len(raw)), **(hdr or {})}
+                if token: h["Authorization"] = "Bearer " + token
+                w.write(("POST /api/act HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h.items()) + "\r\n").encode() + raw); await w.drain()
+                data = await r.read(); w.close()
+                head, _, rest = data.partition(b"\r\n\r\n")
+                return int(head.split()[1]), json.loads(rest or b"{}")
+            ui = {"Sec-Fetch-Site": "same-origin", "X-Workbot-UI": "1"}
+            assert (await post({"action": "done", "task": "T-1"}))[0] == 401                                   # no token, no browser proof
+            assert (await post({"action": "done", "task": "T-1"}, {"Sec-Fetch-Site": "cross-site", "X-Workbot-UI": "1"}))[0] == 401
+            assert (await post({"action": "done", "task": "T-1"}, {"Sec-Fetch-Site": "same-origin"}))[0] == 401   # missing custom header
+            assert (await post({"action": "done", "task": "T-1"}, {**ui, "Origin": "http://evil.example"}))[0] == 401
+            assert b.store.get("T-1")["status"] == "review"
+            code, j = await post({"action": "done", "task": "t-1"}, ui)
+            assert code == 200 and j["ok"] and b.store.get("T-1")["status"] == "done"
+            assert (await post({"action": "reopen", "task": "T-1"}, ui))[1]["ok"] and b.store.get("T-1")["status"] == "pr_open" and b.store.get("T-1")["done_at"] is None
+            assert (await post({"action": "reopen", "task": "T-1"}, ui))[1]["ok"] is False                        # not done any more
+            j = (await post({"action": "start", "task": "T-1"}, ui))[1]
+            assert j["ok"] and any(t.task_id == "T-1" for t in b.turns)
+            assert (await post({"action": "start", "task": "T-1"}, ui))[1]["ok"] is False                         # already queued
+            assert (await post({"action": "start", "task": "T-2"}, ui))[1]["message"] == "it is done: reopen it first"
+            assert (await post({"action": "start", "task": "PROJ-30"}, ui))[1]["ok"] and any(t.task_id == "PROJ-30" for t in b.turns)
+            assert (await post({"action": "stop", "task": "T-1"}, ui))[1]["ok"] is False                          # nothing live to stop
+            assert (await post({"action": "pause"}, ui))[1]["ok"] and b.paused and (await post({"action": "unpause"}, tok and {} , tok))[1]["ok"] and not b.paused
+            b.store.create_task("PROJ-31", "jira", "x", status="triaged")
+            assert (await post({"action": "skip", "task": "PROJ-31"}, ui))[1]["ok"] and b.store.get("PROJ-31")["status"] == "skipped"
+            assert (await post({"action": "explode", "task": "T-1"}, ui))[1]["message"] == "unknown action"
+            assert (await post({"action": "done", "task": "NOPE"}, ui))[1]["message"] == "no task matches"
+            assert portal.snapshot(b)["tasks"][0].keys() >= {"handed_off"}
+        finally:
+            await p.stop()
+
+
+@test
+async def test_gh_retries_with_the_other_account_for_reads_and_writes():
+    seen = []
+
+    async def fake_gh(args, env=None):
+        tok = (env or {}).get("GH_TOKEN", "active")
+        seen.append((tuple(args[:2]), tok))
+        if args[:2] == ["auth", "status"]:
+            return 0, "github.com\n  ✓ Logged in to github.com account example-user (keyring)\n  - Active account: true\n  ✓ Logged in to github.com account example-user-work (keyring)\n  - Active account: false\n", ""
+        if args[:2] == ["auth", "token"]:
+            return 0, "tok-" + args[3] + "\n", ""
+        if tok == "tok-example-user-work":
+            return 0, '{"state":"OPEN","isDraft":true}', ""
+        return 1, "", "GraphQL: Could not resolve to a Repository with the name 'example-org/autofile'. (repository)"
+    with patched((prs, "_gh", fake_gh)):
+        assert json.loads(await prs._gh_read(["pr", "view", "u"]))["state"] == "OPEN"             # read falls back
+        rc, _, _ = await prs._gh_retry(["pr", "ready", "https://github.com/example-org/autofile/pull/105"])   # a write falls back too (was the bug)
+        assert rc == 0
+    assert [x for x in seen if x[0] == ("pr", "ready")] == [(("pr", "ready"), "active"), (("pr", "ready"), "tok-example-user-work")], seen
+    assert not any(x[1] == "tok-example-user" for x in seen)                                  # never retries with the account already active
+
+    async def always_missing(args, env=None):
+        if args[:2] == ["auth", "status"]: return 0, "", ""
+        if args[:2] == ["auth", "token"]: return 0, "t\n", ""
+        return 1, "", "HTTP 404: Not Found"
+    assert '_gh_retry(["pr", "ready", url])' in Path(prs.__file__).read_text()                         # mark_ready goes through the retry (an older test replaces the function object)
+    with patched((prs, "_gh", always_missing)):
+        rc, _, err = await prs._gh_retry(["pr", "ready", "u"])
+        assert rc == 1 and "404" in err                                                                # tried every other account, still not visible: the failure surfaces
+    async def other_error(args, env=None): return 1, "", "network timeout"
+    calls = []
+    async def counting(args, env=None): calls.append(args[:2]); return 1, "", "error connecting to api.github.com"
+    with patched((prs, "_gh", counting)):
+        try:
+            await prs._gh_read(["pr", "view", "u"]); assert False
+        except RuntimeError: pass
+    assert calls == [["pr", "view"]]                                                              # a non-"not found" error is not retried
 
 
 if __name__ == "__main__":
