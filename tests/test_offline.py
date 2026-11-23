@@ -3885,6 +3885,16 @@ async def test_multi_pr_task_closes_only_when_all_prs_merged():
         with patched((prs, "draft_state", ds)):
             assert await b.close_if_all_prs_merged("PROJ-9") is False
         assert b.store.get("PROJ-9")["status"] == "review"
+        # one-PR task left in review (T-3/T-6 on 2026-11-23): closes once merged, but not while it is running/queued
+        b.store.create_task("T-3", "adhoc", "three", status="review")
+        b.store.update("T-3", pr_url=C)
+        states[C] = "MERGED"
+        b.slots["T-3"] = object()
+        with patched((prs, "draft_state", ds)):
+            assert await b.close_if_all_prs_merged("T-3") is False
+            b.slots.clear()
+            await b.check_prs()
+        assert b.store.get("T-3")["status"] == "done" and "The PR is merged" in b.tg.last()
 
 
 def test_slack_pr_view_state_mapping():

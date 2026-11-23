@@ -125,6 +125,7 @@ def estimate_cost(usage: dict | None, model: str = MODEL) -> float:
 
 PR_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 PARALLEL_RE = re.compile(r"\b(in parallel|parallel(ly)?|parallel process|meanwhile|side by side|at the same time|simultaneous(ly)?|alongside)\b", re.I)
+PR_CLOSE_STATUSES = ("pr_open", "review", "waiting", "job_wait", "deploy_wait", "error", "interrupted")
 JOB_CHECK_HEAD = "Check on the long-running job you were waiting for"
 JOB_CHECK_BODY = ("Look at it once (no sleeping or polling loops). If it is still running, reply with one or two lines of "
                   "progress and end again with state=job_wait and a fresh check=<minutes> estimate. If it finished or "
@@ -2381,8 +2382,11 @@ class Bot:
             await self.scan_done_prs()
         except Exception as e:  # noqa: BLE001
             log.warning("done-task PR scan failed: %s", short(e, 160))
-        for t in self.store.by_status("pr_open", "review"):
-            if len(self.store.pr_urls(t["id"])) > 1:
+        # every open, idle task with PRs (2026-11-23: one-PR tasks left in review stayed on his board after merging;
+        # only multi-PR ones were checked). A one-PR pr_open task is apply_pr_snapshot's job.
+        for t in self.store.by_status(*PR_CLOSE_STATUSES):
+            n = len(self.store.pr_urls(t["id"]))
+            if n and not (n == 1 and t["status"] == "pr_open"):
                 try:
                     await self.close_if_all_prs_merged(t["id"])
                 except Exception as e:  # noqa: BLE001
@@ -2420,8 +2424,10 @@ class Bot:
         stops at the first PR still open, so a pass costs one `gh` call until that one merges."""
         urls = self.store.pr_urls(tid)
         t = self.store.get(tid)
-        if len(urls) < 2 or t is None or t["status"] in CLOSED:
+        if not urls or t is None or t["status"] in CLOSED or t["status"] not in PR_CLOSE_STATUSES:
             return False
+        if tid in self.slots or any(x.task_id == tid for x in self.turns):
+            return False                                  # he's still working on it (e.g. a follow-up after a merge)
         key = f"prs_settled:{tid}"
         settled: dict = self.store.kv_json(key, None) or {}
         for u in urls:
@@ -2441,8 +2447,11 @@ class Bot:
         self.store.set_status(tid, "done")
         self.store.add_event(tid, "pr", f"all {len(urls)} PRs settled ({len(merged)} merged, {closed} closed without merge)")
         await self.release_task(tid, "merged")
-        await self.say(tid, f"🎉 All {len(urls)} PRs are in ({len(merged)} merged"
-                            + (f", {closed} closed without merge" if closed else "") + "). I've marked the task done.", kind="pr")
+        if len(urls) == 1:
+            await self.say(tid, f"🎉 The PR is merged ({urls[0]}). I've marked the task done.", kind="pr")
+        else:
+            await self.say(tid, f"🎉 All {len(urls)} PRs are in ({len(merged)} merged"
+                                + (f", {closed} closed without merge" if closed else "") + "). I've marked the task done.", kind="pr")
         return True
 
     async def slack_sync(self) -> None:
