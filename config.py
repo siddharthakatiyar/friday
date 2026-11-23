@@ -103,3 +103,4 @@ JIRA_POLL_SECONDS = int(os.environ.get("WORKBOT_JIRA_POLL", "300") or 300)   # b
 LID_AWAKE = os.environ.get("WORKBOT_LID_AWAKE", "1") != "0"                      # keep awake with the lid closed (power.py)
 LID_AWAKE_MIN_BATTERY = int(os.environ.get("WORKBOT_LID_AWAKE_MIN_BATTERY", "20") or 20)  # on battery at/below this %, allow sleep
 SLACK_TEST_NOTES = os.environ.get("WORKBOT_SLACK_TEST_NOTES", "0") == "1"            # attach <TID>-testing.md in the hand-off thread
+LEARN = os.environ.get("WORKBOT_LEARN", "1").strip().lower() not in ("0", "false", "no", "off")   # write lessons to state/notes after tasks

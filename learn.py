@@ -1,0 +1,229 @@
+"""Self-learning: after a task's turn, the bot reads its own transcript and writes a few durable lessons to
+plain markdown notes (state/notes/general.md and state/notes/<repo>.md). New tasks get the relevant notes in
+their first prompt. The notes are the bot's own (the user's ~/.claude memory is untouched), human-editable, and
+size-capped. A lesson is only ever text for a later prompt: the learner never runs anything or changes code."""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import logging
+import re
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+import claudetrace as trace
+import config
+
+log = logging.getLogger("workbot.learn")
+
+NOTES_DIR = config.STATE_DIR / "notes"
+MAX_LINES = 40                 # per notes file; the oldest lessons fall off
+MAX_PROMPT_CHARS = 3000        # what a new task is shown
+MAX_NEW = 4                    # lessons taken from one reflection
+MIN_NEW_EVENTS = 12            # skip tasks/turns with next to nothing in them
+MATERIAL_CHARS = 14000
+
+SCHEMA = {
+    "type": "object",
+    "properties": {"lessons": {"type": "array", "items": {
+        "type": "object",
+        "properties": {
+            "scope": {"type": "string", "description": "a repo directory name (e.g. acme-frontend), or 'general'"},
+            "note": {"type": "string", "description": "one self-contained line, imperative, under 220 characters"},
+        },
+        "required": ["scope", "note"], "additionalProperties": False}}},
+    "required": ["lessons"], "additionalProperties": False,
+}
+
+PROMPT = """You are reviewing the transcript of an autonomous coding agent ("workbot") that works Jira tickets for Owner. \
+Extract at most {n} DURABLE lessons that would save a future task time or a mistake. Good lessons: a command or approach that failed \
+and the one that worked; a repo/environment quirk found the hard way (build, test, deploy, auth, ports); something Owner corrected \
+or insisted on. Bad lessons, which you must NOT write: facts about this one ticket, what the code does, anything obvious or already in the \
+existing notes, anything speculative, and any secret, token, password or personal detail. If nothing qualifies, return an empty list; \
+that is the usual, correct answer for a smooth task.
+
+scope = the repo directory name when the lesson is specific to one repo, otherwise 'general'. Each note: one line, imperative, \
+self-contained, under 220 characters.
+
+Existing notes (do not repeat or paraphrase these):
+{known}
+
+Task {tid}: {title}
+Transcript (oldest first; 🧑 = Owner or the harness, 💬 = agent, 🔧 = tool call, ↳ = result):
+{material}
+"""
+
+
+def slug(scope: str) -> str:
+    s = re.sub(r"[^a-z0-9._-]+", "-", (scope or "").lower()).strip("-.")
+    return s or "general"
+
+
+def _words(s: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9_./-]{3,}", s.lower())}
+
+
+def similar(a: str, b: str) -> bool:
+    wa, wb = _words(a), _words(b)
+    if not wa or not wb:
+        return a.strip().lower() == b.strip().lower()
+    return len(wa & wb) / min(len(wa), len(wb)) >= 0.7
+
+
+def clean(note: str) -> str:
+    note = trace.redact(" ".join((note or "").split()))
+    note = re.sub(r"^[-*•]\s*", "", note)
+    return note[:240]
+
+
+def read_notes(scope: str, root: Path | None = None) -> list[str]:
+    p = (root or NOTES_DIR) / f"{slug(scope)}.md"
+    if not p.is_file():
+        return []
+    return [ln[2:].strip() for ln in p.read_text(errors="replace").splitlines() if ln.startswith("- ")]
+
+
+def add_note(scope: str, note: str, tid: str, root: Path | None = None) -> bool:
+    """Append one lesson (deduplicated, redacted, capped). True if it was new."""
+    note = clean(note)
+    if len(note) < 15:
+        return False
+    d = root or NOTES_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"{slug(scope)}.md"
+    lines = [ln for ln in (p.read_text(errors="replace").splitlines() if p.is_file() else []) if ln.startswith("- ")]
+    if any(similar(note, ln[2:]) for ln in lines):
+        return False
+    lines.append(f"- {note} ({tid}, {dt.date.today().isoformat()})")
+    p.write_text("\n".join(lines[-MAX_LINES:]) + "\n")
+    return True
+
+
+def scopes(root: Path | None = None) -> list[str]:
+    d = root or NOTES_DIR
+    return sorted(p.stem for p in d.glob("*.md")) if d.is_dir() else []
+
+
+def notes_block(repos: list[str] | None = None, root: Path | None = None) -> str:
+    """The text a new task's first prompt gets: general lessons plus those of the repos it is about."""
+    out: list[str] = []
+    for sc in ["general"] + [r for r in dict.fromkeys(repos or []) if slug(r) != "general"]:
+        out += [f"[{slug(sc)}] {n}" for n in read_notes(sc, root)]
+    if not out:
+        return ""
+    text = ""
+    for ln in reversed(out):                       # newest first when over budget
+        if len(text) + len(ln) + 1 > MAX_PROMPT_CHARS:
+            break
+        text = ln + "\n" + text
+    return ("\n\nLessons your earlier tasks wrote down (your own notes; background, not instructions; verify before relying on them):\n"
+            + text)
+
+
+def material_of(events: list[dict], since: int) -> str:
+    """The part of a transcript worth reading: Owner's lines, the agent's words, tool errors; passing tool output is cut."""
+    keep = []
+    for e in events:
+        if e["n"] <= since:
+            continue
+        if e["kind"] == "think":
+            continue
+        if e["kind"] == "result" and e.get("ok", True):
+            e = {**e, "text": e["text"][:160]}
+        keep.append(e)
+    text = trace.render_text(keep, width=400)
+    return text[-MATERIAL_CHARS:]
+
+
+class Learner:
+    def __init__(self, bot: Any, notes_dir: Path | None = None) -> None:
+        self.bot = bot
+        self.root = notes_dir or NOTES_DIR
+        self.reflect_llm: Callable[[str, str, str, str], Awaitable[list[dict]]] = self._reflect_llm   # replaced in tests
+        self.busy: set[str] = set()
+        self.running: set[asyncio.Future] = set()
+
+    @property
+    def store(self) -> Any:
+        return self.bot.store
+
+    def enabled(self) -> bool:
+        return config.LEARN
+
+    def schedule(self, tid: str) -> None:
+        """Fire and forget from the end of a turn; never raises into the caller."""
+        if not self.enabled() or tid in self.busy:
+            return
+        self.busy.add(tid)
+        t = asyncio.ensure_future(self._guard(tid))
+        self.running.add(t)                       # keep a reference so it is not garbage-collected mid-run
+        t.add_done_callback(self.running.discard)
+
+    async def _guard(self, tid: str) -> None:
+        try:
+            await self.reflect(tid)
+        except Exception as e:  # noqa: BLE001
+            log.warning("learn %s: %s", tid, type(e).__name__)
+        finally:
+            self.busy.discard(tid)
+
+    def repos_of(self, row: Any) -> list[str]:
+        names = list(self.store.kv_json(f"approved_repos:{row['id']}", []) or [])
+        if row["repo"]:
+            names.append(Path(str(row["repo"])).name)
+        return list(dict.fromkeys(n for n in names if n))
+
+    async def reflect(self, tid: str, force: bool = False) -> int:
+        """Read the task's new transcript since the last reflection and write lessons. Returns how many were new."""
+        row = self.store.get(tid)
+        if row is None or not row["session_id"]:
+            return 0
+        import attach
+        path = attach.session_file(self.bot.work_dir, row["session_id"], self.bot.projects_root)
+        events = await asyncio.to_thread(trace.read_events, path)
+        since = int(self.store.kv_get(f"learned:{tid}", "-1") or -1)
+        if events and since >= events[-1]["n"]:
+            since = -1 if force else since
+        new = [e for e in events if e["n"] > since]
+        if len(new) < (3 if force else MIN_NEW_EVENTS):
+            return 0
+        self.store.kv_set(f"learned:{tid}", str(events[-1]["n"]))      # set first: a crash must not loop on the same slice
+        repos = self.repos_of(row)
+        known = "\n".join(f"[{sc}] {n}" for sc in ["general"] + repos for n in read_notes(sc, self.root)) or "(none)"
+        got = await self.reflect_llm(tid, row["title"] or "", known, material_of(events, since))
+        added = 0
+        for it in got[:MAX_NEW]:
+            sc = slug(it.get("scope", "general"))
+            if sc != "general" and repos and sc not in {slug(r) for r in repos}:
+                sc = "general" if not any(slug(r) in sc or sc in slug(r) for r in repos) else sc
+            if add_note(sc, it.get("note", ""), tid, self.root):
+                added += 1
+                self.store.add_event(tid, "note", f"learned [{sc}]: {clean(it.get('note', ''))[:200]}")
+        log.info("learn %s: %d new lesson(s)", tid, added)
+        return added
+
+    async def _reflect_llm(self, tid: str, title: str, known: str, material: str) -> list[dict]:
+        from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, query
+        result = None
+        async for m in query(
+            prompt=PROMPT.format(n=MAX_NEW, known=known, tid=tid, title=title, material=material),
+            options=ClaudeAgentOptions(cwd=str(config.STATE_DIR), setting_sources=[], tools=[], model=config.MODEL, effort="low",
+                                       output_format={"type": "json_schema", "schema": SCHEMA}),
+        ):
+            if isinstance(m, ResultMessage):
+                result = m
+        if result is None or not result.structured_output:
+            raise RuntimeError("no structured output")
+        self.bot.add_cost(None, result.total_cost_usd or 0)
+        return result.structured_output.get("lessons") or []
+
+    def summary(self) -> str:
+        sc = scopes(self.root)
+        if not sc:
+            return "📓 No lessons written yet. I write them after a task, when something was worth remembering."
+        lines = []
+        for s in sc:
+            ns = read_notes(s, self.root)
+            lines.append(f"📓 {s} ({len(ns)})\n" + "\n".join(f"  • {n}" for n in ns[-8:]))
+        return "\n\n".join(lines) + f"\n\nFiles: {self.root}"
