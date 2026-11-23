@@ -4549,6 +4549,29 @@ async def test_attach_session_as_new_job_and_picker():
             attach.in_use = orig
 
 
+@test
+def test_attach_in_use_ignores_background_shells_of_the_session():
+    import attach, subprocess as sp
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / f"{SID}.jsonl"
+        f.write_text("{}\n")
+        os.utime(f, (time.time() - 3600, time.time() - 3600))
+        real = sp.run
+        def fake(cmd, **kw):
+            out = "" if cmd[0] == "lsof" else (f" 11 npx next dev NODE_OPTIONS=--require /tmp/{SID}/scratchpad/hook.js\n"
+                                                 f" 12 /bin/bash -c tail -f /tmp/{SID}/tasks/x.output\n")
+            return sp.CompletedProcess(cmd, 0, out, "")
+        sp.run = fake
+        try:
+            assert attach.in_use(f, SID) is None
+            sp.run = lambda cmd, **kw: sp.CompletedProcess(cmd, 0, "" if cmd[0] == "lsof" else f" 13 claude --resume {SID}\n", "")
+            assert "started with this session id" in attach.in_use(f, SID)
+            os.utime(f, None)
+            assert "written to" in attach.in_use(f, SID)
+        finally:
+            sp.run = real
+
+
 # ── steering: his message reaches the RUNNING turn instead of waiting for it to end ──
 async def _steer_setup(d):
     from claude_agent_sdk import SystemMessage, UserMessage
