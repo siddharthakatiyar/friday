@@ -5,11 +5,13 @@ import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 import repoguard
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+RECENT_WRITE_S = 120
 _CWD = re.compile(r'"cwd"\s*:\s*"([^"]+)"')
 _TS = re.compile(r'"timestamp"\s*:\s*"([^"]+)"')
 _ASSISTANT = re.compile(r'"type"\s*:\s*"assistant"')
@@ -27,6 +29,14 @@ def session_file(work_dir: Path, sid: str, projects_root: Path | None = None) ->
 
 def in_use(path: Path, sid: str) -> str | None:
     """Reason string if a running process has the session open (lsof, or a process started with its id)."""
+    try:
+        age = time.time() - path.stat().st_mtime
+    except OSError:
+        age = 1e9
+    if age < RECENT_WRITE_S:
+        # an interactive `claude` started fresh has no session id on its command line and doesn't hold the file open,
+        # so a write this recent is the only sign it is live
+        return f"it was written to {int(age)}s ago"
     r = subprocess.run(["lsof", "-t", str(path)], capture_output=True, text=True, timeout=15)
     pids = [p for p in r.stdout.split() if p.isdigit() and int(p) != os.getpid()]
     if pids:
@@ -94,3 +104,81 @@ def scan_session(path: Path, work_dir: Path) -> dict:
     repos = sorted({r for c in cwds if (r := cwd_to_repo(c, work_dir))})
     return {"repos": repos, "cwds": sorted(cwds), "lines": n, "last_ts": last_ts, "summary": summary[:3000],
             "context_tokens": ctx, "size": path.stat().st_size}
+
+
+_SID_PREFIX = re.compile(r"^[0-9a-f]{6,}(-[0-9a-f-]*)?$")
+
+
+def looks_like_sid(s: str) -> bool:
+    return bool(UUID.match(s) or _SID_PREFIX.match(s))
+
+
+def resolve_sid(work_dir: Path, s: str, projects_root: Path | None = None) -> tuple[str | None, str]:
+    """Full uuid for a uuid or a unique prefix (>= 6 hex chars) of a session in the bot's project dir; (None, why) else."""
+    s = s.strip().lower()
+    if UUID.match(s):
+        return s, ""
+    if not _SID_PREFIX.match(s):
+        return None, "that isn't a session id"
+    hits = [p.stem for p in project_dir(work_dir, projects_root).glob(f"{s}*.jsonl")]
+    if len(hits) == 1:
+        return hits[0], ""
+    return None, ("no session starts with " + s) if not hits else f"{len(hits)} sessions start with {s}; give more of it"
+
+
+def first_prompt(path: Path, limit: int = 400) -> str:
+    """The session's first real typed prompt (skips tool results, system reminders, command wrappers)."""
+    with path.open(errors="replace") as fh:
+        for i, line in enumerate(fh):
+            if i > 400:
+                break
+            if '"type":"user"' not in line.replace(" ", ""):
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if obj.get("isSidechain") or obj.get("isMeta"):
+                continue
+            c = (obj.get("message") or {}).get("content")
+            texts = [c] if isinstance(c, str) else [b.get("text", "") for b in c or [] if isinstance(b, dict) and b.get("type") == "text"]
+            for t in texts:
+                t = t.strip()
+                if t and not t.startswith("<") and not t.startswith("This session is being continued"):
+                    return t[:limit]
+    return ""
+
+
+_ENTRY = re.compile(r'"entrypoint"\s*:\s*"([^"]+)"')
+
+
+def started_by_bot(path: Path) -> bool:
+    """The session's FIRST entrypoint is the Agent SDK (the bot's own task/side-job sessions); his are "cli"."""
+    with path.open(errors="replace") as fh:
+        for i, line in enumerate(fh):
+            m = _ENTRY.search(line)
+            if m:
+                return m.group(1).startswith("sdk")
+            if i > 200:
+                break
+    return False
+
+
+def recent_sessions(work_dir: Path, exclude: set[str], limit: int = 5, projects_root: Path | None = None,
+                    min_bytes: int = 20_000) -> list[dict]:
+    """His most recently active Claude Code sessions in the bot's project dir (newest first), minus `exclude`
+    (sessions tasks already own) and tiny ones: [{sid, mtime, prompt}]."""
+    files = [p for p in project_dir(work_dir, projects_root).glob("*.jsonl")
+             if UUID.match(p.stem) and p.stem not in exclude and p.stat().st_size >= min_bytes]
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    out = []
+    for p in files:
+        if started_by_bot(p):
+            continue
+        prompt = first_prompt(p)
+        if not prompt:
+            continue
+        out.append({"sid": p.stem, "mtime": p.stat().st_mtime, "prompt": prompt})
+        if len(out) >= limit:
+            break
+    return out

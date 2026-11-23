@@ -1452,16 +1452,24 @@ async def test_attach_session():
         b.work_dir, b.projects_root = work, proj
         b.store.create_task("PROJ-1557", "jira", "acme-logs rollout", status="triaged")
         await b.on_command("/attach PROJ-1557 not-a-uuid")
-        assert "usage: /attach" in b.tg.last()
+        assert "can't attach" in b.tg.last()
         await b.on_command(f"/attach PROJ-1557 {'0' * 8}-0000-0000-0000-{'0' * 12}")
         assert "no session file" in b.tg.last()
         orig = attach.in_use
         attach.in_use = lambda path, sid: "open by pid 123"
-        await b.on_command(f"/attach PROJ-1557 {SID}")
-        assert "in use" in b.tg.last() and b.store.get("PROJ-1557")["session_id"] is None
-        attach.in_use = lambda path, sid: None
-        await b.on_command(f"/attach PROJ-1557 {SID}")
+        old_poll, botmod.ATTACH_POLL = botmod.ATTACH_POLL, 0.02
+        await b.on_command(f"/attach {SID[:8]} proj-1557")                     # either order, short id
+        assert "still open" in b.tg.last() and b.store.get("PROJ-1557")["session_id"] is None and "PROJ-1557" in b.attach_waits
+        await asyncio.sleep(0.06)
+        assert b.store.get("PROJ-1557")["session_id"] is None                   # still open: keeps waiting
+        attach.in_use = lambda path, sid: None                                 # he closed it: attaches by itself
+        for _ in range(50):
+            if b.store.get("PROJ-1557")["session_id"]:
+                break
+            await asyncio.sleep(0.02)
+        botmod.ATTACH_POLL = old_poll
         attach.in_use = orig
+        assert not b.attach_waits
         r = b.store.get("PROJ-1557")
         assert r["session_id"] == SID and r["status"] == "waiting" and not b.turns             # waiting, not auto-started
         assert b.approved_repos("PROJ-1557") == {"alpha", "beta"} and b.plan_proposed("PROJ-1557")
@@ -1494,7 +1502,7 @@ async def test_attach_session():
         assert "running or queued" in b.tg.last()
         b.slots.clear()
         await b.on_command(f"/attach nope {SID}")
-        assert "unknown task" in b.tg.last()
+        assert "already attached to PROJ-1557" in b.tg.last()
 
 
 @test
@@ -4454,6 +4462,154 @@ async def test_gh_retries_with_the_other_account_for_reads_and_writes():
         except RuntimeError: pass
     assert calls == [["pr", "view"]]                                                              # a non-"not found" error is not retried
 
+
+@test
+async def test_learn_writes_dedupes_and_feeds_new_tasks():
+    import learn
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d) / "notes"
+        assert learn.add_note("acme-frontend", "Run next dev on the fixed port 3001; never fall back to a free port.", "T-1", root)
+        assert not learn.add_note("acme-frontend", "run next dev on the fixed port 3001, never fall back to a free port", "T-2", root)   # near-duplicate
+        assert not learn.add_note("general", "too short", "T-1", root)
+        assert learn.add_note("general", "Token ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx must not be kept in notes at all.", "T-1", root)
+        assert "ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" not in "".join((root / f).read_text() for f in ("general.md",))   # redacted
+        for i in range(60):
+            learn.add_note("big", " ".join(f"tok{i}x{j}" for j in range(6)), "T-1", root)
+        assert len(learn.read_notes("big", root)) == learn.MAX_LINES                                          # capped, oldest dropped
+        blk = learn.notes_block(["acme-frontend"], root)
+        assert "[acme-frontend]" in blk and "[general]" in blk and "not instructions" in blk and "big" not in blk
+        assert len(blk) < learn.MAX_PROMPT_CHARS + 400
+        assert learn.notes_block(["nope"], Path(d) / "empty") == ""
+
+    # reflect(): reads the transcript, asks the model, writes the lessons, and does not repeat itself
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d)); L = b.learner; L.root = Path(d) / "notes"
+        proj = Path(d) / "proj"; proj.mkdir(); b.projects_root = proj
+        import attach
+        b.store.create_task("T-9", "adhoc", "x", {"description": "x"}); b.store.update("T-9", session_id="S9")
+        b.store.kv_set_json("approved_repos:T-9", ["acme-frontend"])
+        lines = []
+        for i in range(8):
+            lines.append({"type": "user", "timestamp": f"2026-01-01T00:00:{i:02d}Z", "message": {"content": f"please do step {i}"}})
+            lines.append({"type": "assistant", "timestamp": f"2026-01-01T00:01:{i:02d}Z", "message": {"content": [{"type": "text", "text": f"doing {i}"}]}})
+        f = attach.session_file(b.work_dir, "S9", b.projects_root); f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("\n".join(json.dumps(x) for x in lines))
+        seen = []
+        async def llm(tid, title, known, material):
+            seen.append((known, material))
+            return [{"scope": "acme-frontend", "note": "Build with pnpm, npm install breaks the lockfile in this repo."},
+                    {"scope": "weird repo!!", "note": "Always ask before touching the shared backend service."}]
+        L.reflect_llm = llm
+        assert await L.reflect("T-9") == 2
+        assert "pnpm" in " ".join(learn.read_notes("acme-frontend", L.root))
+        assert any(e["kind"] == "note" and e["text"].startswith("learned") for e in b.store.recent_events("T-9", 10))
+        assert await L.reflect("T-9") == 0 and len(seen) == 1                     # nothing new since: the model is not asked again
+        assert "please do step 3" in seen[0][1]
+        assert "Lessons your earlier tasks" in b.default_prompt(b.store.get("T-9"), botmod.Turn("T-9", "work", None, 0, 1, 0.0), fresh=True)
+        old = learn.config.LEARN
+        learn.config.LEARN = False
+        try:
+            assert "Lessons your earlier tasks" not in b.default_prompt(b.store.get("T-9"), botmod.Turn("T-9", "work", None, 0, 1, 0.0), fresh=True)
+        finally:
+            learn.config.LEARN = old
+
+
+
+@test
+async def test_attach_session_as_new_job_and_picker():
+    import attach
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d).resolve()
+        work, proj = dd / "code", dd / "projects"
+        work.mkdir()
+        f = make_session_file(proj, work)
+        f.write_text(f.read_text().replace('"content": "hi"', '"content": "okay so we need to do some API load testing"', 1) + "x" * 30000 + "\n")
+        b = new_bot(dd)
+        b.work_dir, b.projects_root = work, proj
+        orig = attach.in_use
+        attach.in_use = lambda path, sid: None
+        try:
+            # the picker lists his sessions; tapping one with no ticket makes it a new workbot job
+            await b.on_command("/attach")
+            text, rows = b.tg.sent[-1][1], b.tg.sent[-1][2]
+            assert "load testing" in text and rows[0][0][1] == f"a:-:{SID}"
+            await b.on_callback({"id": "c", "data": rows[0][0][1], "message": {"message_id": 1, "text": "x"}})
+            tid = b.store.session_owner(SID)
+            assert tid and tid.startswith("T-") and b.store.get(tid)["source"] == "adhoc" and "load testing" in b.store.get(tid)["title"]
+            assert b.store.get(tid)["status"] == "waiting" and not b.turns
+            # an owned session is not offered again
+            await b.on_command("/attach")
+            assert "no recent" in b.tg.last()
+            # the triage card's "already on it" opens the picker for that ticket
+            b.store.update(tid, session_id=None)
+            await b.on_callback({"id": "c", "data": "t:PROJ-9:mine", "message": {"message_id": 2, "text": "x"}})
+            assert b.tg.sent[-1][2][0][0][1] == f"a:PROJ-9:{SID}"
+            assert attach.resolve_sid(work, "zzzz", proj)[0] is None and attach.resolve_sid(work, SID[:6], proj)[0] == SID
+        finally:
+            attach.in_use = orig
+
+
+# ── steering: his message reaches the RUNNING turn instead of waiting for it to end ──
+async def _steer_setup(d):
+    from claude_agent_sdk import SystemMessage, UserMessage
+    b = new_bot(Path(d))
+    sess = b.make_session("T-1")
+    sess.client = QueueClient(object())
+    sess.turn = botmod.Turn("T-1", "work", "go", 0)
+    b.slots["T-1"] = sess
+    run = asyncio.ensure_future(b.run_prompt(sess, "go"))
+    await asyncio.sleep(0.01)
+    return b, sess, run, SystemMessage, UserMessage
+
+
+@test
+async def test_steer_consumed_mid_turn():
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run, SystemMessage, UserMessage = await _steer_setup(d)
+        assert await b.queue_chat("T-1", "no dont skip, truncate") == "steered"
+        sent = sess.client.prompts[1]
+        assert sent.startswith(botmod.STEER_PREFIX) and sent.endswith("truncate")
+        assert not [t for t in b.turns if t.task_id == "T-1"]                 # nothing queued
+        q = sess.client.q
+        q.put_nowait(UserMessage(content=sent))                              # the CLI echoes it at a tool boundary
+        q.put_nowait(AssistantMessage([TextBlock("truncated instead")], "m"))
+        own = result(text="truncated instead"); q.put_nowait(own)
+        out = await asyncio.wait_for(run, 2)
+        assert out.result is own and not sess.steers and not sess.in_prompt
+        assert "straight into" in b.tg.last()
+
+
+@test
+async def test_steer_after_last_boundary_waits_for_follow_up_turn():
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run, SystemMessage, UserMessage = await _steer_setup(d)
+        assert await b.queue_chat("T-1", "also truncate") == "steered"
+        sent, q = sess.client.prompts[1], sess.client.q
+        first = result(text="first"); q.put_nowait(AssistantMessage([TextBlock("first")], "m")); q.put_nowait(first)
+        await asyncio.sleep(0.05)
+        assert not run.done()                                                 # the first result does not end the step
+        q.put_nowait(sysmsg(SystemMessage, subtype="init")); q.put_nowait(UserMessage(content=sent))
+        second = result(text="second"); q.put_nowait(AssistantMessage([TextBlock("second")], "m")); q.put_nowait(second)
+        out = await asyncio.wait_for(run, 2)
+        assert out.result is second and out.text == "second"
+
+
+@test
+async def test_steer_never_read_is_queued_and_idle_task_is_queued():
+    with tempfile.TemporaryDirectory() as d:
+        old = botmod.STEER_FOLLOW_WAIT
+        botmod.STEER_FOLLOW_WAIT = 0.1
+        try:
+            b, sess, run, SystemMessage, UserMessage = await _steer_setup(d)
+            assert await b.queue_chat("T-1", "late note") == "steered"
+            own = result(text="done"); sess.client.q.put_nowait(own)
+            out = await asyncio.wait_for(run, 2)
+            assert out.result is own
+            assert [t.prompt for t in b.turns if t.task_id == "T-1"] == [sess.client.prompts[1]]   # not lost
+            # nothing running any more: a new message is queued as before, not steered
+            assert await b.queue_chat("T-1", "next") == "queued"
+        finally:
+            botmod.STEER_FOLLOW_WAIT = old
 
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")

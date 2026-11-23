@@ -22,6 +22,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+import attach as attach_mod
+
 from claude_agent_sdk import (
     ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, create_sdk_mcp_server, tool,
 )
@@ -399,6 +401,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
             await bot.enqueue(tid, text)
             return f"{tid} had not started yet, so I queued it to start with that note." + wait_note(tid)
         how = await bot.queue_chat(tid, text, parallel=bool(a.get("parallel")))
+        if how == "steered":
+            return f"passed straight into {tid}'s running step (it sees it at its next tool call); nothing was queued."
         if how == "side":
             return f"started on {tid} in parallel (a fork of its session); the main step keeps going and the result comes as its own message."
         pend = [q for q in bot.ask_order if bot.ask_info.get(q, ("",))[0] == tid]
@@ -497,9 +501,16 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         return text
 
     async def attach(a: dict) -> str:
-        await bot.attach_session(_tid(a), str(a.get("session_uuid") or ""))
-        row = st.get(_tid(a))
-        return "attached (see the card)." if row and row["session_id"] == str(a.get("session_uuid") or "").lower() else "not attached (see above)."
+        raw = str(a.get("session_uuid") or "").strip().lower()
+        if not raw:
+            await bot.offer_sessions(_tid(a) or None)
+            return "sent him a picker of his recent sessions."
+        await bot.attach_session(_tid(a), raw)
+        sid = attach_mod.resolve_sid(bot.work_dir, raw, bot.projects_root)[0]
+        owner = st.session_owner(sid) if sid else None
+        if owner:
+            return f"attached to {owner} (see the card)."
+        return "waiting for him to close it; it attaches by itself (see the card)." if _tid(a) in bot.attach_waits else "not attached (see above)."
 
     async def release_lock(a: dict) -> str:
         return await bot.release_lock(str(a.get("target") or "").strip())
@@ -585,8 +596,11 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "triage_now": ("Re-check Jira now and send a card for each new ticket.", _obj({}), triage_now),
         "digest": ("The digest text (done, waiting on him, PRs, locks, queue, usage). send=true posts the card instead.",
                    _obj({"send": Bo}), digest),
-        "attach": ("Bind an existing Claude Code session (uuid) to a task so its agent continues that work.",
-                   _obj({**idp, "session_uuid": S}, ("id", "session_uuid")), attach),
+        "attach": ("Bind one of his own Claude Code sessions to a task so its agent continues that work (use when a ticket "
+                   "arrives that he already started himself). id = ticket/task; omit it to make the session a new workbot job. "
+                   "session_uuid = full uuid or a unique prefix (>= 6 hex chars); omit it to send him a picker of his recent "
+                   "sessions. If the session is still open it attaches by itself once he closes it.",
+                   _obj({**idp, "session_uuid": S}, ()), attach),
         "release_lock": ("Free a dev deploy slot (target like dev-env:owner); hands it to the oldest waiting task.",
                          _obj({"target": S}, ("target",)), release_lock),
         "focus": ("Remember which task he is currently talking about (empty id clears it).", _obj({"id": S}), focus),

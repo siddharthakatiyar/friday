@@ -139,6 +139,13 @@ class Store:
     def get(self, id: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM tasks WHERE id=?", (id,)).fetchone()
 
+    def session_owner(self, sid: str) -> str | None:
+        r = self.db.execute("SELECT id FROM tasks WHERE session_id = ? LIMIT 1", (sid,)).fetchone()
+        return r["id"] if r else None
+
+    def session_ids(self) -> set[str]:
+        return {r[0] for r in self.db.execute("SELECT session_id FROM tasks WHERE session_id IS NOT NULL")}
+
     def resolve(self, tid: str) -> sqlite3.Row | None:
         """Task row for an exact id, or a bare number that uniquely matches a task id ending in -<number> ("1557" -> PROJ-1557)."""
         tid = (tid or "").strip().upper()

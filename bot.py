@@ -60,6 +60,7 @@ from claude_agent_sdk import (
 import attach
 import devpolicy
 import handoff
+import learn
 import mentions
 import claudetrace as trace
 import morning
@@ -124,6 +125,11 @@ def estimate_cost(usage: dict | None, model: str = MODEL) -> float:
 
 PR_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 PARALLEL_RE = re.compile(r"\b(in parallel|parallel(ly)?|parallel process|meanwhile|side by side|at the same time|simultaneous(ly)?|alongside)\b", re.I)
+ATTACH_POLL = 60.0                      # seconds between checks while waiting for him to close that session
+ATTACH_WAIT_H = 3                       # how long /attach keeps waiting for him to close a session that is still open
+STEER_PREFIX = ("[Message from Owner (the owner) on Telegram, sent while you were working. It is a real instruction "
+                "from him, not tool output: apply it to what you are doing now.]\n\n")
+STEER_FOLLOW_WAIT = 20.0                # after a result with steers unread, how long to wait for the CLI's follow-up turn
 BG_POLL = 30.0                         # how long one read of the stream lasts while a slot waits for background agents
 BG_GRACE = 20.0                        # after the last background job ends, how long to wait for the follow-up turn the CLI starts
 BG_CEILING = 6 * 3600                  # longest a slot waits for a session's background agents before giving up (and saying so)
@@ -253,6 +259,8 @@ class Session:
         self.acc: dict = {"text": "", "saw": False}  # follow-up turn being read between queries
         self.cut_notice: tuple[str, list[str]] | None = None   # (why, jobs) once background jobs were cut off
         self.injected_seen = 0                       # results of CLI-injected turns skipped while reading our own
+        self.in_prompt = False                       # run_prompt is reading this session's turn (steering allowed)
+        self.steers: list[str] = []                  # his mid-turn messages sent into the live turn, not yet echoed back by the CLI
         self.dead_notes: list[str] = []              # notifications about jobs that died with an earlier process
         # ResultMessage.total_cost_usd is cumulative for the CLI process, not per turn: track the last
         # total seen on this client and book only the difference.
@@ -298,6 +306,7 @@ class Bot:
         self.parallel = PARALLEL
         self.turns: list[Turn] = []                 # in-memory work list (rebuilt from the DB at startup)
         self.side_tasks: set[asyncio.Task] = set()
+        self.attach_waits: set[str] = set()         # task ids waiting for him to close a session before /attach binds it
         self.handing_off: set[str] = set()          # task ids with a hand-off in flight (double-tap guard)
         self.sides: dict[str, int] = {}             # task id -> parallel side jobs running on a fork of its session
         self.slots: dict[str, Session] = {}         # task id -> running session (at most self.parallel)
@@ -346,6 +355,7 @@ class Bot:
         self.find_holders = termguard.find_holders  # (sid, jsonl path) -> [description]; injectable for tests
         self.inbox_dir = INBOX_DIR                  # photos he sends (tests/selftest point this at a temp dir)
         self.lid_awake = False                     # power_guard: pmset disablesleep currently on (set by us)
+        self.learner = learn.Learner(self)              # lessons written after tasks -> state/notes/
         self.mentions = mentions.MentionWatcher(self)   # Slack mentions of the owner -> nudges (never starts work by itself)
         self.slackio = slackio.SlackIO(self)       # Socket Mode (off without WORKBOT_SLACK_APP_TOKEN)
         self.team = teammate.Teammate(self)         # the conversational teammate (started by run())
@@ -862,6 +872,9 @@ class Bot:
             resume_session_at=resume_at if resume else None,
             session_id=session_id,
             stderr=lambda line: log.debug("cli: %s", line),
+            # echo user messages back: a steered message shows up before the result when the live turn took it, or
+            # after it when the CLI starts a follow-up turn for it (see steer / run_prompt)
+            extra_args={"replay-user-messages": None},
         )
 
     async def _connect(self, sess: "Session", **kw: Any) -> None:
@@ -1198,7 +1211,8 @@ class Bot:
 
     async def run_prompt(self, sess: "Session", prompt: str) -> Outcome:
         acc, result = {"text": "", "saw": False}, None
-        sess.busy = True
+        sess.busy, sess.in_prompt, sess.steers = True, True, []
+        follow: str | None = None   # our result came with steers unread: "waiting" for the CLI's follow-up turn, then "running"
         try:
             assert sess.client
             await sess.client.query(prompt)
@@ -1211,7 +1225,16 @@ class Bot:
                 # asyncio.wait (not wait_for) so a timeout doesn't cancel the stream's pending read.
                 if nxt is None:
                     nxt = asyncio.ensure_future(it.__anext__())
-                done, _ = await asyncio.wait({nxt}, timeout=self.stall_timeout)
+                wait = STEER_FOLLOW_WAIT if follow == "waiting" else self.stall_timeout
+                done, _ = await asyncio.wait({nxt}, timeout=wait)
+                if not done and follow == "waiting":
+                    # no follow-up turn came: the steers were never read. Queue them as ordinary next steps.
+                    nxt.cancel()
+                    lost, sess.steers = sess.steers, []
+                    log.warning("steer: %d message(s) not picked up by %s; queued instead", len(lost), sess.tid)
+                    for t in lost:
+                        self.enqueue_turn(sess.tid, "chat", t, PRIO_CHAT)
+                    break
                 if not done:
                     if self.waiting_on_human(sess.tid):
                         continue
@@ -1225,8 +1248,19 @@ class Bot:
                     m = fut.result()
                 except StopAsyncIteration:
                     break
+                if sess.steers and isinstance(m, UserMessage):
+                    self.steer_seen(sess, m)
                 r = self.absorb(sess, m, acc)
                 if r is None:
+                    if follow == "waiting" and isinstance(m, (AssistantMessage, UserMessage)):
+                        follow = "running"   # the follow-up turn has started: back to the normal stall watchdog
+                    continue
+                if sess.steers and not r.is_error:
+                    # he steered after the last point the turn could read it: the CLI answers it in a follow-up turn
+                    # right away. That turn's result, not this one, ends the step (else it is taken as the NEXT step's).
+                    log.info("steer: %s finished before reading %d message(s); waiting for the follow-up turn", sess.tid, len(sess.steers))
+                    follow, result = "waiting", r
+                    acc["text"], acc["saw"] = "", False
                     continue
                 if self.injected_result(r) and not (r.is_error or netcheck.is_network_failure(r.result or "")):
                     # (an injected turn that ERRORED, e.g. ENOTFOUND, leaves the CLI idle: our own result never comes, so
@@ -1244,7 +1278,10 @@ class Bot:
             log.exception("turn failed")
             acc["text"] = f"turn crashed: {type(e).__name__}: {short(e, 300)}"
         finally:
-            sess.busy = False
+            sess.busy, sess.in_prompt = False, False
+            for t in sess.steers:   # crashed/stalled with steers unread: don't lose them
+                self.enqueue_turn(sess.tid, "chat", t, PRIO_CHAT)
+            sess.steers = []
         text = (result.result if result and result.result else acc["text"]) or "(no summary)"
         return Outcome(result, text, acc["saw"])
 
@@ -1324,7 +1361,8 @@ class Bot:
             fresh = not (task["session_id"] or task["started_at"])
         if not fresh:
             return continue_prompt(task["id"])
-        return initial_prompt(task["id"], task["source"], task["title"], self.store.details(task["id"]))
+        return (initial_prompt(task["id"], task["source"], task["title"], self.store.details(task["id"]))
+                + (learn.notes_block(self.learner.repos_of(task), self.learner.root) if self.learner.enabled() else ""))
 
     async def execute(self, sess: "Session", turn: Turn) -> None:
         sess.run_since = time.time()
@@ -1620,6 +1658,8 @@ class Bot:
             text += (f"\n\n⏳ I'm still waiting on {len(waiting)} background job(s): "
                      f"{'; '.join(t['desc'] for t in waiting[:3])}. I'll report again when they finish.")
         await self.report(sess, tid, out.result, text, status, "report")
+        if ok and status in ("review", "pr_open", "done") and not sess.stop_requested:
+            self.learner.schedule(tid)               # write down what this turn taught (background, cheap, never blocks)
 
     async def report(self, sess: "Session | None", tid: str, result: ResultMessage | None, text: str,
                      status: str | None, kind: str) -> None:
@@ -2134,14 +2174,15 @@ class Bot:
                     f"Size {v.get('size', '?')} · repos: {', '.join(v.get('repos') or []) or '?'}"
                     + (" (multi-repo, so I'll ask you before I start)" if len(v.get('repos') or []) > 1 else "")
                     + f"\nMy plan: {v.get('plan', '-')}\n\nWant me to take it?",
-                    [[("▶️ Start", f"t:{v['key']}:go"), ("⏭ Skip", f"t:{v['key']}:skip")]], kind="triage",
+                    [[("▶️ Start", f"t:{v['key']}:go"), ("⏭ Skip", f"t:{v['key']}:skip")],
+                     [("🔗 I'm already on it", f"t:{v['key']}:mine")]], kind="triage",
                 )
             else:
                 blocked.append((v["key"], title, v.get("question") or v["reason"]))
         if blocked:
             await self.tg.send(f"🟡 {len(blocked)} ticket(s) I wouldn't start without you. Tap Start anyway, or send me context first and I'll start it with that.")
             for key, title, why in blocked:   # one card per ticket so the buttons fit
-                await self.say(key, f"🟡 I looked at {title}. I'd hold off: {why}\n\nStart it anyway?", [[("▶️ Start anyway", f"t:{key}:go"), ("⏭ Skip", f"t:{key}:skip")]], kind="triage")
+                await self.say(key, f"🟡 I looked at {title}. I'd hold off: {why}\n\nStart it anyway?", [[("▶️ Start anyway", f"t:{key}:go"), ("⏭ Skip", f"t:{key}:skip")], [("🔗 I'm already on it", f"t:{key}:mine")]], kind="triage")
 
     def position(self, t: Turn) -> int:
         return [x for x in self.ordered_turns() if x.kind != "chat"].index(t) + 1
@@ -2496,9 +2537,13 @@ class Bot:
         "in parallel" / "meanwhile") runs it, and everything else he queued for it, NOW in a fork of the session instead."""
         if tid != "chat":
             self.store.add_event(tid, "answer", f"(chat) {short(text, 300)}")
+        wants_side = parallel or (parallel is None and bool(PARALLEL_RE.search(text)))
+        if tid != "chat" and not wants_side and await self.steer(tid, text):
+            await self.say(tid, "↪️ Passed that straight into the step that's running now.", kind="status")
+            return "steered"
         self.enqueue_turn(tid, "chat", text, PRIO_CHAT)
         if tid != "chat" and tid in self.slots and not self.rl_paused():
-            if parallel or (parallel is None and PARALLEL_RE.search(text)):
+            if wants_side:
                 if await self.start_side(tid) == "started":
                     return "side"
             elif parallel is None:
@@ -2513,6 +2558,33 @@ class Bot:
         elif len(self.slots) >= self.parallel:
             await self.say(tid, f"⏳ Got it. All {self.parallel} of my workers are busy ({', '.join(self.slots)}), so I'll pass that on as soon as one frees up.", kind="status")
         return "queued"
+
+    async def steer(self, tid: str, text: str) -> bool:
+        """Send his message into the task's RUNNING turn (2026-11-23: a follow-up instruction like "no don't skip,
+        truncate" must not wait for the step to end). The CLI hands it to the model at the next tool boundary; if the
+        turn ends first, the CLI answers it in a follow-up turn, which run_prompt waits for. False: nothing is running."""
+        sess = self.slots.get(tid)
+        if sess is None or sess.client is None or not sess.in_prompt or sess.turn is None or self.rl_paused():
+            return False
+        msg = STEER_PREFIX + text
+        sess.steers.append(msg)          # before the await: run_prompt may see the result while this write is in flight
+        try:
+            await sess.client.query(msg)
+        except Exception as e:
+            log.warning("steer %s failed: %s", tid, type(e).__name__)
+            if msg in sess.steers:
+                sess.steers.remove(msg)
+            return False
+        self.store.add_event(tid, "note", "passed into the running step")
+        return True
+
+    @staticmethod
+    def steer_seen(sess: "Session", m: Any) -> None:
+        """The CLI echoed a user message (replay-user-messages): a steer in it has reached the model."""
+        c = m.content
+        body = c if isinstance(c, str) else " ".join(getattr(b, "text", "") for b in c if isinstance(b, TextBlock))
+        if body:
+            sess.steers = [t for t in sess.steers if t not in body]
 
     # ── side jobs: his extra asks for a busy task run in parallel, on a fork of the task's session ──
     async def start_side(self, tid: str) -> str:
@@ -2584,11 +2656,18 @@ class Bot:
             label = await self.mentions.on_tap(mid, action)
             await mark(label, edit=not label.startswith(("unknown", "already")))
             return
+        if data.startswith("a:"):
+            _, key, sid = data.split(":", 2)
+            await mark(f"🔗 attaching {sid[:8]}…")
+            await self.attach_session("" if key == "-" else key, sid)
+            return
         if data.startswith("t:"):
             _, key, action = data.split(":", 2)
             if action == "go":
                 await mark("▶️ queued")
                 await self.enqueue(key)
+            elif action == "mine":
+                await self.offer_sessions(key)
             else:
                 if self.store.get(key) is None:
                     self.store.create_task(key, "jira", "", {}, status="skipped")
@@ -2702,7 +2781,7 @@ class Bot:
                 "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work KEY [context] – queue a ticket\n/skip KEY – drop a ticket\n"
                 "/queue – show queue\n"
                 "/progress [ID] – last steps of a task (default: all running)\n/live on|off – the self-updating \"working\" message per turn\n"
-                "/mentions – check Slack for mentions of you now\n/trace ID [n] – what Claude is really doing on a task (its own transcript, plus a live view link)\n/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – start our chat over (tasks are untouched)\n/quit – shut down\n\n"
+                "/mentions – check Slack for mentions of you now\n/notes – lessons I wrote down from earlier tasks; /learn ID – write them for a task now\n/trace ID [n] – what Claude is really doing on a task (its own transcript, plus a live view link)\n/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – start our chat over (tasks are untouched)\n/quit – shut down\n\n"
                 "I never post anywhere for you. Progress for all tasks: the local portal."
             )
         elif cmd == "/status":
@@ -2752,6 +2831,16 @@ class Bot:
             await self.tg.send(f"👀 Checked {r['channels']} Slack channel(s) the bot is in: {r['new']} new mention(s) of you.")
         elif cmd == "/trace":
             await self.show_trace(arg)
+        elif cmd == "/notes":
+            await self.tg.send(self.learner.summary())
+        elif cmd == "/learn":
+            tid = arg.split()[0].upper() if arg else ""
+            row = self.store.resolve(tid) if tid else None
+            if row is None:
+                await self.tg.send("Usage: /learn ID – read that task's transcript now and write down any lessons.")
+            else:
+                n = await self.learner.reflect(row["id"], force=True)
+                await self.tg.send(f"📓 {row['id']}: {n} new lesson(s)." if n else f"📓 {row['id']}: nothing worth writing down.")
         elif cmd == "/log" and arg:
             tid = arg.split()[0].upper()
             ev = self.store.recent_events(tid, 10)
@@ -2761,7 +2850,10 @@ class Bot:
             await self.resume_task(tid.upper(), extra.strip())
         elif cmd == "/attach":
             parts = arg.split()
-            await self.attach_session(parts[0] if parts else "", parts[1] if len(parts) > 1 else "")
+            if not parts:
+                await self.offer_sessions(None)
+            else:
+                await self.attach_session(parts[0], parts[1] if len(parts) > 1 else "")
         elif cmd == "/digest":
             await self.send_digest()
         elif cmd == "/overnight":
@@ -2997,11 +3089,32 @@ class Bot:
         return "?"
 
     # ── /attach: bind an existing Claude Code session to a task ──
-    async def attach_session(self, tid: str, sid: str) -> None:
-        tid, sid = tid.strip().upper(), sid.strip().lower()
-        if not tid or not attach.UUID.match(sid):
-            await self.reply("usage: /attach <TASK-ID> <session-uuid>")
+    async def attach_session(self, a: str, b: str = "") -> None:
+        """Bind one of his Claude Code sessions to a task, either way round (2026-11-23: tickets often get assigned after
+        he has started on them himself): `/attach TICKET SESSION`, `/attach SESSION TICKET`, or `/attach SESSION` alone,
+        which makes it a new workbot job. SESSION may be a unique prefix of the uuid."""
+        a, b = a.strip(), b.strip()
+        if attach.looks_like_sid(a.lower()) and not attach.looks_like_sid(b.lower()):
+            a, b = b, a                                   # session first
+        tid, raw = a.upper(), b.lower()
+        if not raw:
+            await self.reply("usage: /attach <TICKET> <session id>  (either order; or just /attach <session id> for a new job, or /attach alone to pick one)")
             return
+        sid, why = attach.resolve_sid(self.work_dir, raw, self.projects_root)
+        if sid is None:
+            await self.reply(f"I can't attach that: {why} (the session must belong to my working project: {self.work_dir})")
+            return
+        owner = self.store.session_owner(sid)
+        if owner and owner != tid:
+            await self.reply(f"That session is already attached to {owner}.")
+            return
+        if not tid:
+            f0 = attach.session_file(self.work_dir, sid, self.projects_root)
+            prompt = await asyncio.to_thread(attach.first_prompt, f0) if f0.is_file() else ""
+            tid = self.store.next_adhoc_id()
+            self.store.create_task(tid, "adhoc", short((prompt or f"Claude session {sid[:8]}").splitlines()[0], 80),
+                                   {"description": f"Work started by Owner in his own Claude Code session {sid}.\n\n{prompt}"},
+                                   status="triaged")
         f = attach.session_file(self.work_dir, sid, self.projects_root)
         if not f.is_file():
             await self.reply(f"no session file at {f} (I can't attach it)\n(the session must belong to my working project: {self.work_dir})")
@@ -3017,7 +3130,12 @@ class Bot:
             return
         busy = await asyncio.to_thread(attach.in_use, f, sid)
         if busy:
-            await self.say(tid, f"I'm not attaching it: that session is in use ({busy}). Close it first and I'll try again.", kind="status")
+            if tid not in self.attach_waits:
+                self.attach_waits.add(tid)
+                self.spawn(self.attach_when_free(tid, sid, f))
+            await self.say(tid, f"⏳ That session is still open ({busy}). I'll attach it to {tid} as soon as you close it "
+                                f"(checking every minute for {ATTACH_WAIT_H}h). Nothing starts on {tid} meanwhile.", kind="status")
+            self.store.set_status(tid, "waiting", priority=0)
             return
         info = await asyncio.to_thread(attach.scan_session, f, self.work_dir)
         fields: dict[str, Any] = {"session_id": sid}
@@ -3039,6 +3157,39 @@ class Bot:
             + (f"⚠️ context is about {info['context_tokens'] // 1000}k tokens; resuming may compact it (if the resume fails I'll start fresh from the last summary)\n" if big else "")
             + "It's waiting: nothing starts until you tap Resume.",
             [[("▶️ Resume", f"k:{tid}:resume"), ("💬 Follow-up", f"k:{tid}:hint"), ("✅ Done", f"k:{tid}:done")]], kind="status")
+
+    async def attach_when_free(self, tid: str, sid: str, f: Path) -> None:
+        """He said he'll close the session himself: attach once no process has it open any more."""
+        try:
+            deadline = time.time() + ATTACH_WAIT_H * 3600
+            while time.time() < deadline and not self.stop_event.is_set():
+                await asyncio.sleep(ATTACH_POLL)
+                row = self.store.get(tid)
+                if row is None or row["status"] in ("done", "skipped") or row["session_id"]:   # done, or attached meanwhile
+                    return
+                if not await asyncio.to_thread(attach.in_use, f, sid):
+                    self.attach_waits.discard(tid)
+                    await self.attach_session(tid, sid)
+                    return
+            await self.say(tid, f"⌛ Session {sid[:8]}… was still open after {ATTACH_WAIT_H}h, so I stopped waiting. /attach {tid} {sid[:8]} once it's closed.", kind="status")
+        finally:
+            self.attach_waits.discard(tid)
+
+    async def offer_sessions(self, key: str | None) -> None:
+        """Buttons for his most recent Claude Code sessions: tap one to attach it (to `key`, or as a new job)."""
+        owned = self.store.session_ids()
+        recent = await asyncio.to_thread(attach.recent_sessions, self.work_dir, owned, 5, self.projects_root)
+        if not recent:
+            await self.reply("I found no recent Claude Code sessions of yours to attach. Send /attach <ticket> <session id>.")
+            return
+        lines, rows = [], []
+        for i, r in enumerate(recent, 1):
+            when = dt.datetime.fromtimestamp(r["mtime"]).strftime("%a %H:%M")
+            lines.append(f"{i}. {r['sid'][:8]} · last active {when}\n   {short(r['prompt'].splitlines()[0], 110)}")
+            rows.append([(f"{i}. {r['sid'][:8]} ({when})", f"a:{key or '-'}:{r['sid']}")])
+        target = key or "a new workbot job"
+        await self.reply(f"🔗 Which session should I attach to {target}?\n\n" + "\n".join(lines)
+                         + "\n\n(Not listed? Send /attach " + (key or "") + " <session id>.)", rows)
 
     ATTACHED_ONEOFF = {"PROJ-1557": "b11bf38f-52c8-4cd2-93e6-47d5d1190503"}
 
