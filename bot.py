@@ -94,7 +94,7 @@ log = logging.getLogger("workbot")
 
 REPORT_LEAD = {
     "review": "👀 This is ready for you to look at", "waiting": "⏳ I need your input", "pr_open": "🔀 PR is open",
-    "done": "✅ All done", "deploy_wait": "⏸ Built, waiting for a dev slot", "queued": "📥 Back in line",
+    "done": "✅ All done", "deploy_wait": "⏸ Built, waiting for a dev slot", "job_wait": "⏳ Waiting on a long-running job", "queued": "📥 Back in line",
     "error": "❌ I ran into an error", "interrupted": "⚠️ I got interrupted", "shipping": "🚀 Shipping", "working": "🚧 Still working",
 }
 TITLE_PHRASE = {"outward-facing action": "it acts as you outside this laptop (a post, a merge or a PR)"}
@@ -125,6 +125,13 @@ def estimate_cost(usage: dict | None, model: str = MODEL) -> float:
 
 PR_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 PARALLEL_RE = re.compile(r"\b(in parallel|parallel(ly)?|parallel process|meanwhile|side by side|at the same time|simultaneous(ly)?|alongside)\b", re.I)
+JOB_CHECK_HEAD = "Check on the long-running job you were waiting for"
+JOB_CHECK_BODY = ("Look at it once (no sleeping or polling loops). If it is still running, reply with one or two lines of "
+                  "progress and end again with state=job_wait and a fresh check=<minutes> estimate. If it finished or "
+                  "failed, carry on with the task from there and report as usual.")
+JOB_CHECK_DEFAULT_MIN = 20
+JOB_WAIT_MAX_H = 24                     # after this long parked on one job, hand it back to him
+JOB_WATCH_EVERY = 60.0
 ATTACH_POLL = 60.0                      # seconds between checks while waiting for him to close that session
 ATTACH_WAIT_H = 3                       # how long /attach keeps waiting for him to close a session that is still open
 STEER_PREFIX = ("[Message from Owner (the owner) on Telegram, sent while you were working. It is a real instruction "
@@ -427,6 +434,8 @@ class Bot:
                     [("💬 Follow-up", f"k:{tid}:hint"), ("✅ Done", f"k:{tid}:done")]]
         if status == "deploy_wait":
             return [[("✅ Done", f"k:{tid}:done"), ("⏭ Skip", f"k:{tid}:skip")]]
+        if status == "job_wait":
+            return [[("🔍 Check now", f"k:{tid}:jobcheck"), ("💬 Follow-up", f"k:{tid}:hint")], [("✅ Done", f"k:{tid}:done")]]
         if status == "waiting":
             return [[("💬 Reply", f"k:{tid}:hint"), ("✅ Done", f"k:{tid}:done")]]
         if status == "pr_open":
@@ -1592,11 +1601,11 @@ class Bot:
             status = "pr_open" if have_pr else "review"
         else:
             mapped = {"review": "review", "waiting": "waiting", "blocked": "waiting", "done": "done",
-                      "deploy_wait": "deploy_wait"}.get(state or "")
+                      "deploy_wait": "deploy_wait", "job_wait": "job_wait"}.get(state or "")
             if mapped:
                 status = mapped
             elif turn.kind == "chat":
-                status = prev if prev in ("review", "waiting", "pr_open", "done", "error", "queued", "working", "shipping") else "review"
+                status = prev if prev in ("review", "waiting", "pr_open", "done", "error", "queued", "working", "shipping", "job_wait") else "review"
             else:
                 status = "review"
             if turn.kind != "chat" and have_pr and status == "review":
@@ -1608,6 +1617,11 @@ class Bot:
                 status = "waiting"  # no usable target: treat as an ordinary question for the owner
             elif self.store.lock_holder(wait_target) in (None, tid):
                 status = "queued"   # the slot was freed while we finished: go again right away
+        if status == "job_wait":
+            status, note = self.park_for_job(tid, fields, prev)
+            cleaned += note
+        elif status not in ("queued", "working"):
+            self.store.kv_set(f"job_wait:{tid}", None)
         self.store.add_event(tid, "turn", f"{turn.kind} -> {status}: {short(cleaned, 500)}")
         self.store.kv_set(f"lastreport:{tid}", cleaned[:20000])    # full text, for the hand-off's testing snippet
         self.store.set_status(tid, status, **upd)
@@ -1657,7 +1671,10 @@ class Bot:
             self.store.set_status(tid, "working")
             text += (f"\n\n⏳ I'm still waiting on {len(waiting)} background job(s): "
                      f"{'; '.join(t['desc'] for t in waiting[:3])}. I'll report again when they finish.")
-        await self.report(sess, tid, out.result, text, status, "report")
+        if status == "job_wait" and (turn.prompt or "").startswith(JOB_CHECK_HEAD) and not sess.stop_requested:
+            log.info("job check %s: still waiting", tid)    # a re-check that found it still running: no Telegram noise
+        else:
+            await self.report(sess, tid, out.result, text, status, "report")
         if ok and status in ("review", "pr_open", "done") and not sess.stop_requested:
             self.learner.schedule(tid)               # write down what this turn taught (background, cheap, never blocks)
 
@@ -2686,6 +2703,10 @@ class Bot:
             elif action == "resume":
                 await mark("▶️ resuming")
                 await self.resume_task(tid)
+            elif action == "jobcheck":
+                await mark("🔍 checking")
+                if not self.check_job(tid):
+                    await self.say(tid, "It isn't waiting on a job any more.", kind="status")
             elif action == "done":
                 ok = await self.done_task(tid)
                 await mark("✅ done" if ok else "not done", edit=ok)
@@ -3158,6 +3179,54 @@ class Bot:
             + "It's waiting: nothing starts until you tap Resume.",
             [[("▶️ Resume", f"k:{tid}:resume"), ("💬 Follow-up", f"k:{tid}:hint"), ("✅ Done", f"k:{tid}:done")]], kind="status")
 
+    # ── job_wait: parked until a long-running job (pg_restore on a host, a big build...) is worth checking again ──
+    def park_for_job(self, tid: str, fields: dict, prev: str | None) -> tuple[str, str]:
+        """Status + note for a turn that ended with state=job_wait. Keeps the first 'since' across re-checks and gives up
+        (-> waiting on him) after JOB_WAIT_MAX_H."""
+        old = (self.store.kv_json(f"job_wait:{tid}", {}) or {}) if prev in ("job_wait", "queued") else {}
+        job = (fields.get("job") or "").strip() or old.get("job") or "a long-running job"
+        try:
+            mins = int(re.sub(r"[^0-9]", "", fields.get("check", "")) or JOB_CHECK_DEFAULT_MIN)
+        except ValueError:
+            mins = JOB_CHECK_DEFAULT_MIN
+        mins = max(5, min(240, mins))
+        now = time.time()
+        since = old.get("since") or now
+        if now - since > JOB_WAIT_MAX_H * 3600:
+            self.store.kv_set(f"job_wait:{tid}", None)
+            return "waiting", f"\n\n⌛ I've waited on {job} for over {JOB_WAIT_MAX_H}h, so I've stopped checking. Tell me how to go on."
+        self.store.kv_set_json(f"job_wait:{tid}", {"job": job, "since": since, "check_at": now + mins * 60,
+                                                  "checks": int(old.get("checks") or 0) + (1 if old else 0)})
+        return "job_wait", (f"\n\n⏳ I'm waiting on {short(job, 120)}. I'll look again at "
+                            f"{dt.datetime.fromtimestamp(now + mins * 60):%H:%M} and only message you when something changes.")
+
+    def check_job(self, tid: str) -> bool:
+        """Queue a check turn for a job_wait task now. False if it isn't waiting on a job."""
+        row = self.store.get(tid)
+        jw = self.store.kv_json(f"job_wait:{tid}", {}) or {}
+        if jw and (tid in self.slots or any(t.task_id == tid for t in self.turns)):
+            return True                                   # a check is already queued or running
+        if row is None or row["status"] != "job_wait" or not jw:
+            return False
+        self.enqueue_turn(tid, "work", JOB_CHECK_HEAD + f" ({jw.get('job')}). " + JOB_CHECK_BODY, PRIO_NORMAL)
+        return True
+
+    async def job_watch(self) -> None:
+        """Every minute: queue a check turn for each job_wait task whose check time has come (state lives in the db,
+        so a restart keeps the schedule)."""
+        while not self.stop_event.is_set():
+            try:
+                for r in self.store.by_status("job_wait"):
+                    jw = self.store.kv_json(f"job_wait:{r['id']}", {}) or {}
+                    if jw.get("check_at") and time.time() >= jw["check_at"]:
+                        self.check_job(r["id"])
+            except Exception as e:
+                log.warning("job watch: %s", type(e).__name__)
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), JOB_WATCH_EVERY)
+            except TimeoutError:
+                pass
+
     async def attach_when_free(self, tid: str, sid: str, f: Path) -> None:
         """He said he'll close the session himself: attach once no process has it open any more."""
         try:
@@ -3320,7 +3389,8 @@ class Bot:
         worker = asyncio.create_task(self.worker())
         tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(),
                                                   self.team.run(), self.terminal_watcher(), self.jira_watcher(),
-                                                  self.account_watcher(), self.slackio.run(), self.mentions.run(), self.power_guard())]
+                                                  self.account_watcher(), self.slackio.run(), self.mentions.run(), self.power_guard(),
+                                                  self.job_watch())]
         await self.stop_event.wait()
         for t in tasks:
             t.cancel()

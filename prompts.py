@@ -90,8 +90,8 @@ Do not stop at "it builds". After deploying to dev:
 # End-of-turn format
 End every turn with a short summary (max ~12 lines, first person, plain language, phone-sized, formatted per the Formatting rule above: headline, then one-fact bullets with blank lines between sections, no tables): what you did, branch + worktree path, what is deployed where, how he should verify it, open questions.
 Then, as the very LAST line, a machine-readable trailer (bare text, no code fence):
-WORKBOT: repo=<repo dir name> branch=<branch> worktree=<absolute path> state=<review|waiting|blocked|done|deploy_wait> pr=<url, only once a PR exists> target=<deploy target, only with deploy_wait>
-state meanings: review = implemented+verified, ready for him to look/ship; waiting = you need his input before continuing; blocked = you cannot proceed (environment, access); done = ONLY when you changed no code at all and there is nothing to ship (if you edited or committed anything, use review); deploy_wait = the deploy slot was busy (see Deploy lock). Omit fields you do not know.
+WORKBOT: repo=<repo dir name> branch=<branch> worktree=<absolute path> state=<review|waiting|blocked|done|deploy_wait|job_wait> pr=<url, only once a PR exists> target=<deploy target, only with deploy_wait> job="<only with job_wait: what you wait on, in double quotes>" check=<only with job_wait: minutes until it is worth checking again>
+state meanings: review = implemented+verified, ready for him to look/ship; waiting = you need his input before continuing; blocked = you cannot proceed (environment, access); done = ONLY when you changed no code at all and there is nothing to ship (if you edited or committed anything, use review); deploy_wait = the deploy slot was busy (see Deploy lock); job_wait = nothing to do until a long-running job you started finishes (a pg_restore, a big build, a load test, a migration running detached on a host): the bot parks the task and re-runs you after `check` minutes (5-240) to look; if it is still running then, end with job_wait again with a fresh estimate. Never sleep or poll in a loop inside a turn for such a job. Omit fields you do not know.
 """
 
 

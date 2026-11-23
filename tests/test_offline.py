@@ -4572,6 +4572,63 @@ def test_attach_in_use_ignores_background_shells_of_the_session():
             sp.run = real
 
 
+@test
+async def test_job_wait_parks_rechecks_quietly_and_resumes():
+    import trailer
+    f, _ = trailer.parse_trailer("x\nWORKBOT: repo=none state=job_wait job=\"pg_restore on pgsql-dev\" check=30m")
+    assert f["state"] == "job_wait" and f["job"] == "pg_restore on pgsql-dev" and f["check"] == "30m"
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-1", "adhoc", "load test", {"description": "x"}, status="review")
+        b.store.update("T-1", session_id="s1", started_at="2026-11-04 09:00:00")
+        async def ens(sess, task):
+            sess.client = object()
+            return "reuse"
+        b.ensure_session = ens  # type: ignore[assignment]
+        outs, prompts_seen = [], []
+        async def rp(sess, prompt):
+            prompts_seen.append(prompt)
+            return outs.pop(0)
+        b.run_prompt = rp  # type: ignore[assignment]
+        def said(text):
+            return botmod.Outcome(result("s1", text=text), text, True)
+        # 1. the turn ends waiting on a restore: parked, told once, with a check time
+        outs[:] = [said("Restore is on index 455/461.\nWORKBOT: state=job_wait job=\"pg_restore on pgsql-dev\" check=30")]
+        await b.execute(b.make_session("T-1"), botmod.Turn("T-1", "chat", "how long?", 50))
+        assert b.store.get("T-1")["status"] == "job_wait"
+        jw = b.store.kv_json("job_wait:T-1")
+        assert jw["job"] == "pg_restore on pgsql-dev" and 29 * 60 < jw["check_at"] - time.time() <= 30 * 60
+        msg = b.tg.sent[-1]
+        assert "Waiting on a long-running job" in msg[1] and "pg_restore on pgsql-dev" in msg[1]
+        assert msg[2][0][0] == ("🔍 Check now", "k:T-1:jobcheck")
+        # 2. the watcher queues a check turn once the time has come (not before)
+        assert not b.turns
+        b.store.kv_set_json("job_wait:T-1", {**jw, "check_at": time.time() - 1})
+        for r in b.store.by_status("job_wait"):
+            if time.time() >= b.store.kv_json(f"job_wait:{r['id']}")["check_at"]:
+                b.check_job(r["id"])
+        assert len(b.turns) == 1 and b.turns[0].prompt.startswith(botmod.JOB_CHECK_HEAD) and "pg_restore on pgsql-dev" in b.turns[0].prompt
+        assert b.check_job("T-1") and len(b.turns) == 1                       # no duplicate check
+        # 3. still running: re-parked silently, first 'since' kept
+        turn = b.turns.pop()
+        n = len(b.tg.sent)
+        outs[:] = [said("Still on index 458/461.\nWORKBOT: state=job_wait check=15")]
+        await b.execute(b.make_session("T-1"), turn)
+        assert b.store.get("T-1")["status"] == "job_wait" and len(b.tg.sent) == n
+        jw2 = b.store.kv_json("job_wait:T-1")
+        assert jw2["since"] == jw["since"] and jw2["job"] == "pg_restore on pgsql-dev" and jw2["checks"] == 1
+        # 4. finished: normal report, normal status
+        b.check_job("T-1"); turn = b.turns.pop()
+        outs[:] = [said("Restore finished; ran the load test.\nWORKBOT: state=review")]
+        await b.execute(b.make_session("T-1"), turn)
+        assert b.store.get("T-1")["status"] == "review" and "Restore finished" in b.tg.last()
+        assert not b.check_job("T-1")
+        # 5. gives up after JOB_WAIT_MAX_H
+        b.store.kv_set_json("job_wait:T-1", {"job": "x", "since": time.time() - 25 * 3600, "check_at": 0})
+        st, note = b.park_for_job("T-1", {"check": "10"}, "job_wait")
+        assert st == "waiting" and "stopped checking" in note
+
+
 # ── steering: his message reaches the RUNNING turn instead of waiting for it to end ──
 async def _steer_setup(d):
     from claude_agent_sdk import SystemMessage, UserMessage

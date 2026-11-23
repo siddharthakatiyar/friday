@@ -13,7 +13,7 @@ import prs
 
 ICON = {
     "triaged": "🔎", "queued": "📥", "working": "🚧", "waiting": "⏳", "review": "👀", "shipping": "🚀",
-    "pr_open": "🔀", "done": "✅", "skipped": "⏭", "error": "❌", "interrupted": "⚠️", "deploy_wait": "⏸",
+    "pr_open": "🔀", "done": "✅", "skipped": "⏭", "error": "❌", "interrupted": "⚠️", "deploy_wait": "⏸", "job_wait": "⏳",
 }
 
 

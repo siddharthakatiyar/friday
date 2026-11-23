@@ -134,7 +134,9 @@ def task_view(bot: Any, row: Any, now: dt.datetime, events: int = 15) -> dict:
     return {
         "id": tid, "title": row["title"] or "", "source": row["source"], "status": row["status"],
         "running": sess is not None, "percent": pct_shown, "done": prog.get("done") or [], "left": prog.get("left") or [],
-        "note": prog.get("note") or "", "progress_at": prog.get("at"),
+        "note": (f"⏳ waiting on {jw.get('job')}, next check {dt.datetime.fromtimestamp(jw['check_at']):%H:%M}"
+                 if row["status"] == "job_wait" and (jw := st.kv_json(f"job_wait:{tid}", {}) or {}).get("check_at")
+                 else prog.get("note") or ""), "progress_at": prog.get("at"),
         "active_ms": active, "wall_ms": wall, "spent": fmt_ms(active) if active else "—",
         "wall": fmt_ms(wall) if started else "—", "eta": eta_text(pct_shown, active),
         "eta_ms": eta_ms(pct_shown, active), "prs": urls, "updated": row["updated_at"], "cost": round(row["cost_usd"] or 0, 2),

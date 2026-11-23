@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import re
 
-STATES = ("review", "waiting", "blocked", "done", "deploy_wait")
+STATES = ("review", "waiting", "blocked", "done", "deploy_wait", "job_wait")
 _LINE = re.compile(r"^[`*\s>]*WORKBOT:\s*(.*?)[`*\s]*$", re.M)
-_KV = re.compile(r"(\w+)=(\S+)")
+_KV = re.compile(r'(\w+)=("[^"]*"|\S+)')
 _PR_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 
 

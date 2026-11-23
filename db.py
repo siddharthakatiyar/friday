@@ -9,13 +9,13 @@ from typing import Any
 
 STATUSES = (
     "triaged", "queued", "working", "waiting", "review", "shipping",
-    "pr_open", "done", "skipped", "error", "interrupted", "deploy_wait",
+    "pr_open", "done", "skipped", "error", "interrupted", "deploy_wait", "job_wait",
 )
 # statuses that mean "this task is closed out"
 CLOSED = ("done", "skipped")
 # statuses in which the daily Jira triage must not re-propose a ticket
 NO_RETRIAGE = ("queued", "working", "waiting", "review", "shipping", "pr_open", "done", "skipped", "interrupted",
-               "deploy_wait")
+               "deploy_wait", "job_wait")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (

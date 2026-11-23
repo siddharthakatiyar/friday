@@ -145,7 +145,7 @@ const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const open=new Set(); const openAll=location.hash==="#all";
 const STATUS={working:["Working","blue"],queued:["Queued","blue"],shipping:["Opening PRs","blue"],review:["Ready for you","mint"],
-  pr_open:["PR open","mint"],waiting:["Waiting on you","amber"],deploy_wait:["Waiting for a dev server","amber"],
+  pr_open:["PR open","mint"],waiting:["Waiting on you","amber"],deploy_wait:["Waiting for a dev server","amber"],job_wait:["Waiting on a long job","amber"],
   blocked:["Blocked","coral"],error:["Error","coral"],interrupted:["Interrupted","coral"],triaged:["Not started",""]};
 const KIND={work:"working",chat:"answering you",ship:"opening PRs",fix:"fixing PR feedback"};
 function ago(ts){if(!ts)return"";const d=(Date.now()-new Date(ts.replace(" ","T")))/1000;
