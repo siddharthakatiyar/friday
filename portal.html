@@ -219,7 +219,9 @@ function steps(t){
   return `<div><h3>Steps (${a.length})</h3><ol class="steps">${a.map(x=>`<li class="${esc(x.state)}"><span class="si">${SICON[x.state]||"○"}</span><div><div>${inline(x.title)}</div>${x.result?`<div class="calm" style="font-size:13px">${inline(x.result)}</div>`:""}<a class="tracelink" href="${traceHref(t.id,x.ts)}" target="_blank" rel="noopener">🔍 What Claude did in this step</a></div></li>`).join("")}</ol></div>`;
 }
 function task(t,d){
-  const st=STATUS[t.status]||[t.status,""], r=d.running.find(x=>x.task===t.id);
+  const r=d.running.find(x=>x.task===t.id);
+  // a running step means the task is not waiting on anyone, whatever its last saved status says (chat turns keep it until they end)
+  const st=r&&r.busy?[r.kind==="chat"?"Working on your reply":(STATUS[{ship:"shipping"}[r.kind]||"working"][0]),"blue"]:(STATUS[t.status]||[t.status,""]);
   // new work started after the last progress report (e.g. you said "go ahead"): the old 100% / "nothing left" no longer describes it
   const stale=!!(r&&t.progress_at&&(Date.parse(d.now)-r.elapsed_s*1000)>Date.parse(t.progress_at)+5000);
   const spentS=t.active_ms/1000, leftS=t.eta_ms!=null&&!stale?t.eta_ms/1000:null;

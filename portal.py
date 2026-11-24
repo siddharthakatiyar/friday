@@ -582,7 +582,7 @@ function render(d){
  for(const t of d.tasks){
   const p=t.percent,o=open_.has(t.id);
   h+=`<tr class="t" data-id="${esc(t.id)}"><td><b>${esc(t.id)}</b> <span class="pill">${esc(t.source)}</span><div>${esc(t.title)}</div></td>`+
-   `<td><span class="pill ${t.running?"run":t.status=="error"?"bad":""}">${esc(t.status)}</span></td>`+
+   `<td><span class="pill ${t.running?"run":t.status=="error"?"bad":""}">${esc(d.running.some(r=>r.task===t.id&&r.busy)?"working":t.status)}</span></td>`+
    `<td>${p==null?'<span class="mut">—</span>':`<div class="bar ${p>=100?"done":""}"><i style="width:${p}%"></i></div><span class="mut">${p}%</span>`}</td>`+
    `<td>${esc(t.spent)}<div class="mut">wall ${esc(t.wall)}</div></td><td>${esc(t.eta)}</td>`+
    `<td class="hide">${t.prs.map(u=>`<a href="${esc(u)}" target="_blank" rel="noreferrer">${esc(prLabel(u))}</a>`).join("<br>")||"—"}</td><td class="hide mut">${esc((t.updated||"").slice(5,16))}</td></tr>`;
