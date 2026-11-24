@@ -75,7 +75,7 @@ import targets
 import teammate
 import termguard
 from config import (
-    ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, JIRA_POLL_SECONDS, LID_AWAKE, LID_AWAKE_MIN_BATTERY, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
+    ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, JIRA_POLL_SECONDS, LID_AWAKE, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
     PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, TOKEN, WORK_DIR,
     setup_logging, short,
 )
@@ -992,22 +992,23 @@ class Bot:
             return None
 
     async def power_guard(self) -> None:
-        """Keep the Mac awake with the lid closed (power.py); let it sleep on low battery. Checks once a minute."""
+        """Keep the Mac awake with the lid closed only on AC power (power.py); on battery let it sleep. Checks once a minute."""
         if not LID_AWAKE:
             return
         told = False
         while True:
             try:
                 on_ac, pct = await power.battery()
-                want = power.want_awake(on_ac, pct, LID_AWAKE_MIN_BATTERY)
-                if want != self.lid_awake or (want and await power.lid_sleep_disabled() is False):
+                want = power.want_awake(on_ac, pct)
+                actual = await power.lid_sleep_disabled()            # the real pmset state: a restart or crash may have left it on
+                if want != self.lid_awake or (actual is not None and actual != want):
                     if await power.set_lid_awake(want):
-                        if want != self.lid_awake:
+                        if want != self.lid_awake or actual != want:
                             log.info("lid-closed awake %s (%s, battery %s%%)", "on" if want else "off",
                                      "AC" if on_ac else "battery", pct)
                             if not want:
-                                await self.say("chat", f"🔋 Battery at {pct}%: I'm letting the Mac sleep when the lid is "
-                                                       "closed until it's charging again.", kind="status")
+                                await self.say("chat", f"🔋 On battery ({pct}%): I'm letting the Mac sleep when the lid is "
+                                                       "closed until it's plugged in again.", kind="status")
                         self.lid_awake, told = want, False
                     elif not told:
                         told = True

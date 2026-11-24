@@ -5,8 +5,8 @@ that too, but needs root, so the owner installs a sudoers rule allowing exactly 
 
     owner ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 1, /usr/bin/pmset -a disablesleep 0
 
-On battery below LID_AWAKE_MIN_BATTERY the guard lets the Mac sleep again (a closed laptop in a bag must not run flat or
-cook); on AC or above the threshold it keeps it awake. Turned back off when the bot stops.
+Only on AC power: on battery the guard always lets the Mac sleep when the lid closes. A closed laptop on battery is
+usually in a bag, where it cooks and has no network to work with anyway. Turned back off when the bot stops.
 """
 from __future__ import annotations
 
@@ -48,5 +48,6 @@ async def set_lid_awake(on: bool) -> bool:
     return code == 0
 
 
-def want_awake(on_ac: bool, pct: int | None, min_battery: int) -> bool:
-    return on_ac or pct is None or pct > min_battery
+def want_awake(on_ac: bool, pct: int | None) -> bool:
+    """Keep the lid-closed Mac awake only on AC (or a desktop with no battery)."""
+    return on_ac or pct is None

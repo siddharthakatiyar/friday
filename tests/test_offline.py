@@ -1583,14 +1583,14 @@ def test_gate_draft_pr_with_quoted_heredoc_body():
 
 
 @test
-async def test_power_guard_lid_awake_and_low_battery():
+async def test_power_guard_lid_awake_only_on_ac():
     import power
     assert power.parse_batt("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t80%; charging") == (True, 80)
     assert power.parse_batt("Now drawing from 'Battery Power'\n -InternalBattery-0\t44%; discharging") == (False, 44)
-    assert power.want_awake(False, 44, 20) and not power.want_awake(False, 20, 20) and power.want_awake(True, 5, 20)
+    assert not power.want_awake(False, 90) and not power.want_awake(False, 20) and power.want_awake(True, 5) and power.want_awake(False, None)
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d).resolve())
-        calls, batt, said = [], [(False, 50)], []
+        calls, batt, said = [], [(True, 80)], []
         orig = (power.battery, power.set_lid_awake, power.lid_sleep_disabled, botmod.asyncio.sleep)
 
         async def fake_batt():
@@ -1607,9 +1607,9 @@ async def test_power_guard_lid_awake_and_low_battery():
         async def fake_sleep(s):
             ticks[0] += 1
             if ticks[0] == 1:
-                batt[0] = (False, 15)
+                batt[0] = (False, 50)    # unplugged, plenty of battery: still let it sleep with the lid closed
             elif ticks[0] == 2:
-                batt[0] = (True, 16)
+                batt[0] = (True, 51)
             else:
                 raise asyncio.CancelledError
 
@@ -1625,7 +1625,22 @@ async def test_power_guard_lid_awake_and_low_battery():
         finally:
             power.battery, power.set_lid_awake, power.lid_sleep_disabled, botmod.asyncio.sleep = orig
         assert calls == [True, False, True], calls
-        assert b.lid_awake and len(said) == 1 and "15%" in said[0], said
+        assert b.lid_awake and len(said) == 1 and "50%" in said[0] and "plugged in" in said[0], said
+        # a restart on battery while pmset is still left on from the previous process: the guard turns it off
+        b2 = new_bot(Path(d).resolve())
+        calls.clear(); said.clear(); batt[0] = (False, 70); ticks[0] = 2
+        async def left_on():
+            return not calls or calls[-1]
+        power.battery, power.set_lid_awake, power.lid_sleep_disabled = fake_batt, fake_set, left_on
+        botmod.asyncio.sleep, b2.say = fake_sleep, fake_say
+        try:
+            try:
+                await b2.power_guard()
+            except asyncio.CancelledError:
+                pass
+        finally:
+            power.battery, power.set_lid_awake, power.lid_sleep_disabled, botmod.asyncio.sleep = orig
+        assert calls == [False] and not b2.lid_awake, calls
 
 
 @test
