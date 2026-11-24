@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import logging
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ class Telegram:
         self.base = f"https://api.telegram.org/bot{token}"
         self.chat_id = chat_id
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(70.0, connect=10.0))
+        self.last_ok = time.monotonic()    # last time Telegram answered at all: power_guard treats a long gap as "offline"
 
     async def _post(self, method: str, params: dict[str, Any]) -> tuple[Any, int | None, str]:
         """-> (result or None, error_code, description). Retries 429s and network errors."""
@@ -25,6 +27,7 @@ class Telegram:
             try:
                 r = await self.http.post(f"{self.base}/{method}", json=params)
                 d = r.json()
+                self.last_ok = time.monotonic()
                 if d.get("ok"):
                     return d["result"], None, ""
                 if d.get("error_code") == 429:

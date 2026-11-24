@@ -101,5 +101,7 @@ JIRA_REVIEW_STATUS = os.environ.get("WORKBOT_JIRA_REVIEW_STATUS", "PR Reviewing"
 JIRA_REVIEWER_ID = os.environ.get("WORKBOT_JIRA_REVIEWER_ID", "712020:00000000-0000-0000-0000-000000000000")   # Reviewer Name (Atlassian account id)
 JIRA_POLL_SECONDS = int(os.environ.get("WORKBOT_JIRA_POLL", "300") or 300)   # board check every 5 min
 LID_AWAKE = os.environ.get("WORKBOT_LID_AWAKE", "1") != "0"                      # keep awake with the lid closed (power.py)
+LID_AWAKE_MIN_BATTERY = int(os.environ.get("WORKBOT_LID_AWAKE_MIN_BATTERY", "25") or 25)  # on battery at/below this %, allow sleep
+LID_OFFLINE_GRACE_S = int(os.environ.get("WORKBOT_LID_OFFLINE_GRACE_S", "600") or 600)    # no Telegram answer this long = offline
 SLACK_TEST_NOTES = os.environ.get("WORKBOT_SLACK_TEST_NOTES", "0") == "1"            # attach <TID>-testing.md in the hand-off thread
 LEARN = os.environ.get("WORKBOT_LEARN", "1").strip().lower() not in ("0", "false", "no", "off")   # write lessons to state/notes after tasks

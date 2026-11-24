@@ -1587,11 +1587,17 @@ async def test_power_guard_lid_awake_only_on_ac():
     import power
     assert power.parse_batt("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t80%; charging") == (True, 80)
     assert power.parse_batt("Now drawing from 'Battery Power'\n -InternalBattery-0\t44%; discharging") == (False, 44)
-    assert not power.want_awake(False, 90) and not power.want_awake(False, 20) and power.want_awake(True, 5) and power.want_awake(False, None)
+    assert not power.parse_therm("Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded")
+    assert power.parse_therm("CPU_Scheduler_Limit \t= 100\nCPU_Available_CPUs \t= 8\nCPU_Speed_Limit \t= 70")
+    assert power.parse_therm("Thermal warning level: 2")
+    assert power.want_awake(True, 5) and power.want_awake(False, None) and power.want_awake(False, 80, 25, True, False)
+    assert power.awake_reason(False, 25, 25, True, False) == "battery is at 25%"
+    assert power.awake_reason(False, 80, 25, False, False) == "there's no internet"
+    assert power.awake_reason(False, 80, 25, True, True) == "it's running hot"
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d).resolve())
-        calls, batt, said = [], [(True, 80)], []
-        orig = (power.battery, power.set_lid_awake, power.lid_sleep_disabled, botmod.asyncio.sleep)
+        calls, batt, said, hot = [], [(True, 80)], [], [False]
+        orig = (power.battery, power.set_lid_awake, power.lid_sleep_disabled, power.hot, botmod.asyncio.sleep)
 
         async def fake_batt():
             return batt[0]
@@ -1602,20 +1608,26 @@ async def test_power_guard_lid_awake_only_on_ac():
 
         async def fake_dis():
             return bool(calls and calls[-1])
+
+        async def fake_hot():
+            return hot[0]
         ticks = [0]
+        b.tg.last_ok = botmod.time.monotonic()
 
         async def fake_sleep(s):
             ticks[0] += 1
             if ticks[0] == 1:
-                batt[0] = (False, 50)    # unplugged, plenty of battery: still let it sleep with the lid closed
+                batt[0] = (False, 50)                             # unplugged but online: stays awake (no call)
             elif ticks[0] == 2:
-                batt[0] = (True, 51)
+                b.tg.last_ok = botmod.time.monotonic() - 3600     # no Telegram answer for an hour: offline -> sleep
+            elif ticks[0] == 3:
+                batt[0] = (True, 51)                              # plugged in again: awake
             else:
                 raise asyncio.CancelledError
 
         async def fake_say(tid, text, buttons=None, kind="msg"):
             said.append(text)
-        power.battery, power.set_lid_awake, power.lid_sleep_disabled = fake_batt, fake_set, fake_dis
+        power.battery, power.set_lid_awake, power.lid_sleep_disabled, power.hot = fake_batt, fake_set, fake_dis, fake_hot
         botmod.asyncio.sleep, b.say = fake_sleep, fake_say
         try:
             try:
@@ -1623,15 +1635,19 @@ async def test_power_guard_lid_awake_only_on_ac():
             except asyncio.CancelledError:
                 pass
         finally:
-            power.battery, power.set_lid_awake, power.lid_sleep_disabled, botmod.asyncio.sleep = orig
+            power.battery, power.set_lid_awake, power.lid_sleep_disabled, power.hot, botmod.asyncio.sleep = orig
+        await asyncio.gather(*list(b.bg), return_exceptions=True)
         assert calls == [True, False, True], calls
-        assert b.lid_awake and len(said) == 1 and "50%" in said[0] and "plugged in" in said[0], said
-        # a restart on battery while pmset is still left on from the previous process: the guard turns it off
+        assert b.lid_awake and len(said) == 1 and "no internet" in said[0], said
+
+        # a restart while pmset is still left on, on battery and running hot: the guard turns it off
         b2 = new_bot(Path(d).resolve())
-        calls.clear(); said.clear(); batt[0] = (False, 70); ticks[0] = 2
+        b2.tg.last_ok = botmod.time.monotonic()
+        calls.clear(); said.clear(); batt[0] = (False, 70); hot[0] = True; ticks[0] = 3
+
         async def left_on():
             return not calls or calls[-1]
-        power.battery, power.set_lid_awake, power.lid_sleep_disabled = fake_batt, fake_set, left_on
+        power.battery, power.set_lid_awake, power.lid_sleep_disabled, power.hot = fake_batt, fake_set, left_on, fake_hot
         botmod.asyncio.sleep, b2.say = fake_sleep, fake_say
         try:
             try:
@@ -1639,8 +1655,9 @@ async def test_power_guard_lid_awake_only_on_ac():
             except asyncio.CancelledError:
                 pass
         finally:
-            power.battery, power.set_lid_awake, power.lid_sleep_disabled, botmod.asyncio.sleep = orig
-        assert calls == [False] and not b2.lid_awake, calls
+            power.battery, power.set_lid_awake, power.lid_sleep_disabled, power.hot, botmod.asyncio.sleep = orig
+        await asyncio.gather(*list(b2.bg), return_exceptions=True)
+        assert calls == [False] and not b2.lid_awake and "running hot" in said[0], (calls, said)
 
 
 @test

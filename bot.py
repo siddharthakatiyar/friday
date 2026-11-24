@@ -75,7 +75,7 @@ import targets
 import teammate
 import termguard
 from config import (
-    ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, JIRA_POLL_SECONDS, LID_AWAKE, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
+    ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, JIRA_POLL_SECONDS, LID_AWAKE, LID_AWAKE_MIN_BATTERY, LID_OFFLINE_GRACE_S, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
     PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, TOKEN, WORK_DIR,
     setup_logging, short,
 )
@@ -992,23 +992,28 @@ class Bot:
             return None
 
     async def power_guard(self) -> None:
-        """Keep the Mac awake with the lid closed only on AC power (power.py); on battery let it sleep. Checks once a minute."""
+        """Keep the Mac awake with the lid closed (power.py): always on AC; on battery only while online, above the battery floor
+        and not running hot. Checks once a minute."""
         if not LID_AWAKE:
             return
         told = False
         while True:
             try:
                 on_ac, pct = await power.battery()
-                want = power.want_awake(on_ac, pct)
+                online = time.monotonic() - getattr(self.tg, "last_ok", time.monotonic()) < LID_OFFLINE_GRACE_S
+                is_hot = (not on_ac) and await power.hot()
+                why = power.awake_reason(on_ac, pct, LID_AWAKE_MIN_BATTERY, online, is_hot)
+                want = not why
                 actual = await power.lid_sleep_disabled()            # the real pmset state: a restart or crash may have left it on
                 if want != self.lid_awake or (actual is not None and actual != want):
                     if await power.set_lid_awake(want):
                         if want != self.lid_awake or actual != want:
-                            log.info("lid-closed awake %s (%s, battery %s%%)", "on" if want else "off",
-                                     "AC" if on_ac else "battery", pct)
+                            log.info("lid-closed awake %s (%s, battery %s%%%s)", "on" if want else "off",
+                                     "AC" if on_ac else "battery", pct, f"; {why}" if why else "")
                             if not want:
-                                await self.say("chat", f"🔋 On battery ({pct}%): I'm letting the Mac sleep when the lid is "
-                                                       "closed until it's plugged in again.", kind="status")
+                                self.spawn(self.say("chat", f"🔋 On battery and {why}, so I'm letting the Mac sleep when the "
+                                                            "lid is closed. I'll keep it awake again once that changes.",
+                                                    kind="status"))   # spawned: offline, a send would stall the guard
                         self.lid_awake, told = want, False
                     elif not told:
                         told = True
