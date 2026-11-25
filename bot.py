@@ -336,6 +336,9 @@ class Bot:
         self.account_epoch = 0                      # bumped when the active Claude login changes (account switcher)
         self.account_id: str | None = None
         self.rl_notified = 0.0
+        # "Do it now": the owner chose to use the last few percent too. Holds for one limit window (its reset time);
+        # a hard "rejected" still pauses. Kept in kv so a restart doesn't re-pause the same window.
+        self.rl_override = float(self.store.kv_get("rl_override_reset", "0") or 0)
         self.net_down = False                       # network unreachable: no new turns until the watcher sees it back
         self.net_watcher: asyncio.Task | None = None
         self.stall_timeout = 75 * 60                # run_prompt watchdog (s)
@@ -969,8 +972,10 @@ class Bot:
         """Record RateLimitInfo from the CLI; pause new turns when at/near the limit (auto-resumes at reset)."""
         self.rl = {"status": info.status, "resets_at": info.resets_at, "util": info.utilization,
                    "type": info.rate_limit_type, "seen": time.time()}
-        hit = info.status == "rejected" or (
-            info.status == "allowed_warning" and (info.utilization or 0) >= RL_PAUSE_UTIL)
+        soft = info.status == "allowed_warning" and (info.utilization or 0) >= RL_PAUSE_UTIL
+        if soft and self.overridden(info.resets_at):
+            soft = False                                  # he said "Do it now" for this window: use the rest
+        hit = info.status == "rejected" or soft
         if hit:
             until = float(info.resets_at or (time.time() + 900))
             self.rl_until = max(self.rl_until, until)
@@ -978,7 +983,9 @@ class Bot:
                 self.rl_notified = self.rl_until
                 asyncio.get_running_loop().create_task(self.tg.send(
                     f"⏳ I've hit my usage limit{f' ({info.utilization:.0%})' if info.utilization else ''}, so I'm pausing "
-                    f"new work until {dt.datetime.fromtimestamp(self.rl_until):%a %H:%M} and will pick it up again on my own."))
+                    f"new work until {dt.datetime.fromtimestamp(self.rl_until):%a %H:%M} and will pick it up again on my own."
+                    + (" Tap below to use the rest of the limit now." if soft else ""),
+                    self.rl_buttons() if soft else None))
         elif info.status == "allowed" and self.rl_until and time.time() >= self.rl_until:
             self.rl_until = 0.0
 
@@ -1038,18 +1045,7 @@ class Bot:
         was_paused = self.rl_paused()
         self.account_epoch += 1
         self.rl_until, self.rl, self.rl_notified = 0.0, {}, 0.0
-        for t in self.turns:
-            t.not_before = 0.0
-        for k, v in self.store.db.execute("SELECT k, v FROM kv WHERE k LIKE 'not_before:%' OR k LIKE 'parked:%'").fetchall():
-            if k.startswith("not_before:"):
-                self.store.kv_set(k, None)
-            else:
-                try:
-                    p = json.loads(v)
-                    p["not_before"] = 0.0
-                    self.store.kv_set_json(k, p)
-                except Exception:
-                    pass
+        self.release_parked()
         log.info("claude account switched (epoch %d); usage pause lifted", self.account_epoch)
         await self.tg.send("🔁 Switched to your other Claude account" + (", so I'm picking work up again now." if was_paused else "."))
 
@@ -1064,6 +1060,54 @@ class Bot:
 
     def rl_paused(self) -> bool:
         return time.time() < self.rl_until
+
+    def overridden(self, resets_at: Any) -> bool:
+        """True if the owner tapped "Do it now" for the limit window that resets at `resets_at`."""
+        try:
+            return bool(self.rl_override) and resets_at is not None and abs(float(resets_at) - self.rl_override) < 120
+        except (TypeError, ValueError):
+            return False
+
+    def rl_soft(self) -> bool:
+        """Paused by our own early stop (the ~95% threshold), not because the account is out: the rest can still be used."""
+        return self.rl_paused() and (self.rl or {}).get("status") != "rejected"
+
+    @staticmethod
+    def rl_buttons() -> list[list[tuple[str, str]]]:
+        return [[("▶️ Do it now", "rl:go")]]
+
+    def release_parked(self) -> None:
+        """Clear every "don't start before" on queued and parked turns (pause lifted)."""
+        for t in self.turns:
+            t.not_before = 0.0
+        for k, v in self.store.db.execute("SELECT k, v FROM kv WHERE k LIKE 'not_before:%' OR k LIKE 'parked:%'").fetchall():
+            if k.startswith("not_before:"):
+                self.store.kv_set(k, None)
+            else:
+                try:
+                    p = json.loads(v)
+                    p["not_before"] = 0.0
+                    self.store.kv_set_json(k, p)
+                except Exception:
+                    pass
+
+    async def use_rest_of_limit(self) -> str:
+        """The owner's "Do it now": lift our early pause and keep working until the account is really out (a hard limit
+        still pauses). Returns what to tell him."""
+        if not self.rl_paused():
+            return "▶️ Not paused: work is already running."
+        if not self.rl_soft():
+            return (f"The usage limit is fully used up, so nothing can run until "
+                    f"{dt.datetime.fromtimestamp(self.rl_until):%a %H:%M}.")
+        window = float((self.rl or {}).get("resets_at") or self.rl_until)
+        self.rl_override = window
+        self.store.kv_set("rl_override_reset", repr(window))
+        self.rl_until, self.rl_notified = 0.0, 0.0
+        self.release_parked()
+        self.wake.set()
+        log.info("usage pause lifted by the owner until the window resets (%s)", dt.datetime.fromtimestamp(window))
+        return (f"▶️ Carrying on with the rest of the limit. If it runs out completely I'll stop until it resets "
+                f"({dt.datetime.fromtimestamp(window):%a %H:%M}).")
 
     def rl_text(self) -> str:
         rl = self.rl
@@ -2671,8 +2715,11 @@ class Bot:
                                     "start it alongside right now.", [[("⚡ Do it in parallel", f"k:{tid}:side")]], kind="status")
                 return "queued"
         if self.rl_paused():
-            await self.say(tid, f"⏳ Got it, but the Claude usage limit is used up, so nothing runs until "
-                                f"{dt.datetime.fromtimestamp(self.rl_until):%H:%M}. I'll pass it on then.", kind="status")
+            soft = self.rl_soft()
+            await self.say(tid, f"⏳ Got it, but I've paused at the usage limit, so nothing runs until "
+                                f"{dt.datetime.fromtimestamp(self.rl_until):%H:%M}. I'll pass it on then."
+                                + (" Tap below to use the rest of the limit now." if soft else ""),
+                           self.rl_buttons() if soft else None, kind="status")
         elif tid in self.slots:
             await self.say(tid, "⏳ Got it. I'll pass that on as soon as this step finishes (say stop if you'd rather interrupt).", kind="status")
         elif len(self.slots) >= self.parallel:
@@ -2794,6 +2841,11 @@ class Bot:
                 else:
                     self.store.set_status(key, "skipped")
                 await mark("⏭ skipped")
+            return
+        if data == "rl:go":
+            text = await self.use_rest_of_limit()
+            await mark("▶️ doing it now" if text.startswith("▶️ Carrying") else "ok", edit=False)
+            await self.tg.send(text)
             return
         if data.startswith("k:"):
             _, tid, action = data.split(":", 2)

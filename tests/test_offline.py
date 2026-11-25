@@ -1075,6 +1075,49 @@ async def test_working_hours_gate():
 
 
 @test
+async def test_do_it_now_uses_the_rest_of_the_limit():
+    from claude_agent_sdk import RateLimitInfo
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        noon = dt.datetime(2026, 11, 4, 12, 0)
+        b.store.create_task("A-1", "jira", "a", status="triaged")
+        reset = int(time.time()) + 7200
+        # our own early stop at 95%: the message offers "Do it now"
+        b.note_rate_limit(RateLimitInfo(status="allowed_warning", utilization=0.96, resets_at=reset))
+        await asyncio.sleep(0.05)
+        assert b.rl_paused() and b.rl_soft()
+        msg = [m for m in b.tg.sent if "usage limit" in m[1]][-1]
+        assert "Do it now" in str(msg[2]) and "rl:go" in str(msg[2])
+        b.enqueue_turn("A-1", "work", None, 0, not_before=reset)
+        assert b.pick_turn(noon) is None
+        # a message sent while paused also offers it
+        await b.queue_chat("A-1", "status?")
+        assert "rl:go" in str(b.tg.sent[-1][2])
+        # tapping it lifts the pause, releases parked turns and remembers the window
+        await b.on_callback({"id": "c", "data": "rl:go", "message": {"message_id": 1, "text": "x"}})
+        assert not b.rl_paused() and b.pick_turn(noon) is not None
+        assert "Carrying on" in b.tg.sent[-1][1] and float(b.store.kv_get("rl_override_reset")) == reset
+        # the same window above 95% no longer pauses, also after a restart
+        b2 = new_bot(Path(d))                            # a restart reads the window back from kv
+        assert b2.rl_override == reset
+        b2.note_rate_limit(RateLimitInfo(status="allowed_warning", utilization=0.99, resets_at=reset))
+        assert not b2.rl_paused()
+        b.note_rate_limit(RateLimitInfo(status="allowed_warning", utilization=0.99, resets_at=reset))
+        assert not b.rl_paused()
+        # really out: a hard limit still pauses, and the button isn't offered (nothing left to use)
+        n = len(b.tg.sent)
+        b.note_rate_limit(RateLimitInfo(status="rejected", utilization=1.0, resets_at=reset))
+        await asyncio.sleep(0.05)
+        assert b.rl_paused() and not b.rl_soft() and "rl:go" not in str(b.tg.sent[-1][2]) and len(b.tg.sent) == n + 1
+        await b.on_callback({"id": "c", "data": "rl:go", "message": {"message_id": 1, "text": "x"}})
+        assert b.rl_paused() and "fully used up" in b.tg.sent[-1][1]
+        # a new window starts fresh: 95% pauses again
+        b.rl_until, b.rl = 0.0, {}
+        b.note_rate_limit(RateLimitInfo(status="allowed_warning", utilization=0.96, resets_at=reset + 18000))
+        assert b.rl_paused() and b.rl_soft()
+
+
+@test
 async def test_rate_limit_pause_and_requeue():
     from claude_agent_sdk import RateLimitInfo
     with tempfile.TemporaryDirectory() as d:
@@ -2541,7 +2584,7 @@ async def test_ship_from_pr_open_with_note_and_paused_notice():
         b.rl_until = time.time() + 600
         b.store.create_task("PROJ-9", "jira", "nine", status="review")
         await b.queue_chat("PROJ-9", "revert org-env")
-        assert "usage limit is used up" in b.tg.last()
+        assert "paused at the usage limit" in b.tg.last()
 
 
 @test
