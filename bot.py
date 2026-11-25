@@ -2476,15 +2476,19 @@ class Bot:
                     self.store.kv_set_json(key, rec)
                     continue
                 if (m.get("mergeable") or "").upper() != "CONFLICTING":
+                    if (m.get("mergeable") or "").upper() == "MERGEABLE":
+                        rec["total"] = 0                  # clean again: a later conflict starts a fresh budget
                     self.store.kv_set_json(key, rec)
                     continue
                 head, base = m.get("headRefOid") or "", m.get("baseRefName") or ""
                 if rec.get("head") != head or rec.get("base") != base:
                     rec.update(head=head, base=base, attempts=0, notified=False)
-                if rec.get("attempts", 0) >= 2:
+                # attempts: per head sha + base (a push resets it); total: every attempt since the PR was last clean, so a fix
+                # that keeps pushing a still-conflicting head can't loop forever
+                if rec.get("attempts", 0) >= 2 or rec.get("total", 0) >= 4:
                     if not rec.get("notified"):
                         rec["notified"] = True
-                        await self.say(tid, f"⚠️ I couldn't resolve the merge conflicts on {u} after 2 tries. It needs a look from you.", kind="pr")
+                        await self.say(tid, f"⚠️ I couldn't resolve the merge conflicts on {u} after several tries. It needs a look from you.", kind="pr")
                     self.store.kv_set_json(key, rec)
                     continue
                 self.store.kv_set_json(key, rec)
@@ -2500,6 +2504,7 @@ class Bot:
             for i in items:
                 rec = self.store.kv_json(f"conflict:{i['url']}", None) or {}
                 rec["attempts"] = rec.get("attempts", 0) + 1
+                rec["total"] = rec.get("total", 0) + 1
                 self.store.kv_set_json(f"conflict:{i['url']}", rec)
             self.enqueue_turn(tid, "fix", conflict_prompt(t, items), PRIO_FIX)
             self.store.add_event(tid, "note", "merge conflicts: " + ", ".join(i["url"] for i in items))

@@ -3973,6 +3973,15 @@ async def test_conflict_watcher_queues_one_turn_and_limits_attempts():
             b.turns.clear(); b.store.set_status("PROJ-57", "done")
             await b.scan_conflicts()
             assert len(b.turns) == 1 and b.store.kv_json(f"conflict:{A}")["attempts"] == 1
+            # pushes that keep leaving a conflicting head can't loop: 4 attempts in total until the PR is clean again
+            ms[A] = ("CONFLICTING", "h10"); b.turns.clear(); b.store.set_status("PROJ-57", "done"); await b.scan_conflicts()
+            assert len(b.turns) == 1 and b.store.kv_json(f"conflict:{A}")["total"] == 4
+            ms[A] = ("CONFLICTING", "h11"); b.turns.clear(); b.store.set_status("PROJ-57", "done"); await b.scan_conflicts()
+            assert not b.turns and sum("needs a look" in t for _, t, _ in b.tg.sent) == 2
+            ms[A] = ("MERGEABLE", "h11"); await b.scan_conflicts()
+            assert b.store.kv_json(f"conflict:{A}")["total"] == 0
+            ms[A] = ("CONFLICTING", "h12"); await b.scan_conflicts()
+            assert len(b.turns) == 1
 
 
 @test
