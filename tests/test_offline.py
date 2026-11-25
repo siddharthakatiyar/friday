@@ -28,6 +28,13 @@ from gate import needs_gate  # noqa: E402
 from trailer import find_pr_url, parse_trailer  # noqa: E402
 
 
+async def _no_merge_state(url):    # check_prs runs scan_conflicts: never let a test reach gh
+    return {"state": "OPEN", "mergeable": "UNKNOWN", "mergeStateStatus": "", "headRefOid": "", "headRefName": "", "baseRefName": ""}
+
+
+prs.merge_state = _no_merge_state
+
+
 class FakeTG:
     def __init__(self):
         self.sent: list[tuple[int, str, list | None]] = []
@@ -3927,6 +3934,89 @@ async def test_multi_pr_task_closes_only_when_all_prs_merged():
             b.slots.clear()
             await b.check_prs()
         assert b.store.get("T-3")["status"] == "done" and "The PR is merged" in b.tg.last()
+
+
+@test
+async def test_conflict_watcher_queues_one_turn_and_limits_attempts():
+    from prompts import CONFLICT_HEAD
+    A, B_, C = (f"https://github.com/o/r/pull/{n}" for n in (81, 82, 83))
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("PROJ-57", "jira", "logs", status="done")
+        b.store.update("PROJ-57", pr_url=A); b.store.kv_set_json("prs:PROJ-57", [B_, C])
+        ms = {A: ("CONFLICTING", "h1"), B_: ("MERGEABLE", "h2"), C: ("UNKNOWN", "h3")}
+        reads = []
+
+        async def mstate(u):
+            reads.append(u)
+            mg, h = ms[u]
+            return {"state": "OPEN", "mergeable": mg, "mergeStateStatus": "", "headRefOid": h, "headRefName": "feature/x", "baseRefName": "main"}
+        with patched((prs, "merge_state", mstate)):
+            await b.scan_conflicts()
+            q = [t for t in b.turns if t.task_id == "PROJ-57"]
+            assert len(q) == 1 and q[0].kind == "fix" and q[0].prompt.startswith(CONFLICT_HEAD)
+            assert A in q[0].prompt and B_ not in q[0].prompt and C not in q[0].prompt
+            assert sum("Merge conflicts" in t for _, t, _ in b.tg.sent) == 1
+            assert b.store.kv_get("conflict_prev:PROJ-57") == "done"
+            await b.scan_conflicts()                       # same head/base, turn still queued: nothing new
+            assert len([t for t in b.turns if t.task_id == "PROJ-57"]) == 1
+            assert sum("Merge conflicts" in t for _, t, _ in b.tg.sent) == 1
+            # second attempt on the same head/base, then the limit
+            b.turns.clear(); b.store.set_status("PROJ-57", "done"); await b.scan_conflicts()
+            assert len(b.turns) == 1 and b.store.kv_json(f"conflict:{A}")["attempts"] == 2
+            b.turns.clear(); b.store.set_status("PROJ-57", "done")
+            await b.scan_conflicts(); await b.scan_conflicts()
+            assert not b.turns
+            assert sum("needs a look" in t for _, t, _ in b.tg.sent) == 1
+            # a new head sha resets the attempts
+            ms[A] = ("CONFLICTING", "h9")
+            b.turns.clear(); b.store.set_status("PROJ-57", "done")
+            await b.scan_conflicts()
+            assert len(b.turns) == 1 and b.store.kv_json(f"conflict:{A}")["attempts"] == 1
+
+
+@test
+async def test_conflict_turn_restores_status_and_skips_busy_and_merged():
+    from prompts import CONFLICT_HEAD
+    A = "https://github.com/o/r/pull/91"; M = "https://github.com/o/r/pull/92"
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-1", "adhoc", "one", status="done"); b.store.update("T-1", pr_url=A)
+        b.store.create_task("T-2", "adhoc", "two", status="pr_open"); b.store.update("T-2", pr_url=M)
+        info = {A: {"state": "OPEN", "mergeable": "CONFLICTING", "headRefOid": "a", "headRefName": "f", "baseRefName": "main"},
+                M: {"state": "MERGED", "mergeable": "UNKNOWN", "headRefOid": "m", "headRefName": "g", "baseRefName": "main"}}
+        reads = []
+
+        async def mstate(u):
+            reads.append(u); return info[u]
+        with patched((prs, "merge_state", mstate)):
+            b.slots["T-1"] = object()                       # busy: skipped, retried next pass
+            await b.scan_conflicts()
+            assert not b.turns and not b.store.kv_get("conflict_prev:T-1")
+            b.slots.clear()
+            await b.scan_conflicts()
+            assert [t.task_id for t in b.turns] == ["T-1"]
+            assert b.store.kv_json(f"pr_state:{M}")["state"] == "MERGED"
+            reads.clear(); b.turns.clear(); b.store.set_status("T-1", "done")
+            await b.scan_conflicts()
+            assert M not in reads                           # merged PR is not re-read
+        # outcome: done stays done, pr_open stays pr_open; failure or a question does not restore
+        for tid, prev in (("T-1", "done"), ("T-2", "pr_open")):
+            b.store.kv_set(f"conflict_prev:{tid}", prev)
+            turn = botmod.Turn(tid, "fix", CONFLICT_HEAD + ": x", 50)
+            row = b.store.get(tid)
+            s = b.make_session(tid)
+            st, _, ok = await b.record_outcome(s, turn, row, "queued", botmod.Outcome(result("s"), f"Merged.\nWORKBOT: pr={row['pr_url']} state=review", True))
+            assert st == prev and ok and b.store.kv_get(f"conflict_prev:{tid}") is None
+        b.store.kv_set("conflict_prev:T-1", "done")
+        s = b.make_session("T-1")
+        st, _, _ = await b.record_outcome(s, botmod.Turn("T-1", "fix", CONFLICT_HEAD + ": x", 50), b.store.get("T-1"), "queued",
+                                          botmod.Outcome(result("s"), f"Which side?\nWORKBOT: pr={A} state=waiting", True))
+        assert st == "waiting"
+        b.store.kv_set("conflict_prev:T-1", "done")
+        st, _, _ = await b.record_outcome(s, botmod.Turn("T-1", "fix", CONFLICT_HEAD + ": x", 50), b.store.get("T-1"), "queued",
+                                          botmod.Outcome(result("s", is_error=True), "boom", True))
+        assert st == "pr_open"
 
 
 def test_slack_pr_view_state_mapping():

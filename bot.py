@@ -84,7 +84,7 @@ from digest import ICON, render_digest, task_lines
 from gate import GATED_BASH, GATED_TOOL, needs_gate  # noqa: F401  (re-exported for --gate users/tests)
 from jira import list_open_tickets, ticket_details
 from prompts import (
-    dead_jobs_prompt, TRIAGE_PROMPT, TRIAGE_SCHEMA, continue_prompt, fix_prompt, initial_prompt, seed_context,
+    CONFLICT_HEAD, conflict_prompt, dead_jobs_prompt, TRIAGE_PROMPT, TRIAGE_SCHEMA, continue_prompt, fix_prompt, initial_prompt, seed_context,
     ship_prompt, side_prompt, work_rules,
 )
 from tgapi import Telegram
@@ -1617,6 +1617,14 @@ class Bot:
                 status = "review"
             if turn.kind != "chat" and have_pr and status == "review":
                 status = "pr_open"  # a follow-up turn on a task that already has a PR
+        if turn.kind == "fix" and (turn.prompt or "").startswith(CONFLICT_HEAD):
+            prev_status = self.store.kv_get(f"conflict_prev:{tid}")
+            self.store.kv_set(f"conflict_prev:{tid}", None)
+            if ok and not sess.stop_requested:
+                if state in ("waiting", "blocked"):
+                    status = "waiting"                    # a question for the owner wins
+                elif prev_status in ("done", "review", "pr_open", "waiting"):
+                    status = prev_status                  # a conflict turn must not move the task (done stays done)
         wait_target = None
         if status == "deploy_wait":
             wait_target = targets.normalize_target(fields.get("target", ""))[0] or fields.get("target")
@@ -2388,6 +2396,10 @@ class Bot:
             await self.scan_done_prs()
         except Exception as e:  # noqa: BLE001
             log.warning("done-task PR scan failed: %s", short(e, 160))
+        try:
+            await self.scan_conflicts()
+        except Exception as e:  # noqa: BLE001
+            log.warning("merge-conflict scan failed: %s", short(e, 160))
         # every open, idle task with PRs (2026-11-23: one-PR tasks left in review stayed on his board after merging;
         # only multi-PR ones were checked). A one-PR pr_open task is apply_pr_snapshot's job.
         for t in self.store.by_status(*PR_CLOSE_STATUSES):
@@ -2422,6 +2434,77 @@ class Bot:
                 continue
             self.store.kv_set_json(f"pr_state:{u}", {"state": (state or "").upper(), "draft": bool(draft), "at": time.time()})
             n += 1
+        return n
+
+    async def scan_conflicts(self, budget: int = 40, days: int = 30) -> int:
+        """Watch every open PR of the bot's tasks (also `done` ones) for merge conflicts with their base. A CONFLICTING PR gets ONE
+        "fix" turn per task that merges the base into the PR branch. State per PR in kv `conflict:<url>`: {head, base, attempts,
+        notified, at}; two attempts on the same head sha + base branch is the limit, then the owner is told once. UNKNOWN
+        mergeability (GitHub still computing) is never a conflict, it is looked at again next pass. Returns how many PRs were read."""
+        cutoff = (dt.datetime.now() - dt.timedelta(days=days)).isoformat(sep=" ", timespec="seconds")
+        per_task: dict[str, list[str]] = {}
+        for t in self.store.by_status(*PR_CLOSE_STATUSES, "done"):
+            if t["status"] == "done" and (t["done_at"] or t["updated_at"] or "") < cutoff:
+                continue
+            settled = self.store.kv_json(f"prs_settled:{t['id']}", None) or {}
+            for u in self.store.pr_urls(t["id"]):
+                rec = self.store.kv_json(f"pr_state:{u}", None)
+                if u in settled or (rec and rec.get("state") in ("MERGED", "CLOSED")):
+                    continue
+                per_task.setdefault(t["id"], []).append(u)
+        todo = sorted({((self.store.kv_json(f"conflict:{u}", None) or {}).get("at", 0), u) for us in per_task.values() for u in us})
+        allowed = {u for _, u in todo[:budget]}
+        n = 0
+        for tid, urls in per_task.items():
+            items: list[dict] = []
+            for u in urls:
+                if u not in allowed:
+                    continue
+                try:
+                    m = await prs.merge_state(u)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("merge state %s: %s", u, type(e).__name__)
+                    continue
+                n += 1
+                key = f"conflict:{u}"
+                rec = self.store.kv_json(key, None) or {}
+                rec["at"] = time.time()
+                state = (m.get("state") or "").upper()
+                if state in ("MERGED", "CLOSED"):
+                    old = self.store.kv_json(f"pr_state:{u}", None) or {}
+                    self.store.kv_set_json(f"pr_state:{u}", {"state": state, "draft": bool(old.get("draft")), "at": time.time()})
+                    self.store.kv_set_json(key, rec)
+                    continue
+                if (m.get("mergeable") or "").upper() != "CONFLICTING":
+                    self.store.kv_set_json(key, rec)
+                    continue
+                head, base = m.get("headRefOid") or "", m.get("baseRefName") or ""
+                if rec.get("head") != head or rec.get("base") != base:
+                    rec.update(head=head, base=base, attempts=0, notified=False)
+                if rec.get("attempts", 0) >= 2:
+                    if not rec.get("notified"):
+                        rec["notified"] = True
+                        await self.say(tid, f"⚠️ I couldn't resolve the merge conflicts on {u} after 2 tries. It needs a look from you.", kind="pr")
+                    self.store.kv_set_json(key, rec)
+                    continue
+                self.store.kv_set_json(key, rec)
+                items.append({"url": u, "head": m.get("headRefName") or "", "base": base})
+            if not items:
+                continue
+            if tid in self.slots or any(x.task_id == tid for x in self.turns):
+                continue                                  # busy: the next pass retries
+            t = self.store.get(tid)
+            if t is None:
+                continue
+            self.store.kv_set(f"conflict_prev:{tid}", t["status"])
+            for i in items:
+                rec = self.store.kv_json(f"conflict:{i['url']}", None) or {}
+                rec["attempts"] = rec.get("attempts", 0) + 1
+                self.store.kv_set_json(f"conflict:{i['url']}", rec)
+            self.enqueue_turn(tid, "fix", conflict_prompt(t, items), PRIO_FIX)
+            self.store.add_event(tid, "note", "merge conflicts: " + ", ".join(i["url"] for i in items))
+            what = items[0]["url"] if len(items) == 1 else f"{len(items)} PRs ({', '.join(i['url'] for i in items)})"
+            await self.say(tid, f"🔀 Merge conflicts on {what}. I'm merging the base branch in and resolving them.", kind="pr")
         return n
 
     async def close_if_all_prs_merged(self, tid: str) -> bool:

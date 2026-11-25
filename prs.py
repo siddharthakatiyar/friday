@@ -74,6 +74,13 @@ async def _gh_read(args: list[str]) -> str:
     return out
 
 
+async def merge_state(url: str) -> dict:
+    """Merge-conflict view of a PR. `mergeable` is UNKNOWN until GitHub has computed it: callers must never treat that as a conflict."""
+    d = json.loads(await _gh_read(["pr", "view", url, "--json",
+                                   "state,mergeable,mergeStateStatus,headRefOid,headRefName,baseRefName"]))
+    return {k: d.get(k) or "" for k in ("state", "mergeable", "mergeStateStatus", "headRefOid", "headRefName", "baseRefName")}
+
+
 async def draft_state(url: str) -> tuple[str, bool]:
     """(state, isDraft) of a PR."""
     d = json.loads(await _gh_read(["pr", "view", url, "--json", "isDraft,state"]))
