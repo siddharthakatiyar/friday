@@ -1661,6 +1661,8 @@ class Bot:
                 status = "review"
             if turn.kind != "chat" and have_pr and status == "review":
                 status = "pr_open"  # a follow-up turn on a task that already has a PR
+        if status == "done" and prev != "done" and (have_pr or self.store.pr_urls(tid)) and not self.handed_off(tid):
+            status = "pr_open"  # a task with PRs stays open until its hand-off; an agent's "done" can't close it
         if turn.kind == "fix" and (turn.prompt or "").startswith(CONFLICT_HEAD):
             prev_status = self.store.kv_get(f"conflict_prev:{tid}")
             self.store.kv_set(f"conflict_prev:{tid}", None)
@@ -2361,6 +2363,10 @@ class Bot:
 
     async def release_command(self, arg: str) -> None:
         await self.reply(await self.release_lock(arg))
+
+    def handed_off(self, tid: str) -> bool:
+        steps = (self.store.kv_json(f"handoff:{tid}", None) or {}).get("steps", {})
+        return steps.get("slack", {}).get("status") in ("done", "already done")
 
     def start_handoff(self, tid: str) -> str:
         """Hand the task's PRs to review in the background (Jira comment, PRs ready, Slack). One at a time per task."""

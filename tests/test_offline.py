@@ -4071,6 +4071,31 @@ async def test_conflict_turn_restores_status_and_skips_busy_and_merged():
         assert st == "pr_open"
 
 
+@test
+async def test_agent_done_cannot_close_task_with_prs_before_handoff():
+    A = "https://github.com/o/r/pull/77"
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-1", "adhoc", "one", status="pr_open"); b.store.update("T-1", pr_url=A)
+        b.store.create_task("T-3", "adhoc", "no pr", status="review")
+        s = b.make_session("T-1")
+        for kind in ("chat", "work"):
+            st, _, _ = await b.record_outcome(s, botmod.Turn("T-1", kind, "q", 50), b.store.get("T-1"), "pr_open",
+                                              botmod.Outcome(result("s"), "Answer.\nWORKBOT: state=done", True))
+            assert st == "pr_open", (kind, st)
+        st, _, _ = await b.record_outcome(s, botmod.Turn("T-1", "chat", "q", 50), b.store.get("T-1"), "done",
+                                          botmod.Outcome(result("s"), "Answer.\nWORKBOT: state=done", True))
+        assert st == "done"                                   # already done (owner closed it): stays done
+        b.store.kv_set_json("handoff:T-1", {"steps": {"slack": {"status": "done"}}})
+        st, _, _ = await b.record_outcome(s, botmod.Turn("T-1", "work", "q", 50), b.store.get("T-1"), "pr_open",
+                                          botmod.Outcome(result("s"), "Done.\nWORKBOT: state=done", True))
+        assert st == "done"                                   # handed off: done is allowed
+        s3 = b.make_session("T-3")
+        st, _, _ = await b.record_outcome(s3, botmod.Turn("T-3", "work", "q", 50), b.store.get("T-3"), "review",
+                                          botmod.Outcome(result("s"), "Nothing to change.\nWORKBOT: state=done", True))
+        assert st == "done"                                   # no PRs: done as before
+
+
 def test_slack_pr_view_state_mapping():
     async def go(view):
         async def rd(args): return json.dumps(view)
