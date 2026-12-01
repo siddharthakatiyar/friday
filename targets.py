@@ -132,6 +132,16 @@ def normalize_target(raw: str) -> tuple[str | None, str]:
     return None, f"unknown target '{t}'"
 
 
+def target_to_component(target: str) -> tuple[str, str] | None:
+    """Canonical `<alias>:<services>` -> (deploy-scripts env, component) for an allowed dev component; None for frontends,
+    unknown targets and anything component_allowed() refuses."""
+    for env in DEV_ENVS:
+        for comp in components().get(env, {}):
+            if comp != "_comment" and canonical_target(env, comp) == target and component_allowed(env, comp):
+                return env, comp
+    return None
+
+
 def predict_targets(repos) -> set[str]:
     """Deploy targets a task working in these repos would claim (config-derived), for scheduling conflicts."""
     out: set[str] = set()

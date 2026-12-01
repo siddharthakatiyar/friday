@@ -35,6 +35,10 @@ START_HOUR = int(os.environ.get("WORKBOT_START_HOUR", "9"))      # no queued tic
 _par = int(os.environ.get("WORKBOT_PARALLEL", "0") or 0)
 UNLIMITED = 1_000_000
 PARALLEL = _par if _par > 0 else UNLIMITED
+# After he tests (or a task is done/skipped/shipped/merged) its dev deploy slot is released; with no task waiting for it, the
+# bot redeploys this branch of the component so dev goes back to a known state. "" disables it.
+RESTORE_BRANCH = os.environ.get("WORKBOT_RESTORE_BRANCH", "main").strip()
+RESTORE_TIMEOUT = int(os.environ.get("WORKBOT_RESTORE_TIMEOUT", "1200"))
 RL_PAUSE_UTIL = 0.95                                              # pause new turns at/above this utilisation
 MODEL = "claude-sonnet-5-5"
 EFFORT = "high"

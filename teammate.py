@@ -390,6 +390,23 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         tid = await bot.new_adhoc_task(desc, (a.get("repo_hint") or "").strip())
         return f"created and queued {tid}." + wait_note(tid)
 
+    def _norm(t: str) -> str:
+        return " ".join(re.sub(r"^\(chat\)\s*", "", t or "", flags=re.I).lower().split())
+
+    def duplicate_elsewhere(tid: str, text: str) -> str | None:
+        """Another RUNNING task that already got the same words (his quoted question). Sending it here too makes two agents
+        redo the same work and answer twice, so the teammate must move the work (stop the original) or say so first."""
+        quoted = [_norm(q) for q in re.findall(r'"([^"]{40,})"', text)]
+        probe = [q[:80] for q in quoted] or ([_norm(text)[:80]] if len(_norm(text)) >= 40 else [])
+        if not probe:
+            return None
+        running = set(bot.slots) | {t.task_id for t in bot.turns}
+        for other in sorted(running - {tid}):
+            for e in st.recent_events(other, 12):
+                if e["kind"] == "answer" and any(p and p in _norm(e["text"]) for p in probe):
+                    return other
+        return None
+
     async def message_task(a: dict) -> str:
         tid, text = _tid(a), (a.get("text") or "").strip()
         row, err = need(tid)
@@ -397,6 +414,12 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
             return err
         if not text:
             return "error: nothing to send"
+        dup = None if a.get("force") else duplicate_elsewhere(tid, text)
+        if dup:
+            return (f"error: not sent. {dup} is already running this same question, so {tid} would redo the work and he would get two "
+                    f"answers. If he is MOVING or COMBINING the work into {tid}: call stop with id={dup} first, then message_task again "
+                    f"with force=true, and word the text as 'build on {dup}'s result' instead of repeating the question. If he really "
+                    f"wants both to run, call again with force=true.")
         if row["status"] == "triaged" and not (row["session_id"] or row["started_at"]):
             await bot.enqueue(tid, text)
             return f"{tid} had not started yet, so I queued it to start with that note." + wait_note(tid)
@@ -569,10 +592,10 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                         _obj({"description": S, "repo_hint": S}, ("description",)), create_task),
         "message_task": ("Send an instruction or answer to one task's agent (queued as its next step; resumes it if idle). "
                          "Same as him replying to that task's message. NOT for answering a pending question (use answer_question). "
-                         "parallel=true while the task is busy runs it NOW in a fork of the task's session, alongside the running "
+                         "force=true skips the check that refuses a question another running task already got. parallel=true while the task is busy runs it NOW in a fork of the task's session, alongside the running "
                          "step: use it when he says parallel/meanwhile/alongside, or for an independent check or question that "
                          "should not wait (not for steering the running step).",
-                         _obj({**idp, "text": S, "parallel": Bo}, ("id", "text")), message_task),
+                         _obj({**idp, "text": S, "parallel": Bo, "force": Bo}, ("id", "text")), message_task),
         "answer_question": ("Answer a question a task is waiting on, using the id from the state block's 'Questions waiting' list.",
                             _obj({"question_id": S, "answer": S}, ("question_id", "answer")), answer_question),
         "decide_card": ("Allow or deny an approval/plan card listed in the state block. Only when he clearly said yes or no.",

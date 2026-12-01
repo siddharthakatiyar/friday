@@ -24,6 +24,7 @@ task's progress, time spent and ETA. **It never posts anywhere as you**: anythin
 - **Ship.** 🚀 Ship (or saying "ship" / "raise PRs" to the teammate) pushes and opens DRAFT PRs, one per changed repo, with no
   approval cards; it works from review, pr_open, waiting and error, and takes a scope note.
   A PR watcher then reports CI failures, review comments, green checks and merges, with 🔧 Fix / 🙈 Ignore.
+- **Back to main after testing.** When a task's dev deploy slot is released (🧪 Tested, Done, skip, Ship, merged) and no other task is waiting for that target, the bot runs `deploy.sh <env> <component> main build` itself, holding the slot meanwhile, and tells you the result. `WORKBOT_RESTORE_BRANCH` sets the branch (empty disables it), `WORKBOT_RESTORE_TIMEOUT` the time limit. Frontend dev servers are not touched.
 - **Digests and housekeeping.** Evening digest, 09:00 Jira triage, `git fetch` of workspace repos, stale-worktree
   cleanup, leftover `next dev` servers (asks first).
 - **Overnight mode, usage-aware pausing** (pauses at the Claude usage limit and resumes at the reset), a 7am wake-up ping.

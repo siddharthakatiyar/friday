@@ -58,6 +58,7 @@ from claude_agent_sdk import (
 )
 
 import attach
+import config
 import devpolicy
 import handoff
 import learn
@@ -648,8 +649,59 @@ class Bot:
         if released:
             self.store.add_event(tid, "note", f"released deploy slot(s) {', '.join(released)} ({why})")
         for t in released:
+            if not self.store.deploy_waiters(t) and self.start_restore(t, tid, why):
+                continue          # the restore hands the slot on when it finishes
             await self.handoff_target(t, f"{tid} {why}")
         return released
+
+    # ── redeploy the base branch once a task is finished with a dev target ──
+    RESTORE_ID = "main-restore"
+
+    def start_restore(self, target: str, tid: str, why: str) -> bool:
+        """Hold `target` and redeploy RESTORE_BRANCH of its component in the background. False when it does not apply
+        (disabled, a frontend dev server, a component deploy-scripts refuses) so the caller just hands the slot on."""
+        branch = config.RESTORE_BRANCH
+        comp = targets.target_to_component(target) if branch else None
+        if not comp or not self.store.claim_lock(target, self.RESTORE_ID)[0]:
+            return False
+        self.restore_tasks = getattr(self, "restore_tasks", set())
+        job = asyncio.get_running_loop().create_task(self._restore(target, comp, branch, tid, why))
+        self.restore_tasks.add(job)
+        job.add_done_callback(self.restore_tasks.discard)
+        return True
+
+    async def run_deploy(self, env: str, comp: str, branch: str) -> tuple[int, str]:
+        """deploy-scripts deploy.sh <env> <component> <branch> build, with a timeout; returns (exit code, last output lines)."""
+        script = targets.DEPLOY_DIR / "deploy.sh"
+        proc = await asyncio.create_subprocess_exec(
+            str(script), env, comp, branch, "build", cwd=str(targets.DEPLOY_DIR),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.STDOUT)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), config.RESTORE_TIMEOUT)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return 124, "timed out"
+        return proc.returncode or 0, "\n".join(out.decode("utf-8", "replace").strip().splitlines()[-6:])
+
+    async def _restore(self, target: str, comp: tuple[str, str], branch: str, tid: str, why: str) -> None:
+        env, name = comp
+        try:
+            code, tail = await self.run_deploy(env, name, branch)
+            ok = code == 0
+            self.store.add_event(tid, "note", f"redeployed {branch} to {env}:{name} after {why}: "
+                                              + ("ok" if ok else f"FAILED ({code}) {short(tail, 300)}"))
+            if ok:
+                await self.say(tid, f"↩️ {env}:{name} is back on `{branch}` (it was on this task's branch).", kind="status")
+            else:
+                await self.say(tid, f"⚠️ I couldn't redeploy `{branch}` to {env}:{name} ({short(tail, 200)}). It may still be on this task's branch.")
+        except Exception as e:
+            log.exception("restore %s failed", target)
+            self.store.add_event(tid, "error", f"redeploy {branch} to {target} failed: {type(e).__name__}")
+        finally:
+            if self.store.lock_holder(target) == self.RESTORE_ID:
+                self.store.release_lock(target)
+            await self.handoff_target(target, f"{tid} {why}; {branch} restored")
 
     # ── repos: plan approval + multi-repo enforcement ──
     def approved_repos(self, tid: str) -> set[str]:
@@ -3507,6 +3559,7 @@ class Bot:
                 btns[0].insert(1, ("🚀 Ship again", f"k:{t['id']}:ship"))
             await self.say(t["id"], f"⚠️ A restart interrupted me while this was {t['status']}: {short(t['title'], 80)}. Want me to pick it back up?", btns, kind="status")
         self.store.db.execute("DELETE FROM kv WHERE k LIKE 'running:%'")       # markers of the previous process are stale
+        self.store.db.execute("DELETE FROM deploy_locks WHERE task_id=?", (self.RESTORE_ID,))   # a restore cut off by the restart
         n = self.restore_queue()
         for r in self.store.db.execute("SELECT k, v FROM kv WHERE k LIKE 'bg_pending:%'").fetchall():
             tid = r["k"].split(":", 1)[1]

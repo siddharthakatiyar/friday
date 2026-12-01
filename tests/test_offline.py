@@ -21,6 +21,8 @@ os.environ["WORKBOT_ALWAYS_ON"] = "0"   # the pre-existing tests describe the 09
 from claude_agent_sdk import ResultMessage  # noqa: E402
 
 import bot as botmod  # noqa: E402
+import config  # noqa: E402
+config.RESTORE_BRANCH = ""   # no test redeploys anything; the restore test switches it on with a fake deploy
 import prs  # noqa: E402
 from db import Store  # noqa: E402
 from digest import render_digest  # noqa: E402
@@ -79,6 +81,12 @@ def new_bot(tmp: Path):
     b.self_review = False   # tests that exercise the self-review turn it on explicitly
     b.inbox_dir = tmp / "inbox"   # never the real state/tmp/inbox
     b.find_holders = lambda sid, path: []   # never run ps/lsof against the real machine
+    b.deploys = []
+
+    async def no_ssh_deploy(env, comp, branch):
+        b.deploys.append((env, comp, branch))
+        return 0, ""
+    b.run_deploy = no_ssh_deploy            # never run deploy.sh over SSH
     return b
 
 
@@ -2004,6 +2012,85 @@ async def test_team_answer_question_and_decide_card_resolve_the_right_futures():
         assert (await tools["decide_card"]({"card_id": "p9", "allow": True})).startswith("error")
         # a question id is not a card id and vice versa
         assert (await tools["decide_card"]({"card_id": "a8", "allow": True})).startswith("error") and not qb.done()
+
+
+@test
+async def test_slot_release_redeploys_main_unless_someone_is_waiting():
+    import targets
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        seed_state(b)
+        tgt = "dev-host:owner"
+        for lk in b.store.locks():          # seed_state may hold slots already
+            b.store.release_lock(lk["target"])
+        assert targets.target_to_component(tgt) == ("dev-env", "owner")
+        assert targets.target_to_component("frontend-org:3001") is None and targets.target_to_component("dev-host:backend") is None
+        config.RESTORE_BRANCH = "main"
+        try:
+            # no waiter: main is redeployed to the same component while the slot is held, then the slot is freed
+            b.store.claim_lock(tgt, "T-1")
+            rel = await b.release_task("T-1", "tested")
+            assert rel == [tgt], (rel, b.store.locks())
+            assert b.store.lock_holder(tgt) == b.RESTORE_ID, b.store.lock_holder(tgt)          # held during the redeploy: nobody can claim it
+            await asyncio.gather(*list(b.restore_tasks))
+            assert b.deploys == [("dev-env", "owner", "main")] and b.store.lock_holder(tgt) is None
+            assert any("redeployed main" in e["text"] for e in b.store.recent_events("T-1", 5))
+            assert "back on `main`" in b.tg.last()
+            # a failed redeploy still frees the slot and tells him
+            async def boom(env, comp, branch):
+                return 1, "ssh: connection refused"
+            b.run_deploy = boom
+            b.store.claim_lock(tgt, "T-1")
+            await b.release_task("T-1", "done")
+            await asyncio.gather(*list(b.restore_tasks))
+            assert b.store.lock_holder(tgt) is None and "couldn't redeploy" in b.tg.last()
+            # a waiter gets the slot straight away (it deploys its own branch): no main redeploy in between
+            b.deploys.clear()
+            b.store.set_status("T-2", "deploy_wait")
+            b.store.kv_set("waiting_target:T-2", tgt)
+            b.store.claim_lock(tgt, "T-1")
+            await b.release_task("T-1", "tested")
+            assert b.deploys == [] and b.store.lock_holder(tgt) == "T-2" and not getattr(b, "restore_tasks", set())
+            # frontends and a disabled setting hand over/free the slot with no redeploy
+            b.store.release_lock(tgt)
+            b.store.claim_lock("frontend-org:3001", "T-1")
+            await b.release_task("T-1", "tested")
+            assert b.deploys == [] and b.store.lock_holder("frontend-org:3001") is None
+            config.RESTORE_BRANCH = ""
+            b.store.claim_lock(tgt, "T-1")
+            await b.release_task("T-1", "tested")
+            assert b.deploys == [] and b.store.lock_holder(tgt) is None
+        finally:
+            config.RESTORE_BRANCH = ""
+        # a restore cut off by a restart does not leave the slot held forever
+        b.store.claim_lock(tgt, b.RESTORE_ID)
+        await b.recover()
+        assert b.store.lock_holder(tgt) is None
+
+
+@test
+async def test_team_message_task_refuses_a_question_another_running_task_already_has():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        seed_state(b)
+        for t in ("T-1", "T-2"):
+            b.store.update(t, session_id="sess-" + t, started_at="2026-11-04 09:00:00")
+        b.slots["T-1"] = b.make_session("T-1")
+        q = "what are all cases when a scan can fail. give me all of the cases and the false negatives"
+        b.store.add_event("T-1", "answer", "(chat) " + q)
+        tools = b.team.tools
+        out = await tools["message_task"]({"id": "T-2", "text": f'Owner says: combine this into T-2. His words: "{q}"'})
+        assert out.startswith("error: not sent") and "T-1" in out and "stop" in out and not b.turns
+        # moving it properly: stop is the teammate's job; force=true sends it
+        out = await tools["message_task"]({"id": "T-2", "text": f'build on T-1 result. His words: "{q}"', "force": True})
+        assert not out.startswith("error") and b.turns[-1].task_id == "T-2"
+        # a different instruction, or the same words once the other task is no longer running, goes through
+        out = await tools["message_task"]({"id": "T-2", "text": "also update the README for the new endpoint please"})
+        assert not out.startswith("error")
+        del b.slots["T-1"]
+        b.turns.clear()
+        out = await tools["message_task"]({"id": "T-2", "text": f'combine this: "{q}"'})
+        assert not out.startswith("error") and b.turns[-1].task_id == "T-2"
 
 
 @test
