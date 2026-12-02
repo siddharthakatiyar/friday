@@ -25,6 +25,8 @@ task's progress, time spent and ETA. **It never posts anywhere as you**: anythin
   approval cards; it works from review, pr_open, waiting and error, and takes a scope note.
   A PR watcher then reports CI failures, review comments, green checks and merges, with 🔧 Fix / 🙈 Ignore.
 - **Back to main after testing.** When a task's dev deploy slot is released (🧪 Tested, Done, skip, Ship, merged) and no other task is waiting for that target, the bot runs `deploy.sh <env> <component> main build` itself, holding the slot meanwhile, and tells you the result. `WORKBOT_RESTORE_BRANCH` sets the branch (empty disables it), `WORKBOT_RESTORE_TIMEOUT` the time limit. Frontend dev servers are not touched.
+- **Hand-off (since 2026-12-02).** Links go only on the Jira ticket (one comment). No Slack message is sent for PRs at all (`WORKBOT_SLACK_PR_POST=1` re-enables a link-free ping). The ticket is no longer moved to another board/status by the bot (`WORKBOT_JIRA_REVIEW_MOVE=1` brings the move back). Jira labels for the new review flow are pending.
+- **Jira page.** `http://127.0.0.1:<portal port>/jira` (link on the main dashboard): your board column, your tickets elsewhere (backlog/discussion), past/completed, and the whole PROJ board, with label chips, search, status/assignee filters, and a detail view with the description and every comment. Read-only, cached 90 s (Refresh button), each ticket shows its workbot task and PR count.
 - **Digests and housekeeping.** Evening digest, 09:00 Jira triage, `git fetch` of workspace repos, stale-worktree
   cleanup, leftover `next dev` servers (asks first).
 - **Overnight mode, usage-aware pausing** (pauses at the Claude usage limit and resumes at the reset), a 7am wake-up ping.

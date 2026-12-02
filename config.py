@@ -100,7 +100,8 @@ def short(text: object, n: int = 80) -> str:
 
 MENTION_POLL_SECONDS = int(os.environ.get("WORKBOT_MENTION_POLL", "300") or 300)   # Slack mentions of the owner, every 5 min (0 = off)
 MENTION_BACKFILL_HOURS = float(os.environ.get("WORKBOT_MENTION_BACKFILL_HOURS", "2") or 2)   # first look at a channel goes this far back
-JIRA_REVIEW_MOVE = os.environ.get("WORKBOT_JIRA_REVIEW_MOVE", "1").strip().lower() not in ("0", "false", "no", "off")   # hand-off also moves the ticket
+SLACK_PR_POST = os.environ.get("WORKBOT_SLACK_PR_POST", "0").strip().lower() in ("1", "true", "yes", "on")   # hand-off pings the reviewer in Slack (off since 2026-12-02: PRs are on Jira only)
+JIRA_REVIEW_MOVE = os.environ.get("WORKBOT_JIRA_REVIEW_MOVE", "0").strip().lower() not in ("0", "false", "no", "off")   # hand-off moves the ticket (off since 2026-12-02: no board moves until tested in prod)
 JIRA_REVIEW_STATUS = os.environ.get("WORKBOT_JIRA_REVIEW_STATUS", "PR Reviewing")          # the status a ticket moves to on hand-off
 JIRA_REVIEWER_ID = os.environ.get("WORKBOT_JIRA_REVIEWER_ID", "712020:00000000-0000-0000-0000-000000000000")   # Reviewer Name (Atlassian account id)
 JIRA_POLL_SECONDS = int(os.environ.get("WORKBOT_JIRA_POLL", "300") or 300)   # board check every 5 min

@@ -121,3 +121,47 @@ async def move_for_review(key: str, status: str, assignee: str) -> list[str]:
     if args:
         await twg_json("jira", "workitem", "update", "--id", key, *args)
     return did
+
+
+# ── board view for the portal (read-only) ──
+
+_BOARD_FIELDS = "summary,status,labels,assignee,issuetype,priority,updated,created,resolution,resolutiondate,reporter"
+BOARD_JQL = "project = PROJ OR assignee = currentUser() ORDER BY updated DESC"
+
+
+def _person(u: Any) -> dict | None:
+    return {"id": u.get("accountId"), "name": u.get("displayName")} if isinstance(u, dict) and u else None
+
+
+def _ticket_row(it: dict) -> dict:
+    st = it.get("status") or {}
+    return {
+        "key": it["key"], "summary": it.get("summary") or "", "status": st.get("name") or "",
+        "category": ((st.get("statusCategory") or {}).get("key") or ""),
+        "labels": it.get("labels") or [], "assignee": _person(it.get("assignee")), "reporter": _person(it.get("reporter")),
+        "type": (it.get("issuetype") or {}).get("name") or "", "priority": (it.get("priority") or {}).get("name") or "",
+        "updated": it.get("updated") or "", "created": it.get("created") or "",
+        "resolved": bool(it.get("resolution")) or bool(it.get("resolutiondate")),
+        "project": (it.get("project") or {}).get("key") or it["key"].split("-")[0],
+    }
+
+
+async def board_snapshot() -> dict:
+    """Every ticket on the PROJ board plus anything assigned to the owner elsewhere, flagged `mine`."""
+    allq = _issues(await twg_json("jira", "workitem", "query", "--jql", BOARD_JQL, "--fields", _BOARD_FIELDS, "-n", "500"))
+    mineq = _issues(await twg_json("jira", "workitem", "query", "--jql", "assignee = currentUser()", "--fields", "summary", "-n", "500"))
+    mine = {i["key"] for i in mineq}
+    rows = [{**_ticket_row(i), "mine": i["key"] in mine} for i in allq]
+    return {"tickets": rows, "total": len(rows)}
+
+
+async def ticket_full(key: str) -> dict:
+    """One ticket with its description and every comment (author, time, text); Jira is where the conversation lives now."""
+    items = _issues(await twg_json("jira", "workitem", "get", key))
+    if not items:
+        raise RuntimeError("ticket not found")
+    it = items[0]
+    comments = (it.get("comment") or {}).get("comments") or []
+    return {**_ticket_row(it), "description": adf_text(it.get("description")).strip()[:12000], "url": it.get("url") or "",
+            "comments": [{"author": (c.get("author") or {}).get("displayName") or "?", "at": c.get("created") or "",
+                          "text": adf_text(c.get("body")).strip()[:4000]} for c in comments[-50:]]}

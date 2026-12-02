@@ -3683,17 +3683,18 @@ async def test_handoff_idempotent_and_partial():
             if method == "chat.postMessage":
                 assert params["unfurl_links"] is False
                 calls["post"].append(params["text"]); slack_hist["text"] += params["text"]
-                return {"ok": True}
+                return {"ok": True, "ts": "7.7"}
             raise AssertionError(method)
         jira.comments_text, jira.add_comment = c_text, c_add
         prs.draft_state, prs.mark_ready = p_state, p_ready
         handoff.slack_call = s_call
+        handoff.config.SLACK_PR_POST = True
         handoff.config.SLACK_BOT_TOKEN, handoff.config.SLACK_HANDOFF_CHANNEL, handoff.config.SLACK_REVIEWER = "x", "C0123456", "U999"
 
         links, res = await handoff.run_handoff(b.store, "PROJ-1581")
         assert calls["comment"] == [f"PRs:\n{A}\n{B_}\n{C}"], calls
         assert calls["ready"] == [A]
-        assert calls["post"] == [f"<@U999> PR PROJ-1581:\n{A}\n{B_}\n{C}"], calls
+        assert calls["post"] == ["<@U999> PR PROJ-1581 is ready for review.\nLinks are on the Jira ticket."], calls and "pull/" not in calls["post"][0]
         assert [r[0] for r in res.values()] == ["done"] * 3, res
         rec = b.store.kv_json("handoff:PROJ-1581")
         assert rec["links"] == [A, B_, C] and rec["steps"]["slack"]["status"] == "done"
@@ -3705,12 +3706,13 @@ async def test_handoff_idempotent_and_partial():
 
         # partial: comment has 1 of 2 links (pull/1 must not match pull/12), slack has 1
         D, E = "https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2"
-        comments["text"], slack_hist["text"] = f"PR: {D}", f"<@U999> PR PROJ-1581:\n{E}"
+        comments["text"] = f"PR: {D}"
+        b.store.kv_set_json("slack_post:PROJ-1581", {"channel": "C0123456", "ts": "1.1", "links": [E], "head": "H", "states": {}, "reacted": [], "seen": [], "reviewer": "U999"})
         state.update({D: ("OPEN", False), E: ("OPEN", False)})
         b.store.kv_set_json("prs:PROJ-1581", [D, E])
         calls["comment"].clear(); calls["post"].clear()
         await handoff.run_handoff(b.store, "PROJ-1581")
-        assert calls["comment"] == [f"PR: {E}"] and calls["post"] == [f"<@U999> PR PROJ-1581:\n{D}"], calls
+        assert calls["comment"] == [f"PR: {E}"] and calls["post"] == ["<@U999> PR PROJ-1581 is ready for review.\nLinks are on the Jira ticket."], calls
 
         # a failing step does not stop the next ones; unconfigured Slack is skipped
         async def boom(key): raise RuntimeError("twg down")
@@ -3798,7 +3800,7 @@ class FakeSlack:
 def slack_env(fs, **kw):
     import handoff
     cfg = {"SLACK_BOT_TOKEN": "x", "SLACK_HANDOFF_CHANNEL": "C0123456", "SLACK_REVIEWER": "U999", "SLACK_TARGET": "channel",
-           "SLACK_CUSTOM_NAME": True, "SLACK_OWNER": "", "SLACK_APP_TOKEN": "", **kw}
+           "SLACK_CUSTOM_NAME": True, "SLACK_OWNER": "", "SLACK_APP_TOKEN": "", "SLACK_PR_POST": True, **kw}
 
     async def fake_up(url, data): fs.uploads.append((url, data))
     return patched(*[(handoff.config, k, v) for k, v in cfg.items()], (handoff, "slack_call", fs), (handoff, "_upload_bytes", fake_up))
@@ -3818,7 +3820,7 @@ async def _handoff_upload_body(handoff, jira):
         with slack_env(fs), patched((jira, "comments_text", _c_text_all), (prs, "draft_state", _p_open)):
             _, res = await handoff.run_handoff(b.store, "PROJ-5")
             post = fs.of("chat.postMessage")[0]
-            assert post["username"] == "Owner (bot) · PROJ-5" and post["text"].startswith("<@U999> PR PROJ-5:")
+            assert post["username"] == "Owner (bot) · PROJ-5" and post["text"].startswith("<@U999> PR PROJ-5 is ready for review.") and "pull/" not in post["text"]
             rec = b.store.kv_json("slack_post:PROJ-5")
             assert rec["channel"] == "C0123456" and rec["ts"] and rec["links"] == [A, B_] and rec["uploaded"] and rec["reviewer"] == "U999"
             done = fs.of("files.completeUploadExternal")[0]
@@ -3858,12 +3860,12 @@ async def test_handoff_dedupe_remembers_existing_post_ts_and_skips_upload_withou
         b = new_bot(Path(d)); fs = FakeSlack()
         b.store.create_task("PROJ-6", "jira", "x", status="pr_open")
         b.store.kv_set_json("prs:PROJ-6", [A])
-        fs.hist = [{"text": "unrelated", "ts": "1.1"}, {"text": f"<@U999> PR PROJ-6:\n{A}", "ts": "55.5"}]
+        b.store.kv_set_json("slack_post:PROJ-6", {"channel": "C0123456", "ts": "55.5", "links": [A], "head": "<@U999> PR PROJ-6 is ready for review.", "states": {}, "reacted": [], "seen": [], "reviewer": "U999"})
         with slack_env(fs), patched((jira, "comments_text", _c_text_all), (prs, "draft_state", _p_open)):
             _, res = await handoff.run_handoff(b.store, "PROJ-6")
             assert res["slack"][0] == "already done" and not fs.of("chat.postMessage")
             rec = b.store.kv_json("slack_post:PROJ-6")
-            assert rec["ts"] == "55.5" and rec["head"] == "<@U999> PR PROJ-6:" and not rec.get("uploaded")
+            assert rec["ts"] == "55.5" and rec["head"] == "<@U999> PR PROJ-6 is ready for review." and not rec.get("uploaded")
             assert not fs.of("files.getUploadURLExternal")                            # no text: silent skip
 
 
@@ -3877,7 +3879,7 @@ async def test_handoff_joins_public_channel_once_on_not_in_channel_and_dm_mode()
         b.store.create_task("PROJ-7", "jira", "x", status="pr_open")
         b.store.kv_set_json("prs:PROJ-7", [A])
         pa = (jira, "comments_text", _c_text_all), (prs, "draft_state", _p_open)
-        fs.errors["conversations.history"] = "once:not_in_channel"
+        fs.errors["chat.postMessage"] = "once:not_in_channel"
         with slack_env(fs), patched(*pa):
             _, res = await handoff.run_handoff(b.store, "PROJ-7")
             assert res["slack"][0] == "done" and fs.of("conversations.join") == [{"channel": "C0123456"}], fs.calls
@@ -3896,12 +3898,61 @@ async def test_handoff_joins_public_channel_once_on_not_in_channel_and_dm_mode()
             b.store.kv_set("slack_post:PROJ-7", None)
             _, res = await handoff.run_handoff(b.store, "PROJ-7")
             assert fs4.of("conversations.open") == [{"users": "U999"}]
-            assert fs4.of("conversations.history")[0]["channel"] == "D777"             # deduped against the DM's own history
             p = fs4.of("chat.postMessage")[0]
             assert p["channel"] == "D777" and p["text"].startswith("<@U999>") and "DM" in res["slack"][1]
             assert b.store.kv_json("slack_post:PROJ-7")["channel"] == "D777"
             await handoff.run_handoff(b.store, "PROJ-7")
             assert len(fs4.of("conversations.open")) == 1                               # DM id cached
+
+
+@test
+async def test_handoff_posts_nothing_to_slack_by_default():
+    import handoff
+    import jira
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d)); fs = FakeSlack()
+        b.store.create_task("PROJ-9", "jira", "x", status="pr_open")
+        b.store.kv_set_json("prs:PROJ-9", ["https://github.com/o/r/pull/91"])
+        with slack_env(fs, SLACK_PR_POST=False), patched((jira, "comments_text", _c_text_all), (prs, "draft_state", _p_open)):
+            _, res = await handoff.run_handoff(b.store, "PROJ-9")
+            assert res["slack"][0] == "skipped" and not fs.of("chat.postMessage") and not b.store.kv_json("slack_post:PROJ-9")
+
+
+@test
+async def test_portal_jira_board_view_joins_tasks_caches_and_validates_key():
+    import jira
+    import portal
+    calls = {"n": 0}
+
+    async def snap():
+        calls["n"] += 1
+        return {"tickets": [{"key": "PROJ-7", "summary": "Seven", "status": "BE/FE - OWNER", "labels": ["QA-Testing"], "mine": True, "resolved": False},
+                            {"key": "PROJ-9", "summary": "Nine", "status": "DISCUSSION", "labels": [], "mine": False, "resolved": False}], "total": 2}
+
+    async def full(key): return {"key": key, "comments": [{"author": "A", "at": "", "text": "hi"}], "labels": []}
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("PROJ-7", "jira", "Seven", status="review")
+        b.store.kv_set_json("prs:PROJ-7", ["https://github.com/o/r/pull/7"])
+        p = portal.Portal(b, port=0, token_path=Path(d) / "t")
+        await p.start()
+        try:
+            with patched((jira, "board_snapshot", snap), (jira, "ticket_full", full)):
+                code, body = await http(p.port, "GET", "/api/jira")
+                j = json.loads(body)
+                t7 = next(t for t in j["tickets"] if t["key"] == "PROJ-7")
+                assert code == 200 and t7["task"] == "review" and t7["prs"] == 1 and next(t for t in j["tickets"] if t["key"] == "PROJ-9")["task"] is None
+                await http(p.port, "GET", "/api/jira")
+                assert calls["n"] == 1                                            # cached
+                await http(p.port, "GET", "/api/jira?refresh=1")
+                assert calls["n"] == 2
+                code, body = await http(p.port, "GET", "/api/jira/item?key=PROJ-7")
+                assert code == 200 and json.loads(body)["task"]["prs"] == ["https://github.com/o/r/pull/7"]
+                assert (await http(p.port, "GET", "/api/jira/item?key=x;rm"))[0] == 400
+                assert (await http(p.port, "GET", "/jira"))[0] == 200
+                assert (await http(p.port, "POST", "/api/jira", {}))[0] == 405
+        finally:
+            await p.stop()
 
 
 def test_testing_section_and_pick_notes():
@@ -3928,7 +3979,7 @@ async def test_slack_sync_status_update_thread_note_reactions_and_no_duplicates(
     A, B_ = "https://github.com/o/r/pull/51", "https://github.com/o/r/pull/52"
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); fs = FakeSlack()
-        b.store.kv_set_json("slack_post:PROJ-8", {"channel": "C1", "ts": "9.9", "links": [A, B_], "head": "<@U999> PR PROJ-8:",
+        b.store.kv_set_json("slack_post:PROJ-8", {"channel": "C1", "ts": "9.9", "links": [A, B_], "head": "<@U999> PR PROJ-8 is ready for review.",
                                                   "states": {}, "reacted": [], "seen": [], "reviewer": "U999"})
         views = {A: {"state": "open", "feedback": 0}, B_: {"state": "open", "feedback": 0}}
         told = []
@@ -3941,7 +3992,7 @@ async def test_slack_sync_status_update_thread_note_reactions_and_no_duplicates(
             views[A] = {"state": "approved", "feedback": 1}
             did = await handoff.sync_post(b.store, "PROJ-8", notify)
             upd = fs.of("chat.update")[0]
-            assert upd["text"] == f"<@U999> PR PROJ-8:\n{A} · ✅ approved\n{B_}" and upd["ts"] == "9.9"
+            assert upd["text"] == "<@U999> PR PROJ-8 is ready for review.\nLinks are on the Jira ticket.\nPR #51 · ✅ approved" and upd["ts"] == "9.9"
             note = fs.of("chat.postMessage")[0]
             assert note["thread_ts"] == "9.9" and "PR #51 ✅ approved" in note["text"] and "\n" not in note["text"]
             assert [x["name"] for x in fs.of("reactions.add")] == ["eyes"] and "eyes" in did
@@ -3949,7 +4000,7 @@ async def test_slack_sync_status_update_thread_note_reactions_and_no_duplicates(
             assert len(fs.of("chat.update")) == 1 and len(fs.of("chat.postMessage")) == 1 and len(fs.of("reactions.add")) == 1
             views[A] = {"state": "merged", "feedback": 1}; views[B_] = {"state": "changes", "feedback": 2}
             await handoff.sync_post(b.store, "PROJ-8", notify)
-            assert fs.of("chat.update")[1]["text"].endswith(f"{A} · 🔀 merged\n{B_} · ✏️ changes requested")
+            assert fs.of("chat.update")[1]["text"].endswith("PR #51 · 🔀 merged\nPR #52 · ✏️ changes requested")
             assert not any(x["name"] == "white_check_mark" for x in fs.of("reactions.add"))
             views[B_] = {"state": "merged", "feedback": 2}
             await handoff.sync_post(b.store, "PROJ-8", notify)
@@ -4535,8 +4586,8 @@ async def test_handoff_label_uses_description_when_no_ticket_id():
     import jira as jira_mod
     assert handoff.describe("Hydrated path: assign module severities for community scans (PROJ-1581 follow-up)") == "Hydrated path, assign module severities for community scans"
     assert handoff.describe("one two three four five six seven eight nine ten") == "one two three four five six seven eight…"
-    assert handoff.slack_text("U1", "T-3", ["L"], "Fix severities") == "<@U1> PR for Fix severities:\nL"
-    assert handoff.slack_text("U1", "PROJ-1", ["L"]) == "<@U1> PR PROJ-1:\nL" and handoff.slack_text("U1", "PROJ-1", ["L"], "PROJ-1") == "<@U1> PR PROJ-1:\nL"
+    assert handoff.slack_text("U1", "T-3", ["L"], "Fix severities") == "<@U1> PR for Fix severities is ready for review.\nLinks are on the Jira ticket."
+    assert handoff.slack_text("U1", "PROJ-1", ["L"]) == "<@U1> PR PROJ-1 is ready for review.\nLinks are on the Jira ticket." == handoff.slack_text("U1", "PROJ-1", ["L"], "PROJ-1")
     assert handoff._who("T-3", "Fix severities") == {"username": "Owner (bot) · Fix severities"}
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); calls = []
@@ -4579,9 +4630,9 @@ async def test_handoff_leaves_closed_prs_out_of_jira_and_slack():
             raise AssertionError(method)
         cfg = handoff.config
         with patched((prs, "draft_state", p_state), (prs, "mark_ready", p_ready), (jira, "comments_text", c_text), (jira, "add_comment", c_add),
-                     (handoff, "slack_call", s_call), (cfg, "SLACK_BOT_TOKEN", "x"), (cfg, "SLACK_HANDOFF_CHANNEL", "C0123456"), (cfg, "SLACK_REVIEWER", "U999")):
+                     (handoff, "slack_call", s_call), (cfg, "SLACK_PR_POST", True), (cfg, "SLACK_BOT_TOKEN", "x"), (cfg, "SLACK_HANDOFF_CHANNEL", "C0123456"), (cfg, "SLACK_REVIEWER", "U999")):
             links, res = await handoff.run_handoff(b.store, "PROJ-1582")
-            assert links == [A] and calls["comment"] == [f"PR: {A}"] and calls["post"] == [f"<@U999> PR PROJ-1582:\n{A}"], calls
+            assert links == [A] and calls["comment"] == [f"PR: {A}"] and calls["post"] == ["<@U999> PR PROJ-1582 is ready for review.\nLinks are on the Jira ticket."], calls
             assert res["closed"][0] == "skipped" and "#70" in res["closed"][1] and "closed" in handoff.summary("PROJ-1582", links, res)
             # every PR closed: nothing is sent anywhere
             state[A] = ("CLOSED", False); calls["comment"].clear(); calls["post"].clear()

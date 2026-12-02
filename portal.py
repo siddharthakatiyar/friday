@@ -352,6 +352,12 @@ class Portal:
                 return self._json(200, snapshot(self.bot))
             if path == "/api/running":
                 return self._json(200, self.running((q.get("id") or [""])[0]))
+            if path == "/jira":
+                return self._resp(200, jira_page().encode(), "text/html")
+            if path == "/api/jira":
+                return self._json(200, await self.jira_board(q.get("refresh") == ["1"]))
+            if path == "/api/jira/item":
+                return self._json(*await self.jira_item((q.get("key") or [""])[0]))
             if path == "/trace":
                 return self._resp(200, TRACE_HTML.encode(), "text/html")
             if path == "/api/trace":      # raw transcript of what Claude did: token required (tool output can hold secrets)
@@ -381,11 +387,46 @@ class Portal:
             except ValueError:
                 return self._json(400, {"error": "bad json"})
             return self._json(200, await self.act(data))
-        if path in ("/", "/api/state", "/api/running", "/api/say", "/api/text", "/trace", "/api/trace", "/api/act"):
+        if path in ("/", "/jira", "/api/jira", "/api/jira/item", "/api/state", "/api/running", "/api/say", "/api/text", "/trace", "/api/trace", "/api/act"):
             return self._json(405, {"error": "method not allowed"})
         return self._json(404, {"error": "not found"})
 
     # ── API actions ──
+    JIRA_TTL = 90
+
+    async def jira_board(self, refresh: bool = False) -> dict:
+        """Cached (90 s) read-only board view, each ticket joined to the workbot task that works it."""
+        import jira as _jira
+        c = getattr(self, "_jira_cache", None)
+        if refresh or not c or time.time() - c[0] > self.JIRA_TTL:
+            try:
+                c = (time.time(), await _jira.board_snapshot(), "")
+            except Exception as e:  # noqa: BLE001
+                c = (c[0] if c else 0, c[1] if c else {"tickets": [], "total": 0}, type(e).__name__ + (": " + short(str(e), 160) if isinstance(e, RuntimeError) else ""))
+            self._jira_cache = c
+        st = self.bot.store
+        tasks = {r["id"]: r for r in st.db.execute("SELECT id, status FROM tasks").fetchall()}
+        out = []
+        for t in c[1]["tickets"]:
+            r = tasks.get(t["key"])
+            out.append({**t, "task": r["status"] if r else None, "prs": len(st.pr_urls(t["key"])) if r else 0})
+        return {"tickets": out, "total": len(out), "fetched": dt.datetime.fromtimestamp(c[0]).isoformat(timespec="seconds") if c[0] else None,
+                "error": c[2], "site": "https://jira.example.com/browse/"}
+
+    async def jira_item(self, key: str) -> tuple[int, dict]:
+        import re as _re
+        import jira as _jira
+        if not _re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", key or ""):
+            return 400, {"error": "bad key"}
+        try:
+            d = await _jira.ticket_full(key)
+        except Exception as e:  # noqa: BLE001
+            return 502, {"error": type(e).__name__ + (": " + short(str(e), 160) if isinstance(e, RuntimeError) else "")}
+        st = self.bot.store
+        row = st.get(key)
+        d["task"] = {"status": row["status"], "prs": st.pr_urls(key)} if row else None
+        return 200, d
+
     def resolve(self, raw: str) -> str | None:
         row = self.bot.store.resolve(raw)
         return row["id"] if row else None
@@ -523,6 +564,16 @@ async function poll(){try{const r=await fetch("/api/trace?id="+encodeURIComponen
  const first=next===null;if(html){$("m").insertAdjacentHTML("beforeend",html);vis();if($("fl").checked)window.scrollTo(0,document.body.scrollHeight);else if(first&&from)window.scrollTo(0,0)}next=d.next}
  catch(x){$("st").textContent="bot unreachable, retrying…"}}
 poll();setInterval(poll,3000);</script></body></html>"""
+
+
+JIRA_FILE = Path(__file__).resolve().parent / "jira.html"
+
+
+def jira_page() -> str:
+    try:
+        return JIRA_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return "<h1>jira.html missing</h1>"
 
 
 def page_html() -> str:

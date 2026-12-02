@@ -21,6 +21,7 @@ log = logging.getLogger("workbot")
 
 DONE, ALREADY, SKIPPED, FAILED = "done", "already done", "skipped", "failed"
 ICONS = {DONE: "✅", ALREADY: "☑️", SKIPPED: "⏭", FAILED: "⚠️"}
+NO_LINKS = "Links are on the Jira ticket."
 STEP_NAMES = {"jira": "Jira comment", "ready": "PRs ready for review", "slack": "Slack message", "move": "Jira status & assignee", "closed": "Closed PRs"}
 HISTORY_WANTED = 200
 REVIEWER_NAME = "reviewer name"
@@ -187,8 +188,8 @@ async def label(store: Any, tid: str, links: list[str]) -> str:
 
 def slack_text(reviewer: str, tid: str, links: list[str], desc: str = "") -> str:
     """`desc` (from `label`) replaces an internal task id in the heading."""
-    head = f"PR for {desc}:" if desc and desc != tid else f"PR {tid}:"
-    return f"<@{reviewer}> {head}\n" + "\n".join(links)
+    head = f"PR for {desc} is ready for review." if desc and desc != tid else f"PR {tid} is ready for review."
+    return f"<@{reviewer}> {head}\n{NO_LINKS}"      # no PR links in Slack, they live on the Jira ticket
 
 
 def _who(tid: str, desc: str = "") -> dict:
@@ -205,7 +206,8 @@ WATCH_AFTER_TERMINAL = 3 * 86400
 
 def post_text(rec: dict) -> str:
     st = rec.get("states") or {}
-    return rec["head"] + "\n" + "\n".join(u + (f" · {SUFFIX[st[u]]}" if st.get(u) in SUFFIX else "") for u in rec["links"])
+    lines = [f"PR #{p[2] if (p := prs.parse_pr_url(u)) else '?'} · {SUFFIX[st[u]]}" for u in rec["links"] if st.get(u) in SUFFIX]
+    return "\n".join([rec["head"], NO_LINKS, *lines])
 
 
 def find_post(msgs: list[dict], links: list[str]) -> dict | None:
@@ -428,33 +430,26 @@ async def step_ready(links: list[str]) -> tuple[str, str]:
 
 
 async def step_slack(store: Any, tid: str, links: list[str]) -> tuple[str, str]:
+    if not config.SLACK_PR_POST:
+        return SKIPPED, "no Slack message for PRs (they are on the Jira ticket only)"
     dm = config.SLACK_TARGET == "dm"
     if not config.SLACK_BOT_TOKEN or (not dm and not config.SLACK_HANDOFF_CHANNEL.strip()):
         return SKIPPED, "Slack not set up yet (WORKBOT_SLACK_BOT_TOKEN / WORKBOT_SLACK_CHANNEL)"
     try:
         channel = await resolve_target(store)
-        msgs = await channel_messages(channel)
-        todo = missing_links("\n".join(m.get("text") or "" for m in msgs), links)
         where = "DM to the reviewer" if dm else "the channel"
         key = f"slack_post:{tid}"
+        prev = store.kv_json(key)
+        todo = [u for u in links if u not in set((prev or {}).get("links") or [])]      # the post carries no links, so the record is the dedupe
         if not todo:
-            rec = store.kv_json(key)
-            if not rec and (m := find_post(msgs, links)):         # posted earlier, not by this record: remember where
-                try:
-                    rev = await resolve_reviewer(store)
-                except Exception:  # noqa: BLE001
-                    rev = ""
-                rec = {"channel": channel, "ts": m["ts"], "links": links, "head": _first_line(m.get("text") or "") or f"PR {tid}:",
-                       "states": {}, "reacted": [], "seen": [], "reviewer": rev}
-                store.kv_set_json(key, rec)
-            extra = ", testing notes attached in its thread" if rec and await upload_notes(store, tid, rec) else ""
-            return ALREADY, f"links already posted in {where}{extra}"
+            extra = ", testing notes attached in its thread" if prev and await upload_notes(store, tid, prev) else ""
+            return ALREADY, f"already posted in {where}{extra}"
         reviewer = await resolve_reviewer(store)
         lab = await label(store, tid, links)
         head = slack_text(reviewer, tid, [], lab).rstrip("\n")
         d = await slack_retry("chat.postMessage", {"channel": channel, "text": slack_text(reviewer, tid, todo, lab), "unfurl_links": False,
                                                     "unfurl_media": False, **_who(tid, lab)}, post=True)
-        detail = f"posted {len(todo)} link(s)" + (" as a DM to the reviewer" if dm else "")
+        detail = f"posted a ping for {len(todo)} PR(s), no links" + (" as a DM to the reviewer" if dm else "")
         if d.get("ts"):
             rec = {"channel": d.get("channel") or channel, "ts": d["ts"], "links": todo, "head": head, "states": {}, "reacted": [],
                    "seen": [], "reviewer": reviewer, "label": lab}
