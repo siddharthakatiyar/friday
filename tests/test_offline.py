@@ -3929,7 +3929,9 @@ async def test_portal_jira_board_view_joins_tasks_caches_and_validates_key():
         return {"tickets": [{"key": "PROJ-7", "summary": "Seven", "status": "BE/FE - OWNER", "labels": ["QA-Testing"], "mine": True, "resolved": False},
                             {"key": "PROJ-9", "summary": "Nine", "status": "DISCUSSION", "labels": [], "mine": False, "resolved": False}], "total": 2}
 
-    async def full(key): return {"key": key, "comments": [{"author": "A", "at": "", "text": "hi"}], "labels": []}
+    async def full(key): return {"key": key, "comments": [{"author": "A", "at": "", "text": "PRs https://github.com/o/r/pull/8 and https://github.com/o/r/pull/7"}], "labels": []}
+
+    async def sview(u): return {"state": "merged" if u.endswith("/7") else "open", "draft": False, "feedback": 0}
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         b.store.create_task("PROJ-7", "jira", "Seven", status="review")
@@ -3937,7 +3939,7 @@ async def test_portal_jira_board_view_joins_tasks_caches_and_validates_key():
         p = portal.Portal(b, port=0, token_path=Path(d) / "t")
         await p.start()
         try:
-            with patched((jira, "board_snapshot", snap), (jira, "ticket_full", full)):
+            with patched((jira, "board_snapshot", snap), (jira, "ticket_full", full), (prs, "slack_view", sview)):
                 code, body = await http(p.port, "GET", "/api/jira")
                 j = json.loads(body)
                 t7 = next(t for t in j["tickets"] if t["key"] == "PROJ-7")
@@ -3947,7 +3949,9 @@ async def test_portal_jira_board_view_joins_tasks_caches_and_validates_key():
                 await http(p.port, "GET", "/api/jira?refresh=1")
                 assert calls["n"] == 2
                 code, body = await http(p.port, "GET", "/api/jira/item?key=PROJ-7")
-                assert code == 200 and json.loads(body)["task"]["prs"] == ["https://github.com/o/r/pull/7"]
+                j = json.loads(body)
+                assert code == 200 and j["task"]["prs"] == ["https://github.com/o/r/pull/7"]
+                assert [(x["num"], x["state"]) for x in j["prs"]] == [(7, "merged"), (8, "open")], j["prs"]      # task PRs + PRs named in comments, deduped
                 assert (await http(p.port, "GET", "/api/jira/item?key=x;rm"))[0] == 400
                 assert (await http(p.port, "GET", "/jira"))[0] == 200
                 assert (await http(p.port, "POST", "/api/jira", {}))[0] == 405

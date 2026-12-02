@@ -140,9 +140,12 @@ async function openT(k){
   $("dt").textContent=k+" · "+t.summary;$("dbody").innerHTML='<div class="meta">Loading from Jira…</div>';$("dlg").showModal();
   try{
     const r=await fetch("/api/jira/item?key="+encodeURIComponent(k));const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);
-    const task=d.task?`<div class="kv"><span>workbot task: <b>${esc(d.task.status)}</b></span>${d.task.prs.map(u=>`<a href="${esc(u)}" target="_blank" rel="noopener">${esc(u.split("/").slice(-3).join("/"))}</a>`).join("")}</div>`:"";
+    const task=d.task?`<div class="kv"><span>workbot task: <b>${esc(d.task.status)}</b></span></div>`:"";
+    const P=d.prs||[],cnt={};P.forEach(p=>{const k=p.state==="merged"?"merged":p.state==="closed"?"closed":p.state==="unknown"?"unknown":"open";cnt[k]=(cnt[k]||0)+1});
+    const cls={merged:"mint",closed:"coral",unknown:"",open:"blue",approved:"mint",changes:"amber"};
+    const prs=P.length?`<div><h3>Pull requests · ${P.length} (${["merged","open","closed","unknown"].filter(k=>cnt[k]).map(k=>cnt[k]+" "+k).join(", ")})</h3>${[...P].sort((a,b)=>(a.state==="merged")-(b.state==="merged")).map(p=>`<div class="kv" style="margin:3px 0"><span class="pill ${cls[p.state]||"blue"}" style="min-width:92px;text-align:center">${esc(p.state==="changes"?"changes requested":p.state)}${p.draft&&p.state==="open"?" · draft":""}</span><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.repo)} #${p.num}</a></div>`).join("")}</div>`:"";
     $("dbody").innerHTML=`<div class="kv">${statusPill(d)}<span>${esc(d.type)}</span><span>${esc(d.priority)}</span><span>assignee: ${esc(d.assignee?d.assignee.name:"none")}</span><span>reporter: ${esc(d.reporter?d.reporter.name:"?")}</span><span>created ${ago(d.created)}</span><span>updated ${ago(d.updated)}</span><a href="${esc((D.site||"")+k)}" target="_blank" rel="noopener">Open in Jira ↗</a></div>
-     <div>${d.labels.map(l=>`<span class="chip lab static">${esc(l)}</span>`).join(" ")||'<span class="meta">no labels</span>'}</div>${task}
+     <div>${d.labels.map(l=>`<span class="chip lab static">${esc(l)}</span>`).join(" ")||'<span class="meta">no labels</span>'}</div>${task}${prs}
      <div><h3>Description</h3><div class="desc">${esc(d.description)||'<span class="meta">empty</span>'}</div></div>
      <div><h3>Conversation (${d.comments.length})</h3>${d.comments.map(c=>`<div class="cm"><div class="w"><b>${esc(c.author)}</b> · ${ago(c.at)}</div>${esc(c.text)}</div>`).join("")||'<span class="meta">No comments yet</span>'}</div>`;
   }catch(e){$("dbody").innerHTML=`<div class="notice bad">Could not load ${esc(k)}: ${esc(e.message)}</div>`}

@@ -425,7 +425,33 @@ class Portal:
         st = self.bot.store
         row = st.get(key)
         d["task"] = {"status": row["status"], "prs": st.pr_urls(key)} if row else None
+        import re as _re2
+        urls = list(dict.fromkeys(st.pr_urls(key) + _re2.findall(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+", " ".join(c["text"] for c in d["comments"]))))[:80]
+        d["prs"] = await self.pr_states(urls)
         return 200, d
+
+    async def pr_states(self, urls: list[str]) -> list[dict]:
+        """Merged/open/closed per PR (gh, 8 at a time, each result kept 60 s). A PR that cannot be read is 'unknown', never an error."""
+        import prs as _prs
+        cache = self.__dict__.setdefault("_pr_cache", {})
+        sem = asyncio.Semaphore(8)
+
+        async def one(u: str) -> dict:
+            p = _prs.parse_pr_url(u)
+            base = {"url": u, "repo": p[1] if p else "", "num": p[2] if p else 0}
+            hit = cache.get(u)
+            if hit and time.time() - hit[0] < 60:
+                return {**base, **hit[1]}
+            async with sem:
+                try:
+                    v = await asyncio.wait_for(_prs.slack_view(u), 40)
+                    r = {"state": v["state"], "draft": v.get("draft", False)}
+                except Exception:  # noqa: BLE001
+                    r = {"state": "unknown", "draft": False}
+            if r["state"] != "unknown":
+                cache[u] = (time.time(), r)
+            return {**base, **r}
+        return await asyncio.gather(*(one(u) for u in urls))
 
     def resolve(self, raw: str) -> str | None:
         row = self.bot.store.resolve(raw)
