@@ -88,6 +88,7 @@ from prompts import (
     CONFLICT_HEAD, conflict_prompt, dead_jobs_prompt, TRIAGE_PROMPT, TRIAGE_SCHEMA, continue_prompt, fix_prompt, initial_prompt, seed_context,
     ship_prompt, side_prompt, work_rules,
 )
+from slackchat import SlackChat
 from tgapi import Telegram
 from trailer import find_pr_url, parse_trailer
 
@@ -304,7 +305,7 @@ class Bot:
     def __init__(self, tg: Any = None, store: Store | None = None, force: bool = False,
                  work_dir: Path | str | None = None, setting_sources: list[str] | None = None,
                  effort: str | None = None) -> None:
-        self.tg = tg or Telegram(TOKEN, CHAT_ID)
+        self.tg = tg or (SlackChat(self) if config.CHAT == "slack" else Telegram(TOKEN, CHAT_ID))
         self.store = store or Store(DB_PATH)
         self.force = force
         self.always_on = ALWAYS_ON                  # 24x7 (WORKBOT_ALWAYS_ON=0 restores the 09:00-17:00 behaviour)
@@ -3217,12 +3218,12 @@ class Bot:
                 try:
                     if "callback_query" in u:
                         cb = u["callback_query"]
-                        if (cb.get("from") or {}).get("id") != CHAT_ID:
+                        if (cb.get("from") or {}).get("id") != self.tg.chat_id:
                             continue
                         await self.on_callback(cb)
                     elif "message" in u:
                         m = u["message"]
-                        if m.get("chat", {}).get("id") != CHAT_ID or (m.get("from") or {}).get("id") != CHAT_ID:
+                        if m.get("chat", {}).get("id") != self.tg.chat_id or (m.get("from") or {}).get("id") != self.tg.chat_id:
                             log.warning("ignored message from chat %s", m.get("chat", {}).get("id"))
                             continue
                         await self.on_message(m)

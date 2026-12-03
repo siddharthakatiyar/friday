@@ -25,6 +25,7 @@ def load_env() -> None:
 
 load_env()
 
+CHAT = os.environ.get("WORKBOT_CHAT", "telegram").strip().lower()      # where the owner talks to the bot: "telegram" | "slack" (a private DM)
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = int(os.environ.get("TELEGRAM_CHAT_ID", "0") or 0)
 WORK_DIR = Path(os.environ.get("WORKBOT_CWD", "~/code")).expanduser()

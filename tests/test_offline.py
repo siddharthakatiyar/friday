@@ -7,6 +7,7 @@ import datetime as dt
 import json
 import os
 import sqlite3
+import types
 import sys
 import tempfile
 import time
@@ -3957,6 +3958,101 @@ async def test_portal_jira_board_view_joins_tasks_caches_and_validates_key():
                 assert (await http(p.port, "POST", "/api/jira", {}))[0] == 405
         finally:
             await p.stop()
+
+
+@test
+def test_slackchat_text_ids_and_blocks():
+    import slackchat as sc
+    assert sc.id_to_ts(sc.ts_to_id("1733150000.123456")) == "1733150000.123456" and sc.ts_to_id("1733150000.5") == 1733150000500000
+    assert sc.to_mrkdwn("**Done** - see [PR](https://x.io/p) & `a<b`\n- one\n# Head") == "*Done* - see <https://x.io/p|PR> &amp; `a<b`\n• one\n*Head*"
+    assert sc.to_mrkdwn("```\n**x** <y>\n```") == "```\n**x** <y>\n```"                  # code is left alone
+    assert sc.from_slack("<@U1> !status &amp; <https://a.b|a.b>") == "/status & https://a.b"
+    assert sc.from_slack("hello <@U1>") == "hello"
+    parts = sc.chunks("\n".join("line %d" % i for i in range(1000)))
+    assert len(parts) > 1 and all(len(x) <= sc.CHUNK for x in parts)
+    b = sc.blocks_for("hi", [[("Start", "t:J-1:go"), ("Skip", "t:J-1:skip")], [("More", "x")]])
+    assert [x["type"] for x in b] == ["section", "actions", "actions"] and b[1]["elements"][0]["value"] == "t:J-1:go" and len(b[1]["elements"]) == 2
+
+
+@test
+async def test_slackchat_assistant_thread_prompts_and_unmapped_thread_is_team():
+    import handoff
+    import slackchat as sc
+    calls = []
+
+    async def fake(method, params=None, *, post=False):
+        calls.append((method, dict(params or {})))
+        return {"ok": True}
+    old = handoff.slack_call
+    handoff.slack_call = fake
+    try:
+        chat = sc.SlackChat(types.SimpleNamespace(store=None, slackio=None))
+        await chat.suggest_prompts("D1", "1733150000.000100")
+        await chat.suggest_prompts("", "")
+    finally:
+        handoff.slack_call = old
+    assert [c[0] for c in calls] == ["assistant.threads.setSuggestedPrompts"], calls
+    assert len(calls[0][1]["prompts"]) == 4 and calls[0][1]["thread_ts"] == "1733150000.000100"
+    chat.feed_message({"ts": "1733150001.000200", "thread_ts": "1733150000.000100", "text": "hello"})
+    u = chat.q.get_nowait()["message"]
+    assert u["reply_to_message"]["message_id"] == sc.ts_to_id("1733150000.000100") and u["text"] == "hello"
+
+
+async def test_slackchat_sends_edits_and_feeds_updates_like_telegram():
+    import handoff
+    import slackchat as sc
+    import slackio
+    calls = []
+
+    async def fake(method, params=None, *, post=False):
+        calls.append((method, dict(params or {})))
+        if method == "conversations.open":
+            return {"ok": True, "channel": {"id": "D1"}}
+        if method == "chat.postMessage":
+            return {"ok": True, "ts": "1733150000.%06d" % len(calls)}
+        return {"ok": True}
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        async def owner(): return "UOWNER"
+        b.slackio.owner_id = owner
+        chat = sc.SlackChat(b)
+        old, handoff.slack_call = handoff.slack_call, fake
+        try:
+            ids = await chat.send_ids("**hi** there", [[("Start", "t:J-1:go")]])
+            assert len(ids) == 1 and calls[0][0] == "conversations.open" and calls[1][1]["channel"] == "D1"
+            assert calls[1][1]["text"] == "*hi* there" and calls[1][1]["blocks"][1]["elements"][0]["value"] == "t:J-1:go"
+            await chat.edit(ids[0], "done")
+            up = [p for m, p in calls if m == "chat.update"][0]
+            assert up["ts"] == sc.id_to_ts(ids[0]) and [x["type"] for x in up["blocks"]] == ["section"]      # buttons dropped
+            await chat.send("again")
+            assert len([1 for m, _ in calls if m == "conversations.open"]) == 1                                   # DM id cached
+        finally:
+            handoff.slack_call = old
+        # inbound: the owner's DM message, a thread reply, a button tap
+        chat.feed_message({"text": "<@UBOT> do it", "ts": "100.000001", "channel": "D1"})
+        chat.feed_message({"text": "yes", "ts": "100.000002", "thread_ts": "99.000001"})
+        chat.feed_action({"actions": [{"value": "k:J-1:done"}], "trigger_id": "tr1", "message": {"ts": "99.000001", "text": "card"}})
+        ups = await chat.updates(None, timeout=1)
+        assert [("message" in u, "callback_query" in u) for u in ups] == [(True, False), (True, False), (False, True)]
+        assert ups[0]["message"]["text"] == "do it" and ups[0]["message"]["from"]["id"] == chat.chat_id
+        assert ups[1]["message"]["reply_to_message"]["message_id"] == sc.ts_to_id("99.000001")
+        cb = ups[2]["callback_query"]
+        assert cb["data"] == "k:J-1:done" and cb["message"]["text"] == "card" and cb["message"]["message_id"] == sc.ts_to_id("99.000001")
+        assert await chat.updates(None, timeout=0) == []
+        # routing in SlackIO: only the owner's DM becomes chat; others go the old way
+        import config as _c
+        old_chat, _c.CHAT = _c.CHAT, "slack"
+        try:
+            async def bu(): return "UBOT"
+            b.slackio.bot_user = bu
+            b.tg = chat
+            ev = lambda u: {"type": "events_api", "payload": {"event_id": "E" + u + str(len(calls)), "event": {"type": "message", "channel_type": "im", "user": u, "text": "hi", "ts": "5.1", "channel": "D1"}}}
+            assert await b.slackio.handle(ev("UOWNER")) == "chat"
+            assert chat.q.qsize() == 1
+            r = await b.slackio.handle({"type": "interactive", "payload": {"type": "block_actions", "user": {"id": "USTRANGER"}, "actions": [{"value": "k:J-1:done"}]}})
+            assert r == "ignored" and chat.q.qsize() == 1
+        finally:
+            _c.CHAT = old_chat
 
 
 def test_testing_section_and_pick_notes():

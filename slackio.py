@@ -183,13 +183,36 @@ class SlackIO:
     async def handle(self, env: dict) -> str:
         t, p = env.get("type"), env.get("payload") or {}
         try:
+            chat = config.CHAT == "slack" and hasattr(self.bot.tg, "feed_message")
+            if chat and t == "interactive" and p.get("type") == "block_actions":
+                if await self.is_owner((p.get("user") or {}).get("id") or ""):
+                    self.bot.tg.feed_action(p)
+                    return "chat-action"
+                return "ignored"
             if t == "slash_commands":
+                if chat and p.get("command") == "/workbot" and await self.is_owner(p.get("user_id") or ""):
+                    cmd, _ = parse(p.get("text") or "")
+                    if cmd not in ("", "help", "status"):
+                        self.bot.tg.feed_text("/" + (p.get("text") or "").strip().lstrip("/"))
+                        await self.respond(p.get("response_url") or "", "On it. I'll answer in our DM.")
+                        return "chat"
                 return await self.on_slash(p)
             if t == "events_api":
                 key = p.get("event_id") or env.get("envelope_id")
                 if key in self.seen:
                     return "duplicate"
                 self.seen.append(key)
+                ev = p.get("event") or {}
+                if chat and ev.get("type") == "assistant_thread_started":
+                    th = ev.get("assistant_thread") or {}
+                    if await self.is_owner(th.get("user_id") or ""):
+                        await self.bot.tg.suggest_prompts(th.get("channel_id") or "", th.get("thread_ts") or "")
+                    return "assistant-thread"
+                if (chat and ev.get("type") == "message" and ev.get("channel_type") == "im" and not ev.get("bot_id")
+                        and ev.get("subtype") in (None, "file_share") and ev.get("user") and ev["user"] != await self.bot_user()
+                        and await self.is_owner(ev["user"])):
+                    self.bot.tg.feed_message(ev)                  # the owner's private DM is the chat
+                    return "chat"
                 m = event_of(p.get("event") or {}, await self.bot_user())
                 return await self.on_message(m) if m else "ignored"
         except Exception as e:  # noqa: BLE001
