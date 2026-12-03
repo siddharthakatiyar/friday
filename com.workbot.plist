@@ -3,12 +3,12 @@
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.workbot</string>
-  <key>ProgramArguments</key><array><string>/Users/user/friday/run.sh</string></array>
+  <key>ProgramArguments</key><array><string>/Users/user/temp/friday/run.sh</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key>
   <dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>30</integer>
-  <key>StandardOutPath</key><string>/Users/user/friday/logs/launchd.out.log</string>
-  <key>StandardErrorPath</key><string>/Users/user/friday/logs/launchd.err.log</string>
+  <key>StandardOutPath</key><string>/Users/user/temp/friday/logs/launchd.out.log</string>
+  <key>StandardErrorPath</key><string>/Users/user/temp/friday/logs/launchd.err.log</string>
 </dict>
 </plist>

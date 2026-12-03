@@ -1,6 +1,6 @@
 # F.R.I.D.A.Y. (formerly "workbot"): code-level architecture reference
 
-Snapshot of the code in `/Users/user/friday` as read on 2026-12-04 (HEAD `dc95dba`). Python 3.13, `uv`, dependencies `claude-agent-sdk>=0.2.177`, `httpx`, `websockets`.
+Snapshot of the code in `/Users/user/temp/friday` as read on 2026-12-04 (HEAD `dc95dba`). Python 3.13, `uv`, dependencies `claude-agent-sdk>=0.2.177`, `httpx`, `websockets`.
 Statements were checked against the source; anything not verifiable from the repo is marked **unverified**. Secret values are never listed here (names and defaults only).
 
 Naming note: the product was renamed, but these names keep "workbot" on purpose: launchd labels `com.workbot*`, all `WORKBOT_*` env vars, the `/workbot` Slack slash command, the in-process MCP server named `workbot` (tools `mcp__workbot__*`), `state/workbot.db`, `logs/workbot.log`, the Python logger `workbot`, and the `WORKBOT:` trailer line the agent writes.

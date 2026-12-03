@@ -1,6 +1,6 @@
 # F.R.I.D.A.Y. docs (formerly workbot)
 
-Repo: github.com/siddharthakatiyar/friday, folder `~/friday`. Read in this order:
+Repo: github.com/siddharthakatiyar/friday, folder `~/temp/friday`. Read in this order:
 
 | File | What it is |
 |---|---|

@@ -573,15 +573,15 @@ async def test_overnight_quit_rules():
 
 @test
 async def test_send_path_and_tools():
-    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory(dir=Path.home() / "friday") as inside:
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory(dir=Path.home() / "temp" / "friday") as inside:
         png = Path(d) / "s.png"
         png.write_bytes(b"\x89PNG" + b"0" * 100)
         assert botmod.check_send_path(str(png)) == png.resolve()           # system temp dir
         ok_inside = Path(inside) / "shot.png"
         ok_inside.write_bytes(b"x")
-        assert botmod.check_send_path(str(ok_inside))                      # ~/friday
+        assert botmod.check_send_path(str(ok_inside))                      # ~/temp/friday
         for bad, why in ((str(Path.home() / ".ssh" / "id_rsa"), "outside/secret"), ("relative.png", "relative"),
-                         ("/etc/hosts", "outside roots"), (str(Path.home() / "friday" / ".env"), ".env")):
+                         ("/etc/hosts", "outside roots"), (str(Path.home() / "temp" / "friday" / ".env"), ".env")):
             try:
                 botmod.check_send_path(bad)
             except ValueError:
@@ -2164,7 +2164,7 @@ def test_team_guard_read_only_bash_and_secret_files():
            "cat f | tee g", "gh pr merge 1", "gh pr comment 1 --body hi", "gh pr create", "gh api -X POST repos/x/y/issues",
            "gh api repos/x/y/issues -f title=t", "gh auth switch --user someoneelse", "python3 -c 'print(1)'", "npm install", "sed -i s/a/b/ f",
            "find . -delete", "find . -exec rm {} ;", "./deploy.sh dev-env owner", "open https://example.com", "FOO=1 ls",
-           "cat .env", "cat ~/friday/.env", "grep -r token ~/.ssh", "cat ~/.claude.json", "head -5 /x/state/workbot.db",
+           "cat .env", "cat ~/temp/friday/.env", "grep -r token ~/.ssh", "cat ~/.claude.json", "head -5 /x/state/workbot.db",
            f'ssh {alias} "docker compose restart owner"', f'ssh {alias} "docker compose exec owner sh"', "ssh evil.example ls",
            "curl -X POST https://dev-env.example/x", "curl https://evil.example/x", "cat x; rm y", "ls && git push", ""]
     for c in ok:
