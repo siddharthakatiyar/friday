@@ -139,7 +139,7 @@ def _has_bare_redirect(seg: str) -> bool:
 
 def _tmp_roots() -> list[Path]:
     return [Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve(), Path("/private/tmp").resolve(),
-            Path("~/code").expanduser().resolve(), Path("~/workbot").expanduser().resolve()]
+            Path("~/code").expanduser().resolve(), Path("~/friday").expanduser().resolve()]
 
 
 def _under_roots(p: str) -> bool:

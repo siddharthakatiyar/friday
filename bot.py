@@ -197,7 +197,7 @@ def check_send_path(path_str: str, roots: list[Path] | None = None) -> Path:
     if not p.is_file():
         raise ValueError("not a file")
     if not any(p == r.resolve() or r.resolve() in p.parents for r in roots):
-        raise ValueError("path must be under ~/code, ~/workbot or the temp dir")
+        raise ValueError("path must be under ~/code, ~/friday or the temp dir")
     if p.name.startswith(".env") or p.suffix.lower() in DENY_SUFFIX or DENY_PARTS & set(p.parts):
         raise ValueError("refusing to send secret-like or database files")
     if p.stat().st_size >= MAX_SEND_BYTES:
@@ -496,7 +496,7 @@ class Bot:
 
         @tool(
             "send_photo",
-            "Send an image (png/jpg/gif/webp, < 10MB, from under ~/code, ~/workbot or the temp dir) to "
+            "Send an image (png/jpg/gif/webp, < 10MB, from under ~/code, ~/friday or the temp dir) to "
             "Owner on Telegram, e.g. a screenshot of a page you just deployed. Only dev data; no secrets.",
             file_schema,
         )
@@ -505,7 +505,7 @@ class Bot:
 
         @tool(
             "send_file",
-            "Send a file (< 10MB, from under ~/code, ~/workbot or the temp dir) to Owner on "
+            "Send a file (< 10MB, from under ~/code, ~/friday or the temp dir) to Owner on "
             "Telegram. Only dev data; never secrets or customer data.",
             file_schema,
         )

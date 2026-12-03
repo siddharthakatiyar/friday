@@ -573,15 +573,15 @@ async def test_overnight_quit_rules():
 
 @test
 async def test_send_path_and_tools():
-    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory(dir=Path.home() / "workbot") as inside:
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory(dir=Path.home() / "friday") as inside:
         png = Path(d) / "s.png"
         png.write_bytes(b"\x89PNG" + b"0" * 100)
         assert botmod.check_send_path(str(png)) == png.resolve()           # system temp dir
         ok_inside = Path(inside) / "shot.png"
         ok_inside.write_bytes(b"x")
-        assert botmod.check_send_path(str(ok_inside))                      # ~/workbot
+        assert botmod.check_send_path(str(ok_inside))                      # ~/friday
         for bad, why in ((str(Path.home() / ".ssh" / "id_rsa"), "outside/secret"), ("relative.png", "relative"),
-                         ("/etc/hosts", "outside roots"), (str(Path.home() / "workbot" / ".env"), ".env")):
+                         ("/etc/hosts", "outside roots"), (str(Path.home() / "friday" / ".env"), ".env")):
             try:
                 botmod.check_send_path(bad)
             except ValueError:
@@ -886,7 +886,7 @@ def test_stop_hook_guard_and_options_env():
         b = new_bot(Path(d))
         env = b.work_options(b.make_session("PROJ-5")).env
         assert env["WORKBOT_TASK"] == "PROJ-5" and env["WORKBOT_DB"] == str(b.store.path)
-        assert env["WORKBOT_DEPLOY_GUARD"].endswith("workbot/deploy_guard.sh")
+        assert env["WORKBOT_DEPLOY_GUARD"].endswith("friday/deploy_guard.sh")
         o = b.work_options(b.make_session("chat"))
         assert o.permission_mode == "bypassPermissions" and o.can_use_tool is None and o.allowed_tools == []   # shadowed under bypass
         assert o.hooks["PreToolUse"][0].hooks, "the gate hook must stay installed"
@@ -2164,7 +2164,7 @@ def test_team_guard_read_only_bash_and_secret_files():
            "cat f | tee g", "gh pr merge 1", "gh pr comment 1 --body hi", "gh pr create", "gh api -X POST repos/x/y/issues",
            "gh api repos/x/y/issues -f title=t", "gh auth switch --user someoneelse", "python3 -c 'print(1)'", "npm install", "sed -i s/a/b/ f",
            "find . -delete", "find . -exec rm {} ;", "./deploy.sh dev-env owner", "open https://example.com", "FOO=1 ls",
-           "cat .env", "cat ~/workbot/.env", "grep -r token ~/.ssh", "cat ~/.claude.json", "head -5 /x/state/workbot.db",
+           "cat .env", "cat ~/friday/.env", "grep -r token ~/.ssh", "cat ~/.claude.json", "head -5 /x/state/workbot.db",
            f'ssh {alias} "docker compose restart owner"', f'ssh {alias} "docker compose exec owner sh"', "ssh evil.example ls",
            "curl -X POST https://dev-env.example/x", "curl https://evil.example/x", "cat x; rm y", "ls && git push", ""]
     for c in ok:
