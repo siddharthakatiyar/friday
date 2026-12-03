@@ -1,0 +1,762 @@
+# F.R.I.D.A.Y. (formerly "workbot"): code-level architecture reference
+
+Snapshot of the code in `/Users/user/friday` as read on 2026-12-04 (HEAD `dc95dba`). Python 3.13, `uv`, dependencies `claude-agent-sdk>=0.2.177`, `httpx`, `websockets`.
+Statements were checked against the source; anything not verifiable from the repo is marked **unverified**. Secret values are never listed here (names and defaults only).
+
+Naming note: the product was renamed, but these names keep "workbot" on purpose: launchd labels `com.workbot*`, all `WORKBOT_*` env vars, the `/workbot` Slack slash command, the in-process MCP server named `workbot` (tools `mcp__workbot__*`), `state/workbot.db`, `logs/workbot.log`, the Python logger `workbot`, and the `WORKBOT:` trailer line the agent writes.
+
+Contents: 1 Overview and diagram, 2 Modules, 3 Data model, 4 Task lifecycle, 5 Safety model, 6 Chat layer, 7 Portal, 8 Environment and constants, 9 Agent-facing tools, 10 Tests, 11 Discrepancies and gotchas found while reading.
+
+---
+
+## 1. Overview
+
+F.R.I.D.A.Y. is one long-running asyncio process (`bot.py`, started by launchd as `com.workbot` through `run.sh`) on the owner's Mac. It reads Jira tickets read-only through the `twg` CLI, keeps tasks in SQLite, and runs one Claude Agent SDK session per active task (each with its own git worktree, created by the agent itself through the workspace `new-task` skill). Task agents build, deploy to the dev hosts through `deploy-scripts`, smoke-test, and open DRAFT PRs. A separate, read-only conversational "teammate" session handles all free-form chat. The owner talks to the bot in a private Slack DM (`WORKBOT_CHAT=slack`, live since 2026-12-03/04) or in Telegram (default value of the setting, still fully supported). A local web portal on `127.0.0.1:47821` shows tasks, progress, Jira board and live transcripts. Nothing is ever posted publicly as the owner: anything outward-facing is behind a narrow approval gate, and the bot itself only writes to Jira (a PR-link comment) and GitHub (`gh pr ready`) during an owner-tapped hand-off.
+
+### 1.1 Process diagram
+
+```
+ Slack DM / mention / /workbot / buttons          Telegram long poll (WORKBOT_CHAT=telegram)
+        | Socket Mode (slackio.SlackIO)                    | tgapi.Telegram.updates()
+        v owner check (fail-closed)                        v chat-id allowlist (bot.poll)
+   slackchat.SlackChat.q  --- Telegram-shaped updates --->  Bot.poll()  (self.tg is SlackChat or Telegram)
+                                                              |
+                          callback_query -> Bot.on_callback   |   message -> Bot.on_message
+                                                              |        |-- "/cmd" -> Bot.on_command
+                                                              |        |-- image -> on_photo -> state/tmp/inbox
+                                                              |        '-- text   -> deliver_text -> Bot.route(reply_to)
+                                                              |
+        route() result:  ('ask', qid) -> resolve_ask  |  ('task', tid) -> queue_chat (steer / queue / side job)
+                         ('team', 'TEAM') -> Teammate.submit (everything else, incl. replies to approval cards)
+
+ +---------------------------- one process (bot.py: Bot) ----------------------------+
+ | worker()  dispatcher: slots {tid: Session}, pick_turn() by (-priority, seq)         |
+ |    Session = one asyncio task owning one ClaudeSDKClient (connect/query/disconnect) |
+ |    PreToolUse hook  gate_hook -> gate.needs_gate / devpolicy.dev_allowed            |
+ |    MCP server "workbot": ask_human notify send_photo send_file claim_deploy         |
+ |                          release_deploy deploy_status propose_plan report_progress  |
+ | Teammate.run()  separate session, tools Read/Grep/Glob/Bash(read-only) + MCP "team" |
+ | watchers: pr_watcher(120s) jira_watcher(300s) housekeeping(30s) terminal_watcher    |
+ |           account_watcher(30s) power_guard(60s) job_watch(60s) mentions(300s)       |
+ |           slackio.run() (Socket Mode)  Portal (127.0.0.1:47821)                     |
+ | db.Store  SQLite WAL: tasks events kv deploy_locks msg_map  (state/workbot.db)      |
+ +-------------------------------------------------------------------------------------+
+        |                                  |                          |
+  agent tools / Bash              bot-side subprocesses          outbound chat
+  git, gh (draft PR), deploy.sh   twg (Jira read; comment on      Bot.say(tid, text) -> msg_map
+  curl/ssh to dev, next dev       hand-off), gh (PR reads,        (message id -> task) so replies
+  send_photo/send_file, notify    `pr ready`), deploy.sh (restore  route back to the right task
+```
+
+### 1.2 Inbound message path (concrete)
+
+1. Telegram: `Bot.poll()` long-polls `tg.updates(offset)`; messages and button taps are dropped unless both `chat.id` and `from.id` equal `tg.chat_id` (`TELEGRAM_CHAT_ID`).
+2. Slack: `SlackIO.run()` holds the Socket Mode websocket, acks each envelope first, then `bot.spawn(handle(env))`. `handle` verifies the sender is the owner and calls `SlackChat.feed_message / feed_action / feed_text`, which enqueue Telegram-shaped dicts on `SlackChat.q`; `Bot.poll()` drains them through `SlackChat.updates()`.
+3. `on_message`: voice/audio is refused; photo or `image/*` document goes to `on_photo`; text starting with `/` goes to `on_command`; other text goes to `deliver_text`.
+4. `route(reply_to)`: a reply to an open question's own message resolves that question; a reply to a message mapped in `msg_map` goes to that task (`queue_chat`) unless the mapping kind is `approval` or the task id is a pseudo id (`TEAM`, `chat`), in which case it goes to the teammate; everything else goes to the teammate. `/focus` no longer redirects plain text.
+5. The teammate (`Teammate.submit`) batches pending messages, injects a fresh `<workbot_state>` snapshot, runs one turn, and sends its reply (`Teammate.send`, mapped in `msg_map` as task `TEAM`, kind `team`). It steers tasks only through the `team` MCP tools, which call existing `Bot` methods.
+
+### 1.3 Outbound path
+
+Task agent turn ends with a summary plus a `WORKBOT:` trailer. `record_outcome` parses it, updates the task row, decides the new status, `report()` sends the message with status buttons through `Bot.say` (which appends a quiet `— <task id>` footer and maps every sent message id to the task in `msg_map`). Mid-turn the agent can use `ask_human` (blocks up to 4 h), `notify`, `send_photo`, `send_file`. PR state changes come from the PR watcher (no LLM). Hand-off (owner tap) comments PR links on the Jira ticket, marks draft PRs ready, optionally pings Slack.
+
+---
+
+## 2. Module reference
+
+Line counts are from `wc -l`. "Called by" lists the main callers; `bot` means `Bot` in `bot.py`.
+
+### 2.1 `bot.py` (3661 lines): bot, scheduler, safety hook, commands
+
+Imports every other module. Key pieces:
+
+| Symbol | Purpose |
+|---|---|
+| `at_home()`, `gateway_mac()` | WFH gate: `FORCE_OFF` file in repo root -> False, `FORCE_ON` file -> True (a `FORCE_ON` file exists in this checkout), else the MAC of the default gateway (`route -n get default` + `arp -n`) must be in `HOME_GATEWAY_MACS`. |
+| `check_send_path(path, roots)` | Validates files the agent wants to send (see 5.5). |
+| `estimate_cost(usage, model)` | Per-turn cost estimate from token usage; `PRICES` = sonnet (2.0, 10.0), haiku (0.10, 0.50), opus (4.0, 20.0) USD per million tokens, cache read 0.1x, 5-minute cache write 1.25x, 1-hour 2x. Used only for resumed sessions with no stored cost baseline. |
+| `Turn` (dataclass) | `task_id, kind (work/ship/fix/chat), prompt, priority, seq, not_before, queued_at`. |
+| `Outcome` | `result (ResultMessage|None), text, saw_output`. |
+| `Session` | One running task's agent session; owns its `ClaudeSDKClient`. Fields include `kind`, `turn`, `busy`, `stop_requested`, `bg` (background jobs the CLI reported), `bg_waiting`, `steers`, `dead_notes`, `epoch` (which Claude login it connected with), `cost_seen`, `cost_fresh`, `pr_create_ids`, `last_activity`, `mcp` (the `workbot` MCP server). Callbacks (`gate_hook`, `can_use_tool`, MCP tools) are bound to the session's task id. |
+| `Bot` | Everything else. Constructor builds `self.tg = SlackChat(self)` if `config.CHAT == "slack"` else `Telegram(TOKEN, CHAT_ID)` (the attribute is still called `tg`), the `Store`, `Learner`, `MentionWatcher`, `SlackIO`, `Teammate`. |
+| `compute_quit_at`, `morning_due`, `digest_due` | Pure schedule helpers (tested). |
+| `main()` | Flags `--selftest`, `--selftest-resume`, `--selftest-team`, `--gate`, `--force`; WFH gate; `flock` on `state/workbot.lock` (second instance exits); `asyncio.run(Bot(force).run())`. Not at home and `ALWAYS_ON`: sleeps 60 s and exits 3 so launchd `KeepAlive` retries. |
+
+`Bot` method groups (all in `bot.py`):
+
+- Messaging: `say` (adds task footer, `msg_map`, capture mode for teammate tool calls), `reply`, `capture_output`, `task_buttons`/`_status_buttons`, `ask` (question card), `approve` (approval card), `resolve_ask`, `resolve_card`, `_mark_card`.
+- Agent tools: `_build_mcp` (the `workbot` server, section 9), `send_media`.
+- Deploy locks: `claim_deploy`, `release_own`, `release_task`, `release_lock`, `handoff_target`, `lock_summary`, `start_restore`, `_restore`, `run_deploy`.
+- Plan and repos: `propose_plan`, `wait_repos_free`, `approved_repos`, `add_approved`, `repos_of`, `plan_proposed`.
+- Safety: `gate_hook`, `can_use_tool`.
+- Sessions: `work_options`, `_connect`, `ensure_session`, `resume_leaf`, `close_session`, `run_prompt`, `pump`, `absorb`, `execute`/`_execute`, `record_outcome`, `finish_turn`, `report`, `report_empty`, `retry_task`, `finish_followup`.
+- Failure handling: `note_rate_limit`, `requeue_rate_limited`, `requeue_network`, `start_net_watch`/`_net_watch`, `is_auth_failed`/`requeue_auth`, `is_rate_limited`, `is_network_failed`, `resume_failed`, `is_empty`, `use_rest_of_limit`, `on_account_switch`, `account_watcher`, `power_guard`.
+- Scheduler: `enqueue_turn`, `restore_queue`, `pick_turn`, `turn_allowed`, `conflicts`, `footprint`, `next_turn_for`, `worker`, `run_slot`, `start_turn`, `wait_background`, `save_bg`, `note_bg_cut`.
+- Terminal guard: `terminal_hold_check`, `release_terminal_holds`, `force_terminal`, `terminal_watcher`.
+- Jira/triage: `jira_watcher`, `sync_jira`, `triage`, `enqueue`, `resume_task`, `new_adhoc_task`, `skip_task`, `done_task`, `reopen_task`.
+- PR/hand-off: `pr_watcher`, `check_prs`, `apply_pr_snapshot`, `scan_done_prs`, `scan_conflicts`, `close_if_all_prs_merged`, `slack_sync`, `start_handoff`/`_handoff`, `start_ship`, `start_fix`.
+- Input: `poll`, `on_message`, `on_photo`, `deliver_text`, `queue_chat`, `steer`, `steer_seen`, `start_side`/`run_side`/`take_side_notes`, `on_callback`, `on_command`.
+- Live progress: `live_start`, `live_loop`, `live_edit`, `live_stop`, `live_text`, `progress_command`, `show_trace`.
+- Housekeeping/lifecycle: `morning_housekeeping`, `housekeeping_callback`, `morning_routine`, `housekeeping` (30 s tick), `recover`, `run`, `attach_session`, `attach_when_free`, `offer_sessions`, `ensure_attached_repos`, `park_for_job`, `check_job`, `job_watch`, `should_quit`.
+
+### 2.2 `config.py` (113 lines)
+
+Loads `.env` from the repo root into `os.environ` with `setdefault` (existing environment wins), creates `state/` and `logs/`, defines all settings (section 8), `setup_logging()` (called only from `bot.main`), and `short(text, n)`. Imported by nearly everything. Importing it has no network or logging side effects.
+
+### 2.3 `db.py` (336 lines)
+
+`Store`: single `sqlite3` connection (WAL, `synchronous=NORMAL`, `isolation_level=None`), used from the event-loop thread. `Store(path, readonly=True)` opens `file:...?mode=ro` for external readers. API: kv (`kv_get/kv_set/kv_json/kv_set_json/kv_keys`), tasks (`create_task, get, resolve` (bare number -> unique `*-N` match), `update, set_status, merge_details, add_cost, by_status, open_tasks, queue, details, session_owner, session_ids, pr_urls, next_adhoc_id`), events (`add_event` truncated to 4000 chars, `recent_events`), `msg_map` (`map_msg, msg_task`), deploy locks (`claim_lock, lock_holder, locks, deploy_waiters, release_lock, release_task_locks, handoff_lock`), digest helpers (`touched_between, done_between, turns_between`), cost per day (`add_day_cost, day_cost`), legacy `import_state_json`. Called by all modules; `deploy_guard.py` opens it in a separate process (the Stop hook).
+
+### 2.4 `tgapi.py` (156 lines): Telegram client
+
+`Telegram(token, chat_id)` over `httpx.AsyncClient`. Never logs exception text from httpx (URL contains the token). See 6.1.
+
+### 2.5 `slackchat.py` (246 lines): Slack as the chat
+
+`SlackChat` implements the same interface as `Telegram`. Helpers `ts_to_id/id_to_ts`, `to_mrkdwn`, `from_slack`, `chunks`, `blocks_for`. See 6.2. Built in `Bot.__init__` when `WORKBOT_CHAT=slack`; fed by `slackio.SlackIO.handle`.
+
+### 2.6 `slackio.py` (260 lines): Slack Socket Mode
+
+`SlackIO` (one per Bot): owner and bot-user resolution (cached in kv), `handle(env)` event router, `on_message` (mentions and DMs when not in chat mode), `on_slash`, `post`, `respond` (ephemeral to `https://hooks.slack.com/` response URLs only), `mirror`, `owner_dm`, `run()` (websocket loop with exponential backoff 1 -> 60 s; returns immediately if either Slack token is unset). Pure helpers `clean_text`, `parse`, `public_status`, `event_of`. See 6.3.
+
+### 2.7 `handoff.py` (511 lines): owner-tapped hand-off, Slack Web API helpers
+
+Contains `slack_call(method, params, post)` (the only Slack Web API transport; used by `slackchat`, `slackio`, `mentions`), `_paged`, `slack_retry` (joins a public channel once on `not_in_channel`), channel/reviewer/target resolvers, and the hand-off itself:
+
+- `run_handoff(store, tid)`: `drop_closed` (PRs CLOSED without merge are left out), then steps in order: `jira` (`step_jira`: comment the missing PR links through `twg`, idempotent via `jira.comments_text`), `ready` (`step_ready`: `gh pr ready` for OPEN draft PRs), `slack` (`step_slack`: skipped unless `SLACK_PR_POST`), `move` (only if `JIRA_REVIEW_MOVE`: status + assignee through `jira.move_for_review`). Each step records an event `hand-off · <name>: <status> (<detail>)` and `kv handoff:<tid>`. Steps never raise; statuses are `done`, `already done`, `skipped`, `failed`.
+- `ticket_key`: a Jira task is its own key; an ad-hoc task gets a key found in its first PR title or description, accepted only if `jira.review_state` can read that ticket; cached in kv `jira_key:<tid>`.
+- Slack post bookkeeping (only used when `SLACK_PR_POST`): `slack_post:<tid>` record, `sync_post`/`sync_all` (status suffix edits, thread notes, reactions, reviewer reaction notification), `upload_notes` (off unless `WORKBOT_SLACK_TEST_NOTES=1`).
+- Called by: `Bot._handoff`, `Bot.slack_sync` (from `check_prs`), `Bot.start_handoff` (button `k:<tid>:handoff`, teammate tool `handoff_task`, portal `/api/act handoff`).
+
+### 2.8 `jira.py` (167 lines): Jira through `twg`
+
+`twg_json(*args)` runs `twg -o json --output-summary none ...` (timeout 180 s). Reads: `list_open_tickets` (uses `config.JQL`), `ticket_details`, `comments_text`, `review_state`, `board_snapshot`, `ticket_full`, `adf_text` (ADF to text). Writes (hand-off only): `add_comment`, `move_for_review`. `BOARD_JQL = "project = PROJ OR assignee = currentUser() ORDER BY updated DESC"`. Called by `Bot.sync_jira/triage/ensure_details`, `handoff`, `mentions`, `portal`.
+
+### 2.9 `jira.html` (162 lines): Jira page
+
+Single-file page served at `/jira`. See 7.3.
+
+### 2.10 `portal.py` (685 lines) and `portal.html` (298 lines)
+
+`portal.py`: dependency-free HTTP/1.1 server on `asyncio.start_server`, plus snapshot builders (`snapshot`, `task_view`, `steps_of`, `done_open_view`, `eta_ms/eta_text`) and two inline fallbacks (`PAGE`, `TRACE_HTML`). `portal.html`: the dashboard UI, read from disk per request. See section 7. Started in `Bot.run()`; a busy port only logs a warning.
+
+### 2.11 `teammate.py` (955 lines): the conversational teammate
+
+Pieces: read-only guard (`team_bash_allowed`, `team_decision`, `secret_path`), `render_snapshot` (the `<workbot_state>` block, max 7000 chars), `build_tools` / `build_team_mcp` (24 tools, section 9), `recent_activity` (last steps from a task's transcript tail, 600 KB), and `Teammate` (loop owning the SDK client). Details:
+
+- Pseudo task id `TEAM_ID = "TEAM"`; session id persisted in kv `team_session_id`; disconnects the CLI after `IDLE_SECONDS = 1800` idle; per-turn `TURN_TIMEOUT = 900`; typing indicator refreshed every 4 s; held while the usage limit is active (`_wait_rate_limit`, re-checks every 5 s).
+- `submit(text, via, quote, path, origin)` appends to `pending`; the loop takes the whole `pending` list as one batch. Prompt = snapshot + optional note + one `<message via= at=>` block per message (`<replying_to>` and `<attachment kind="image" path=...>` sub-blocks).
+- Options: `tools=["Read","Grep","Glob","Bash"]`, `disallowed_tools=[Edit, Write, MultiEdit, NotebookEdit, Agent, Task, WebFetch, WebSearch]`, MCP server `team`, system prompt = claude_code preset + `prompts.team_rules()`, PreToolUse hook = `team_decision` first (deny), then the normal `Bot.gate_hook`. `permission_mode` is the bot's (`bypassPermissions`).
+- Resilience: resume failure -> fresh session with a note; empty turn -> retry once then message "didn't manage to answer"; auth failure -> reconnect once, else re-queue the batch and message once, sleep 120 s; rate limit -> re-queue the batch and tell the owner; replies mirrored to Slack `origin` when the message came from a Slack mention/slash command.
+- Called by: `Bot.deliver_text`, `slackio.to_teammate`, `Bot.run()` (`self.team.run()`), `/new` (`team.reset()`), `/status`, portal (`teammate: thinking|idle`).
+
+### 2.12 `gate.py` (235 lines): approval gate policy
+
+Pure functions: `needs_gate(tool_name, tool_input, turn_kind, branch)`, `bash_needs_gate`, `split_segments`, `has_unsafe_expansion`, `is_safe_push`, `is_safe_pr_create`, `is_draft_pr_create`, `strip_heredocs`. Rules in 5.1. Used by `Bot.gate_hook`; `devpolicy` and `repoguard` import `split_segments`.
+
+### 2.13 `devpolicy.py` (480 lines): dev allow-list
+
+`dev_allowed(tool_name, tool_input, cwd)` returns True only for Bash commands in which every simple command (including `$(...)` contents) is a recognised dev command or a harmless utility, and at least one dev command is present. It never denies: False means "no opinion". Rules in 5.2. Used by `Bot.gate_hook`; `teammate` reuses `_check_ssh` and `_check_curl`.
+
+### 2.14 `repoguard.py` (113 lines)
+
+`repo_of_path(path)` (main-repo directory name via `git rev-parse --git-common-dir`, so a worktree counts as its main repo), `bash_write_repos`, `tool_repos`. Only `repo_of_path` is used in production (by `attach.cwd_to_repo`); `tool_repos` and `bash_write_repos` are referenced only by tests. `bot.py` imports `repoguard` but does not call it. The multi-repo "mid-task repo check" was removed (README: "there is no mid-task repo check"); plan approval is now just bookkeeping.
+
+### 2.15 `termguard.py` (71 lines): single-writer guard
+
+`find_holders(sid, jsonl)` (blocking; run in a thread) combines `ps -axo pid=,ppid=,command=` (a process with `--resume|--session-id|-r <sid>`) and `lsof -t <transcript>`, excluding the bot's own process tree and `_bundled/claude` / `claude_agent_sdk` children. `parse_holders` is the pure core. Used by `Bot.terminal_hold_check` and `release_terminal_holds`.
+
+### 2.16 `sessions.py` (98 lines): transcript leaf and fork detection
+
+Reads a session JSONL (`~/.claude/projects/<slug>/<sid>.jsonl`), keeps conversation entries (`user, assistant, system, attachment`; skips sidechains and entries with no `entrypoint`). `latest_entry` = resume point; `fork_report` finds runs of one entrypoint that a later run skipped; `describe_fork`. Used by `Bot.resume_leaf`.
+
+### 2.17 `attach.py` (187 lines): `/attach`
+
+Maps the bot's cwd to the Claude project dir (`project_dir`: every non-alphanumeric char of the resolved path becomes `-`), resolves session ids (`resolve_sid` accepts a unique prefix of at least 6 hex chars), `in_use` (written within 120 s, or `lsof`, or a process started with that id), `scan_session` (cwds -> repos, last assistant text, context size), `first_prompt`, `started_by_bot` (first entrypoint starts with `sdk`), `recent_sessions` (his CLI-started sessions >= 20 KB, newest first). Used by `Bot.attach_session`, `offer_sessions`, `resume_leaf`, `terminal_hold_check`, `learn`, `portal.trace_file`.
+
+### 2.18 `prs.py` (255 lines): GitHub reads (and one write)
+
+All through `gh` subprocesses with `GH_PROMPT_DISABLED=1` (timeout 90 s). `_gh_retry`: on "not found / Could not resolve to a Repository / HTTP 404", retries once per other logged-in account using `gh auth token --user <acct>` as `GH_TOKEN` for that single call (never `gh auth switch`); accounts are `ACCOUNTS = ("example-user-work", "example-user")` and `ALT_GH_USER = "example-user-work"`. Functions: `fetch_pr` (`gh pr view --json state,mergedAt,statusCheckRollup,reviews,comments,reviewDecision,headRefOid` plus REST inline comments), `fingerprint`, `diff`, `describe`, `merge_state`, `draft_state`, `slack_view` (state `open|approved|changes|merged|closed`, feedback count excluding the owner's own accounts), `pr_title`, `mark_ready` (the only write), `parse_pr_url`, `check_summary`. Called by `Bot` (PR/conflict watchers), `handoff`, `portal.pr_states`, `digest.describe`, `teammate`.
+
+### 2.19 `mentions.py` (301 lines): Slack mentions to nudges
+
+`MentionWatcher.run` (off without bot token or if `WORKBOT_MENTION_POLL <= 0`): first sleeps 60 s, then every 300 s reads `conversations.history` of every channel the bot is already a member of (`users.conversations`; it never joins), per-channel cursor in kv `mention_cursor:<channel>`, picks messages mentioning the owner (no bots/subtypes), has a tool-less low-effort model classify them (`action|fyi|tracked`, JSON schema), then sends one card per `action` item (Start / Later 3h / Ignore, callback `mn:<id>:<action>`) and one digest line per other item, through `bot.tg`. Hard rule enforced in code: only `on_tap(..., "start")` creates a task (`bot.new_adhoc_task`). Slack text is passed quoted as data. Max 25 items per pass; dedupe in kv `mention_seen:<channel>:<ts>`; records in kv `mention:<id>`. Called from `Bot.run` and `/mentions`.
+
+### 2.20 `morning.py` (142 lines): housekeeping
+
+`repos_with_tasks`, `fetch_repos` (`git fetch --quiet --prune` only, max 20 repos), `scan_worktrees`/`classify_worktree` (a linked worktree of a done task is safe to remove if clean and `HEAD` is contained in a remote branch), `remove_worktree`, `leftover_dev_servers` (listeners on 3000/3001 not covered by a lock or a running acme-frontend task; asks before stopping), `purge_inbox` (7 days). `BASES` is defined but unused. Called by `Bot.morning_housekeeping` and `housekeeping_callback`.
+
+### 2.21 `digest.py` (171 lines)
+
+Deterministic text from the DB, no LLM: `render_digest` (done today, waiting on you, PRs open, deploy locks, deploy waiters, queued, interrupted, errored, cost and turn count), `task_lines`/`render_tasks`/`render_status` (DB-only view), `running_markers` (kv `running:*` whose pid is alive), `ICON` table. Called by `Bot.send_digest`, `tasks_text`, teammate `digest` tool.
+
+### 2.22 `learn.py` (229 lines): self-learning notes
+
+After a successful turn ending in `review|pr_open|done`, `Learner.schedule(tid)` reads the task transcript since the last reflection (kv `learned:<tid>` holds the last event index), asks a tool-less low-effort model for at most 4 durable lessons, redacts (`claudetrace.redact`), de-duplicates (70% word overlap), and appends to `state/notes/<scope>.md` (scope = repo dir name or `general`; 40 lines per file). `notes_block` (max 3000 chars, newest first) is appended to the first prompt of a new task. Skipped when fewer than 12 new events (3 when forced). `/notes` shows them, `/learn ID` forces. Disabled by `WORKBOT_LEARN=0`.
+
+### 2.23 `targets.py` (158 lines): deploy targets
+
+Reads `~/code/deploy-scripts/config/{hosts,components,api-testing}.json` (mtime-cached). `normalize_target(raw)` accepts `<env>:<component>`, `<env>/<component>`, canonical `<ssh alias>:<services>`, or `frontend-community|frontend-org[:port]`. Canonical forms: `dev-host:owner` style (`<ssh_alias>:<compose services joined by +>`) and `frontend-community:3000`, `frontend-org:3001`. `DEV_ENVS = ("dev-env", "org-env")`; on `org-env` only component `owner`; `backend` never; `freetier` never. `predict_targets(repos)` (used by the scheduler conflict check), `target_to_component` (used by restore-to-main), `component_allowed`, `dev_api_hosts`, `dev_ssh_aliases`. Stdlib only because `deploy_guard.py` imports it.
+
+### 2.24 `trailer.py` (33 lines)
+
+`parse_trailer(text)` returns `(fields, text_without_trailer)`; the last `WORKBOT:` line wins, backticks/asterisks tolerated, values `-/none/None/n/a/unknown` dropped; `state` must be one of `review, waiting, blocked, done, deploy_wait, job_wait` or it is discarded. `find_pr_url` returns the last GitHub PR URL in a text.
+
+### 2.25 `power.py` (84 lines)
+
+Keeps the Mac awake with the lid closed via `sudo -n pmset -a disablesleep 1|0` (needs a sudoers rule for exactly those two commands). `awake_reason(on_ac, pct, min_battery, online, is_hot)`: on AC or no battery -> awake; on battery sleep is allowed when battery <= `LID_AWAKE_MIN_BATTERY`, or offline, or thermal pressure. Used by `Bot.power_guard` (every 60 s; "online" = chat transport answered within `LID_OFFLINE_GRACE_S`; both `Telegram` and `SlackChat` expose `last_ok`).
+
+### 2.26 `netcheck.py` (56 lines)
+
+`is_network_failure(err)` (ENOTFOUND/ECONNREFUSED/ECONNRESET/ETIMEDOUT and similar patterns, httpx/socket errors), `net_decision(fails, reachable)` -> `wait|retry|giveup` (`MAX_NET_FAILS = 5`), `backoff_delays` (30 s doubling to 300 s), `reachable()` (TCP connect to `api.anthropic.com:443`). Used by `Bot` (network requeue, `net_probe`) and `wakeup.py`.
+
+### 2.27 `wifilogin.py` (157 lines)
+
+Standalone stdlib script run by launchd `com.workbot.wifilogin` (system `python3`, `RunAtLoad`, every 30 s). Only acts when the default gateway equals the office router constant `WIFI_GATEWAY`; if Apple's captive probe fails, follows the router redirect and POSTs credentials from `state/wifi.cred` (two lines, user and password) only to an `https://*.wifi-portal.example.com` host; max 5 failures then stops until the connection changes; state in `state/wifilogin.json`; log `logs/wifilogin.log`. Not imported by the bot.
+
+### 2.28 `wakeup.py` (82 lines) and `wakeup.sh`
+
+07:00 Mon-Fri (launchd `com.workbot.wakeup`) -> `wakeup.sh` runs `bot.py --gate` (skips off the home network) then `wakeup.py`: one "Reply with the single word: ok" message to `claude-haiku-5-5` (no tools, no settings sources) so the 5-hour usage window starts at 07:00. If the 5-hour window did not reset about 5 h later (`window_opened`), retries once with `claude-sonnet-5-5`. Network-class failures retry every 5 min for 1 h. Log: `logs/wakeup.log`.
+
+### 2.29 `deploy_guard.py` (32 lines) and `deploy_guard.sh`
+
+Entry point for the project Stop hook (`stop-build-deploy.sh`, **outside this repo, unverified**) via env `WORKBOT_DEPLOY_GUARD` (set for every agent session). `deploy_guard.py <env> <component>`: reads `WORKBOT_TASK` and `WORKBOT_DB`, maps to the canonical target, and `claim_lock`s it for that task; exit 0 = hook may deploy, exit 1 = held by another task; fails closed on errors; exit 0 for a non-configured target. `deploy_guard.sh` execs `.venv/bin/python deploy_guard.py`.
+
+### 2.30 `selftest.py` (462 lines)
+
+Live checks with real agent turns (`bot.py --selftest`, `--selftest-team`, `--selftest-resume`). See section 10.
+
+### 2.31 `claudetrace.py` (139 lines)
+
+Reads a task's session transcript into events `{n, ts, kind (say|think|tool|result|you), text, tool?, ok?}`; everything passes through `redact` (Slack/GitHub/AWS/OpenAI-style tokens, JWTs, Telegram bot tokens, private keys, `password|secret|token|api_key|authorization` assignments). `page(path, since, tail, from_ts)` for incremental reads; `render_text` for chat. Used by `/trace`, the portal `/api/trace`, and `learn`.
+
+### 2.32 `tgformat.py` (188 lines)
+
+Markdown to Telegram HTML (bold, italic, code, fences -> `<pre>`, links, headings -> bold, bullets, tables -> one bullet per row) with a plain-text fallback; chunking happens on the source (3900 chars) so tags are never split; re-splits smaller if escaping exceeds 4096. Used only by `tgapi`.
+
+### 2.33 `prompts.py` (294 lines)
+
+Text only: `work_rules()` (the system-prompt addition for task agents), `initial_prompt`, `continue_prompt`, `seed_context`, `ship_prompt`, `fix_prompt`, `conflict_prompt` (+ `CONFLICT_HEAD`), `side_prompt`, `dead_jobs_prompt`, `TRIAGE_PROMPT`/`TRIAGE_SCHEMA`, `team_rules()` (teammate system prompt), `screenshot_hint()` (detects headless Chrome and Playwright at runtime), `PLAN_RULE`. Wording is chat-neutral ("Slack DM or Telegram").
+
+### 2.34 Non-Python files
+
+`run.sh` (PATH setup, `exec caffeinate -i uv run --frozen python bot.py`), `wakeup.sh`, `deploy_guard.sh`, `com.workbot.plist` (`RunAtLoad`, `KeepAlive {SuccessfulExit:false}`, `ThrottleInterval 30`), `com.workbot.wakeup.plist` (07:00 Mon-Fri), `com.workbot.wifilogin.plist` (every 30 s), `pyproject.toml`, `.env.example` (placeholders), `docs/HANDOVER.md`, `docs/slack-app-manifest.yml` (source of truth for the Slack app: app name F.R.I.D.A.Y., slash command `/workbot`, Socket Mode on, interactivity on, bot events `app_mention`, `assistant_thread_started`, `message.im`, agent view on, bot scopes listed there).
+
+---
+
+## 3. Data model
+
+### 3.1 SQLite tables (`db.py`, `SCHEMA`)
+
+Only five tables exist. (The README mentions `seen_prs` and `error_sigs`; they are not in the code.)
+
+**`tasks`**
+
+| Column | Meaning |
+|---|---|
+| `id` TEXT PK | Jira key (`PROJ-1557`) or ad-hoc id `T-<n>` (counter in kv `adhoc_seq`). |
+| `source` | `jira` (default), `adhoc`; legacy `review`, `logs` are closed on recover. |
+| `title` | Ticket summary or first line of the ad-hoc description. |
+| `details_json` | Ticket JSON (type, status, priority, reporter, labels, description, last 8 comments, url) merged with triage verdict (`ready, size, reason, plan, repos, question`), `extra_context`, `description` (ad-hoc), `imported`. |
+| `status` | One of `STATUSES` (4.1). |
+| `priority` | Priority of the queued turn (reset to 0 when a work/fix/ship turn starts). |
+| `session_id` | Claude session uuid (latest from each `ResultMessage`). |
+| `repo`, `branch`, `worktree` | From the agent's trailer; `repo` also set to the first approved repo if empty. |
+| `pr_url`, `pr_state_json` | Primary PR URL; last fingerprint from `prs.fingerprint` plus `green_notified`. |
+| `summary` | Last report text, trailer stripped, max 4000 chars. |
+| `cost_usd` | Accumulated spend. |
+| `created_at`, `updated_at`, `started_at`, `done_at` | `YYYY-MM-DD HH:MM:SS` local time. `started_at` is stamped the first time status becomes `working`; `done_at` when it becomes `done`. |
+
+Index `tasks_status`. `update()` rejects unknown fields (`_FIELDS`). Constants: `CLOSED = ("done","skipped")`; `NO_RETRIAGE` = every status except `triaged`, `error`; `open_tasks()` = not done/skipped/triaged.
+
+**`events`** (`id` autoinc, `task_id`, `ts`, `kind`, `text` max 4000), indexes `(task_id,id)` and `ts`. Kinds in use: `turn` (`<kind> -> <status>: <text>`), `note`, `error`, `question`, `answer` (`(chat) ...`, `(choice) ...`), `approval`, `pr`, `progress`. The portal builds "steps" from `answer` and `turn` events; the digest counts `turn` events.
+
+**`kv`** (`k` PK, `v` TEXT): see 3.2.
+
+**`deploy_locks`** (`target` PK, `task_id`, `since`): one holder per target. The special holder `main-restore` marks a restore-to-main deploy in progress (deleted at startup by `recover`).
+
+**`msg_map`** (`message_id` INTEGER PK, `task_id`, `kind` default `msg`): maps a chat message id to the task it was about. For Slack the id is the message `ts` encoded as an integer (6.2). Kinds written: `msg`, `status`, `ask`, `approval`, `notify`, `photo`, `file`, `report`, `triage`, `pr`, `hold`, `live`, `hint`, `team`. Semantics: routing is by message id, never by text; `route()` treats kind `approval` and task ids `TEAM`/`chat` as "go to the teammate". Entries are never deleted. Uploads in Slack get a synthetic id (time-based) because Slack returns no `ts` for file uploads.
+
+### 3.2 kv keys (verified by grep of `kv_get/kv_set/kv_json/kv_set_json/kv_keys`)
+
+Global keys:
+
+| Key | Meaning |
+|---|---|
+| `adhoc_seq` | Counter for `T-<n>` ids. |
+| `focus` | Task id he last focused / tapped Follow-up on. |
+| `overnight` | `"1"`/`"0"` (`/overnight`); effective always when `ALWAYS_ON`. |
+| `live_progress` | `"0"` disables the live "working" message (`/live`). |
+| `morning_date`, `digest_date` | ISO date of the last morning routine / digest (claimed before running). |
+| `triage_date`, `state_json_imported` | Written by triage / legacy import; `triage_date` is never read (write-only). |
+| `rl_override_reset` | Reset epoch of the usage window for which "Do it now" was chosen. |
+| `team_session_id` | Teammate session uuid. |
+| `hk_worktrees` | JSON list of worktrees awaiting "Remove all (force)". |
+| `cost:<YYYY-MM-DD>` | Spend that day (`repr(float)`). |
+| `slack:chat_dm`, `slack:owner`, `slack:bot_user`, `slack:base_url`, `slack:reviewer` | Cached Slack ids/URL. |
+| `slack:channel:<name>`, `slack:dm:<reviewer id>`, `slack:name:<uid>` | Cached hand-off channel id, reviewer DM id, user first name. |
+| `mention_cursor:<channel>`, `mention_seen:<channel>:<ts>`, `mention:<id>` | Mention watcher cursor, dedupe, card record (`state new|later|started|ignored`, `until`, `task`). |
+| `cost_total:<session id>` | Last lifetime `total_cost_usd` seen for a session (baseline for per-turn cost deltas). |
+
+Per-task keys (`<tid>` = task id):
+
+| Key | Meaning |
+|---|---|
+| `approved_repos:<tid>` | JSON sorted list of repos the task may change. |
+| `plan_proposed:<tid>` | `"1"` once `propose_plan` ran (or attach). |
+| `prs:<tid>` | JSON list of every PR URL the task opened/reported (primary is `tasks.pr_url`). |
+| `prs_settled:<tid>` | `{url: merged|closed}` for multi-PR close logic. |
+| `pr_state:<url>` | `{state, draft, at}` for PRs of done tasks (portal "done but PRs open"). |
+| `pr_feedback:<tid>` | Last CI/review feedback text for the Fix button. |
+| `conflict:<url>` | `{head, base, attempts, total, notified, at}` conflict watcher state. |
+| `conflict_prev:<tid>` | Status before a conflict fix turn (restored after). |
+| `pending:<tid>` | JSON `{kind, prompt}` of the queued work/fix turn (rebuilds the in-memory queue). |
+| `not_before:<tid>` | Epoch before which the turn must not start (rate-limit / network / auth park). |
+| `parked:<tid>` | JSON of a parked chat/ship turn (`kind, prompt, priority, not_before`). |
+| `interrupted_from:<tid>` | Status it was in when interrupted (`working` or `shipping`). |
+| `waiting_target:<tid>` | Deploy target a `deploy_wait` task is waiting for. |
+| `job_wait:<tid>` | `{job, since, check_at, checks}` for `job_wait`. |
+| `retry:<tid>` | `{kind, prompt}` for the Retry button after an empty turn. |
+| `running:<tid>` | `{kind, since, last, pid}` marker for DB-only readers; wiped at startup. |
+| `bg_pending:<tid>` | JSON list of live background jobs (for restart recovery). |
+| `blocked_by_terminal:<tid>` | `{since, holders}` terminal hold. |
+| `progress:<tid>` | `{percent, done, left, note, at}` from `report_progress`. |
+| `active_ms:<tid>` | Accumulated active milliseconds (turn duration minus time blocked on the owner). |
+| `lastreport:<tid>` | Full last report text (20000 chars), for hand-off notes. |
+| `side_notes:<tid>` | Last 5 results of parallel side jobs, shown to the main session next turn. |
+| `handoff:<tid>` | `{links, first_at, at, steps{jira,ready,slack,move,closed}}`. |
+| `slack_post:<tid>`, `slack_label:<tid>`, `jira_key:<tid>` | Hand-off Slack post record, display label, resolved Jira key. |
+| `netfail:<tid>`, `authfail:<tid>` | Consecutive network / auth failure counters. |
+| `offboard:<tid>` | Date a started task was noticed to have left his Jira column (one heads-up). |
+| `learned:<tid>` | Last transcript event index reflected on. |
+
+### 3.3 `state/` and `logs/`
+
+`state/` is git-ignored. Files: `workbot.db` (+ `-wal`, `-shm`), `workbot.lock` (flock, single instance), `portal.token` (bearer token, mode 0600, created on first start), `state.json` (legacy status file, imported once), `notes/*.md` (learned lessons), `tmp/inbox/` (images the owner sent, deleted after 7 days), `wifi.cred` and `wifilogin.json` (wifilogin.py), `workbot.sock` (present on disk, no reference in any `.py`; **unverified**, probably stale). `logs/`: `workbot.log` (also stderr stream), `launchd.out.log/err.log`, `wakeup.log`, `wakeup.launchd.*.log`, `wifilogin.log/err`. Repo root has `FORCE_ON`/`FORCE_OFF` marker files (git-ignored).
+
+---
+
+## 4. Task lifecycle
+
+### 4.1 Statuses (`db.STATUSES`)
+
+`triaged, queued, working, waiting, review, shipping, pr_open, done, skipped, error, interrupted, deploy_wait, job_wait`.
+
+| Status | Set by | Meaning |
+|---|---|---|
+| `triaged` | `triage()`, `new_adhoc_task`, `attach_session`, `enqueue` for an unknown key | Known, not started. Portal lists it under "Up next". |
+| `queued` | `enqueue_turn` for kind `work`/`fix`; `record_outcome` when a waited-for slot freed meanwhile | Turn in the queue. |
+| `working` | `_execute` for `work`/`fix`; a chat turn on a `triaged` task; background agents still running | A turn (or bg jobs) is active. |
+| `shipping` | `enqueue_turn`/`_execute` for `ship` | Push + draft PRs in progress. |
+| `waiting` | trailer `state=waiting|blocked`; attach waits; no usable deploy target | Needs the owner's input. |
+| `review` | trailer `state=review` or default after a work turn | Implemented, ready for him. |
+| `pr_open` | after ship/fix with a PR; follow-up turn on a task that has a PR; an agent's `done` on a task with PRs before hand-off | PR(s) exist; PR watcher active. |
+| `done` | `done_task`, merge detection, `close_if_all_prs_merged`, left Jira column before start, trailer `state=done` (only if no PRs) | Closed. |
+| `skipped` | `skip_task`, triage Skip, `dismiss` | Dropped. |
+| `error` | exception in `_execute`; failed work/fix result (not a network/rate/auth case) | Tap Resume. |
+| `interrupted` | `/stop`, restart/shutdown, rate-limit/network/auth re-queue | Resumable; `interrupted_from` remembers where. |
+| `deploy_wait` | trailer `state=deploy_wait target=...` | Built but the dev slot is busy; auto re-queued on release. |
+| `job_wait` | trailer `state=job_wait job=".." check=<min>` | Parked on a long job; a check turn runs after `check` minutes (clamped 5-240; default 20); gives up to `waiting` after 24 h. |
+
+### 4.2 Turn kinds
+
+| Kind | Priority | Created by | Notes |
+|---|---|---|---|
+| `work` | 0 (`PRIO_NORMAL`) | `enqueue` (Start/`/work`/teammate `start_task`), `resume_task`, `new_adhoc_task`, `handoff_target` ("deploy slot is free"), `check_job` (prompt starts "Check on the long-running job"), `recover` (resume after background jobs died) | Blocked before `START_HOUR` unless `overnight` (always true in always-on). Prompt: initial prompt for a first run, `continue_prompt` otherwise, optional lessons block. |
+| `chat` | 50 | `queue_chat` (reply to a task message, `message_task`, portal `/api/text`) | Not hour-gated, not blocked by pause/home gate. Runs inside the task's own session. |
+| `ship` | 100 | `start_ship` (button, teammate `ship`) | Not hour-gated; paused/home gates still apply. Releases the task's deploy locks first. |
+| `fix` | 90 | `start_fix` (PR feedback), `scan_conflicts` (prompt starts "Merge conflicts on your PR(s)") | |
+| side job | n/a | `start_side` / `run_side` | Not a `Turn`: a fork of the task's session (`fork_session=True`) in a new `Session(kind="chat")`, runs immediately beside the main turn; result stored in `side_notes`. |
+| triage / mention classify / learn | n/a | `query()` calls | Tool-less, own temp session, structured output. |
+
+The `chat` pseudo task id is the legacy scratch session; the teammate replaced it. `chat` and `TEAM` are in `NO_TAG` (no `— id` footer).
+
+### 4.3 Scheduler and slots
+
+- `Bot.worker()`: loop; while `len(slots) < parallel` (default effectively unlimited, `WORKBOT_PARALLEL` caps it) pick a turn with `pick_turn()`, run `terminal_hold_check`, `start_turn`. Sleeps on `self.wake` with a 30 s timeout.
+- `pick_turn` iterates `turns` sorted by `(-priority, seq)` and skips: a task already in `slots`, in `term_hold`, a turn that fails `turn_allowed`, or one that `conflicts`.
+- `turn_allowed`: false while usage-paused (`rl_paused`) or network down; false before `not_before`; `chat` always allowed after that; otherwise false if `paused` or not at home; `work` false before `START_HOUR` unless `overnight`.
+- `conflicts`: two tasks never run together if their repo sets overlap, or their predicted deploy targets overlap (`footprint` = approved/known repos + held locks + `targets.predict_targets(repos)`).
+- `run_slot`: owns the session; after each turn it takes `next_turn_for(tid)` (same-task follow-up reuses the live client: "linger"), or `wait_background` if blocking background agents exist, and re-checks the terminal guard before each next turn. On exit it closes the client and frees the slot.
+- `enqueue_turn` persists work/fix as `queued` + `pending:<tid>`; `restore_queue` rebuilds `turns` from `queued` rows plus `parked:*` keys at startup.
+- Live progress: for each task turn `live_start` posts a self-updating message "🔄 <tid> working — live steps" (edited every 90 s with the last 6 steps read from the transcript tail; final edit on finish/stop); `/live on|off`; `/progress [ID]` prints the last 15 steps. Skipped for `TEAM`/`chat` and unknown tasks.
+
+### 4.4 Plan-first rule and repo bookkeeping
+
+- Agent's first action on a new task must be `propose_plan(repos, summary)` (prompt rule `PLAN_RULE`; not enforced by a hook).
+- `propose_plan`: normalizes repo names to directory basenames; if the task already has approved repos (attached session) it just merges and returns approved; otherwise waits up to 30 min (`wait_repos_free`) while another running session works in any of the same repos (this is the only repo enforcement left); records `plan_proposed` and a `note` event; one repo: approved at once; multiple repos: approved at once too with an event `multi-repo plan auto-approved` and a notice message ("Say stop if you want me to hold"). No approval card since 2026-11-12.
+
+### 4.5 Trailer format
+
+The agent's last line (bare text):
+
+`WORKBOT: repo=<dir> branch=<branch> worktree=<abs path> state=<review|waiting|blocked|done|deploy_wait|job_wait> pr=<url, once a PR exists> target=<only with deploy_wait> job="<only with job_wait>" check=<minutes, only with job_wait>`
+
+`parse_trailer` extracts it; `record_outcome` stores `repo/branch/worktree`, `pr` (validated by `prs.parse_pr_url`; for ship/fix turns also falls back to the last PR URL in the text), and maps `state`. Mapping for work-type turns: `review->review`, `waiting|blocked->waiting`, `done->done`, `deploy_wait`, `job_wait`; no trailer -> `review` (chat turns keep the previous status if it was one of review/waiting/pr_open/done/error/queued/working/shipping/job_wait). A work turn that ends `review` on a task that already has a PR becomes `pr_open`. Failed (not ok) results: ship -> `review`, fix -> `pr_open`/`review`, chat -> previous status, work -> `error`. `/stop` during a non-chat turn -> `interrupted`. An agent's `done` on a task with PRs that has not been handed off becomes `pr_open` (see 11, point 1). Conflict fix turns restore the previous status (`done` stays `done`) unless the agent says waiting/blocked.
+
+### 4.6 Ship, fix, hand-off
+
+- **Ship** (`start_ship`): allowed from any status except `triaged` and `shipping` (and not if a ship turn is queued); releases deploy locks; ship turn prompt tells the agent to commit with the Co-Authored-By trailer, plain `git push -u origin <branch>`, and `gh pr create --draft --base <base> --title ... --body-file <file>` per repo (body must end with the Claude Code footer), never merge or comment. After success status `pr_open` and the PR watcher takes over.
+- **Fix** (`start_fix`): needs `pr_url` and status `pr_open|review|error`; prompt carries `pr_feedback:<tid>`.
+- **Hand-off** (`start_handoff`, one at a time per task via `handing_off`): see 2.7. Button "📣 Hand off for review" appears only for `pr_open`/`review` tasks with PRs. With defaults (2026-12-02 decision) it comments on the Jira ticket, marks draft PRs ready, does not post to Slack, does not move the ticket.
+
+### 4.7 PR watcher (`pr_watcher`, every `PR_POLL_SECONDS` = 120 s, first pass after 30 s)
+
+`check_prs`: for every `pr_open` task with `pr_url`: `prs.fetch_pr` -> `apply_pr_snapshot` (fingerprint + diff vs stored `pr_state_json`). Events and effects: `merged` -> `done` + release locks + message (if the task has several PRs, only an event note; `close_if_all_prs_merged` decides); `closed` -> back to `review` with buttons; `ci_failed` / `review_feedback` -> store `pr_feedback`, message with buttons 🔧 Fix / 🙈 Ignore; `green` -> one message per head. Six consecutive `gh` failures on one task -> one warning. Then `scan_done_prs` (states of done tasks' open PRs, budget 40/pass, 30 days, merged/closed never re-read), `scan_conflicts`, `close_if_all_prs_merged` for every other open task with PRs, and `slack_sync`.
+
+### 4.8 Conflict watcher (`scan_conflicts`)
+
+For every unsettled open PR of tasks in `pr_open|review|waiting|job_wait|deploy_wait|error|interrupted` and `done` (30 days), reads `gh pr view` mergeability. `CONFLICTING` (never `UNKNOWN`) queues ONE `fix` turn per task (priority 90) that merges the PR's base into the head (no rebase, no force push; prompt `conflict_prompt`). Limits: 2 attempts per (head sha, base) and 4 total since last clean; then one "needs a look" message. Skips tasks that are running or have queued turns. Changes `conflict_prev:<tid>` so the status is restored after.
+
+### 4.9 Deploy locks and restore-to-main
+
+- Agent calls `claim_deploy(target)` before any deploy (target from `targets.normalize_target`), `release_deploy` when done. Busy -> agent ends with `state=deploy_wait target=<t>`; `record_outcome` parks it (`waiting_target:<tid>`) or, if the slot was freed meanwhile, goes straight back to `queued`. `handoff_target` gives a freed slot to the oldest `deploy_wait` task and re-queues it with "deploy slot is free, deploy and test now".
+- `release_task(tid, why)` (Tested/Done/Skip/Ship/merged) frees all of a task's locks; for each freed target with no waiters it calls `start_restore`: claims the target for holder `main-restore`, runs `deploy.sh <env> <component> <RESTORE_BRANCH> build` (timeout `RESTORE_TIMEOUT`, default 1200 s), reports success/failure to the task thread, releases, then `handoff_target`. Not applied to frontend targets, when `RESTORE_BRANCH` is empty, or for components `targets` refuses. `release_own` (agent) and manual `/release` do NOT restore; they hand the slot straight to a waiter.
+- `finish_turn` always calls `release_own` when the turn is over with no blocking background jobs and no side jobs (a turn never ends holding a target), unless the new status is `queued|working|shipping`.
+- The Stop hook honours the same lock through `deploy_guard.py`.
+
+### 4.10 Usage-limit pause, account switching
+
+- `RateLimitEvent` -> `note_rate_limit`: pause when status is `rejected`, or `allowed_warning` at utilisation >= `RL_PAUSE_UTIL` (0.95). `rl_until` = reset time (default now + 15 min). One notice; for a soft pause the message carries "▶️ Do it now" (`rl:go`), which sets `rl_override` for that window (stored in kv) so only a hard rejection pauses again. When the window passes `worker` sends "usage window reset: resuming".
+- A turn that comes back rate-limited (`is_rate_limited`) is re-queued with `not_before = reset` (status `interrupted`), or immediately if the session was on an old login (`epoch != account_epoch`).
+- Account switcher: `account_watcher` reads `~/.claude.json` `oauthAccount.accountUuid` every 30 s; a change -> `on_account_switch`: `account_epoch += 1`, clears the pause and parked turns (`release_parked`), notice. Idle clients reconnect before their next turn (`run_slot`, `Teammate.attempt`); `is_auth_failed` outcomes reconnect and retry (0, 60, 120, 240 ... up to 1800 s; message after 5 failures; kv `authfail:<tid>`).
+- Network failures: `requeue_network` re-queues; `net_decision` "wait" starts `_net_watch` (blocks new turns, probes with backoff, messages once when down and once when back).
+
+### 4.11 Steering, side jobs, background jobs, terminal guard, attach
+
+- **Steering** (`queue_chat` -> `steer`): if the task has a live turn (`in_prompt`), his message is sent into it with `client.query(STEER_PREFIX + text)` (CLI option `replay-user-messages`); `sess.steers` tracks messages not yet echoed. If the turn ends first, `run_prompt` waits up to `STEER_FOLLOW_WAIT` = 20 s for the CLI's follow-up turn, else the steers become queued chat turns. Words like "in parallel", "meanwhile", "alongside" (`PARALLEL_RE`), or `message_task(parallel=true)`, or the "⚡ Do it in parallel" button start a side job instead.
+- **Background jobs**: `absorb` tracks `TaskStartedMessage/TaskUpdatedMessage/TaskNotificationMessage`. Types in `BG_BLOCKING_TYPES = ("local_agent", "local_workflow")` keep the slot open (`wait_background`, polls the stream in `BG_POLL` = 30 s steps, `BG_GRACE` = 20 s for the follow-up turn, `BG_CEILING` = 6 h); shells are tracked but never block. Follow-up turns the CLI runs itself are reported via `finish_followup`. Results of CLI-injected turns (`origin.kind != human`) are never taken as the answer to his message (`injected_result`). Nothing is cut off silently: `note_bg_cut` writes an event, `bg_pending` survives a restart, and `recover` re-queues such tasks with `dead_jobs_prompt`.
+- **Turn robustness**: `run_prompt` watchdog 75 min of silence (not while a question/card of that task is open); empty result retried once, then `report_empty` with a Retry button; failed resume at a leaf retries plain resume, then a fresh session seeded by `seed_context`.
+- **Terminal guard**: before a turn in an existing session, `terminal_hold_check` runs `termguard.find_holders`; if a terminal has it open the turn is held (`term_hold`, kv `blocked_by_terminal`), one message with "📨 Send it anyway" (`k:<tid>:force`), re-checked every 30 s by `terminal_watcher`; override lasts 15 min (`term_force`). `resume_leaf` always resumes at the last transcript entry written by anyone and logs it.
+- **Attach** (`/attach`, offer buttons `a:<key>:<sid>`, teammate `attach`): binds one of his own Claude Code sessions (in this cwd's project dir) to a task, either argument order, or as a new ad-hoc job; if the session is still open it waits up to `ATTACH_WAIT_H` = 3 h polling every 60 s; on success it stores `session_id`, a summary, approved repos derived from the session's cwds, `plan_proposed=1`, status `waiting`, and a card with Resume / Follow-up / Done.
+- **Jira sync** (`jira_watcher`, every 300 s): tickets that left his board column: never-started `triaged` ones are closed quietly (not if the board query returns empty); started ones get one heads-up (`offboard:<tid>`); any new key on the board triggers `triage(announce_empty=False)`.
+- **Triage** (09:00 weekdays via `morning_routine`, `/triage`, new ticket): tool-less structured query per batch of new tickets, then one card per ticket (Start / Skip / I'm already on it).
+- **Morning/housekeeping** (30 s tick): `morning_due` (weekday, `START_HOUR <= hour < QUIT_HOUR`, once per day, also at startup if later) -> housekeeping (fetch, stale worktree cleanup, inbox purge, leftover dev servers with confirm) + triage; `digest_due` in always-on mode (weekday, hour == `QUIT_HOUR`, once per day); `should_quit` never true in always-on; in the old mode it quits at `quit_at` unless overnight work/asks remain.
+- **Startup `recover()`**: `working/shipping` -> `interrupted` + Resume (+ "Ship again") buttons; deletes `running:*` and the `main-restore` lock; restores the queue; re-queues tasks that had background jobs. Shutdown also marks `working/shipping` as `interrupted`.
+
+---
+
+## 5. Safety model
+
+### 5.1 PreToolUse gate (`gate.py` + `Bot.gate_hook`)
+
+Task sessions run with `permission_mode="bypassPermissions"`; `can_use_tool` and `allowed_tools` are dropped in that mode (the SDK shadows them), so the PreToolUse hook (`on_failure="block"`, timeout `PERM_TIMEOUT + 120` s) is the screen. `gate_hook` order:
+
+1. `needs_gate(name, input, "work")` true -> outward-facing action. If the current turn is `ship` and `needs_gate(..., "ship", branch)` is false (a plain push or `gh pr create` for this task), auto-allow with an `approval` event. Otherwise send a 🔐 card (`approve`) and block until Allow/Deny; unanswered after `PERM_TIMEOUT` (2 h) = deny.
+2. else `devpolicy.dev_allowed` true -> explicit `allow`.
+3. else `{}` (no opinion: under bypass the call simply runs).
+
+What needs a card (`GATED_BASH`, case-insensitive, matched at a command boundary):
+
+- `gh pr create|merge|close|comment|review`
+- `gh issue create|comment|close|edit`
+- `twg` with a write verb (`create|transition|comment|update|edit|delete|archive|assign|link|bulk-*|clone|share|publish|send|upload`)
+- MCP tools (`GATED_TOOL`): name `^mcp__.*(slack|atlassian|jira|confluence|linear|notion|github).*(send|post|create|update|delete|transition|comment|edit|add|publish|merge|share|write)`. The bot's own `mcp__workbot__*` tools do not match.
+
+Exceptions: any plain `gh pr create` whose flags are all known and which includes `--draft`/`-d` is allowed in every turn (`is_draft_pr_create`); in a ship turn any plain `gh pr create` (known flags only) and a plain `git push` are allowed (`is_safe_push`: optional `-C path`, flags only from `-u --set-upstream -q --quiet -v --verbose --progress`, at most remote + one refspec, refspec must be the task branch or `HEAD`, no `+`/`:` prefixes). Heredoc bodies and `$(cat <<'QUOTED' ...)` are stripped before matching so words inside a PR body do not trigger a card. Segments are split on unquoted `&& || ; | & newline`; command/process substitution and redirections make a segment non-allowable. Not gated at all: `git push` (including force, outside a ship turn it is simply not matched), `git merge`, `gh api`, `gh release`, anything else.
+
+### 5.2 Dev allow-list (`devpolicy.py`)
+
+Whitelist only; never denies. A command is allowed if every simple command is recognised dev or harmless (`jq head tail grep wc sort uniq cut tr echo printf sleep true false test [`, `cd`, `export` of non-dangerous vars) and at least one is a dev command. Recognised:
+
+- `deploy.sh <env> <component> [branch] [build|up|pull|logs|clogs] [--dry-run]`, script must resolve to `deploy-scripts/deploy.sh`, `targets.component_allowed` (dev env, configured, never `backend`, `org-env` only `owner`).
+- `list.sh <dev env>`, `login.sh user|org [--json] [--refresh]`.
+- `ssh <dev alias> <remote>`: aliases from `hosts.json` for `dev-env`/`org-env`; remote screened by `_SSH_DENY` (sudo, rm -r/-f, mkfs/dd/shutdown, docker system/volume/..., docker lifecycle stop/kill/rm/down/pause, the shared `backend` word, `prod|apac|freetier|free-scans|radar`, env/secret/password/`.env`, psql/redis-cli/mysql/mongo, git push/merge/reset/clean); `docker compose restart|up|build` only if `owner` is in the command.
+- `curl` to dev API hosts from `api-testing.json` or `localhost:3000/3001`; denies upload, proxy, config, cert, `-d @file`, `-o` outside tmp/code/friday roots.
+- `next dev` / `npx next dev` / `npm run dev` on port 3000 or 3001 only (hostname `127.0.0.1|localhost`; if `NEXT_PUBLIC_BASE_URL` / `NEXT_PUBLIC_ENTERPRISE` / `NEXTAUTH_URL` are set they must match that port's edition).
+- `lsof` on those ports, `kill` of a `$(lsof -ti :3000|3001)` substitution, `xargs kill` after such an `lsof`.
+- Headless Google Chrome screenshot of allowed URLs; `npx playwright screenshot` with an output under tmp/code/friday roots.
+- Dangerous env assignments (`PATH, LD_*, NODE_OPTIONS, GIT_*, SSH_*, HOME, ...`) make a command not allowed.
+
+Because bypass mode runs everything anyway, this list's practical effect is to skip prompts, not to restrict; it has no deny power. The "no prod access" statement in the README is a rule given to the agent (prompt) and encoded in the allow-list's omission, not a hard block on a non-gated command.
+
+### 5.3 Repo guard
+
+Plan approval no longer blocks edits; see 2.14 and 4.4. The only enforced repo rule is "two running tasks may not work in the same repo" (`wait_repos_free` at plan time, `conflicts()` at scheduling time).
+
+### 5.4 Teammate is read-only
+
+`team_decision` (PreToolUse, deny-first): `Read`/`Grep`/`Glob` refuse secret-like paths (`.env*`, `*.pem *.key *.p12 *.pfx *.db *.sqlite*`, `.ssh .aws .gnupg`, names `.claude.json .netrc .npmrc .pypirc .git-credentials credentials credentials.json id_rsa id_ed25519 id_ecdsa api-testing.json`); `Bash` must pass `team_bash_allowed`; `mcp__team__*` and `mcp__contextos__get_context*` allowed; everything else denied. `team_bash_allowed`: length <= 2000, `2>&1` and `>/dev/null` stripped, no redirections or substitutions, every segment must be: read-only `git` subcommand (`status log diff show rev-parse rev-list ls-files ls-remote ls-tree cat-file blame shortlog describe merge-base grep reflog name-rev diff-tree show-ref`, `branch` list forms, `tag -l`, `remote -v|show|get-url`, `worktree list`, `stash list`, `config --get|--list`), read-only `gh` (`pr view|list|diff|checks|status`, `issue view|list|status`, `run view|list`, `repo view`, `release view|list`, `auth status`, `workflow list|view`, `gh api` without method/field flags, `gh auth switch --user <own account>`), `ssh` to a dev alias with a read-only remote (`docker compose logs|ps`, `docker logs|ps`, `tail head cat ls grep wc jq sort uniq cut tr date uptime df free journalctl`), `curl` GET/HEAD to allowed dev URLs, `find` without exec/delete, or a safe reader (`cat ls head tail grep egrep rg wc sort uniq cut tr jq date pwd echo printf which stat file du df basename dirname realpath tree diff nl column uptime true cd`). After this the normal `gate_hook` still runs.
+
+### 5.5 Outbound file and message checks
+
+- `send_photo` / `send_file` (`Bot.send_media`, `check_send_path`): absolute path; must be an existing file; resolved path under `WORK_DIR`, the repo dir (`HOME`), the system temp dir, or `/tmp`; refuses names starting `.env`, suffixes `.pem .key .p12 .pfx .db .sqlite .sqlite3 .env`, any path part `.ssh .aws .git .gnupg`; size < 10 MB; `send_photo` also needs `png/jpg/jpeg/gif/webp`. The blocklist is narrow (HANDOVER 2.6 lists the SOC2 follow-ups, none done). Captions get the task id suffix.
+- Chat output goes through a third party (Slack or Telegram); the agent prompts forbid code, diffs, secrets and customer data. There is no outbound scrubbing or audit log in the code (`claudetrace.redact` is applied only to transcript views and learned notes).
+- Slack file download (`SlackChat.download_file`): only `https://files.slack.com/` URLs, bot token header, no redirects, 20 MB cap. Telegram download: `getFile` with 20 MB cap.
+
+### 5.6 Chat allowlist and other access control
+
+- Telegram: only `TELEGRAM_CHAT_ID` (message `chat.id` and `from.id`, button `from.id`); others are ignored (messages logged as "ignored message from chat").
+- Slack, chat mode: only events from the resolved owner (`WORKBOT_SLACK_OWNER` or a lookup by name, cached in kv) are fed into the chat; DMs to the bot from anyone else fall through to `on_message`, where non-owners get only `status <KEY>` (title, status word, PR links) or `help`, else a refusal. No resolvable owner id means nobody is owner (fail-closed). `/workbot` from non-owners: same restriction, replies ephemeral.
+- Portal: loopback bind, `Host` must be `127.0.0.1|localhost|::1`; POST endpoints need the bearer token (7).
+- Approval cards: in chat, buttons or a teammate `decide_card` (only when he clearly said yes/no). In the portal there are no approval controls.
+
+### 5.7 What needs an approval card (summary)
+
+Non-draft `gh pr create` outside a ship turn; `gh pr merge`; `gh pr close`; `gh pr comment|review`; `gh issue create|comment|close|edit`; `twg` Jira write verbs; Slack/Atlassian/Jira/Confluence/Linear/Notion/GitHub MCP write-type tools. Merging is never automatic anywhere in the code. Card timeout: 2 h (deny). `ask_human` questions time out after 4 h with an instruction not to guess.
+
+---
+
+## 6. Chat layer
+
+### 6.1 Shared interface (what `bot.py` calls on `self.tg`)
+
+| Method | Telegram (`tgapi.Telegram`) | Slack (`slackchat.SlackChat`) |
+|---|---|---|
+| `send_ids(text, buttons) -> list[int]` | Chunks via `tgformat.html_chunks`, HTML parse mode, falls back to plain text when Telegram rejects entities; `disable_web_page_preview`; inline keyboard on the last chunk. | `to_mrkdwn`, `chunks` (2800 chars), one `chat.postMessage` per chunk into the owner DM, `unfurl_links/media` off; Block Kit `blocks_for` only on the last chunk. Returns `ts_to_id(ts)` values. |
+| `send(text, buttons) -> int|None` | last id | last id |
+| `send_photo(path, caption)`, `send_file(path, caption)` | `sendPhoto` / `sendDocument` multipart (caption cut to 1000 chars, one 429 retry) | Same implementation for both: `files.getUploadURLExternal` (GET) -> POST bytes -> `files.completeUploadExternal` into the DM with `initial_comment` (1000 chars); returns a time-based synthetic id. |
+| `edit(message_id, text)` | `editMessageText` (first chunk only); buttons are dropped because no `reply_markup` is sent | `chat.update` of the first chunk with `blocks_for(text)` without buttons (what the bot relies on after a tap). |
+| `typing()` | `sendChatAction typing` | no-op (bots cannot show typing in Slack). |
+| `answer_callback(cb_id, text)` | `answerCallbackQuery` | no-op (the socket envelope is acked; the bot edits the message to show the result). |
+| `download_file(file_id, dest)` | `getFile` + download from the file API, 20 MB cap | `file_id` is a Slack private download URL; `files.slack.com` only; 20 MB cap. |
+| `updates(offset, timeout=50)` | `getUpdates` long poll for `message` and `callback_query` | Drains `SlackChat.q` (waits up to `timeout` for the first item). |
+| `chat_id`, `last_ok` | `TELEGRAM_CHAT_ID`; time of last successful API answer | `config.CHAT_ID or 1`; time of last successful Slack call or inbound update. |
+
+Both are used only through these methods. Telegram `_post` retries up to 5 times on 429/network errors; Slack calls go through `handoff.slack_call` and a failed call is logged (error code only) and returns `None`.
+
+### 6.2 SlackChat specifics
+
+- **Where**: only the owner's DM with the bot. `dm()` opens it with `conversations.open` for the owner id and caches the channel in kv `slack:chat_dm`. There is no channel option. Posts are top-level (not in the assistant thread).
+- **Ids**: `ts_to_id("1733150000.123456") = 1733150000*1_000_000 + 123456`; `id_to_ts` inverts it. This keeps the integer-keyed `msg_map`, `ask_msgs` and `edit` working.
+- **Text**: `to_mrkdwn` stashes code spans/fences, escapes `& < >`, converts `[x](url)` to `<url|x>`, headings and `**bold**` to `*bold*`, `- ` bullets to `• `. `from_slack` strips `<@U..>` mentions, unwraps links, unescapes, and turns a leading `!word` into `/word` (a typed `/cmd` is eaten by Slack): `!status` = `/status`.
+- **Buttons**: one `actions` block per row (max 5 buttons per row), `action_id` `b<row>_<col>`, label cut to 75 chars, `value` = the bot's callback data (cut to 1900). The callback is delivered as a Telegram-shaped `callback_query` (`data` = value, `message.message_id` = `ts_to_id(message.ts)`, `message.text`).
+- **Inbound**: `feed_message(ev)` -> `message` update; `thread_ts` different from `ts` becomes `reply_to_message.message_id = ts_to_id(thread_ts)`; image file -> `photo` + `document` with the private download URL as `file_id`, caption = text; audio file -> `audio` (then refused as unsupported). `feed_text` (slash command) -> message with id 0. `feed_action` -> callback.
+- **Assistant thread (Agent experience)**: every message in an assistant thread carries `thread_ts` and becomes a reply to the thread root; `Bot.route` only treats it as a task/question reply if that root id is in `ask_msgs`/`msg_map`; otherwise it goes to the teammate as plain chat (test `test_slackchat_assistant_thread_prompts_and_unmapped_thread_is_team`). `assistant_thread_started` from the owner makes `SlackChat.suggest_prompts` call `assistant.threads.setSuggestedPrompts` with four fixed prompts (`PROMPTS`: status, my tickets, next task, stop); needs the `assistant:write` scope, failures are only logged.
+- Replies to a bot message are thread replies to that message: they carry the bot message's `ts` as `thread_ts`, so `route` finds the task via `msg_map`.
+
+### 6.3 `slackio.py`: Socket Mode events handled
+
+`handle(env)` by envelope type (all behind `try/except` that logs the exception type only):
+
+| Envelope | Condition | Result |
+|---|---|---|
+| `interactive` / `block_actions` | `config.CHAT == "slack"` and sender is owner | `SlackChat.feed_action` -> `"chat-action"`; otherwise ignored. |
+| `slash_commands` | `/workbot`, chat mode, owner, text not empty/`help`/`status` | `feed_text("/" + text)` and ephemeral "On it. I'll answer in our DM." -> `"chat"`. |
+| `slash_commands` | anything else | `on_slash`: `help`/empty -> HELP; owner + non-status -> text to teammate with the DM as origin and "On it..." ephemeral; `status` -> `public_status` (anyone); others -> refusal. |
+| `events_api` | duplicate `event_id`/`envelope_id` (deque of 200) | `"duplicate"`. |
+| `events_api` `assistant_thread_started` | chat mode, owner | `suggest_prompts` -> `"assistant-thread"`. |
+| `events_api` `message` in an `im`, no `bot_id`, subtype none or `file_share`, user not the bot, sender is owner, chat mode | -> `feed_message` -> `"chat"`. |
+| `events_api` `app_mention` / `message` (via `event_of`: no bots, no subtypes, not own, DMs only for `message`) | `on_message`: owner with empty text or `help` -> short help/"Yes?"; owner -> `team.submit(text, via="slack", origin={channel, thread_ts})` (reply is also posted back there); non-owner `status`/`help`/refusal. |
+
+`SlackIO.run()` (only when both `WORKBOT_SLACK_APP_TOKEN` and `WORKBOT_SLACK_BOT_TOKEN` are set): `apps.connections.open` -> websocket (`open_timeout` 30 s, `max_size` 4 MiB); acks every envelope with an `envelope_id` before handling; `hello` resets backoff; `disconnect` reconnects; errors log only the exception type (a `RuntimeError` message carries a Slack error code, never the token).
+
+### 6.4 Slash command `/workbot`
+
+Registered in the manifest (`usage_hint: status [TICKET] | help`). Chat mode and owner: `/workbot <anything except help/status>` is typed into the chat as `/<anything>`, so `/workbot tasks` runs `/tasks`. `status` and `help` always use the public path. (The `/workbot status` reply is `public_status`, which needs a ticket id: `Usage: status PROJ-123`.)
+
+### 6.5 Slack-only helper features
+
+- `mentions.py` reads channel mentions (6.1 above, 2.19) and sends cards through whichever transport is active.
+- `handoff.step_slack` (off by default) posts a link-free ping to a channel or reviewer DM.
+
+---
+
+## 7. Portal (`portal.py`, `portal.html`, `jira.html`)
+
+Bind: `127.0.0.1:<WORKBOT_PORTAL_PORT>` (default 47821). Plain asyncio streams, HTTP/1.1, `Connection: close`, every response `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Limits: request line/headers 10 s timeouts, headers <= 16 KiB, body <= 64 KiB, whole request 15 s. Exceptions return `{"error":"internal error"}` with no detail.
+
+Access rules evaluated first: `Host` header must be `127.0.0.1`, `localhost` or `::1` (else 403, DNS-rebinding guard).
+
+### 7.1 Routes
+
+| Method and path | Auth | Meaning |
+|---|---|---|
+| `GET /`, `/index.html` | none (loopback) | Dashboard: `portal.html` read from disk on each request (UI edits need no restart); falls back to inline `PAGE`. |
+| `GET /api/state` | none | `snapshot(bot)`: `now`, `bot{state, account (8 chars), account_email, spend_today, slots_used, slots_total, teammate}`, `needs_you{questions, cards}`, `running[]`, `tasks[]` (each `task_view`), `queue[]`, `locks[]`, `costs[]`, `triaged[]`, `done_open[]`. |
+| `GET /api/running?id=X` | none | `{id, running}`: running or has a non-chat turn queued. |
+| `GET /jira` | none | `jira.html`. |
+| `GET /api/jira[?refresh=1]` | none | Board snapshot, 90 s cache (kept and flagged with `error` if a refresh fails), each ticket joined to the bot's task status and PR count; includes `site` = Jira browse base URL. |
+| `GET /api/jira/item?key=` | none | One ticket with description and up to 50 comments; key must match `[A-Z][A-Z0-9]+-\d+` (400 otherwise); adds `task{status, prs}` and `prs[]` states. 502 on a Jira failure. |
+| `GET /trace?task=X[&from=ISO]` | none (page only) | Live transcript viewer (`TRACE_HTML`, inline). |
+| `GET /api/trace?id=&since=&from=` | Bearer: the portal token OR the read-only trace key | Events from the task's session transcript via `claudetrace.page` (redacted). 401 with `WWW-Authenticate` otherwise. |
+| `POST /api/say {task, text, buttons?}` | Bearer portal token | Posts through `Bot.say(kind="report")` so replies route to the task; `buttons:"task"` attaches the task's normal buttons; returns `{ref, task}`. |
+| `POST /api/text {text, task?}` | Bearer portal token | Sends text as the owner: with `task` -> `queue_chat`; leading `/` -> `on_command`; else `deliver_text(via="api")` (teammate). |
+| `POST /api/act {action, task?}` | Bearer token OR same-origin dashboard click | Whitelisted actions `start stop done reopen skip handoff pause unpause`. |
+
+Other methods on a known path return 405; unknown paths 404. `task` accepts an id or a unique number (`1557` -> `PROJ-1557`, via `Store.resolve`).
+
+Token handling: `load_token` creates `state/portal.token` (32 random bytes hex, mode 0600) on first start. The trace key is `HMAC-SHA256(token, "workbot-trace-v1")`; it is what the chat `/trace` link carries (`/trace?task=X#t=<key>`), so the write token never leaves the machine. `/trace` stores the key in `localStorage` from the URL fragment. `ui_authed`: request has `Sec-Fetch-Site: same-origin` AND `X-Workbot-UI: 1` AND (no `Origin` or `Origin` host equals `Host`); only `/api/act` accepts it.
+
+`/api/act` semantics: `pause|unpause` act on the whole bot; `stop` interrupts a running task; `done` -> `done_task` (refuses while running); `reopen` -> `reopen_task` (done/skipped -> `pr_open` if it has PRs else `review`); `skip` refused while running; `handoff` -> `start_handoff`; `start` -> `enqueue` (untouched `triaged`) or `resume_task`, refused while running or for done/skipped. Confirmations on the page use `confirm()` dialogs; there is no approval-card control in the portal.
+
+### 7.2 Dashboard behaviour (`portal.html`)
+
+Polls `/api/state` every 3 s (skips when the tab is hidden; re-renders only if the payload without `now` changed). Header: state (running / paused / usage limit / network down), headline, stats (tasks running, spend today, open tasks, tickets not started, Claude account email), Pause/Resume button. "Waiting on you" (questions and cards, read-only; answer in chat). Task rows: percent from `report_progress` (stale-detection when a new step started after the last report), 20-segment bar, time worked / ETA / open-for / cost, running line, PR chips, action buttons (Stop / Reopen / Start / Mark done / Hand off), expandable steps (each linking to a trace from that step's start), done/left lists, PR grid, latest report (own markdown renderer), timeline. "Done, but PRs still open" (from kv `pr_state:<url>`, no GitHub call). Rail: queue with wait reasons, triaged tickets with Start/Skip, spend per task, deploy locks.
+
+Progress math: `active_ms` (kv, plus the in-flight turn) and `eta = active * (100 - p) / p` for `0 < p < 100`, shown as "~Xh left (at p% after Y)"; "complete" at 100; "—" without a report. `steps_of` builds steps from events: step 1 = original work, each later `(chat) ...` answer event starts a step, each `turn` event closes the open one.
+
+### 7.3 Jira page (`jira.html` + `jira.py`)
+
+- Data: `board_snapshot()` runs `twg ... workitem query --jql "project = PROJ OR assignee = currentUser() ORDER BY updated DESC" --fields ... -n 500` and a second query `assignee = currentUser()` to flag `mine`. Cache 90 s server-side (`Portal.JIRA_TTL`); page reloads every 90 s and has a Refresh button (`?refresh=1`). Per-PR state: `slack_view` through `gh`, at most 8 at a time, 40 s timeout each, results cached 60 s, failure shown as `unknown`, up to 80 PR URLs (those stored for the task plus ones found in Jira comments).
+- Tabs: "On my board" (mine, not resolved, status contains `OWNER`, the hard-coded column name), "Mine, elsewhere", "Past (completed)" (resolved or status `COMPLETED`), "Whole board". Search over key/title/labels/person, status/assignee/type filters, label chips (AND filter), insights panel (label counts, tickets without labels, warns when more than one spelling of "branch testing" exists), tickets grouped by status with the owner's column first. Each row shows labels, the bot task state and PR count. Detail dialog: description (12000 chars max), up to 50 comments, per-PR merged/open/closed/changes pills, "Open in Jira". Read-only.
+
+---
+
+## 8. Environment variables, files and constants
+
+Environment is read in `config.py` (with `.env` loaded first through `setdefault`) except where noted. Values of secrets are never shown.
+
+### 8.1 Environment variables
+
+| Name | Default | Meaning |
+|---|---|---|
+| `WORKBOT_CHAT` | `telegram` | Chat transport: `telegram` or `slack` (owner DM). The owner's deployment currently sets `slack`. |
+| `TELEGRAM_BOT_TOKEN` | empty | Telegram bot token (secret). |
+| `TELEGRAM_CHAT_ID` | `0` | Numeric Telegram user id (the allowlist). In Slack mode `SlackChat.chat_id = CHAT_ID or 1`. |
+| `HOME_GATEWAY_MACS` | empty (required unless `FORCE_ON`) | Comma-separated MACs of the home router (read directly in `bot.py`). |
+| `WORKBOT_CWD` | `~/code` | Workspace root and the agents' cwd. |
+| `WORKBOT_ALWAYS_ON` | `1` | `0` restores the old 09:00-17:00 behaviour (any value but `0` means on). |
+| `WORKBOT_QUIT_HOUR` | `17` | Sign-off hour; also digest hour in always-on mode. |
+| `WORKBOT_START_HOUR` | `9` | No queued `work` turn before this hour unless overnight; morning routine hour. |
+| `WORKBOT_PARALLEL` | `0` (unlimited) | Cap on concurrent task sessions (`UNLIMITED = 1_000_000`). |
+| `WORKBOT_RESTORE_BRANCH` | `main` | Branch redeployed after a dev slot is released with no waiter; empty disables. |
+| `WORKBOT_RESTORE_TIMEOUT` | `1200` | Seconds allowed for `deploy.sh` in `run_deploy`. |
+| `WORKBOT_JQL` | `status = 10000 ORDER BY priority DESC, updated DESC` | Triage query (his board column). |
+| `WORKBOT_PORTAL_PORT` | `47821` | Portal port. |
+| `WORKBOT_SLACK_BOT_TOKEN` | empty | Slack bot token `xoxb-` (secret). Needed for any Slack feature. |
+| `WORKBOT_SLACK_APP_TOKEN` | empty | Slack app-level token `xapp-` for Socket Mode (secret). |
+| `WORKBOT_SLACK_OWNER` | empty | Owner's Slack user id; empty = look up by name "owner name" and cache. |
+| `WORKBOT_SLACK_REVIEWER` | empty | Reviewer's Slack user id; empty = look up "reviewer name". |
+| `WORKBOT_SLACK_CHANNEL` | empty | Hand-off Slack channel (id or `#name`); only used when `SLACK_PR_POST`. |
+| `WORKBOT_SLACK_TARGET` | `channel` | `channel` or `dm` (DM the reviewer) for the hand-off ping. |
+| `WORKBOT_SLACK_CUSTOM_NAME` | `1` | Post hand-off messages with a custom username (`chat:write.customize`). |
+| `WORKBOT_SLACK_PR_POST` | `0` | Hand-off posts a link-free ping to Slack (off since 2026-12-02). |
+| `WORKBOT_SLACK_TEST_NOTES` | `0` | `1` uploads `<TID>-testing.md` into the hand-off thread. |
+| `WORKBOT_JIRA_REVIEW_MOVE` | `0` | Hand-off moves the ticket and assigns the reviewer (off since 2026-12-02). |
+| `WORKBOT_JIRA_REVIEW_STATUS` | `PR Reviewing` | Target status for that move. |
+| `WORKBOT_JIRA_REVIEWER_ID` | hard-coded Atlassian account id of the reviewer | Assignee for that move. |
+| `WORKBOT_JIRA_POLL` | `300` | Seconds between Jira board checks. |
+| `WORKBOT_MENTION_POLL` | `300` | Seconds between Slack mention scans; `0` disables. |
+| `WORKBOT_MENTION_BACKFILL_HOURS` | `2` | How far back the first look at a channel goes. |
+| `WORKBOT_LID_AWAKE` | `1` | Keep the Mac awake with the lid closed (`power.py`). |
+| `WORKBOT_LID_AWAKE_MIN_BATTERY` | `25` | On battery at or below this percent, allow sleep. |
+| `WORKBOT_LID_OFFLINE_GRACE_S` | `600` | No chat answer for this long counts as offline. |
+| `WORKBOT_LEARN` | `1` | Write lessons to `state/notes` after turns. |
+| `WORKBOT_TASK`, `WORKBOT_DB`, `WORKBOT_DEPLOY_GUARD` | set by the bot per agent session | Passed to every agent/teammate process: task id, DB path, path of `deploy_guard.sh`. Read by `deploy_guard.py` (and the external Stop hook). |
+
+Other: `GH_PROMPT_DISABLED=1` is set for every `gh` call; `GH_TOKEN` is set per call for the alternate-account retry. Files that act as switches: `FORCE_ON`, `FORCE_OFF` in the repo root.
+
+### 8.2 Constants
+
+| Constant | Value | Where / meaning |
+|---|---|---|
+| `MODEL` | `claude-sonnet-5-5` | `config`; all sessions and tool-less queries. |
+| `EFFORT` | `high` | `config`; selftests use `low`; mention/learn queries use `low`. |
+| `RL_PAUSE_UTIL` | `0.95` | Soft usage pause threshold. |
+| `ASK_TIMEOUT` | 4 h | `ask_human` wait. |
+| `PERM_TIMEOUT` | 2 h | Approval card wait (denies on timeout); hook timeout is this + 120 s. |
+| `PR_POLL_SECONDS` | 120 | PR watcher period. |
+| `PRIO_SHIP / FIX / CHAT / NORMAL` | 100 / 90 / 50 / 0 | Turn priorities. |
+| `COAUTHOR` | `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>` | Required on agent commits (prompt). |
+| `PR_FOOTER` | Claude Code generated-with line | Required at the end of PR bodies (prompt). |
+| `MAX_SEND_BYTES` | 10 MiB | `send_file/send_photo`. |
+| `INBOX_KEEP_DAYS` | 7 | Image retention in `state/tmp/inbox`. |
+| `JOB_CHECK_DEFAULT_MIN`, bounds | 20, 5..240 | `job_wait` check interval; `JOB_WAIT_MAX_H` 24; `JOB_WATCH_EVERY` 60 s. |
+| `ATTACH_POLL`, `ATTACH_WAIT_H` | 60 s, 3 h | `/attach` waiting for a session to close. |
+| `STEER_FOLLOW_WAIT` | 20 s | Wait for the CLI follow-up turn after a steer. |
+| `BG_POLL`, `BG_GRACE`, `BG_CEILING` | 30 s, 20 s, 6 h | Background job waiting. |
+| `Bot.stall_timeout` | 75 min | `run_prompt` silence watchdog. |
+| `Bot.live_interval` | 90 s | Live progress message edit period. |
+| `terminal` override | 15 min | `force_terminal`. |
+| `Teammate`: `IDLE_SECONDS` 1800, `TURN_TIMEOUT` 900, `TYPING_EVERY` 4, `RL_POLL` 5, `SNAPSHOT_MAX` 7000 | | teammate loop. |
+| `SlackChat.CHUNK` | 2800 | Slack message chunk. |
+| `tgformat.CHUNK`, `HARD_LIMIT` | 3900, 4096 | Telegram chunking. |
+| `netcheck`: `BACKOFF_START` 30 s, `BACKOFF_CAP` 300 s, `MAX_NET_FAILS` 5 | | Network failure policy. |
+| `MentionWatcher`: `SNOOZE_SECONDS` 3 h, `MAX_PER_PASS` 25 | | Mention cards. |
+| `learn`: `MAX_LINES` 40, `MAX_PROMPT_CHARS` 3000, `MAX_NEW` 4, `MIN_NEW_EVENTS` 12, `MATERIAL_CHARS` 14000 | | Lessons. |
+| `handoff`: `HISTORY_WANTED` 200, `WATCH_AFTER_TERMINAL` 3 days | | Slack post watch. |
+| `portal`: `MAX_BODY` 64 KiB, `REQ_TIMEOUT` 10 s, `JIRA_TTL` 90 s | | Portal limits. |
+| `jira.twg_json` timeout | 180 s | `twg` subprocess. |
+| `prs._gh` timeout | 90 s | `gh` subprocess. |
+| Hard-coded external names | | `targets.DEPLOY_DIR = ~/code/deploy-scripts`; `prs.ACCOUNTS`; `wifilogin.WIFI_GATEWAY`, `PORTAL_SUFFIX`; `portal` Jira site URL; `jira.html` column name `OWNER`; `slackio.OWNER_NAME`, `handoff.REVIEWER_NAME`. |
+
+---
+
+## 9. Agent-facing tools
+
+### 9.1 MCP server `workbot` (per task session, `Bot._build_mcp`; tool names `mcp__workbot__<name>`)
+
+All bound to the session's task id; `can_use_tool` auto-allows `mcp__workbot__*`; with bypass they are simply available.
+
+| Tool | Parameters | Effect |
+|---|---|---|
+| `ask_human` | `question` (string, required), `choices` (array of up to 6 strings) | Sends a question card with a button per choice, blocks up to 4 h for a button, a reply to that message, or a teammate `answer_question`; returns the answer text, or a "no reply, do not guess" string. Records `question`/`answer` events; time blocked is not counted as active time. |
+| `notify` | `text` | One-way `ℹ️` message (`kind=notify`), event `note`. |
+| `send_photo` | `path` (absolute, required), `caption` | Sends an image; checks in 5.5. Returns `sent` or `not sent: <reason>`. |
+| `send_file` | `path`, `caption` | Same for any non-secret file. |
+| `claim_deploy` | `target` (required) | Claims a deploy target (`dev-env:owner`, `org-env:owner`, `frontend-community`, `frontend-org`, or canonical form). Returns `ok: you hold ...` (also when already yours) or `busy: ... end this turn with state=deploy_wait target=<t>`, or `error: <why>` for an invalid target. |
+| `release_deploy` | `target` (optional; empty = every target held) | Frees locks; hands each to the oldest `deploy_wait` task; does not trigger a restore. |
+| `deploy_status` | none | Lists locks with holders and waiters. |
+| `propose_plan` | `repos` (array, required, min 1), `summary` (required) | See 4.4. Returns `approved: ...` or a `busy:`/`error:` text. |
+| `report_progress` | `percent` (0-100), `done` (<= 8 strings), `left` (<= 8 strings), `note` | Silent; stores `progress:<tid>`, event `progress`; clamps percent; shortens items to 160 chars. Returns `progress recorded: N%`. |
+
+### 9.2 MCP server `team` (the teammate; tool names `mcp__team__<name>`)
+
+Built by `build_tools`; every tool only calls an existing `Bot` method, with bot output captured so the status lines come back in the tool result instead of being sent as separate chat messages (approval/question cards with buttons are still sent). Errors come back as `error: ...`.
+
+| Tool | Parameters | Effect |
+|---|---|---|
+| `list_tasks` | `include_closed` | Open tasks (id, status, title, repo@branch, PR and CI state, last summary line); `include_closed` shows recent finished ones (25 max). |
+| `task_detail` | `id` | Full view: cost, worktree, running state, last transcript steps, queue/lock/question/card info, approved repos, description, last summary, last 12 events. |
+| `start_task` | `id`, `notes` | `Bot.enqueue(key, notes)`; accepts an existing task or a Jira-key-shaped id. Refuses if already queued/working/shipping. |
+| `create_task` | `description` (required), `repo_hint` | `new_adhoc_task`: creates `T-n` and queues a work turn. |
+| `message_task` | `id`, `text` (required), `parallel`, `force` | Sends an instruction to a task: untouched triaged task -> `enqueue` with the note; otherwise `queue_chat` (steer / queue / parallel side job). Refuses a text that quotes a question another running task already received (`duplicate_elsewhere`) unless `force`. |
+| `answer_question` | `question_id`, `answer` (both required) | `resolve_ask`. |
+| `decide_card` | `card_id`, `allow` (both required) | `resolve_card` (approval or legacy plan card). |
+| `ship` | `id`, `note` | `start_ship`. |
+| `handoff_task` | `id` | `start_handoff` (Jira comment, PRs ready, Slack if enabled). |
+| `mark_tested` | `id` | `release_task(tid, "tested")` (may start a restore-to-main). |
+| `mark_done` | `id` | `done_task`. |
+| `skip` | `id` | `skip_task`. |
+| `stop` | `id` (optional) | `stop_sessions` for one task or all. |
+| `pause` / `resume` | none | `set_paused`. |
+| `set_overnight` | `on` | `set_overnight` (no-op message when always-on). |
+| `triage_now` | none | `bot.spawn(bot.triage())`. |
+| `digest` | `send` | Returns the digest text, or sends the digest card. |
+| `attach` | `id`, `session_uuid` | `attach_session` / `offer_sessions` picker. |
+| `release_lock` | `target` (required) | `Bot.release_lock`. |
+| `focus` | `id` | Sets or clears kv `focus`. |
+| `resume_task` | `id`, `extra` | `Bot.resume_task`. |
+| `send_anyway` | `id` | `force_terminal` (override a terminal hold for 15 min). |
+| `fix_pr` | `id` | `start_fix`. |
+
+The teammate's own built-in tools are `Read`, `Grep`, `Glob`, `Bash` under the guard in 5.4 (plus `mcp__contextos__get_context*` if that server is configured in the user's settings, **unverified**). `team_rules()` lists 23 of the 24 tools (it omits `handoff_task`).
+
+---
+
+## 10. Tests
+
+### 10.1 `tests/test_offline.py` (5143 lines, 138 `@test` functions)
+
+Runs as a script: `uv run python tests/test_offline.py`. The `@test` decorator executes each test immediately at import time (sync or `asyncio.run`), records `ok`/`FAIL` with a traceback, and the file ends with `N passed, M failed` and exit code 1 on any failure. No network, no real agent sessions: `FakeTG`, `FakeClient`/`QueueClient` (scripted SDK clients), `FakeSlack` (patches `handoff.slack_call`), `FakeVoiceTG`, temp dirs and temp DBs. Environment set before imports: fake Telegram token, chat id 1, `WORKBOT_ALWAYS_ON=0` (older tests describe the 09:00-17:00 behaviour; always-on tests set `b.always_on` explicitly). `config.RESTORE_BRANCH = ""` and `b.run_deploy` is stubbed so nothing deploys; `prs.merge_state` is stubbed so nothing reaches `gh`; `JIRA_REVIEW_MOVE = False` by default.
+
+Sections (comment banners) in order: db; routing; trailer; PR watcher; gate; dev auto-allow; deploy locks; v4 (repoguard, plan/multi-repo, parallel scheduler, working-hours gate, usage limit, network failure, parked turns); v4 stage B (triage cards, morning housekeeping, README/.env.example checks); bypass mode; `/attach`; the conversational teammate (snapshot, routing, tools, guard, options/hook, typing/batching/resume, cost, restore-to-main); always-on; single-writer guard, resume leaf, empty turns, background jobs; cost baselines and running markers; `tgformat` and Telegram HTML send; live progress; portal (ETA math, HTTP auth, busy port); hand-off; Slack (post records, status sync, reactions, upload, assistant thread, `SlackChat`, `SlackIO` event filtering/access control/slash/mirroring/socket backoff and no secret in logs); Slack mentions and trace; steps and dashboard actions; gh account retry; learn; job_wait; steering. `test_readme_and_env_example` asserts README and `.env.example` mention certain settings, so doc edits there can fail tests.
+
+### 10.2 Known time-of-day dependency
+
+Per the task brief, five tests assume local time is at or after 09:00 and fail between 00:00 and 09:00 (`START_HOUR = 9`, `Bot.turn_allowed` blocks a `work` turn when `now.hour < START_HOUR` and `overnight` is false, and with `WORKBOT_ALWAYS_ON=0` set by the test file `overnight` is false unless a test sets the kv key). The mechanism is verified in `turn_allowed`/`pick_turn` (`now` defaults to `dt.datetime.now()`). Which five tests they are was **not** identified here (**unverified**); tests that pass an explicit `now` (for example `test_working_hours_gate`) are deterministic.
+
+### 10.3 Live selftests (`selftest.py`, real Claude sessions, throwaway repos, own temp DB, `setting_sources=[]`, effort low)
+
+| Command | Cost (approx.) | What it checks |
+|---|---|---|
+| `uv run python bot.py --selftest` | about $0.5 (cap 1.2) | Fake auto-answering chat. T-1: plan -> edit -> commit -> trailer parsed -> session stored; follow-up chat turn: `git push` and a second-repo edit produce NO card, `gh pr merge` / `gh pr close` produce cards that are answered Deny; two parallel tasks use two slots in their own asyncio tasks with distinct sessions; sessions ran in `bypassPermissions`; no `CanUseToolShadowedWarning`. |
+| `--selftest-team` | about $0.1 (cap 0.9) | Real teammate session with two fake tasks and one pending question: five natural messages (including Hinglish) and assertions on tool calls (`answer_question` with the right id, `start_task`, `pause`, `message_task`, no state change for a status question), typing pings, reply mapping, stored session id, only teammate/read-only tools used. |
+| `--selftest-resume` | about $0.2-0.5 (cap 0.8) | A background agent outlives its turn (slot stays open, follow-up reported); an orphaned background shell and a resume at the latest leaf must still answer its own prompt. |
+
+---
+
+## 11. Discrepancies and gotchas found while reading the code
+
+1. **(Fixed 2026-12-04, `bot.py` `handed_off`.)** With `WORKBOT_SLACK_PR_POST` off the Slack step is `skipped`, and `handed_off` used to require it to be `done`, so an agent's "done" on a task with PRs was always forced back to `pr_open`. Now, with the Slack post off, a hand-off counts as finished when the `ready` step ran and no step failed; with the post on, only a sent Slack post counts. Test: `test_handed_off_without_slack_post_means_all_steps_ran_and_none_failed`.
+2. README says the DB has `seen_prs` and `error_sigs`; only `tasks, events, kv, deploy_locks, msg_map` exist.
+3. README says the portal refreshes every 10 s; `portal.html` polls every 3 s (the inline fallback `PAGE` polls every 10 s). README also omits `/jira`, `/api/jira*`, `/trace`, `/api/trace`, `/api/act`.
+4. `repoguard.tool_repos/bash_write_repos` and `morning.BASES` are dead code in production; `bot.py` imports `repoguard` without using it. HANDOVER and README confirm there is no mid-task repo check.
+5. `kv triage_date` is written but never read. `state/workbot.sock` exists on disk but no code references it.
+6. `devpolicy` and the safety statements in the README ("no prod access") are prompt/allow-list conventions; under `bypassPermissions` any non-gated command runs, including `git push --force` and `gh api` writes (the README states this is intentional).
+7. `team_rules()` lists 23 tools; the server exposes 24 (`handoff_task` is not in the prompt text).
+8. Restore-to-main runs only from `release_task` (Tested, Done, Skip, Ship, merge, or all PRs merged), not when the agent calls `release_deploy` or the owner uses `/release`.
+9. In Slack mode, bot messages are posted at top level of the DM, not inside the assistant thread (HANDOVER notes this may need a change). `SlackChat.edit` only re-renders the first 2800-char chunk of a long message.
+10. The tests are not hermetic in time (10.2).
+11. `docs/HANDOVER.md` still says Slack chat is "NOT live"; the task brief says `WORKBOT_CHAT=slack` is now live. This document follows the code (default `telegram`, switch via env).

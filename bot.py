@@ -2419,7 +2419,10 @@ class Bot:
 
     def handed_off(self, tid: str) -> bool:
         steps = (self.store.kv_json(f"handoff:{tid}", None) or {}).get("steps", {})
-        return steps.get("slack", {}).get("status") in ("done", "already done")
+        if config.SLACK_PR_POST:
+            return steps.get("slack", {}).get("status") in ("done", "already done")
+        # no Slack message for PRs (the Jira comment is the hand-off): finished = every step ran and none failed
+        return "ready" in steps and not any(v.get("status") == "failed" for v in steps.values())
 
     def start_handoff(self, tid: str) -> str:
         """Hand the task's PRs to review in the background (Jira comment, PRs ready, Slack). One at a time per task."""

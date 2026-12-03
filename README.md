@@ -36,7 +36,7 @@ task's progress, time spent and ETA. **It never posts anywhere as you**: anythin
 
 ```
 Telegram (long poll) -> bot.py
-   |-- db.py        SQLite (WAL): tasks, events, kv, msg_map, deploy_locks, seen_prs, error_sigs
+   |-- db.py        SQLite (WAL): tasks, events, kv, msg_map, deploy_locks
    |-- teammate.py  the conversational teammate: snapshot + `team` MCP tools (wrap existing Bot methods) + read-only guard
    |-- scheduler    PARALLEL slots; each running task = one Session = one asyncio task owning its ClaudeSDKClient
    |                (connect/query/disconnect in the same task: anyio cancel scopes are task-bound)
@@ -106,7 +106,7 @@ You do not need them: just talk to the bot (commands are shortcuts). `/task <des
 ## Portal (local web page)
 
 Started inside the bot process: open **http://127.0.0.1:47821/** (override with `WORKBOT_PORTAL_PORT`; loopback only, a busy port
-only logs a warning). One self-contained page (no CDN, light/dark), refreshed every 10 s. It shows: a status strip (running / paused /
+only logs a warning). One self-contained page (no CDN, light/dark), refreshed every 3 s. It shows: a status strip (running / paused /
 usage limit until HH:MM / network down, a short Claude account label, spend today, slots), what **needs you** (open questions and
 approval cards; answer them on Telegram), **running now** (turn kind, since, last activity), every open task with a progress bar,
 time spent, an ETA and PR links (click a row for done / left lists, the latest summary and the last events), the queue and deploy

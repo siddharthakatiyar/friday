@@ -3975,6 +3975,27 @@ def test_slackchat_text_ids_and_blocks():
 
 
 @test
+async def test_handed_off_without_slack_post_means_all_steps_ran_and_none_failed():
+    import config as _cfg
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        seed_state(b)
+        old = _cfg.SLACK_PR_POST
+        _cfg.SLACK_PR_POST = False
+        try:
+            assert b.handed_off("T-1") is False
+            ok = {"jira": {"status": "done"}, "ready": {"status": "already done"}, "slack": {"status": "skipped"}}
+            b.store.kv_set("handoff:T-1", json.dumps({"steps": ok}))
+            assert b.handed_off("T-1") is True
+            b.store.kv_set("handoff:T-1", json.dumps({"steps": {**ok, "ready": {"status": "failed"}}}))
+            assert b.handed_off("T-1") is False
+            _cfg.SLACK_PR_POST = True
+            b.store.kv_set("handoff:T-1", json.dumps({"steps": ok}))
+            assert b.handed_off("T-1") is False          # with the Slack post on, only a sent post counts
+        finally:
+            _cfg.SLACK_PR_POST = old
+
+
 async def test_slackchat_assistant_thread_prompts_and_unmapped_thread_is_team():
     import handoff
     import slackchat as sc
