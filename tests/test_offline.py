@@ -7959,6 +7959,38 @@ async def test_orchid_pr_feedback_that_cannot_be_sent_yet_is_kept_and_retried():
             fake.stop()
 
 
+@orchid_test
+async def test_orchid_queued_feedback_is_dropped_when_closed_refused_or_expired():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            await orchid_handoff(b)                                                    # READY: Orchid cannot revise it yet
+            url = "https://github.com/acme/api/pull/7"
+            b.store.update(OTID, pr_url=url, status="pr_open")
+            await b.orchid.pr_feedback(OTID, url, "CI failing on current head: unit", "abc123")
+            await b.orchid.pr_feedback(OTID, url, "review: please add a test", "abc123")
+            await asyncio.gather(*b.bg)
+            assert len(b.store.kv_json(f"orchid:revise_pending:{OTID}", [])) == 2
+            # the owner closes the task in F.R.I.D.A.Y.: the queued feedback is not sent once Orchid becomes revisable
+            b.store.update(OTID, status="done")
+            fake.tasks[f"{OTID}-r1"]["state"] = "BLOCKED"
+            n = len(revise_acts(fake))
+            assert await b.orchid.flush_pending() == 0 and len(revise_acts(fake)) == n
+            assert b.store.kv_json("orchid:revise_pending", []) == []
+            # two expired items on an open task: one warning, not one per item
+            b.store.update(OTID, status="pr_open")
+            old = time.time() - orchidmod.PENDING_MAX_AGE - 10
+            b.store.kv_set_json(f"orchid:revise_pending:{OTID}", [{"key": "k1", "fb": "a", "at": old}, {"key": "k2", "fb": "b", "at": old}])
+            b.store.kv_set_json("orchid:revise_pending", [OTID])
+            before = len(texts(b))
+            assert await b.orchid.flush_pending() == 0
+            warns = [x for x in texts(b)[before:] if "could not deliver" in x]
+            assert len(warns) == 1 and "2 queued" in warns[0]
+            assert b.store.kv_json("orchid:revise_pending", []) == []
+        finally:
+            fake.stop()
+
+
 # ───────────────────────── [contextos]: promote on merge ─────────────────────────
 
 from friday import contextos as ctxmod  # noqa: E402

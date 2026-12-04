@@ -686,14 +686,20 @@ class OrchidBridge:
         for tid in list(store.kv_json("orchid:revise_pending", []) or []):
             items = store.kv_json(f"orchid:revise_pending:{tid}", []) or []
             bound = load_binding(store, tid)
+            row = store.get(tid)
+            closed = row is None or row["status"] in ("done", "skipped")   # the owner closed it in F.R.I.D.A.Y.: feedback is moot
             keep: list[dict] = []
+            dropped = 0
             for n, it in enumerate(items):
-                if bound is None or not revisable(bound) or time.time() - float(it.get("at", 0)) > PENDING_MAX_AGE:
-                    await self.bot.say(tid, "⚠️ I could not deliver some PR feedback to Orchid (the task is over or it waited too long). "
-                                            "Send it again if it still matters.", kind="status")
+                if closed or bound is None or not revisable(bound) or time.time() - float(it.get("at", 0)) > PENDING_MAX_AGE:
+                    dropped += 1
                     continue
                 try:
                     res = await self.ex.client.action(bound["task_id"], "revise", it["key"], feedback=it["fb"])
+                except OrchidAPIError as e:   # understood and refused (4xx/501): permanent, retrying cannot help
+                    log.warning("orchid revise for %s refused permanently: %s", tid, e)
+                    dropped += 1
+                    continue
                 except OrchidError:
                     keep += items[n:]
                     break
@@ -705,6 +711,10 @@ class OrchidBridge:
                 else:
                     keep += items[n:]
                     break
+            if dropped and not closed:
+                await self.bot.say(tid, f"⚠️ I could not deliver {dropped} queued PR feedback item{'s' if dropped != 1 else ''} to Orchid "
+                                        "(the task is over, Orchid refused it, or it waited too long). Send it again if it still matters.",
+                                   kind="status")
             store.kv_set_json(f"orchid:revise_pending:{tid}", keep)
             if not keep:
                 store.kv_set_json("orchid:revise_pending", [t for t in (store.kv_json("orchid:revise_pending", []) or []) if t != tid])
