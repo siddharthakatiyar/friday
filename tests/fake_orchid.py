@@ -4,7 +4,9 @@ Its documents come from Orchid's own contract examples (tests/fixtures/orchid/, 
 it receives or sends is validated against Orchid's JSON Schema, so a drift in F.R.I.D.A.Y.'s request or in this fake's reply fails
 here. It follows docs/EXECUTION_API.md: bearer token on every request (the same 401 for a missing or wrong one), idempotency key
 `(correlation_id, revision)` -> `201` then `200` for an identical replay and `409 idempotency_conflict` for a different document,
-`GET /v1/events?since=` over one global sequence with `next_cursor`, `cancel` applied and every other action `501`.
+`GET /v1/events?since=` over one global sequence with `next_cursor`, `cancel` applied, `revise {feedback}` as intake (accepted in DONE, BLOCKED
+and ESCALATED, refused with a 409 `action_result` elsewhere or while one is pending, an action ledger keyed by `(task, idempotency_key)` and the
+request digest) and every other action `501`.
 
 Tests script the log with `push(type, task_id, payload)` / `push_raw(...)` (the latter skips validation, to inject malformed events).
 """
@@ -47,6 +49,8 @@ class FakeOrchid:
         self.fail_status: int | None = None         # answer every request with this status (a 5xx outage)
         self.bad_page: bytes | None = None          # answer the next events request with these raw bytes
         self.page_size = 500
+        self.revisions: dict[str, list[dict]] = {}  # task_id -> accepted revise requests {key, feedback, applied}
+        self.ledger: dict[tuple[str, str], tuple[str, dict]] = {}   # (task, key) -> (body digest, stored action_result)
         self.raw = False                            # set once a malformed event was pushed: the event page is then not validated
         self._seq = 9040
         self._lock = threading.Lock()
@@ -201,6 +205,8 @@ class FakeOrchid:
         task = self.tasks.get(task_id)
         if task is None:
             return 404, self.err(404, "not_found", "no such task")
+        if body["action"] == "revise":
+            return self.revise(task, body)
         if body["action"] != "cancel":
             ex = copy.deepcopy(load("error-not-implemented"))
             ex["message"] = f"action '{body['action']}' is defined by execution-api v1 but the engine cannot perform it yet"
@@ -216,3 +222,43 @@ class FakeOrchid:
         res.pop("reason", None)
         return 200, res
 
+
+    def revise(self, task: dict, body: dict):
+        """`revise {feedback}` as docs/EXECUTION_API.md describes it: intake only. The task stays in its state until `reconcile_revisions`."""
+        tid, key = task["task_id"], body["idempotency_key"]
+        digest = json.dumps({k: v for k, v in body.items() if k != "idempotency_key"}, sort_keys=True)
+        seen = self.ledger.get((tid, key))
+        if seen is not None:
+            if seen[0] != digest:
+                return 409, self.err(409, "idempotency_conflict", "this idempotency key was used with a different request")
+            return 200, seen[1]                                   # a replay: the stored result, nothing written
+        res = copy.deepcopy(load("action-result"))
+        res.update(action="revise", task_id=tid, state=task["state"])
+        res["event_sequence"] = self.log[-1]["sequence"] if self.log else self._seq     # the contract requires one; a refusal reports the current head
+        if not str(body.get("feedback") or "").strip():
+            return 400, self.err(400, "invalid_action", "revise needs feedback")
+        if task["state"] not in ("DONE", "BLOCKED", "ESCALATED"):
+            res.update(accepted=False, reason=f"cannot revise a task in state {task['state']}; revise needs one of: BLOCKED, DONE, ESCALATED")
+            return 409, res                                       # only accepted outcomes are recorded: a refused one can be retried
+        if any(not r["applied"] for r in self.revisions.get(tid, [])):
+            res.update(accepted=False, reason="a revision is already pending")
+            return 409, res
+        ev = self.push("state_changed", tid, {"from": task["state"], "to": task["state"], "reason": "revision requested (feedback_sha256 only)"}, "operator")
+        res.update(accepted=True, event_sequence=ev["sequence"])
+        res.pop("reason", None)
+        self.revisions.setdefault(tid, []).append({"key": key, "feedback": body["feedback"], "applied": False})
+        self.ledger[(tid, key)] = (digest, res)
+        return 200, res
+
+    def reconcile_revisions(self) -> int:
+        """The supervisor's pass: every pending revision takes its task DONE/BLOCKED/ESCALATED -> READY (reason `revision`)."""
+        n = 0
+        for tid, items in self.revisions.items():
+            for r in items:
+                if not r["applied"]:
+                    r["applied"] = True
+                    t = self.tasks[tid]
+                    self.push("state_changed", tid, {"from": t["state"], "to": "READY", "reason": "revision"})
+                    t["state"] = "READY"
+                    n += 1
+        return n

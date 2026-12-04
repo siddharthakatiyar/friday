@@ -562,7 +562,7 @@
         "kind": { "const": "action_request" },
         "idempotency_key": {
           "$ref": "#/$defs/opaque_id",
-          "description": "Deduplicates a retried action. Two POSTs with the same key apply the action once."
+          "description": "Deduplicates a retried action. Two POSTs with the same key and the same body apply the action once and return the same result; the same key with a different body is `409 idempotency_conflict`. Applies to `cancel`, `revise`, `pause` and `resume` (an action ledger)."
         },
         "action": {
           "type": "string",
@@ -590,7 +590,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 20000,
-          "description": "Revision instructions. Required for `revise`."
+          "description": "Revision instructions. Required for `revise`. Untrusted text: Orchid passes it to the worker as data inside a framed context field and never as instructions, and never copies it into events."
         },
         "reason": { "type": "string", "minLength": 1, "maxLength": 2000 }
       },
@@ -653,7 +653,7 @@
         "task_id": { "$ref": "#/$defs/task_id" },
         "accepted": {
           "type": "boolean",
-          "description": "False when the action was queued but refused by the transition table. A refused action is still reported, with the reason."
+          "description": "False when the action was refused: by the transition table, or because the task is in a state the action does not apply to (for `revise`: not DONE, BLOCKED or ESCALATED, or a revision is already pending). A refused action is still reported, with the reason, and changes nothing. True for `revise` means the request was queued as intake: `state` is still the pre-revision state and the supervisor starts the new attempt. True for `cancel` means the intent was recorded (see `status`)."
         },
         "state": {
           "$ref": "#/$defs/task_state",
@@ -663,6 +663,11 @@
           "type": "integer",
           "minimum": 1,
           "description": "Sequence number of the event this action produced, so a caller can resume the event stream from it."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "applied", "refused"],
+          "description": "Receipt of an intake action (`cancel`). `pending`: accepted as intake, the task `state` is unchanged and only the supervisor changes it; replaying the same `idempotency_key` reports the outcome once it is known. `applied`: the supervisor cancelled the task (also returned for a task that was already CANCELLED). `refused`: the transition table has no edge to CANCELLED from the task's state (`accepted` is false, HTTP 409). Absent for actions that have no deferred outcome."
         },
         "reason": { "type": "string", "minLength": 1, "maxLength": 2000 }
       },
@@ -922,8 +927,8 @@
 
     "error": {
       "type": "object",
-      "title": "Error response body (every non-2xx HTTP response; `orchidctl --json` failures)",
-      "$comment": "`code` is a stable machine string. HTTP responses carry `status` (the HTTP status); the CLI carries `exit_code`. `not_implemented` (HTTP 501) means the contract defines the action but the engine cannot perform it yet.",
+      "title": "Error response body (every non-2xx HTTP response except a refused action; `orchidctl --json` failures)",
+      "$comment": "`code` is a stable machine string. HTTP responses carry `status` (the HTTP status); the CLI carries `exit_code`. `not_implemented` (HTTP 501) means the contract defines the action but the engine cannot perform it yet. One explicit exception to the envelope: an action the engine refuses (`accepted: false`) is HTTP 409 with an `action_result` body, not an `error`.",
       "required": ["schema_version", "kind", "code", "message"],
       "properties": {
         "schema_version": { "$ref": "#/$defs/schema_version" },
