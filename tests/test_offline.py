@@ -1469,7 +1469,11 @@ def test_readme_and_env_example():
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
                 real[k.strip()] = v.strip()
+    # only secret-bearing keys: paths and names (e.g. WORKBOT_DEV_POLICY) may legitimately match documented defaults
+    secretish = ("TOKEN", "SECRET", "KEY", "PASSWORD", "MACS", "CHAT_ID")
     for k, v in real.items():
+        if not any(s in k.upper() for s in secretish):
+            continue
         for macs in (v.split(",") if k == "HOME_GATEWAY_MACS" else [v]):
             if len(macs.strip()) >= 6:
                 assert macs.strip() not in readme + envex, f"{k} leaked into docs"
