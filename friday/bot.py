@@ -33,7 +33,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from claude_agent_sdk import (
+from friday.executors import build_executor
+from friday.executors.local_claude import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
@@ -314,9 +315,10 @@ class Session:
 class Bot:
     def __init__(self, tg: Any = None, store: Store | None = None, force: bool = False,
                  work_dir: Path | str | None = None, setting_sources: list[str] | None = None,
-                 effort: str | None = None) -> None:
+                 effort: str | None = None, executor: Any = None) -> None:
         self.tg = tg or (SlackChat(self) if config.CHAT == "slack" else Telegram(TOKEN, CHAT_ID))
-        self.store = store or Store(DB_PATH)
+        self.executor = executor if executor is not None else build_executor()
+        self.store = store or Store(DB_PATH, model=MODEL)
         self.force = force
         self.always_on = ALWAYS_ON                  # 24x7 (WORKBOT_ALWAYS_ON=0 restores the 09:00-17:00 behaviour)
         self.work_dir = Path(work_dir) if work_dir else WORK_DIR
@@ -459,6 +461,14 @@ class Bot:
         if status in ("error", "interrupted"):
             return [[("▶️ Resume", f"k:{tid}:resume"), ("✅ Done", f"k:{tid}:done")]]
         return None
+
+    # Tool ids offered to a task session when permissions are not bypassed. The executor installs this list;
+    # under bypassPermissions the CLI ignores it and the PreToolUse hook is the gate.
+    TASK_MCP_TOOLS = (
+        "mcp__workbot__ask_human", "mcp__workbot__notify", "mcp__workbot__send_photo", "mcp__workbot__send_file",
+        "mcp__workbot__claim_deploy", "mcp__workbot__release_deploy", "mcp__workbot__deploy_status", "mcp__workbot__propose_plan",
+        "mcp__workbot__report_progress",
+    )
 
     # ── workbot tools exposed to the agent (one MCP server per session, bound to that session's task) ──
     def _build_mcp(self, sess: "Session"):
@@ -924,46 +934,16 @@ class Bot:
 
     def work_options(self, sess: "Session", resume: str | None = None, session_id: str | None = None,
                      resume_at: str | None = None, fork: bool = False) -> ClaudeAgentOptions:
-        bypass = self.permission_mode == "bypassPermissions"
-        return ClaudeAgentOptions(
-            env={"WORKBOT_TASK": sess.tid, "WORKBOT_DB": str(self.store.path),
-                 "WORKBOT_DEPLOY_GUARD": str(HOME / "scripts" / "deploy_guard.sh")},  # honoured by stop-build-deploy.sh
-            cwd=str(self.work_dir),
-            setting_sources=list(self.setting_sources),  # CLAUDE.md, memory, skills, deploy hooks
-            permission_mode=self.permission_mode,
-            # Under bypassPermissions the CLI never consults can_use_tool or allowed_tools (the SDK warns that they are
-            # shadowed), so they are dropped there; the PreToolUse gate hook is what still screens every call.
-            can_use_tool=None if bypass else sess.can_use_tool,
-            hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[sess.gate_hook],
-                                              timeout=PERM_TIMEOUT + 120, on_failure="block")]},
-            mcp_servers={"workbot": sess.mcp},
-            allowed_tools=[] if bypass else [
-                "mcp__workbot__ask_human", "mcp__workbot__notify", "mcp__workbot__send_photo", "mcp__workbot__send_file",
-                "mcp__workbot__claim_deploy", "mcp__workbot__release_deploy", "mcp__workbot__deploy_status", "mcp__workbot__propose_plan",
-                "mcp__workbot__report_progress"],
-            system_prompt={"type": "preset", "preset": "claude_code", "append": self.rules},
-            model=MODEL,
-            effort=self.effort,
-            resume=resume,
-            fork_session=bool(fork and resume),
-            resume_session_at=resume_at if resume else None,
-            session_id=session_id,
-            stderr=lambda line: log.debug("cli: %s", line),
-            # echo user messages back: a steered message shows up before the result when the live turn took it, or
-            # after it when the CLI starts a follow-up turn for it (see steer / run_prompt)
-            extra_args={"replay-user-messages": None},
-        )
+        return self.executor.session_options(self, sess, resume=resume, session_id=session_id,
+                                              resume_at=resume_at, fork=fork)
 
     async def _connect(self, sess: "Session", **kw: Any) -> None:
-        sess.cost_fresh = bool(kw.get("session_id")) and not kw.get("resume")
-        sess.client = ClaudeSDKClient(self.work_options(sess, **kw))
-        sess.epoch = self.account_epoch
-        await sess.client.connect()
+        await self.executor.connect(self, sess, **kw)
 
     async def close_session(self, sess: "Session") -> None:
         if sess.client:
             try:
-                await sess.client.disconnect()
+                await self.executor.stop(sess.client)
             except Exception as e:
                 log.warning("disconnect: %s", type(e).__name__)
         sess.client = None
@@ -975,6 +955,7 @@ class Bot:
             self.chat_session_id = sid
         else:
             self.store.update(tid, session_id=sid)
+            self.store.record_session(sid, tid, self.executor.provider, self.executor.model)
 
     async def resume_leaf(self, tid: str, sid: str) -> str | None:
         """uuid to resume the session at: the last transcript entry written by ANY entrypoint (see sessions.py for why).
@@ -1224,6 +1205,15 @@ class Bot:
 
     def absorb(self, sess: "Session", m: Any, acc: dict) -> ResultMessage | None:
         """Take one stream message into the session's state; returns the ResultMessage when m is one."""
+        limit = self.executor.limit_info(m)
+        if limit is not None:
+            self.note_rate_limit(limit)
+            return None
+        reported = self.executor.usage(m)
+        if reported is not None:
+            self.add_cost(sess.tid, self.session_cost(sess, reported))
+            self.add_active(sess.tid, reported.duration_ms)
+            return reported
         if isinstance(m, AssistantMessage):
             for b in m.content:
                 if isinstance(b, TextBlock) and b.text.strip():
@@ -1264,12 +1254,6 @@ class Bot:
         elif isinstance(m, SystemMessage) and m.subtype == "init":
             sess.permission_mode = (m.data or {}).get("permissionMode")   # what the CLI really runs in
             self.seen_permission_modes.add(sess.permission_mode)
-        elif isinstance(m, RateLimitEvent):
-            self.note_rate_limit(m.rate_limit_info)
-        elif isinstance(m, ResultMessage):
-            self.add_cost(sess.tid, self.session_cost(sess, m))
-            self.add_active(sess.tid, m.duration_ms)
-            return m
         return None
 
     def add_active(self, tid: str, duration_ms: int | None) -> None:
@@ -1339,8 +1323,8 @@ class Bot:
         follow: str | None = None   # our result came with steers unread: "waiting" for the CLI's follow-up turn, then "running"
         try:
             assert sess.client
-            await sess.client.query(prompt)
-            it = sess.client.receive_messages().__aiter__()
+            await self.executor.send(sess.client, prompt)
+            it = self.executor.events(sess.client).__aiter__()
             nxt: asyncio.Future | None = None
             while True:
                 # watchdog: a CLI that goes silent this long without finishing is stuck (lost result), not working.
@@ -1415,7 +1399,7 @@ class Bot:
         result = None
         try:
             async with asyncio.timeout(timeout):
-                async for m in sess.client.receive_messages():
+                async for m in self.executor.events(sess.client):
                     if isinstance(m, AssistantMessage):
                         sess.busy = True
                     r = self.absorb(sess, m, sess.acc)
@@ -1509,6 +1493,7 @@ class Bot:
         fresh = bool(task) and not (task["session_id"] or task["started_at"])
         try:
             if task:
+                self.store.pin_provider(tid, self.executor.provider, self.executor.model)
                 self.store.kv_set(f"parked:{tid}", None)
                 if turn.kind != "chat":
                     self.store.kv_set(f"pending:{tid}", None)
@@ -2809,7 +2794,7 @@ class Bot:
         msg = STEER_PREFIX + text
         sess.steers.append(msg)          # before the await: run_prompt may see the result while this write is in flight
         try:
-            await sess.client.query(msg)
+            await self.executor.send(sess.client, msg)
         except Exception as e:
             log.warning("steer %s failed: %s", tid, type(e).__name__)
             if msg in sess.steers:
@@ -3186,7 +3171,7 @@ class Bot:
             o.stop_requested = True
             if o.bg:
                 self.store.add_event(o.tid, "error", f"/stop while {len(o.bg)} background job(s) were running: they are cut off")
-            await o.client.interrupt()
+            await self.executor.interrupt(o.client)
         return [o.tid for o in live]
 
     async def set_paused(self, on: bool) -> None:
@@ -3391,6 +3376,8 @@ class Bot:
         if not row["summary"] and info["summary"]:
             fields["summary"] = info["summary"]          # so a failed resume can fall back to a summary-seeded session
         self.store.update(tid, **fields)
+        self.store.pin_provider(tid, self.executor.provider, self.executor.model)
+        self.store.record_session(sid, tid, self.executor.provider, self.executor.model)
         self.add_approved(tid, info["repos"])           # the work is already under way: pre-approve for the multi-repo gate
         self.store.kv_set(f"plan_proposed:{tid}", "1")
         self.store.set_status(tid, "waiting", priority=0)

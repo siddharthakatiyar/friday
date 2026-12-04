@@ -244,7 +244,7 @@ Text only: `work_rules()` (the system-prompt addition for task agents), `initial
 
 ### 3.1 SQLite tables (`friday/db.py`, `SCHEMA`)
 
-Only five tables exist.
+Six tables: the five below, plus `sessions` (provider pin per session id).
 
 **`tasks`**
 
@@ -257,6 +257,7 @@ Only five tables exist.
 | `status` | One of `STATUSES` (4.1). |
 | `priority` | Priority of the queued turn (reset to 0 when a work/fix/ship turn starts). |
 | `session_id` | Claude session uuid (latest from each `ResultMessage`). |
+| `provider`, `model` | Pinned when the task first starts (`claude` / configured model for `LocalClaudeExecutor`). Never updated afterwards. NULL until then. Older databases gain the columns on the next writable open (`Store._migrate`). |
 | `repo`, `branch`, `worktree` | From the agent's trailer; `repo` also set to the first approved repo if empty. |
 | `pr_url`, `pr_state_json` | Primary PR URL; last fingerprint from `prs.fingerprint` plus `green_notified`. |
 | `summary` | Last report text, trailer stripped, max 4000 chars. |
@@ -264,6 +265,8 @@ Only five tables exist.
 | `created_at`, `updated_at`, `started_at`, `done_at` | `YYYY-MM-DD HH:MM:SS` local time. `started_at` is stamped the first time status becomes `working`; `done_at` when it becomes `done`. |
 
 Index `tasks_status`. `update()` rejects unknown fields (`_FIELDS`). Constants: `CLOSED = ("done","skipped")`; `NO_RETRIAGE` = every status except `triaged`, `error`; `open_tasks()` = not done/skipped/triaged.
+
+**`sessions`** (`session_id` PK, `task_id`, `provider`, `model`, `created_at`): one row per agent session, inserted once (`INSERT OR IGNORE`) when the session id is stored. A later resume that mints a new id adds a row; it does not change the task's pinned provider/model, and it does not update the old row. Backfilled from `tasks.session_id` on migrate.
 
 **`events`** (`id` autoinc, `task_id`, `ts`, `kind`, `text` max 4000), indexes `(task_id,id)` and `ts`. Kinds in use: `turn` (`<kind> -> <status>: <text>`), `note`, `error`, `question`, `answer` (`(chat) ...`, `(choice) ...`), `approval`, `pr`, `progress`. The portal builds "steps" from `answer` and `turn` events; the digest counts `turn` events.
 
@@ -607,6 +610,7 @@ Environment is read in `friday/config.py` (with `.env` loaded first through `set
 | `WORKBOT_QUIT_HOUR` | `17` | Sign-off hour; also digest hour in always-on mode. |
 | `WORKBOT_START_HOUR` | `9` | No queued `work` turn before this hour unless overnight; morning routine hour. |
 | `WORKBOT_PARALLEL` | `0` (unlimited) | Cap on concurrent task sessions (`UNLIMITED = 1_000_000`). |
+| `WORKBOT_EXECUTOR` | `local_claude` | Executor for task sessions. `friday/executors/build_executor` is the only selection point. |
 | `WORKBOT_RESTORE_BRANCH` | `main` | Branch redeployed after a dev slot is released with no waiter; empty disables. |
 | `WORKBOT_RESTORE_TIMEOUT` | `1200` | Seconds allowed for `deploy.sh` in `run_deploy`. |
 | `WORKBOT_JQL` | `assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC` | Triage query (typically your board column). |

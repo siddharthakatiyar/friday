@@ -5441,6 +5441,210 @@ def test_empty_env_values_mean_the_default():
         assert out.stdout.strip() == want, (val, out.stdout, out.stderr)
 
 
+# ───────────────────────── executor seam and provider pin ─────────────────────────
+
+_OLD_TASKS = """
+CREATE TABLE tasks (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT 'jira',
+    title TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'triaged',
+    priority INTEGER NOT NULL DEFAULT 0,
+    session_id TEXT,
+    repo TEXT,
+    branch TEXT,
+    worktree TEXT,
+    pr_url TEXT,
+    pr_state_json TEXT,
+    summary TEXT,
+    cost_usd REAL NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT,
+    done_at TEXT
+);
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE deploy_locks (target TEXT PRIMARY KEY, task_id TEXT NOT NULL, since TEXT NOT NULL);
+CREATE TABLE msg_map (message_id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'msg');
+"""
+
+
+@test
+def test_provider_columns_migrate_an_old_database_without_losing_rows():
+    """A file created with the pre-executor schema (no provider/model, no sessions) migrates in place."""
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "old.db"
+        raw = sqlite3.connect(path)
+        raw.executescript(_OLD_TASKS)
+        raw.execute(
+            "INSERT INTO tasks(id,source,title,details_json,status,priority,session_id,cost_usd,created_at,updated_at,started_at) "
+            "VALUES('ABC-1','jira','keep me','{}','review',0,'sess-old',1.25,'2026-11-01 09:00:00','2026-11-02 10:00:00','2026-11-01 09:05:00')")
+        raw.execute(
+            "INSERT INTO tasks(id,source,title,details_json,status,priority,created_at,updated_at) "
+            "VALUES('ABC-2','jira','not started','{}','triaged',0,'2026-11-03 09:00:00','2026-11-03 09:00:00')")
+        raw.execute("INSERT INTO events(task_id,ts,kind,text) VALUES('ABC-1','2026-11-02 10:00:00','turn','work -> review: kept')")
+        raw.execute("INSERT INTO kv(k,v) VALUES('adhoc_seq','4')")
+        raw.execute("INSERT INTO deploy_locks(target,task_id,since) VALUES('dev1-host:alice','ABC-1','2026-11-02 08:00:00')")
+        raw.execute("INSERT INTO msg_map(message_id,task_id,kind) VALUES(42,'ABC-1','msg')")
+        raw.commit()
+        raw.close()
+
+        s = Store(path, model="claude-sonnet-5-5")
+        row = s.get("ABC-1")
+        assert row["title"] == "keep me" and row["cost_usd"] == 1.25 and row["session_id"] == "sess-old"
+        assert row["provider"] == "claude" and row["model"] == "claude-sonnet-5-5"
+        assert s.get("ABC-2")["provider"] is None and s.get("ABC-2")["model"] is None and s.get("ABC-2")["status"] == "triaged"
+        sess = s.session_row("sess-old")
+        assert sess["task_id"] == "ABC-1" and sess["provider"] == "claude" and sess["model"] == "claude-sonnet-5-5"
+        assert sess["created_at"] == "2026-11-01 09:05:00"
+        assert s.recent_events("ABC-1")[0]["text"] == "work -> review: kept"
+        assert s.kv_get("adhoc_seq") == "4"
+        assert s.lock_holder("dev1-host:alice") == "ABC-1"
+        assert s.msg_task(42) == ("ABC-1", "msg")
+        first_at = sess["created_at"]
+        s.close()
+
+        again = Store(path, model="claude-opus-5-5")  # a second open must not restamp the pin or the session row
+        assert again.get("ABC-1")["model"] == "claude-sonnet-5-5"
+        assert again.session_row("sess-old")["created_at"] == first_at
+        assert again.session_row("sess-old")["model"] == "claude-sonnet-5-5"
+        assert again.get("ABC-2")["provider"] is None
+        again.close()
+
+
+@test
+async def test_fake_executor_runs_a_task_and_pins_provider_and_model():
+    from friday.executors import build_executor
+    from friday.executors.base import Executor
+    from friday.web import portal
+
+    class Run:
+        def __init__(self):
+            self.prompts: list[str] = []
+            self.connected = True
+            self.interrupted = False
+            self.q: asyncio.Queue = asyncio.Queue()
+
+        async def query(self, prompt):
+            self.prompts.append(prompt)
+            self.q.put_nowait(result(sid="sess-fake", cost=0.2, text="shipped it\nWORKBOT: state=review"))
+
+        async def receive_messages(self):
+            while True:
+                yield await self.q.get()
+
+        async def interrupt(self):
+            self.interrupted = True
+
+        async def disconnect(self):
+            self.connected = False
+
+    class FakeExecutor:
+        name = "fake"
+        provider = "fakeprov"
+        model = "fake-model"
+
+        def __init__(self):
+            self.run: Run | None = None
+            self.limits = 0
+
+        def session_options(self, bot, sess, **kw):
+            return types.SimpleNamespace(env={"WORKBOT_TASK": sess.tid}, **kw)
+
+        async def connect(self, bot, sess, **kw):
+            if kw.get("resume"):
+                return await self.resume(bot, sess, session_id=kw["resume"], resume_at=kw.get("resume_at"), fork=bool(kw.get("fork")))
+            return await self.start(bot, sess, session_id=kw.get("session_id"))
+
+        async def start(self, bot, sess, *, session_id=None):
+            return await self._open(bot, sess, session_id=session_id)
+
+        async def resume(self, bot, sess, *, session_id, resume_at=None, fork=False):
+            return await self._open(bot, sess, resume=session_id, resume_at=resume_at, fork=fork)
+
+        async def _open(self, bot, sess, **kw):
+            sess.cost_fresh = bool(kw.get("session_id")) and not kw.get("resume")
+            self.run = Run()
+            sess.client = self.run
+            sess.epoch = bot.account_epoch
+            return sess.client
+
+        async def send(self, run, prompt):
+            await run.query(prompt)
+
+        def events(self, run):
+            return run.receive_messages()
+
+        async def interrupt(self, run):
+            await run.interrupt()
+
+        async def stop(self, run):
+            await run.disconnect()
+
+        def usage(self, message):
+            return message if isinstance(message, ResultMessage) else None
+
+        def limit_info(self, message):
+            info = getattr(message, "rate_limit_info", None)
+            if info is not None and getattr(message, "kind", "") == "limit":
+                self.limits += 1
+                return info
+            return None
+
+    with tempfile.TemporaryDirectory() as d:
+        ex = FakeExecutor()
+        b = new_bot(Path(d))
+        assert b.executor.name == "local_claude"
+        assert isinstance(b.executor, Executor)
+        b.executor = ex
+        b.learner.schedule = lambda tid: None
+        b.store.create_task("T-9", "adhoc", "Write a thing", {"description": "do the thing"}, status="triaged")
+        assert b.store.get("T-9")["provider"] is None
+        turn = b.enqueue_turn("T-9", "work", None, 0)
+        sess = b.start_turn(turn)
+        await asyncio.wait_for(asyncio.gather(sess.task), 5)
+        row = b.store.get("T-9")
+        assert row["status"] == "review", row["status"]
+        assert row["provider"] == "fakeprov" and row["model"] == "fake-model"
+        assert row["session_id"] == "sess-fake"
+        pinned = b.store.session_row("sess-fake")
+        assert pinned["provider"] == "fakeprov" and pinned["model"] == "fake-model" and pinned["task_id"] == "T-9"
+        assert ex.run is not None and ex.run.prompts and not ex.run.connected
+        b.store.update("T-9", provider="other", model="nope", summary="still here")
+        row = b.store.get("T-9")
+        assert row["provider"] == "fakeprov" and row["model"] == "fake-model" and row["summary"] == "still here"
+        b.store.record_session("sess-next", "T-9", "other", "nope")
+        assert b.store.get("T-9")["provider"] == "fakeprov"
+        nxt = b.store.session_row("sess-next")
+        assert nxt["provider"] == "fakeprov" and nxt["model"] == "fake-model"
+        created = pinned["created_at"]
+        b.store.record_session("sess-fake", "T-9", "other", "nope")
+        assert b.store.session_row("sess-fake")["created_at"] == created
+        view = portal.task_view(b, b.store.get("T-9"), dt.datetime.now())
+        assert view["provider"] == "fakeprov" and view["model"] == "fake-model"
+        # limits are whatever the executor reports, not a hard-coded Claude event
+        info = types.SimpleNamespace(status="rejected", resets_at=time.time() + 60, utilization=1.0, rate_limit_type="test")
+        b.absorb(b.make_session("T-9"), types.SimpleNamespace(kind="limit", rate_limit_info=info), {"text": "", "saw": False})
+        assert ex.limits == 1 and b.rl_paused()
+        await b.executor.interrupt(ex.run)
+        assert ex.run.interrupted
+        built = build_executor("local_claude")
+        assert built.name == "local_claude" and built.provider == "claude" and built.model == config.MODEL
+        try:
+            build_executor("orchid")
+            raise AssertionError("unknown executor must not be constructed")
+        except ValueError as e:
+            assert "orchid" in str(e)
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

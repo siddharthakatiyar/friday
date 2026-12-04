@@ -50,7 +50,8 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
 Telegram (long poll) or Slack (Socket Mode) -> friday/bot.py (`python -m friday`)
    |-- friday/db.py              SQLite (WAL): tasks, events, kv, msg_map, deploy_locks
    |-- friday/teammate.py        the conversational teammate: snapshot + `team` MCP tools + read-only guard
-   |-- scheduler                 slots; each running task = one Session = one asyncio task owning its ClaudeSDKClient
+   |-- friday/executors/        Executor protocol; LocalClaudeExecutor (chosen once, WORKBOT_EXECUTOR)
+   |-- scheduler                 slots; each running task = one Session = one asyncio task owning its executor run
    |-- friday/safety/            gate.py, devpolicy.py, repoguard.py, targets.py, termguard.py, deploy_guard.py
    |-- friday/prs.py             gh reads (the only write is `gh pr ready` during a hand-off you tapped)
    |-- friday/jira.py            twg reads (writes only the hand-off comment / optional move)
@@ -124,6 +125,7 @@ already in the environment win. Nothing that names a person, company, account or
 | `WORKBOT_ALWAYS_ON` | `1` | runs 24x7, never signs off, any turn starts at any hour; triage still at 09:00 and the digest at 17:00 on weekdays. `0`: 09:00-17:00 hours, digest-and-quit at 17:00 |
 | `WORKBOT_QUIT_HOUR` / `WORKBOT_START_HOUR` | `17` / `9` | sign-off (digest) hour / morning routine hour |
 | `WORKBOT_PARALLEL` | unlimited | cap on concurrent task sessions |
+| `WORKBOT_EXECUTOR` | `local_claude` | which executor runs a task session (`local_claude` is the Claude Agent SDK on this machine) |
 | `WORKBOT_OWNER_NAME` | `the owner` | how prompts and messages name you |
 | `WORKBOT_OWNER_ROLE` | `software engineer` | your role, where prompts introduce you |
 | `WORKBOT_COMPANY` | empty | team/company name in prompts |
