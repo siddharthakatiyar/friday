@@ -128,6 +128,10 @@ class LocalClaudeExecutor:
     def usage(self, message: Any) -> ResultMessage | None:
         return message if isinstance(message, ResultMessage) else None
 
+    def account(self, bot: Any) -> str:
+        """The availability key's account part: limits follow the active Claude login (the account switcher swaps it)."""
+        return bot.account_id or "default"
+
     def limit_info(self, message: Any) -> Any | None:
         if isinstance(message, RateLimitEvent):
             return message.rate_limit_info

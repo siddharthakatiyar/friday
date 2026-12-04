@@ -6006,6 +6006,258 @@ async def test_allowed_repos_and_paths_from_policy():
             config.ALLOWED_REPOS, config.ALLOWED_PATHS = orig_repos, orig_paths
 
 
+# ── availability tracker (friday/availability.py): fake clock, no network ──
+class FakeClock:
+    """A callable clock the test advances by hand; `patched()` also makes `time.time()` follow it for the bot's own checks."""
+    def __init__(self, t: float = 1_800_000_000.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, s: float) -> None:
+        self.t += s
+
+    def patched(self):
+        import contextlib
+
+        @contextlib.contextmanager
+        def cm():
+            real = time.time
+            time.time = self
+            try:
+                yield self
+            finally:
+                time.time = real
+        return cm()
+
+
+class _KV:
+    """The kv part of Store, so tracker unit tests need no database file."""
+    def __init__(self):
+        self.d: dict[str, str] = {}
+
+    def kv_get(self, k, default=None):
+        return self.d.get(k, default)
+
+    def kv_set(self, k, v):
+        if v is None:
+            self.d.pop(k, None)
+        else:
+            self.d[k] = v
+
+    def kv_keys(self, prefix):
+        return [k for k in self.d if k.startswith(prefix)]
+
+
+@test
+def test_availability_claude_parser_reads_every_existing_limit_format():
+    from claude_agent_sdk import RateLimitInfo
+    from friday import availability as av
+    P = av.CLAUDE
+    assert isinstance(P, av.SignalParser) and av.parser_for("claude") is P and av.parser_for("nope").provider == "nope"
+    # stream events (RateLimitEvent.rate_limit_info)
+    s = P.from_event(RateLimitInfo(status="rejected", utilization=1.0, resets_at=5000, rate_limit_type="five_hour"))
+    assert (s.state, s.retry_at, s.hard, s.utilization, s.source) == (av.State.LIMITED, 5000.0, True, 1.0, "event:five_hour")
+    s = P.from_event(RateLimitInfo(status="rejected"))
+    assert s.state is av.State.LIMITED and s.retry_at is None
+    s = P.from_event(RateLimitInfo(status="allowed_warning", utilization=0.96, resets_at=5000))
+    assert s.state is av.State.AVAILABLE and s.warning and s.retry_at == 5000.0
+    assert P.from_event(RateLimitInfo(status="allowed")).state is av.State.AVAILABLE
+    assert P.from_event(types.SimpleNamespace(status="weird", resets_at=None, utilization=None)) is None
+    # finished turns: same patterns as the old Bot.is_rate_limited
+    R = lambda **kw: result(is_error=True, **kw)                                  # noqa: E731
+    assert P.from_outcome(R(text="429 Too Many Requests"), "429 Too Many Requests").state is av.State.LIMITED
+    assert P.from_outcome(R(subtype="error_during_execution", text="usage limit reached"), "usage limit reached")
+    assert P.from_outcome(R(subtype="rate_limit_error"), "")
+    assert P.from_outcome(R(text="Limit reached"), "Limit reached")
+    r429 = result(is_error=True, text="x")
+    r429.api_error_status = 429
+    assert P.from_outcome(r429, "boom")
+    assert P.from_outcome(None, "Claude usage limit hit") and P.from_outcome(None, "got a 429")
+    assert P.from_outcome(None, "rate limit") and not P.from_outcome(None, "limit reached")   # no result: the shorter pattern
+    assert not P.from_outcome(result(), "all good") and not P.from_outcome(result(), "usage limit")  # success text is not a limit
+    assert not P.from_outcome(R(text="boom"), "boom")
+    assert botmod.Bot.is_rate_limited(botmod.Outcome(R(text="x"), "429 Too Many Requests", True))   # the bot still exposes it
+
+
+@test
+def test_availability_reset_known_wakes_after_retry_at_with_jitter_and_no_early_probe():
+    from friday import availability as av
+    clk, kv = FakeClock(), _KV()
+    a = av.Availability(kv, clock=clk, rng=lambda lo, hi: hi)
+    reset = clk.t + 3600
+    rec = a.observe("claude", "acct-1", av.Signal(av.State.LIMITED, reset, "event:five_hour", "rejected", 1.0))
+    assert rec.state is av.State.LIMITED and rec.retry_at == reset and rec.wake_at == reset + 180
+    assert rec.source == "event:five_hour" and rec.observed_at == clk.t
+    for step in (1, 1800, 1800 - 2, 0):                                # 3599 s in: nothing may be tried yet
+        clk.advance(step)
+        assert a.blocked_until("claude", "acct-1") == reset + 180 and not a.may_probe("claude", "acct-1")
+        assert not a.begin_probe("claude", "acct-1")
+    clk.t = reset + 179                                                  # past the reset, inside the jitter: still no probe
+    assert not a.may_probe("claude", "acct-1") and a.get("claude", "acct-1").probe_count == 0
+    clk.t = reset + 180
+    assert a.blocked_until("claude", "acct-1") is None and a.may_probe("claude", "acct-1")
+    assert a.begin_probe("claude", "acct-1") and not a.begin_probe("claude", "acct-1")   # one probe at a time per key
+    assert a.get("claude", "acct-1").probe_count == 1 and a.get("claude", "acct-1").last_probe_at == clk.t
+    a.finish_probe("claude", "acct-1", ok=True)
+    rec = a.get("claude", "acct-1")
+    assert rec.state is av.State.AVAILABLE and rec.wake_at is None and not a.may_probe("claude", "acct-1")
+    # jitter is drawn from 60..180 s with the real generator
+    b = av.Availability(_KV(), clock=clk)
+    for _ in range(20):
+        r = b.observe("claude", "x", av.Signal(av.State.LIMITED, clk.t + 100), jitter=True)
+        assert 160 <= r.wake_at - clk.t <= 280
+        b.clear("claude", "x")
+
+
+@test
+def test_availability_no_hint_backs_off_30s_doubling_to_15_minutes():
+    from friday import availability as av
+    clk = FakeClock()
+    a = av.Availability(_KV(), clock=clk)
+    waits = []
+    for _ in range(8):
+        rec = a.observe("claude", "d", av.Signal(av.State.LIMITED, None, "turn-error"))
+        waits.append(rec.wake_at - clk.t)
+        assert rec.retry_at is None
+        clk.t = rec.wake_at                                              # the wait ran out; the retry limited again
+    assert waits == [30, 60, 120, 240, 480, 900, 900, 900]
+    # the same window reported again while waiting neither extends nor bumps the backoff
+    rec = a.observe("claude", "d", av.Signal(av.State.LIMITED, None))
+    w = rec.wake_at
+    assert a.observe("claude", "d", av.Signal(av.State.LIMITED, None)).wake_at == w and a.get("claude", "d").backoff_n == rec.backoff_n
+    # a stale or past reset time is not a hint
+    a.clear("claude", "d")
+    assert a.observe("claude", "d", av.Signal(av.State.LIMITED, clk.t - 5)).wake_at == clk.t + 30
+    # an available signal inside the wait does not lift it; after the wait it does and the backoff starts over
+    a.observe("claude", "d", av.Signal(av.State.AVAILABLE))
+    assert a.blocked_until("claude", "d") == clk.t + 30
+    clk.advance(31)
+    a.observe("claude", "d", av.Signal(av.State.AVAILABLE))
+    assert a.blocked_until("claude", "d") is None and a.get("claude", "d").backoff_n == 0
+    assert a.observe("claude", "d", av.Signal(av.State.LIMITED)).wake_at == clk.t + 30
+
+
+@test
+def test_availability_credits_exhausted_probes_at_15_30_60_minutes_and_topped_up_is_immediate():
+    from friday import availability as av
+    clk = FakeClock()
+    a = av.Availability(_KV(), clock=clk)
+    gaps = []
+    for _ in range(5):
+        rec = a.observe("deepseek", "default", av.Signal(av.State.CREDITS_EXHAUSTED, None, "http-402", "insufficient balance"))
+        assert rec.state is av.State.CREDITS_EXHAUSTED and rec.retry_at is None
+        gaps.append(rec.wake_at - clk.t)
+        clk.t = rec.wake_at
+        assert a.begin_probe("deepseek") and not a.begin_probe("deepseek")
+        a.finish_probe("deepseek", "default", ok=False, signal=av.Signal(av.State.CREDITS_EXHAUSTED, reason="still empty"))
+    assert gaps == [900, 1800, 3600, 3600, 3600]
+    assert a.get("deepseek").probe_count == 5 and a.get("deepseek").last_probe_result == "still empty"
+    assert a.blocked_until("deepseek") is not None
+    a.request_probe("deepseek")                                          # "I've topped up"
+    assert a.blocked_until("deepseek") is None and a.may_probe("deepseek") and a.get("deepseek").source == "human"
+    a.finish_probe("deepseek", "default", ok=True)
+    assert a.get("deepseek").state is av.State.AVAILABLE
+
+
+@test
+async def test_availability_survives_a_restart_with_the_same_wake_time():
+    from claude_agent_sdk import RateLimitInfo
+    clk = FakeClock()
+    with tempfile.TemporaryDirectory() as d, clk.patched():
+        b = botmod.Bot(tg=FakeTG(), store=Store(Path(d) / "t.db"), force=True)
+        b.avail.clock = clk
+        reset = clk.t + 7200
+        b.note_rate_limit(RateLimitInfo(status="rejected", utilization=1.0, resets_at=reset))
+        until = b.rl_until
+        assert reset + 60 <= until <= reset + 180 and b.rl_paused() and not b.rl_soft()
+        rec = b.avail.get("claude", "default")
+        assert (rec.state.value, rec.retry_at, rec.source, rec.observed_at) == ("limited", float(reset), "event:" + (rec.source[6:]), clk.t)
+        b.store.db.close()
+        b2 = botmod.Bot(tg=FakeTG(), store=Store(Path(d) / "t.db"), force=True)        # the process restarted
+        b2.avail.clock = clk
+        assert b2.rl_paused() and b2.rl_until == until and not b2.rl_soft()              # same wake time, jitter not re-rolled
+        b2.store.create_task("A-1", "jira", "a", status="triaged")
+        b2.enqueue_turn("A-1", "work", None, 0)
+        work_any_hour(b2)
+        assert b2.pick_turn() is None and "PAUSED until" in b2.rl_text()
+        clk.t = until
+        assert not b2.rl_paused() and b2.pick_turn() is not None
+
+
+@test
+async def test_availability_rate_limited_turn_is_requeued_for_after_the_reset_and_runs_then():
+    from claude_agent_sdk import RateLimitInfo
+    clk = FakeClock()
+    with tempfile.TemporaryDirectory() as d, clk.patched():
+        b = new_bot(Path(d))
+        b.avail.clock = clk
+        work_any_hour(b)
+        b.store.create_task("A-2", "jira", "two", status="working")
+        b.note_rate_limit(RateLimitInfo(status="allowed_warning", utilization=0.8, resets_at=int(clk.t) + 3600))
+        assert not b.rl_paused()
+        sess = b.make_session("A-2")
+        turn = botmod.Turn("A-2", "work", None, 0, 1)
+        err = botmod.Outcome(result("s", is_error=True, subtype="error_during_execution", text="usage limit reached"), "usage limit reached", True)
+        await b.requeue_rate_limited(sess, turn, err)
+        wake = b.turns[-1].not_before
+        assert 3600 + 60 <= wake - clk.t <= 3600 + 180                      # reset plus jitter, from the last limit event
+        assert float(b.store.kv_get("not_before:A-2")) == wake and b.store.get("A-2")["status"] == "queued"
+        assert b.rl_paused() and b.pick_turn() is None
+        clk.t = wake - 1
+        assert b.pick_turn() is None                                         # no probe before the wake time
+        assert b.avail.get("claude").probe_count == 0
+        clk.t = wake
+        t = b.pick_turn()
+        assert t is not None and t.task_id == "A-2" and not b.rl_paused()   # re-queued work is released after the reset
+        b.avail_probe("claude")                                              # it starts: that turn is the probe
+        assert b.avail.get("claude").probe_count == 1
+        b.avail_ok()
+        assert b.avail.get("claude").state.value == "available"
+        # no hint at all: a short backoff, not the old fixed 15 minutes
+        b.rl = {}
+        w2 = b.park_for_limit()
+        assert w2 == clk.t + 30
+
+
+@test
+async def test_availability_limited_pinned_provider_waits_instead_of_failing_and_accounts_are_separate():
+    from friday import availability as av
+    clk = FakeClock()
+    with tempfile.TemporaryDirectory() as d, clk.patched():
+        b = new_bot(Path(d))
+        b.avail.clock = clk
+        work_any_hour(b)
+        b.store.create_task("P-1", "adhoc", "pinned elsewhere", status="review")
+        b.store.pin_provider("P-1", "otherprov", "m1")
+        b.store.create_task("P-2", "adhoc", "pinned to claude", status="review")
+        b.store.pin_provider("P-2", "claude", "m2")
+        t1, t2 = b.enqueue_turn("P-1", "chat", "go", 50), b.enqueue_turn("P-2", "chat", "go", 50)
+        assert b.turn_provider(t1) == "otherprov" and b.turn_provider(t2) == "claude"
+        b.avail.observe("otherprov", "default", av.Signal(av.State.LIMITED, clk.t + 600, "test"))
+        assert not b.turn_allowed(t1) and b.turn_allowed(t2)               # only the limited provider's task waits
+        assert b.pick_turn() is t2
+        assert b.store.get("P-1")["status"] == "review" and b.turns.count(t1) == 1  # held, not failed or dropped
+        b.turns.remove(t2)
+        assert b.pick_turn() is None
+        clk.advance(600 + 180)
+        assert b.turn_allowed(t1) and b.pick_turn() is t1
+        # the executor's own provider: a limit on one Claude login does not hold the other
+        b.account_id = "acct-a"
+        b.note_rate_limit(types.SimpleNamespace(status="rejected", resets_at=clk.t + 900, utilization=1.0, rate_limit_type="five_hour"))
+        assert b.rl_paused() and not b.turn_allowed(t2)
+        b.account_id = "acct-b"
+        assert not b.rl_paused() and b.turn_allowed(t2)
+        b.account_id = "acct-a"
+        assert b.rl_paused()
+        # a manual pause (and "no pause") through the old attribute still works
+        b.rl_until = 0.0
+        assert not b.rl_paused()
+        b.rl_until = clk.t + 100
+        assert b.rl_paused() and b.rl_until == clk.t + 100 and b.rl_soft()
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

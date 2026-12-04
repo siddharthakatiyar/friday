@@ -67,6 +67,7 @@ except config.DevPolicyError as _e:
 
 from friday import attach
 from friday import claudetrace as trace
+from friday import availability
 from friday import handoff
 from friday import learn
 from friday import morning
@@ -318,6 +319,7 @@ class Bot:
         self.tg = tg or chat_registry.build(config.CHAT, self)
         self.executor = executor if executor is not None else build_executor()
         self.store = store or Store(DB_PATH, model=MODEL)
+        self.avail = availability.Availability(self.store, clock=lambda: time.time())   # durable per provider/account limits
         self.force = force
         self.always_on = ALWAYS_ON                  # 24x7 (WORKBOT_ALWAYS_ON=0 restores the 09:00-17:00 behaviour)
         self.work_dir = Path(work_dir) if work_dir else WORK_DIR
@@ -345,7 +347,6 @@ class Bot:
         self.deferred_quit = False
         self.seen_permission_modes: set[str | None] = set()   # CLI-reported modes of task sessions (selftest proof)
         self.rl: dict = {}                          # last RateLimitInfo
-        self.rl_until = 0.0                         # epoch: no new turns before this
         self.account_epoch = 0                      # bumped when the active Claude login changes (account switcher)
         self.account_id: str | None = None
         self.rl_notified = 0.0
@@ -1015,8 +1016,44 @@ class Bot:
         seeded = failed or bool(task and (task["summary"] or task["branch"]))
         return "seeded" if seeded else "fresh"
 
+    # ── availability: the usage limit is one record per provider/account (friday/availability.py) ──
+    def account_for(self, provider: str) -> str:
+        """The availability key's account part: the executor's own notion when it has one, else the active Claude login."""
+        ex = getattr(self.executor, "account", None)
+        if ex is not None and provider == self.executor.provider:
+            return ex(self)
+        return (self.account_id if provider == "claude" else None) or "default"
+
+    @property
+    def rl_until(self) -> float:
+        """Epoch before which the executor's provider/account takes no new turns (0 when it is free). Backed by the record."""
+        p = self.executor.provider
+        return self.avail.blocked_until(p, self.account_for(p)) or 0.0
+
+    @rl_until.setter
+    def rl_until(self, until: float) -> None:
+        p = self.executor.provider
+        acct = self.account_for(p)
+        if until and until > time.time():
+            self.avail.clear(p, acct)
+            self.avail.observe(p, acct, availability.Signal(availability.State.LIMITED, float(until), "manual", "set", hard=False),
+                               jitter=False)
+        else:
+            self.avail.clear(p, acct)
+
+    def provider_wait(self, provider: str) -> float | None:
+        return self.avail.blocked_until(provider, self.account_for(provider))
+
+    def turn_provider(self, t: "Turn") -> str:
+        """The provider a turn will run on: the one pinned on its task, else the executor's."""
+        row = self.store.get(t.task_id) if t.task_id != "chat" else None
+        return (row["provider"] if row is not None and row["provider"] else None) or self.executor.provider
+
     def note_rate_limit(self, info: Any) -> None:
         """Record RateLimitInfo from the CLI; pause new turns when at/near the limit (auto-resumes at reset)."""
+        prov = self.executor.provider
+        acct = self.account_for(prov)
+        sig = availability.parser_for(prov).from_event(info)
         self.rl = {"status": info.status, "resets_at": info.resets_at, "util": info.utilization,
                    "type": info.rate_limit_type, "seen": time.time()}
         soft = info.status == "allowed_warning" and (info.utilization or 0) >= RL_PAUSE_UTIL
@@ -1024,8 +1061,9 @@ class Bot:
             soft = False                                  # he said "Do it now" for this window: use the rest
         hit = info.status == "rejected" or soft
         if hit:
-            until = float(info.resets_at or (time.time() + 900))
-            self.rl_until = max(self.rl_until, until)
+            self.avail.observe(prov, acct, availability.Signal(
+                availability.State.LIMITED, info.resets_at, sig.source if sig else "event", "rejected" if not soft else "early-stop",
+                info.utilization, hard=not soft))
             if self.rl_notified != self.rl_until:
                 self.rl_notified = self.rl_until
                 asyncio.get_running_loop().create_task(self.tg.send(
@@ -1033,8 +1071,28 @@ class Bot:
                     f"new work until {dt.datetime.fromtimestamp(self.rl_until):%a %H:%M} and will pick it up again on my own."
                     + (" Tap below to use the rest of the limit now." if soft else ""),
                     self.rl_buttons() if soft else None))
-        elif info.status == "allowed" and self.rl_until and time.time() >= self.rl_until:
-            self.rl_until = 0.0
+        elif info.status == "allowed":
+            self.avail.observe(prov, acct, availability.Signal(availability.State.AVAILABLE, None, sig.source if sig else "event",
+                                                               "allowed", info.utilization))
+
+    def avail_probe(self, provider: str) -> None:
+        """A turn is about to start on a provider whose wait has run out: that turn is the probe. Counted once per key."""
+        self.avail.begin_probe(provider, self.account_for(provider))
+
+    def avail_ok(self, provider: str | None = None) -> None:
+        """A turn finished without a limit: the provider/account is usable, so its record stops waiting."""
+        p = provider or self.executor.provider
+        self.avail.finish_probe(p, self.account_for(p), ok=True)
+
+    def park_for_limit(self) -> float:
+        """A turn came back rate-limited: record it and return when that provider/account may be tried again (the reset
+        plus jitter when the last limit event gave one, else a backoff)."""
+        prov = self.executor.provider
+        r = self.rl.get("resets_at") if self.rl else None
+        hint = float(r) if r and float(r) > time.time() else None
+        rec = self.avail.observe(prov, self.account_for(prov),
+                                 availability.Signal(availability.State.LIMITED, hint, "turn-error", "rate limited"))
+        return rec.wake_at or time.time()
 
     # ── Claude account switcher (claude-account-switcher swaps the Keychain login + ~/.claude.json oauthAccount) ──
     @staticmethod
@@ -1117,7 +1175,8 @@ class Bot:
 
     def rl_soft(self) -> bool:
         """Paused by our own early stop (the ~95% threshold), not because the account is out: the rest can still be used."""
-        return self.rl_paused() and (self.rl or {}).get("status") != "rejected"
+        rec = self.avail.get(self.executor.provider, self.account_for(self.executor.provider))
+        return self.rl_paused() and not (rec is not None and rec.hard)
 
     @staticmethod
     def rl_buttons() -> list[list[tuple[str, str]]]:
@@ -1198,12 +1257,8 @@ class Bot:
 
     @staticmethod
     def is_rate_limited(out: "Outcome") -> bool:
-        r = out.result
-        if r is None or not r.is_error:
-            return r is None and bool(re.search(r"rate.?limit|usage limit|429", out.text, re.I))
-        blob = f"{r.subtype} {r.errors or ''} {out.text}"
-        return r.api_error_status == 429 or bool(
-            re.search(r"rate.?limit|usage limit|limit reached|too many requests|\b429\b", blob, re.I))
+        """The turn ended because Claude refused for a limit (the Claude parser's reading of the result and text)."""
+        return availability.CLAUDE.from_outcome(out.result, out.text) is not None
 
     def absorb(self, sess: "Session", m: Any, acc: dict) -> ResultMessage | None:
         """Take one stream message into the session's state; returns the ResultMessage when m is one."""
@@ -1494,6 +1549,7 @@ class Bot:
         prev = task["status"] if task else None
         fresh = bool(task) and not (task["session_id"] or task["started_at"])
         try:
+            self.avail_probe(self.turn_provider(turn))
             if task:
                 self.store.pin_provider(tid, self.executor.provider, self.executor.model)
                 self.store.kv_set(f"parked:{tid}", None)
@@ -1659,9 +1715,7 @@ class Bot:
                 self.store.add_event(tid, "note", "hit the usage limit on the old Claude account; retrying on the new one")
             self.enqueue_turn(tid, turn.kind, turn.prompt, turn.priority)
             return
-        r = self.rl.get("resets_at") if self.rl else None
-        until = float(r) if r and float(r) > time.time() else time.time() + 900
-        self.rl_until = max(self.rl_until, until)
+        until = self.park_for_limit()
         self.rl_notified = self.rl_until
         when = f"{dt.datetime.fromtimestamp(until):%a %H:%M}"
         if tid != "chat":
@@ -1770,6 +1824,7 @@ class Bot:
         if self.is_rate_limited(out) and not sess.stop_requested:
             await self.requeue_rate_limited(sess, turn, out)
             return
+        self.avail_ok()
         if self.is_auth_failed(out) and not sess.stop_requested:
             await self.requeue_auth(sess, turn)
             return
@@ -1873,8 +1928,8 @@ class Bot:
 
     def turn_allowed(self, t: Turn, now: dt.datetime | None = None) -> bool:
         now = now or dt.datetime.now()
-        if self.rl_paused() or self.net_down:
-            return False
+        if self.provider_wait(self.turn_provider(t)) or self.net_down:
+            return False          # a limited provider/account (the task's pinned one) waits; it is not failed
         if t.not_before and t.not_before > time.time():
             return False
         if t.kind == "chat":

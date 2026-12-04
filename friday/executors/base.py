@@ -50,3 +50,8 @@ class Executor(Protocol):
 
     def limit_info(self, message: Any) -> Any | None:
         """Provider limit info when `message` reports one (status, resets_at, utilization), else None."""
+
+    # Optional: `account(bot) -> str` names the account whose limits this executor's calls count against. The bot keys its
+    # availability record by (provider, account) and holds a task pinned to that provider while it is limited; an executor
+    # without it uses "default" (or the active Claude login for `claude`). The limit message itself is read by the
+    # provider's parser in `friday.availability`, not here.
