@@ -157,9 +157,21 @@ def scope_hint(channel: str, code: str) -> str:
     return f"Slack returned `{code}`"
 
 
+NAME_CACHE_MAX = 512
+OWNER_MARK = ">>> OWNER REQUEST >>> "
+
+
+def _neutral(text: str) -> str:
+    """Other people's text can never look like the owner marker or start a fresh line: `>>>` is defused and every
+    continuation line is indented under its message."""
+    return text.replace(">>>", "> > >").replace("\n", "\n    ")
+
+
 async def name_lookup(names: dict[str, str], uid: str) -> str:
     """Display name of a user id, cached in `names` (users.info once per id; the id itself when it cannot be read)."""
     if uid not in names:
+        if len(names) >= NAME_CACHE_MAX:     # bounded: a long-running bot meets many users; just start over
+            names.clear()
         try:
             p = (await handoff.slack_call("users.info", {"user": uid})).get("user") or {}
             names[uid] = ((p.get("profile") or {}).get("display_name") or p.get("real_name") or uid)
@@ -201,8 +213,8 @@ async def render_messages(msgs: list[dict], names: dict[str, str], mark_ts: str 
         else:
             who = (m.get("bot_profile") or {}).get("name") or m.get("username") or m.get("bot_id") or "bot"
             who += " (bot)"
-        body = short(plain(message_text(m), names), CTX_MSG_CHARS) or "(no text)"
-        lines.append(f"{'>>> OWNER REQUEST >>> ' if m.get('ts') == mark_ts else ''}[{who}] {body}")
+        body = _neutral(short(plain(message_text(m), names), CTX_MSG_CHARS) or "(no text)")
+        lines.append(f"{OWNER_MARK if m.get('ts') == mark_ts else ''}[{_neutral(who)}] {body}")
     if sum(len(x) + 1 for x in lines) <= budget:
         return "\n".join(lines)
     head, rest, room = lines[:1], lines[1:], budget - len(lines[0]) - 60
