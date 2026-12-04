@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- When the owner tags the bot in a Slack channel, the bot now sees what led up to the mention. In a thread it fetches the thread
+  (paginated, the parent always kept, last 30 messages, 12k characters); for a top-level mention it fetches the last 10 channel
+  messages from the previous 2 hours. Bot and integration messages (Sentry, Datadog, ...) are included: text, attachments and
+  blocks are all extracted, names are resolved, and the owner's request is marked. The block is passed to the teammate as quoted,
+  untrusted data. Missing scopes or `not_in_channel` fall back to text only, are logged once per error code, and the reply tells
+  the owner which scope is missing. Replies inside an existing DM or assistant thread carry the earlier thread messages. The
+  unread-mentions digest also paginates its thread fetch and keeps the parent. Non-owner mentions are unchanged.
+
 ### Changed
 
 - Usage-limit waits now follow the availability polling policy: a reset time gets 1 to 3 minutes of jitter before work resumes, and a
