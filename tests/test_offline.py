@@ -66,14 +66,14 @@ os.environ["WORKBOT_ALWAYS_ON"] = "0"   # the pre-existing tests describe the 09
 
 from claude_agent_sdk import ResultMessage  # noqa: E402
 
-import bot as botmod  # noqa: E402
-import config  # noqa: E402
+from friday import bot as botmod  # noqa: E402
+from friday import config  # noqa: E402
 config.RESTORE_BRANCH = ""   # no test redeploys anything; the restore test switches it on with a fake deploy
-import prs  # noqa: E402
-from db import Store  # noqa: E402
-from digest import render_digest  # noqa: E402
-from gate import needs_gate  # noqa: E402
-from trailer import find_pr_url, parse_trailer  # noqa: E402
+from friday import prs  # noqa: E402
+from friday.db import Store  # noqa: E402
+from friday.digest import render_digest  # noqa: E402
+from friday.safety.gate import needs_gate  # noqa: E402
+from friday.trailer import find_pr_url, parse_trailer  # noqa: E402
 
 
 async def _no_merge_state(url):    # check_prs runs scan_conflicts: never let a test reach gh
@@ -148,7 +148,7 @@ async def fin(b, turn, task, prev, out, stop=False):
     await b.finish_turn(s, turn, task, prev, out)
 
 
-import config as _cfg0
+from friday import config as _cfg0
 _cfg0.JIRA_REVIEW_MOVE = False   # tests for the original three hand-off steps; the move step has its own test
 PASSED, FAILED = [], []
 
@@ -662,7 +662,7 @@ async def test_send_path_and_tools():
 
 @test
 def test_prompt_contents():
-    from prompts import work_rules
+    from friday.prompts import work_rules
     r = work_rules()
     for needle in ("WORKBOT: repo=", "send_photo", "login.sh", "3000", "3001", "ask_human", "Never merge a PR"):
         assert needle in r, needle
@@ -676,7 +676,7 @@ CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 @test
 def test_dev_autoallow_list():
-    import devpolicy
+    from friday.safety import devpolicy
     A = lambda c, cwd=None: devpolicy.dev_allowed("Bash", {"command": c}, cwd)  # noqa: E731
     allowed = [
         f"{DS}/deploy.sh dev1 alice feature/x build", f"cd {DS} && ./deploy.sh dev2 alice feature/x",
@@ -825,7 +825,7 @@ async def test_jira_sync_drops_tickets_that_left_the_board():
 
 @test
 def test_gate_ignores_heredoc_bodies():
-    import gate
+    from friday.safety import gate
     body = "cat > /tmp/b.md <<'EOF'\nWe no longer `gh pr comment`; a crash lost it\nEOF\n"
     assert not gate.bash_needs_gate(body + "gh pr create --draft --base main --body-file /tmp/b.md", "work")
     assert gate.bash_needs_gate(body + "gh pr create --base main --body-file /tmp/b.md", "work")
@@ -855,7 +855,7 @@ async def test_auth_failure_reconnects_and_retries():
 
 @test
 async def test_deploy_locks_flow():
-    import targets
+    from friday.safety import targets
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         for t in ("A-1", "B-2", "C-3"):
@@ -926,19 +926,20 @@ def test_stop_hook_guard_and_options_env():
     import subprocess
     with tempfile.TemporaryDirectory() as d:
         db = str(Path(d) / "g.db")
-        guard = str(Path(botmod.HOME) / "deploy_guard.sh")
+        guard = str(Path(botmod.HOME) / "scripts" / "deploy_guard.sh")
+        shim = str(Path(botmod.HOME) / "deploy_guard.sh")
 
-        def run(task, *a):
+        def run(task, *a, exe=guard):
             env = dict(os.environ, WORKBOT_DB=db, WORKBOT_TASK=task)
-            return subprocess.run([guard, *a], env=env, capture_output=True, text=True).returncode
+            return subprocess.run([exe, *a], env=env, capture_output=True, text=True).returncode
         assert run("A-1", "dev1", "alice") == 0   # free: claims it for A-1
-        assert run("A-1", "dev1", "alice") == 0   # same task
+        assert run("A-1", "dev1", "alice", exe=shim) == 0   # same task via root compatibility shim
         assert run("B-2", "dev1", "alice") == 1   # held by another task: hook must skip the deploy
         assert run("B-2", "dev1", "worker") == 0
         b = new_bot(Path(d))
         env = b.work_options(b.make_session("ABC-5")).env
         assert env["WORKBOT_TASK"] == "ABC-5" and env["WORKBOT_DB"] == str(b.store.path)
-        assert env["WORKBOT_DEPLOY_GUARD"] == str(Path(botmod.HOME) / "deploy_guard.sh")
+        assert env["WORKBOT_DEPLOY_GUARD"] == str(Path(botmod.HOME) / "scripts" / "deploy_guard.sh")
         o = b.work_options(b.make_session("chat"))
         assert o.permission_mode == "bypassPermissions" and o.can_use_tool is None and o.allowed_tools == []   # shadowed under bypass
         assert o.hooks["PreToolUse"][0].hooks, "the gate hook must stay installed"
@@ -956,16 +957,17 @@ def test_hours_and_wakeup_files():
     import plistlib
     if "WORKBOT_QUIT_HOUR" not in os.environ:
         assert botmod.QUIT_HOUR == 17
-    main = plistlib.loads((Path(botmod.HOME) / "com.workbot.plist").read_bytes())
-    wake = plistlib.loads((Path(botmod.HOME) / "com.workbot.wakeup.plist").read_bytes())
+    main = plistlib.loads((Path(botmod.HOME) / "launchd" / "com.workbot.plist").read_bytes())
+    wake = plistlib.loads((Path(botmod.HOME) / "launchd" / "com.workbot.wakeup.plist").read_bytes())
     assert "StartCalendarInterval" not in main            # the main plist is always-on now (see test_always_on_config_and_launchd_plist)
     for plist, hh, mm in ((wake, 7, 0),):
         iv = plist["StartCalendarInterval"]
         assert sorted(x["Weekday"] for x in iv) == [1, 2, 3, 4, 5]
         assert all((x["Hour"], x["Minute"]) == (hh, mm) for x in iv)
-    sh = (Path(botmod.HOME) / "wakeup.sh").read_text()
-    assert "bot.py --gate" in sh and "logs/wakeup.log" in sh and os.access(Path(botmod.HOME) / "wakeup.sh", os.X_OK)
-    wk = (Path(botmod.HOME) / "wakeup.py").read_text()
+    sh = (Path(botmod.HOME) / "scripts" / "wakeup.sh").read_text()
+    assert "python -m friday --gate" in sh and "logs/wakeup.log" in sh and os.access(Path(botmod.HOME) / "scripts" / "wakeup.sh", os.X_OK)
+    assert os.access(Path(botmod.HOME) / "wakeup.sh", os.X_OK) and "scripts/wakeup.sh" in (Path(botmod.HOME) / "wakeup.sh").read_text()
+    wk = (Path(botmod.HOME) / "friday" / "wakeup.py").read_text()
     assert 'MODEL = "claude-haiku-5-5"' in wk and "setting_sources=[]" in wk and "tools=[]" in wk
 
 
@@ -983,7 +985,7 @@ def git_repo(base: Path, name: str, worktree: str | None = None) -> Path:
 
 @test
 def test_repoguard_detection():
-    import repoguard
+    from friday.safety import repoguard
     with tempfile.TemporaryDirectory() as d:
         d = Path(d).resolve()
         git_repo(d, "acme-frontend", worktree="wt-frontend")
@@ -1050,7 +1052,7 @@ async def test_plan_and_multirepo_enforcement():
         assert len(b.tg.sent) == n and b.approved_repos("T-6") == {"alpha", "beta"}
         assert (await b.propose_plan(b.make_session("T-5"), [], "x")).startswith("error")
         # prompts carry the rule; triage schema + digest carry repos
-        from prompts import TRIAGE_SCHEMA, initial_prompt
+        from friday.prompts import TRIAGE_SCHEMA, initial_prompt
         assert "propose_plan" in initial_prompt("T-1", "adhoc", "t", {"description": "x"})
         assert "propose_plan" in initial_prompt("J-1", "jira", "t", {})
         assert TRIAGE_SCHEMA["properties"]["tickets"]["items"]["properties"]["repos"]["type"] == "array"
@@ -1224,7 +1226,7 @@ async def test_rate_limit_pause_and_requeue():
 @test
 def test_network_failure_classifier():
     import httpx
-    import netcheck as nc
+    from friday import netcheck as nc
     for t in ("API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)", "connect ECONNREFUSED 1.2.3.4:443",
               "read ECONNRESET", "ETIMEDOUT", "Claude Code couldn't reach Anthropic to load your organization's settings (could not connect)"):
         assert nc.is_network_failure(t), t
@@ -1326,7 +1328,7 @@ async def test_first_turn_gets_the_task_description():
 
 @test
 def test_rules_memory_and_help():
-    from prompts import work_rules
+    from friday.prompts import work_rules
     r = work_rules()
     for needle in (config.claude_project_dir() + "/memory/", "MEMORY.md", "feedback_<slug>.md",
                    "UPDATE an existing memory", "Only durable", "propose_plan", "report_progress"):
@@ -1399,7 +1401,7 @@ async def test_triage_cards():
 @test
 async def test_morning_housekeeping():
     import subprocess
-    import morning
+    from friday import morning
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d).resolve()
 
@@ -1493,7 +1495,7 @@ async def test_help_lists_stage_b_commands():
 
 @test
 async def test_bypass_nothing_prod_like_asks():
-    import devpolicy
+    from friday.safety import devpolicy
     assert not hasattr(devpolicy, "prod_catch")          # removed from the decision path entirely
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
@@ -1530,7 +1532,7 @@ SID = "a1b2c3d4-0000-4000-8000-000000000001"
 
 
 def make_session_file(root: Path, work: Path) -> Path:
-    import attach
+    from friday import attach
     f = attach.session_file(work, SID, root)
     f.parent.mkdir(parents=True, exist_ok=True)
     cwds = [work, work / ".worktrees", work / "deploy-scripts" / "config", work / ".worktrees" / "alpha-feat", work / "beta" / "src",
@@ -1549,7 +1551,7 @@ def make_session_file(root: Path, work: Path) -> Path:
 
 @test
 async def test_attach_session():
-    import attach
+    from friday import attach
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d).resolve()
         work, proj = dd / "code", dd / "projects"
@@ -1624,7 +1626,7 @@ async def test_attach_session():
 
 @test
 async def test_attached_oneoff_startup_step_and_resume_fallback():
-    import attach
+    from friday import attach
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d).resolve()
         work, proj = dd / "code", dd / "projects"
@@ -1692,7 +1694,7 @@ async def test_chat_on_triaged_ticket_marks_it_working():
 
 @test
 def test_gate_draft_pr_with_quoted_heredoc_body():
-    import gate
+    from friday.safety import gate
     body = "--body \"$(cat <<'EOF'\n## Fix\nuse `x` (a; b) | c\nEOF\n)\""
     cmd = f"cd wt && gh pr list --head b --json url | cat; gh pr create --draft --base main --title \"T\" {body} 2>&1 | tail -2"
     assert not gate.bash_needs_gate(cmd, "chat")
@@ -1702,7 +1704,7 @@ def test_gate_draft_pr_with_quoted_heredoc_body():
 
 @test
 async def test_power_guard_lid_awake_only_on_ac():
-    import power
+    from friday import power
     assert power.parse_batt("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t80%; charging") == (True, 80)
     assert power.parse_batt("Now drawing from 'Battery Power'\n -InternalBattery-0\t44%; discharging") == (False, 44)
     assert not power.parse_therm("Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded")
@@ -1780,8 +1782,8 @@ async def test_power_guard_lid_awake_only_on_ac():
 
 @test
 async def test_handoff_upload_is_off_by_default():
-    import handoff
-    import config as _cfg
+    from friday import handoff
+    from friday import config as _cfg
     assert _cfg.SLACK_TEST_NOTES is False
     assert await handoff.upload_notes(None, "ABC-1", {"channel": "C1", "ts": "1.2"}) is False
 
@@ -1802,7 +1804,7 @@ def test_turn_cost_is_delta_of_cumulative_total():
 
 # ───────────────────────── the conversational teammate ─────────────────────────
 
-import teammate  # noqa: E402
+from friday import teammate  # noqa: E402
 from claude_agent_sdk import AssistantMessage, TextBlock, ToolUseBlock  # noqa: E402
 
 
@@ -2076,7 +2078,7 @@ async def test_team_answer_question_and_decide_card_resolve_the_right_futures():
 
 @test
 async def test_slot_release_redeploys_main_unless_someone_is_waiting():
-    import targets
+    from friday.safety import targets
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         seed_state(b)
@@ -2209,7 +2211,7 @@ async def test_team_status_lines_are_captured_but_cards_are_sent():
 
 @test
 def test_team_guard_read_only_bash_and_secret_files():
-    import targets
+    from friday.safety import targets
     host = sorted(targets.dev_api_hosts())[0] if targets.dev_api_hosts() else "dev1.example"
     alias = sorted(targets.dev_ssh_aliases())[0]
     ok = ["git status", "git -C /x log --oneline -5", "git diff main...HEAD --stat | head -50", "git branch --list 'feature/*'",
@@ -2252,7 +2254,8 @@ async def test_team_options_and_hook():
         assert o.tools == ["Read", "Grep", "Glob", "Bash"] and "Edit" in o.disallowed_tools and "Write" in o.disallowed_tools
         assert list(o.mcp_servers) == ["team"] and o.env["WORKBOT_TASK"] == "TEAM"
         sp = o.system_prompt
-        assert sp["preset"] == "claude_code" and sp["append"] == __import__("prompts").team_rules()
+        from friday import prompts as _prompts
+        assert sp["preset"] == "claude_code" and sp["append"] == _prompts.team_rules()
         assert "junior software engineer on the acme team" in sp["append"] and "Hinglish" in sp["append"]
         for needle in ("never say", "NEVER edit code", "Jira is read-only", "answer_question", "decide_card", "Default to action",
                        "no prod access", "multi-repo plans", "Never paste secrets"):
@@ -2394,7 +2397,7 @@ async def test_team_cost_delta_tool_calls_errors_and_rate_limit():
 
 @test
 async def test_team_housekeeping_inbox_and_signoff_and_help():
-    import morning
+    from friday import morning
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
         inbox = d / "inbox"
@@ -2423,14 +2426,14 @@ async def test_team_housekeeping_inbox_and_signoff_and_help():
         h = b.tg.last()
         assert "Just talk to me normally" in h and "only shortcuts" in h and "voice" not in h.lower()
         # task sessions' rules ask for phone-sized first-person summaries
-        from prompts import work_rules
+        from friday.prompts import work_rules
         r = work_rules()
         assert "read on a phone by your lead" in r and "first person" in r and "plain language" in r
 
 
 @test
 def test_voice_and_user_facing_templates_sound_like_one_teammate():
-    import prompts
+    from friday import prompts
     src = Path(botmod.__file__).read_text()
     for old in ("workbot up", "turn setup failed", "[{tid}]", "[{task_id}]", "rate limited:", "(position {", "left the home network: pausing"):
         assert old not in src, old
@@ -2531,13 +2534,14 @@ def test_always_on_config_and_launchd_plist():
         env = {k: v for k, v in os.environ.items() if k != "WORKBOT_ALWAYS_ON"}
         if val is not None:
             env["WORKBOT_ALWAYS_ON"] = val
-        out = subprocess.run([sys.executable, "-c", "import config; print(config.ALWAYS_ON)"], cwd=root, env=env, capture_output=True, text=True)
+        out = subprocess.run([sys.executable, "-c", "from friday import config; print(config.ALWAYS_ON)"], cwd=root, env=env, capture_output=True, text=True)
         assert out.stdout.strip() == want, (val, out.stdout, out.stderr)
-    plist = plistlib.loads((root / "com.workbot.plist").read_bytes())
+    plist = plistlib.loads((root / "launchd" / "com.workbot.plist").read_bytes())
     assert plist["RunAtLoad"] is True and plist["KeepAlive"] == {"SuccessfulExit": False} and plist["ThrottleInterval"] == 30
-    assert "StartCalendarInterval" not in plist and plist["ProgramArguments"] == ["__FRIDAY_DIR__/run.sh"]
-    run_sh = (root / "run.sh").read_text()
-    assert "exec /usr/bin/caffeinate" in run_sh and "bot.py" in run_sh and os.access(root / "run.sh", os.X_OK)
+    assert "StartCalendarInterval" not in plist and plist["ProgramArguments"] == ["__FRIDAY_DIR__/scripts/run.sh"]
+    run_sh = (root / "scripts" / "run.sh").read_text()
+    assert "exec /usr/bin/caffeinate" in run_sh and "python -m friday" in run_sh and os.access(root / "scripts" / "run.sh", os.X_OK)
+    assert os.access(root / "run.sh", os.X_OK) and "scripts/run.sh" in (root / "run.sh").read_text()
     for doc in ("README.md", ".env.example"):
         assert "WORKBOT_ALWAYS_ON" in (root / doc).read_text(), doc
 
@@ -2545,8 +2549,8 @@ def test_always_on_config_and_launchd_plist():
 
 # ───────────────────────── single-writer guard, resume leaf, empty turns, background jobs ─────────────────────────
 
-import sessions  # noqa: E402
-import termguard  # noqa: E402
+from friday import sessions  # noqa: E402
+from friday.safety import termguard  # noqa: E402
 from claude_agent_sdk import TaskNotificationMessage, TaskStartedMessage, TaskUpdatedMessage  # noqa: E402
 
 
@@ -2614,7 +2618,7 @@ async def test_terminal_guard_holds_notifies_once_releases_and_override():
         assert "HELD because you have the session open in a terminal" in teammate.render_snapshot(b) and "T-1 since" in teammate.render_snapshot(b)
         await b.on_command("/status")
         assert "held (session open in a terminal): T-1" in b.tg.last()
-        import digest as _dg
+        from friday import digest as _dg
         assert "held: session open in a terminal: T-1" in _dg.render_status(b.store)
         # still open at the 30s re-check: nothing happens; closed: released automatically, said so, turn runs
         assert await b.release_terminal_holds() == [] and "T-1" in b.term_hold
@@ -2737,7 +2741,7 @@ async def test_ship_from_pr_open_with_note_and_paused_notice():
 
 @test
 def test_draft_pr_create_needs_no_card_in_any_turn():
-    from gate import needs_gate
+    from friday.safety.gate import needs_gate
     B = lambda c, k="work": needs_gate("Bash", {"command": c}, k, "feature/x")  # noqa: E731
     assert not B("gh pr create --draft --base main --title 'x' --body-file /tmp/b.md")
     assert not B("cd r; git push -u origin feature/x 2>&1 | tail -1; gh pr create -d --base main --title 'a b' --body-file /tmp/x.md 2>&1 | tail -1")
@@ -2764,7 +2768,7 @@ async def test_account_switch_lifts_usage_pause_and_reconnects():
 @test
 def test_task_prs_collected_from_pr_create_output_and_reports():
     from claude_agent_sdk import ToolResultBlock, ToolUseBlock, UserMessage
-    import portal
+    from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         b.store.create_task("T-1", "adhoc", "t", status="working")
@@ -2840,7 +2844,7 @@ async def test_resume_starts_at_the_latest_leaf_logged_with_plain_resume_fallbac
         work.mkdir()
         b = new_bot(dd)
         b.work_dir, b.projects_root = work, proj
-        import attach
+        from friday import attach
         write_tx(attach.session_file(work, "sess-9", proj), FORKED)
         b.store.create_task("T-1", "adhoc", "x", status="review")
         b.store.update("T-1", session_id="sess-9", started_at="2026-11-04 09:00:00")
@@ -2874,7 +2878,7 @@ async def test_resume_starts_at_the_latest_leaf_logged_with_plain_resume_fallbac
 
 
 def continue_prompt_(tid):
-    from prompts import continue_prompt
+    from friday.prompts import continue_prompt
     return continue_prompt(tid)
 
 
@@ -2970,7 +2974,7 @@ async def test_background_agent_keeps_the_session_open_until_it_finishes():
             assert b.busy and "waiting on 1 background job" in teammate.render_snapshot(b)
             await b.on_command("/status")
             assert "waiting on 1 background job(s)" in b.tg.last()
-            import digest as _dg
+            from friday import digest as _dg
             assert "waiting on background jobs: T-1" in _dg.render_status(b.store)
             await asyncio.sleep(0.3)
             assert sess.bg_waiting and cl.connected                                                       # still waiting, not closed after idle
@@ -3139,7 +3143,7 @@ async def test_dead_job_notifications_get_an_explicit_rerun_prompt_not_a_silent_
 
 @test
 def test_work_rules_prefer_foreground_and_dead_jobs_prompt():
-    from prompts import dead_jobs_prompt, work_rules
+    from friday.prompts import dead_jobs_prompt, work_rules
     r = work_rules()
     assert "# Background work" in r and "Agent` without `run_in_background" in r and "same turn" in r.lower() and "Never end a turn while background jobs" in r
     p = dead_jobs_prompt(["[a1] local_agent: port tools", "[b2] local_bash: next dev"])
@@ -3225,7 +3229,7 @@ async def test_cost_baseline_per_session_survives_resume_and_probe_numbers():
 
 @test
 async def test_running_marker_status_and_always_on_wording():
-    import digest as dg
+    from friday import digest as dg
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         b.store.create_task("ABC-1557", "jira", "slack errors", {"description": "x"}, status="review")
@@ -3280,7 +3284,7 @@ async def test_running_marker_status_and_always_on_wording():
 
 @test
 def test_tgformat_bold_italic_code_link_heading_bullets():
-    import tgformat as tf
+    from friday.chat import tgformat as tf
     r = tf.render("# Title\n**Done** and *soft* and _also_ `x < y` [docs](https://a.b/c?d=1&e=2)\n- one\n* two\n  - nested")
     assert r.startswith("<b>Title</b>\n")
     assert "<b>Done</b>" in r and "<i>soft</i>" in r and "<i>also</i>" in r and "<code>x &lt; y</code>" in r
@@ -3290,7 +3294,7 @@ def test_tgformat_bold_italic_code_link_heading_bullets():
 
 @test
 def test_tgformat_table_becomes_bullet_lines():
-    import tgformat as tf
+    from friday.chat import tgformat as tf
     r = tf.render("| Service | Lost | Dupes | Mem | Verdict |\n|---|---|---|---|---|\n| `tools` | 0 | 5 | 27 MiB | Pass |\n| agg | 1 | 0 | 3 MiB | Fail |")
     assert r == "• <code>tools</code>: lost 0, dupes 5, mem 27 MiB, Pass\n• agg: lost 1, dupes 0, mem 3 MiB, Fail", r
     assert "|" not in r and "<pre>" not in r
@@ -3298,7 +3302,7 @@ def test_tgformat_table_becomes_bullet_lines():
 
 @test
 def test_tgformat_underscores_and_ids_are_not_italic():
-    import tgformat as tf
+    from friday.chat import tgformat as tf
     for t in ("acme_cronjob and SLACK_ERROR_WEBHOOK", "T-3 job_aggregator_v2 ABC-1558", "a * b * c", "src/*.py and *.ts"):
         assert "<i>" not in tf.render(t), t
     assert tf.render("acme_cronjob") == "acme_cronjob"
@@ -3308,7 +3312,7 @@ def test_tgformat_underscores_and_ids_are_not_italic():
 
 @test
 def test_tgformat_escapes_html_and_fences():
-    import tgformat as tf
+    from friday.chat import tgformat as tf
     assert tf.render("a < b & c > d <ok>") == "a &lt; b &amp; c &gt; d &lt;ok&gt;"
     r = tf.render("before\n```py\nif a<b: **x** & y\n```\nafter **b**")
     assert r == "before\n<pre>if a&lt;b: **x** &amp; y</pre>\nafter <b>b</b>", r
@@ -3318,7 +3322,7 @@ def test_tgformat_escapes_html_and_fences():
 @test
 def test_tgformat_chunks_on_lines_and_never_split_tags():
     import re
-    import tgformat as tf
+    from friday.chat import tgformat as tf
     text = "\n".join(f"- **item {i}** with `code_{i}` & <x>" for i in range(400))
     parts = tf.html_chunks(text)
     assert len(parts) > 1
@@ -3341,7 +3345,7 @@ def test_tgformat_chunks_on_lines_and_never_split_tags():
 
 @test
 def test_tgformat_plain_fallback_strips_symbols():
-    import tgformat as tf
+    from friday.chat import tgformat as tf
     p = tf.to_plain("# Head\n**Done** `x` _y_ [d](https://a.b)\n- a & b <c>\n| h | v |\n|---|---|\n| k | 1 |\n```\ncode\n```")
     assert p == "Head\nDone x y d (https://a.b)\n• a & b <c>\n• k: v 1\ncode", p
 
@@ -3349,7 +3353,7 @@ def test_tgformat_plain_fallback_strips_symbols():
 @test
 async def test_telegram_html_send_falls_back_to_plain_and_never_logs_token():
     import logging
-    import tgapi
+    from friday.chat import tgapi
     tg = tgapi.Telegram("TEST-TOKEN-NOT-REAL", 1)
     sent: list[dict] = []
 
@@ -3603,7 +3607,7 @@ async def test_report_progress_storage_and_active_time():
 
 @test
 def test_portal_eta_math():
-    import portal
+    from friday.web import portal
     H = 3600_000
     assert portal.eta_ms(40, 2 * H) == 3 * H and portal.eta_ms(50, H) == H and portal.eta_ms(90, 9 * H) == H
     assert portal.eta_ms(None, H) is None and portal.eta_ms(0, H) is None and portal.eta_ms(100, H) is None and portal.eta_ms(40, 0) is None
@@ -3630,7 +3634,7 @@ async def http(port, method, path, body=None, token=None, host="127.0.0.1"):
 
 @test
 async def test_portal_http_state_auth_and_write_endpoints():
-    import portal
+    from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = new_bot(dd)
@@ -3694,7 +3698,7 @@ async def test_portal_http_state_auth_and_write_endpoints():
 
 @test
 async def test_portal_busy_port_is_a_warning_not_a_crash():
-    import portal
+    from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         busy = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
@@ -3723,8 +3727,8 @@ def test_handoff_button_only_with_prs():
 
 @test
 async def test_handoff_idempotent_and_partial():
-    import handoff
-    import jira
+    from friday import handoff
+    from friday import jira
     A, B_, C = (f"https://github.com/o/r/pull/{n}" for n in (11, 12, 13))
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
@@ -3787,7 +3791,7 @@ async def test_handoff_idempotent_and_partial():
 
 @test
 async def test_handoff_tap_runs_in_background_once():
-    import handoff
+    from friday import handoff
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         b.store.create_task("ABC-2", "jira", "x", status="pr_open")
@@ -3860,7 +3864,7 @@ class FakeSlack:
 
 
 def slack_env(fs, **kw):
-    import handoff
+    from friday import handoff
     cfg = {"SLACK_BOT_TOKEN": "x", "SLACK_HANDOFF_CHANNEL": "C0123456", "SLACK_REVIEWER": "U999", "SLACK_TARGET": "channel",
            "SLACK_CUSTOM_NAME": True, "SLACK_OWNER": "", "SLACK_APP_TOKEN": "", "SLACK_PR_POST": True, **kw}
 
@@ -3904,9 +3908,9 @@ async def _handoff_upload_body(handoff, jira):
 
 @test
 async def test_handoff_records_post_username_upload_and_stays_idempotent():
-    import handoff
-    import jira
-    import config as _cfg
+    from friday import handoff
+    from friday import jira
+    from friday import config as _cfg
     _old_notes, _cfg.SLACK_TEST_NOTES = _cfg.SLACK_TEST_NOTES, True       # upload is opt-in; this test covers it
     try:
         await _handoff_upload_body(handoff, jira)
@@ -3915,8 +3919,8 @@ async def test_handoff_records_post_username_upload_and_stays_idempotent():
 
 @test
 async def test_handoff_dedupe_remembers_existing_post_ts_and_skips_upload_without_text():
-    import handoff
-    import jira
+    from friday import handoff
+    from friday import jira
     A = "https://github.com/o/r/pull/31"
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); fs = FakeSlack()
@@ -3933,8 +3937,8 @@ async def test_handoff_dedupe_remembers_existing_post_ts_and_skips_upload_withou
 
 @test
 async def test_handoff_joins_public_channel_once_on_not_in_channel_and_dm_mode():
-    import handoff
-    import jira
+    from friday import handoff
+    from friday import jira
     A = "https://github.com/o/r/pull/41"
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); fs = FakeSlack()
@@ -3969,8 +3973,8 @@ async def test_handoff_joins_public_channel_once_on_not_in_channel_and_dm_mode()
 
 @test
 async def test_handoff_posts_nothing_to_slack_by_default():
-    import handoff
-    import jira
+    from friday import handoff
+    from friday import jira
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); fs = FakeSlack()
         b.store.create_task("ABC-9", "jira", "x", status="pr_open")
@@ -3982,8 +3986,8 @@ async def test_handoff_posts_nothing_to_slack_by_default():
 
 @test
 async def test_portal_jira_board_view_joins_tasks_caches_and_validates_key():
-    import jira
-    import portal
+    from friday import jira
+    from friday.web import portal
     calls = {"n": 0}
 
     async def snap():
@@ -4023,7 +4027,7 @@ async def test_portal_jira_board_view_joins_tasks_caches_and_validates_key():
 
 @test
 def test_slackchat_text_ids_and_blocks():
-    import slackchat as sc
+    from friday.chat import slackchat as sc
     assert sc.id_to_ts(sc.ts_to_id("1733150000.123456")) == "1733150000.123456" and sc.ts_to_id("1733150000.5") == 1733150000500000
     assert sc.to_mrkdwn("**Done** - see [PR](https://x.io/p) & `a<b`\n- one\n# Head") == "*Done* - see <https://x.io/p|PR> &amp; `a<b`\n• one\n*Head*"
     assert sc.to_mrkdwn("```\n**x** <y>\n```") == "```\n**x** <y>\n```"                  # code is left alone
@@ -4037,7 +4041,7 @@ def test_slackchat_text_ids_and_blocks():
 
 @test
 async def test_handed_off_without_slack_post_means_all_steps_ran_and_none_failed():
-    import config as _cfg
+    from friday import config as _cfg
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         seed_state(b)
@@ -4058,8 +4062,8 @@ async def test_handed_off_without_slack_post_means_all_steps_ran_and_none_failed
 
 
 async def test_slackchat_assistant_thread_prompts_and_unmapped_thread_is_team():
-    import handoff
-    import slackchat as sc
+    from friday import handoff
+    from friday.chat import slackchat as sc
     calls = []
 
     async def fake(method, params=None, *, post=False):
@@ -4081,9 +4085,9 @@ async def test_slackchat_assistant_thread_prompts_and_unmapped_thread_is_team():
 
 
 async def test_slackchat_sends_edits_and_feeds_updates_like_telegram():
-    import handoff
-    import slackchat as sc
-    import slackio
+    from friday import handoff
+    from friday.chat import slackchat as sc
+    from friday.chat import slackio
     calls = []
 
     async def fake(method, params=None, *, post=False):
@@ -4122,7 +4126,7 @@ async def test_slackchat_sends_edits_and_feeds_updates_like_telegram():
         assert cb["data"] == "k:J-1:done" and cb["message"]["text"] == "card" and cb["message"]["message_id"] == sc.ts_to_id("99.000001")
         assert await chat.updates(None, timeout=0) == []
         # routing in SlackIO: only the owner's DM becomes chat; others go the old way
-        import config as _c
+        from friday import config as _c
         old_chat, _c.CHAT = _c.CHAT, "slack"
         try:
             async def bu(): return "UBOT"
@@ -4138,7 +4142,7 @@ async def test_slackchat_sends_edits_and_feeds_updates_like_telegram():
 
 
 def test_testing_section_and_pick_notes():
-    import handoff
+    from friday import handoff
     t = "Summary\n\n## Testing\n- a\n- b\n### sub\nmore\n\n## Next\nz"
     assert handoff.testing_section(t) == "## Testing\n- a\n- b\n### sub\nmore"
     assert handoff.testing_section("**Testing**\nran it\n\n## Other\nx").startswith("**Testing**\nran it")
@@ -4157,7 +4161,7 @@ def test_testing_section_and_pick_notes():
 
 @test
 async def test_slack_sync_status_update_thread_note_reactions_and_no_duplicates():
-    import handoff
+    from friday import handoff
     A, B_ = "https://github.com/o/r/pull/51", "https://github.com/o/r/pull/52"
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); fs = FakeSlack()
@@ -4200,7 +4204,7 @@ async def test_slack_sync_status_update_thread_note_reactions_and_no_duplicates(
 
 @test
 async def test_slack_sync_already_reacted_ok_failures_retry_and_reviewer_reaction_notified_once():
-    import handoff
+    from friday import handoff
     A = "https://github.com/o/r/pull/61"
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); fs = FakeSlack()
@@ -4301,7 +4305,7 @@ async def test_multi_pr_task_closes_only_when_all_prs_merged():
 
 @test
 async def test_conflict_watcher_queues_one_turn_and_limits_attempts():
-    from prompts import CONFLICT_HEAD
+    from friday.prompts import CONFLICT_HEAD
     A, B_, C = (f"https://github.com/o/r/pull/{n}" for n in (81, 82, 83))
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
@@ -4349,7 +4353,7 @@ async def test_conflict_watcher_queues_one_turn_and_limits_attempts():
 
 @test
 async def test_conflict_turn_restores_status_and_skips_busy_and_merged():
-    from prompts import CONFLICT_HEAD
+    from friday.prompts import CONFLICT_HEAD
     A = "https://github.com/o/r/pull/91"; M = "https://github.com/o/r/pull/92"
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
@@ -4431,7 +4435,7 @@ def test_slack_pr_view_state_mapping():
 
 
 def sio_bot(d):
-    import slackio
+    from friday.chat import slackio
     b = new_bot(Path(d))
     b.team_in = []
     b.team.submit = lambda text, via="text", quote=None, path=None, origin=None: b.team_in.append((text, via, origin))
@@ -4444,7 +4448,7 @@ def sio_bot(d):
 
 
 def test_slackio_event_filtering():
-    import slackio
+    from friday.chat import slackio
     ok = {"type": "message", "channel_type": "im", "user": "U1", "text": "hi", "channel": "D1", "ts": "1.1"}
     assert slackio.event_of(ok, "UBOT") == {"user": "U1", "text": "hi", "channel": "D1", "dm": True, "thread_ts": None}
     for bad in ({"bot_id": "B1"}, {"subtype": "message_changed"}, {"user": "UBOT"}, {"channel_type": "channel"}, {"text": ""}, {"type": "reaction_added"}):
@@ -4456,8 +4460,8 @@ def test_slackio_event_filtering():
 
 @test
 async def test_slackio_access_control_owner_routed_others_read_only():
-    import handoff
-    import slackio
+    from friday import handoff
+    from friday.chat import slackio
     ids = itertools.count()
     with tempfile.TemporaryDirectory() as d:
         b = sio_bot(d); fs = FakeSlack(); sio = b.slackio
@@ -4503,8 +4507,8 @@ async def test_slackio_access_control_owner_routed_others_read_only():
 
 @test
 async def test_slackio_slash_command_access_and_teammate_reply_mirrored_to_origin():
-    import slackio
-    import teammate
+    from friday.chat import slackio
+    from friday import teammate
     with tempfile.TemporaryDirectory() as d:
         b = sio_bot(d); fs = FakeSlack(); sio = b.slackio
         resp = []
@@ -4542,7 +4546,7 @@ async def test_slackio_slash_command_access_and_teammate_reply_mirrored_to_origi
 async def test_slackio_off_without_tokens_ack_loop_backoff_and_no_secret_in_logs():
     import logging
 
-    import slackio
+    from friday.chat import slackio
     import websockets
     with tempfile.TemporaryDirectory() as d:
         b = sio_bot(d); sio = b.slackio
@@ -4599,7 +4603,7 @@ async def test_slackio_off_without_tokens_ack_loop_backoff_and_no_secret_in_logs
 # ── Slack mentions -> nudges, and the live trace ──
 @test
 async def test_mentions_pure_helpers():
-    import mentions
+    from friday.chat import mentions
     msgs = [{"ts": "2.0", "user": "U2", "text": "hey <@UME> look"}, {"ts": "1.0", "user": "U2", "text": "no mention"},
             {"ts": "3.0", "user": "UME", "text": "<@UME> self"}, {"ts": "4.0", "bot_id": "B1", "user": "U9", "text": "<@UME> bot"},
             {"ts": "5.0", "user": "U2", "subtype": "channel_join", "text": "<@UME> joined"}, {"ts": "1.5", "user": "U3", "text": "ping <@UME|me>"}]
@@ -4611,7 +4615,7 @@ async def test_mentions_pure_helpers():
 
 @test
 async def test_mentions_never_start_work_until_start_tap():
-    import mentions
+    from friday.chat import mentions
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); w = b.mentions
         now = time.time()
@@ -4686,7 +4690,7 @@ async def test_mention_callback_routes_through_bot():
 
 @test
 async def test_claudetrace_events_redaction_and_paging():
-    import claudetrace as ct
+    from friday import claudetrace as ct
     ents = [{"type": "queue-operation"}, {"type": "user", "timestamp": "2026-11-14T08:00:00Z", "message": {"content": "do the thing"}},
             {"type": "assistant", "timestamp": "2026-11-14T08:00:01Z", "message": {"content": [{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "On it. token=xxxxxxxxxxxx"}]}},
             {"type": "assistant", "timestamp": "2026-11-14T08:00:02Z", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls -la"}}]}},
@@ -4709,13 +4713,13 @@ async def test_claudetrace_events_redaction_and_paging():
 
 @test
 async def test_trace_portal_auth_command_and_link():
-    import portal
+    from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = new_bot(dd); b.projects_root = dd / "proj"
         b.store.create_task("ABC-7", "jira", "Seven", status="working")
         b.store.update("ABC-7", session_id="sess1")
-        import attach
+        from friday import attach
         f = attach.session_file(b.work_dir, "sess1", b.projects_root); f.parent.mkdir(parents=True)
         f.write_text(json.dumps({"type": "assistant", "timestamp": "2026-11-14T08:00:02Z", "message": {"content": [{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "echo hi"}}]}}) + "\n")
         p = portal.Portal(b, port=0, token_path=dd / "portal.token"); b.portal = p
@@ -4743,7 +4747,7 @@ async def test_trace_portal_auth_command_and_link():
 
 @test
 async def test_portal_steps_from_events():
-    import portal
+    from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); st = b.store
         st.create_task("T-5", "adhoc", "Investigate the bug", status="working")
@@ -4764,8 +4768,8 @@ async def test_portal_steps_from_events():
 
 @test
 async def test_handoff_label_uses_description_when_no_ticket_id():
-    import handoff
-    import jira as jira_mod
+    from friday import handoff
+    from friday import jira as jira_mod
     assert handoff.describe("Hydrated path: assign module severities for community scans (ABC-1581 follow-up)") == "Hydrated path, assign module severities for community scans"
     assert handoff.describe("one two three four five six seven eight nine ten") == "one two three four five six seven eight…"
     assert handoff.slack_text("U1", "T-3", ["L"], "Fix severities") == "<@U1> PR for Fix severities is ready for review.\nLinks are on the Jira ticket."
@@ -4790,8 +4794,8 @@ async def test_handoff_label_uses_description_when_no_ticket_id():
 
 @test
 async def test_handoff_leaves_closed_prs_out_of_jira_and_slack():
-    import handoff
-    import jira
+    from friday import handoff
+    from friday import jira
     A, B_ = "https://github.com/o/r/pull/71", "https://github.com/o/r/pull/70"
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
@@ -4828,8 +4832,8 @@ async def test_handoff_leaves_closed_prs_out_of_jira_and_slack():
 
 @test
 async def test_handoff_moves_ticket_to_review_and_skips_non_jira_tasks():
-    import handoff
-    import jira
+    from friday import handoff
+    from friday import jira
     A = "https://github.com/o/r/pull/81"
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
@@ -4879,7 +4883,7 @@ async def test_handoff_moves_ticket_to_review_and_skips_non_jira_tasks():
 
 @test
 async def test_done_tasks_with_open_prs_are_listed():
-    import portal
+    from friday.web import portal
     A, B_, C = (f"https://github.com/o/r/pull/{n}" for n in (91, 92, 93))
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); st = b.store
@@ -4908,7 +4912,7 @@ async def test_done_tasks_with_open_prs_are_listed():
 
 @test
 async def test_dashboard_actions():
-    import portal
+    from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d); b = new_bot(dd)
         for tid, status in (("T-1", "review"), ("T-2", "done"), ("ABC-30", "triaged")):
@@ -4994,7 +4998,7 @@ async def test_gh_retries_with_the_other_account_for_reads_and_writes():
 
 @test
 async def test_learn_writes_dedupes_and_feeds_new_tasks():
-    import learn
+    from friday import learn
     with tempfile.TemporaryDirectory() as d:
         root = Path(d) / "notes"
         assert learn.add_note("acme-frontend", "Run next dev on the fixed port 3001; never fall back to a free port.", "T-1", root)
@@ -5014,7 +5018,7 @@ async def test_learn_writes_dedupes_and_feeds_new_tasks():
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); L = b.learner; L.root = Path(d) / "notes"
         proj = Path(d) / "proj"; proj.mkdir(); b.projects_root = proj
-        import attach
+        from friday import attach
         b.store.create_task("T-9", "adhoc", "x", {"description": "x"}); b.store.update("T-9", session_id="S9")
         b.store.kv_set_json("approved_repos:T-9", ["acme-frontend"])
         lines = []
@@ -5046,7 +5050,7 @@ async def test_learn_writes_dedupes_and_feeds_new_tasks():
 
 @test
 async def test_attach_session_as_new_job_and_picker():
-    import attach
+    from friday import attach
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d).resolve()
         work, proj = dd / "code", dd / "projects"
@@ -5080,7 +5084,8 @@ async def test_attach_session_as_new_job_and_picker():
 
 @test
 def test_attach_in_use_ignores_background_shells_of_the_session():
-    import attach, subprocess as sp
+    import subprocess as sp
+    from friday import attach
     with tempfile.TemporaryDirectory() as d:
         f = Path(d) / f"{SID}.jsonl"
         f.write_text("{}\n")
@@ -5103,7 +5108,7 @@ def test_attach_in_use_ignores_background_shells_of_the_session():
 
 @test
 async def test_job_wait_parks_rechecks_quietly_and_resumes():
-    import trailer
+    from friday import trailer
     f, _ = trailer.parse_trailer("x\nWORKBOT: repo=none state=job_wait job=\"pg_restore on pgsql-dev\" check=30m")
     assert f["state"] == "job_wait" and f["job"] == "pg_restore on pgsql-dev" and f["check"] == "30m"
     with tempfile.TemporaryDirectory() as d:
@@ -5235,12 +5240,13 @@ def _guard(env_over: dict, db: str, *, drop: tuple = ()) -> "subprocess.Complete
     import subprocess
     env = {k: v for k, v in os.environ.items() if k not in drop}
     env.update(env_over, WORKBOT_DB=db, WORKBOT_TASK="A-1")
-    return subprocess.run([sys.executable, str(Path(botmod.HOME) / "deploy_guard.py"), "dev1", "alice"], env=env,
+    return subprocess.run([sys.executable, str(Path(botmod.HOME) / "friday" / "safety" / "deploy_guard.py"), "dev1", "alice"], env=env,
                           capture_output=True, text=True, timeout=60)
 
 
 _ALLOW_PROBE = r"""
-import devpolicy, targets, teammate
+from friday import teammate
+from friday.safety import devpolicy, targets
 curl = "curl -s https://api-alice.dev.example.com/api/v2/x"
 shot = "npx playwright screenshot https://dev2-alice.dev.example.com/x /tmp/x.png"
 print(sorted(targets.dev_api_hosts()), devpolicy.dev_allowed("Bash", {"command": curl}),
@@ -5330,13 +5336,13 @@ def test_malformed_dev_policy_fails_closed_in_bot_and_deploy_guard():
             if content is not None:
                 p.write_text(content)
             env = {"WORKBOT_DEV_POLICY": str(p)}
-            out = _py("import bot", env)
+            out = _py("import friday.bot", env)
             assert out.returncode != 0 and "refusing to start" in out.stderr and want in out.stderr, (name, out.returncode, out.stderr[-500:])
             assert "Traceback" not in out.stderr, (name, out.stderr[-500:])
             g = _guard(env, db)
             assert g.returncode == 1 and "DevPolicyError" in g.stderr and want in g.stderr, (name, g.returncode, g.stderr)
             # the modules that apply the policy refuse to import too (no permissive fallback anywhere)
-            for mod in ("targets", "devpolicy", "teammate"):
+            for mod in ("friday.safety.targets", "friday.safety.devpolicy", "friday.teammate"):
                 out = _py(f"import {mod}", env)
                 assert out.returncode != 0 and "DevPolicyError" in out.stderr, (name, mod, out.stderr[-300:])
         # control: the good policy lets the guard claim the slot
@@ -5345,7 +5351,9 @@ def test_malformed_dev_policy_fails_closed_in_bot_and_deploy_guard():
 
 
 _OWNER_PROBE = r"""
-import asyncio, handoff, slackio
+import asyncio
+from friday import handoff
+from friday.chat import slackio
 calls = []
 async def _paged(*a, **k):
     calls.append(a)
@@ -5368,7 +5376,8 @@ def test_unset_slack_owner_name_means_no_owner():
 
 
 _MOVE_PROBE = r"""
-import asyncio, config, handoff, jira, prs
+import asyncio
+from friday import config, handoff, jira, prs
 moved = []
 async def move(*a): moved.append(a); return ["moved"]
 jira.move_for_review = move
@@ -5400,11 +5409,11 @@ def test_unset_jira_reviewer_skips_the_handoff_move():
 
 @test
 def test_gh_accounts_match_case_insensitively():
-    import teammate
+    from friday import teammate
     assert prs.ACCOUNTS_LC == {"alex-work", "alex-personal"}
     assert teammate._gh_ok(["gh", "auth", "switch", "--user", "Alex-Work"])
     assert not teammate._gh_ok(["gh", "auth", "switch", "--user", "someone-else"])
-    out = _py("import prs; print(sorted(prs.ACCOUNTS_LC))", {"WORKBOT_GH_ACCOUNTS": "Alex-Work, ALEX-personal"})
+    out = _py("from friday import prs; print(sorted(prs.ACCOUNTS_LC))", {"WORKBOT_GH_ACCOUNTS": "Alex-Work, ALEX-personal"})
     assert out.stdout.split() == ["['alex-personal',", "'alex-work']"], (out.stdout, out.stderr)
     old = prs._gh_read
 
@@ -5421,14 +5430,14 @@ def test_gh_accounts_match_case_insensitively():
 
 @test
 def test_empty_env_values_mean_the_default():
-    code = ("import config; print(config.CHAT, config.QUIT_HOUR, config.START_HOUR, config.RESTORE_TIMEOUT, config.SLACK_TARGET, "
+    code = ("from friday import config; print(config.CHAT, config.QUIT_HOUR, config.START_HOUR, config.RESTORE_TIMEOUT, config.SLACK_TARGET, "
             "config.JIRA_REVIEW_MOVE, repr(config.JIRA_REVIEW_STATUS), 'currentUser()' in config.JQL)")
     empty = {k: "" for k in ("WORKBOT_CHAT", "WORKBOT_QUIT_HOUR", "WORKBOT_START_HOUR", "WORKBOT_RESTORE_TIMEOUT", "WORKBOT_SLACK_TARGET",
                              "WORKBOT_JIRA_REVIEW_MOVE", "WORKBOT_JIRA_REVIEW_STATUS", "WORKBOT_JQL")}
     out = _py(code, empty)
     assert out.stdout.split() == ["telegram", "17", "9", "1200", "channel", "False", "'PR", "Reviewing'", "True"], (out.stdout, out.stderr)
     for val, want in (("1", "True"), ("on", "True"), ("YES", "True"), ("0", "False"), ("maybe", "False"), ("2", "False")):
-        out = _py("import config; print(config.JIRA_REVIEW_MOVE)", {"WORKBOT_JIRA_REVIEW_MOVE": val})
+        out = _py("from friday import config; print(config.JIRA_REVIEW_MOVE)", {"WORKBOT_JIRA_REVIEW_MOVE": val})
         assert out.stdout.strip() == want, (val, out.stdout, out.stderr)
 
 
