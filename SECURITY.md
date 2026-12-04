@@ -19,11 +19,11 @@ Please read this before running the bot; several protections are intentionally n
   `permission_mode="bypassPermissions"`. Any tool call that is not explicitly gated runs without asking, including file
   edits, arbitrary shell commands, `git push` (also with `--force`), `git merge` and `gh api` writes. Treat the machine and
   every credential on it as reachable by the agent.
-- **The approval gate is narrow by design.** A PreToolUse hook (`gate.py`) asks for your approval only for actions that act
+- **The approval gate is narrow by design.** A PreToolUse hook (`friday/safety/gate.py`) asks for your approval only for actions that act
   as you outside the machine: non-draft `gh pr create` outside a ship turn, `gh pr merge`, `gh pr close`,
   `gh pr comment|review`, `gh issue create|comment|close|edit`, Jira write commands, and write-type Slack, Atlassian, GitHub,
   Linear and Notion MCP tools. Its deny is honoured even in bypass mode. Merging is never automatic.
-- **The dev allow-list cannot deny.** `devpolicy.py` only decides which dev commands are pre-approved so they never page you.
+- **The dev allow-list cannot deny.** `friday/safety/devpolicy.py` only decides which dev commands are pre-approved so they never page you.
   Commands that are not on the list are not blocked; they simply run under bypass mode. "No production access" is an
   instruction to the agent plus the absence of production from the allow-list, not a sandbox. Do not keep production
   credentials, ssh keys or VPN access on the machine that runs the bot.
