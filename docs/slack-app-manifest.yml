@@ -47,7 +47,7 @@ oauth_config:
       - reactions:read
       - reactions:write
       - users:read
-      # planned features, taken now so one reinstall covers them (each needs its feature to be built; see docs/HANDOVER.md):
+      # planned features, taken now so one reinstall covers them (each needs its feature to be built):
       - users:read.email      # identity map: match Slack users to Jira and GitHub people
       - usergroups:read       # route work to a team or on-call group
       - mpim:history          # read group DMs the bot is in
