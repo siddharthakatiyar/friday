@@ -22,7 +22,7 @@ The offline suite needs no network, no Claude login and no `.env`: it builds a t
 policy, and ignores your own `.env` (`WORKBOT_ENV_FILE=/dev/null`). It must pass at any time of day and on Linux and macOS
 (CI runs both).
 
-The live selftests (`uv run python bot.py --selftest`, `--selftest-team`, `--selftest-resume`) run real Claude sessions and cost
+The live selftests (`uv run python -m friday --selftest`, `--selftest-team`, `--selftest-resume`) run real Claude sessions and cost
 money (roughly $0.1 to $0.5 each). Run them when you change how sessions are driven, and say in the PR which ones you ran.
 
 ## Pull requests
@@ -33,10 +33,10 @@ money (roughly $0.1 to $0.5 each). Run them when you change how sessions are dri
 - Keep the code free of personal and company specifics: names, hostnames, account ids, ticket keys and paths belong in
   configuration (`WORKBOT_*` settings or the dev policy file), with neutral defaults. Use placeholders such as `ABC-123`,
   `dev1`, `example.com` in tests and docs.
-- New settings: read them in `config.py`, document them in `.env.example`, the README table and `docs/ARCHITECTURE.md`
+- New settings: read them in `friday/config.py`, document them in `.env.example`, the README table and `docs/ARCHITECTURE.md`
   section 8.
-- Changes to the safety surface (`gate.py`, `devpolicy.py`, `targets.py`, the teammate guard in `teammate.py`, chat access
-  control in `tgapi.py` / `slackio.py`, `check_send_path`) need a test for both the allowed and the refused case, and a note in
+- Changes to the safety surface (`friday/safety/gate.py`, `friday/safety/devpolicy.py`, `friday/safety/targets.py`, the teammate guard in `friday/teammate.py`, chat access
+  control in `friday/chat/tgapi.py` / `friday/chat/slackio.py`, `check_send_path`) need a test for both the allowed and the refused case, and a note in
   the PR description.
 - Commit messages: short imperative subject (conventional prefixes like `fix:`, `feat:`, `docs:`, `test:` are welcome).
 
@@ -44,7 +44,7 @@ money (roughly $0.1 to $0.5 each). Run them when you change how sessions are dri
 
 - Python 3.13, standard library first; new dependencies need a good reason.
 - Match the surrounding code: type hints, small functions, comments that say why.
-- Never log secrets or exception text that could contain a token (see how `tgapi.py` and `handoff.py` log only exception
+- Never log secrets or exception text that could contain a token (see how `friday/chat/tgapi.py` and `friday/handoff.py` log only exception
   type names).
 
 By contributing you agree that your contributions are licensed under the [MIT License](LICENSE).
