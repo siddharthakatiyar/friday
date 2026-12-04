@@ -1,0 +1,41 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "task_submission",
+  "correlation_id": "FRIDAY-1422",
+  "revision": 1,
+  "repo": {
+    "url": "https://github.com/acme/api.git",
+    "base_ref": "main"
+  },
+  "task": {
+    "contract_version": "1",
+    "risk": "ordinary",
+    "requirements": ["Rotate the refresh token."],
+    "owned_files": ["src/auth/**"],
+    "prohibited_files": [".github/**"],
+    "frozen_interfaces": [
+      { "interface_id": "auth", "rule": "No shape change.", "locations": ["src/auth/http.ts"] }
+    ],
+    "non_goals": ["No schema change."],
+    "acceptance_criteria": ["Rotation works."],
+    "required_tests": [
+      {
+        "test_id": "auth-unit",
+        "command": ["npm", "test"],
+        "timeout_seconds": 600,
+        "required": true
+      }
+    ],
+    "required_commit": {
+      "minimum_count": 1,
+      "message_subject": "auth: rotate refresh tokens",
+      "trailers": { "Task-Id": "FRIDAY-1422" }
+    },
+    "required_report": {
+      "schema": "worker_output/v1",
+      "relative_path": "var/reports/FRIDAY-1422.json"
+    }
+  },
+  "provider": { "pin": { "provider": "openai" } },
+  "budget": { "attempts": 3 }
+}

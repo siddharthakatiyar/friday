@@ -1,0 +1,76 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "task_submission",
+  "correlation_id": "FRIDAY-1421",
+  "revision": 1,
+  "repo": {
+    "url": "https://github.com/acme/api.git",
+    "base_ref": "main",
+    "base_sha": "4d07286c3f4f0f9d8f8f0e3c2b1a9c8d7e6f5a4b",
+    "default_branch": "main"
+  },
+  "task": {
+    "contract_version": "1",
+    "risk": "ordinary",
+    "objective": "Rotate refresh tokens on every use and revoke the previous token.",
+    "requirements": [
+      "Rotate the refresh token on each successful refresh.",
+      "Revoke the previous token within the same transaction.",
+      "Keep the existing /auth/refresh response shape."
+    ],
+    "owned_files": ["src/auth/**", "tests/auth/**"],
+    "prohibited_files": ["src/auth/secrets.*", ".github/**"],
+    "frozen_interfaces": [
+      {
+        "interface_id": "auth-http-contract",
+        "rule": "Request and response bodies of /auth/refresh must not change.",
+        "locations": ["src/auth/http.ts"]
+      }
+    ],
+    "non_goals": ["No change to the session store schema."],
+    "acceptance_criteria": [
+      "A second refresh with a rotated token fails with 401.",
+      "Existing refresh tests pass unchanged."
+    ],
+    "required_tests": [
+      {
+        "test_id": "auth-unit",
+        "command": ["npm", "test", "--", "tests/auth"],
+        "timeout_seconds": 600,
+        "required": true
+      }
+    ],
+    "required_commit": {
+      "minimum_count": 1,
+      "message_subject": "auth: rotate refresh tokens on use",
+      "trailers": { "Task-Id": "FRIDAY-1421" }
+    },
+    "required_report": {
+      "schema": "worker_output/v1",
+      "relative_path": "var/reports/FRIDAY-1421.json"
+    }
+  },
+  "provider": {
+    "pin": {
+      "engine": "codex_cli",
+      "provider": "openai",
+      "model": "gpt_5_codex",
+      "account": "primary",
+      "billing_mode": "subscription"
+    },
+    "constraints": {
+      "allowed_providers": ["openai", "anthropic"],
+      "required_capabilities": ["backend_standard", "security_sensitive"],
+      "allow_switch": false,
+      "on_exhausted": "provider_wait"
+    }
+  },
+  "budget": {
+    "attempts": 3,
+    "wall_clock_seconds": 7200,
+    "usd": 5,
+    "tokens": 400000
+  },
+  "priority": 60,
+  "requested_by": "friday"
+}

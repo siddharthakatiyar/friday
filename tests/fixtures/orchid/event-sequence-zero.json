@@ -1,0 +1,19 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "event_page",
+  "next_cursor": null,
+  "events": [
+    {
+      "sequence": 0,
+      "id": "evt_01JEX9Z6K4",
+      "type": "cost",
+      "task_id": "FRIDAY-1421-r1",
+      "timestamp": "2026-12-04T09:05:03Z",
+      "payload": {
+        "usd": 0.01,
+        "provider": "openai",
+        "model": "gpt_5_codex"
+      }
+    }
+  ]
+}

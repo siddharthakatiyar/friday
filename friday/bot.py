@@ -319,6 +319,11 @@ class Bot:
                  effort: str | None = None, executor: Any = None) -> None:
         self.tg = tg or chat_registry.build(config.CHAT, self)
         self.executor = executor if executor is not None else build_executor()
+        self.orchid = None                       # OrchidBridge, only when [orchid] enabled = true (docs/ORCHID.md)
+        if config.ORCHID.enabled:
+            from friday.executors import build_orchid_executor
+            from friday.executors.orchid import OrchidBridge
+            self.orchid = OrchidBridge(self, build_orchid_executor())
         self.store = store or Store(DB_PATH, model=MODEL)
         self.avail = availability.Availability(self.store, clock=lambda: time.time())   # durable per provider/account limits
         # small direct API calls (off unless [providers] api_calls); each call is accounted in the store's api_calls table
@@ -1563,6 +1568,19 @@ class Bot:
             return
         sess.kind, sess.turn, sess.stop_requested = turn.kind, turn, False
         prev = task["status"] if task else None
+        if task is not None and self.orchid is not None:
+            try:
+                if await self.orchid.route(sess, turn, task):     # routed to Orchid: never run locally, even when Orchid fails
+                    sess.turn = None
+                    return
+            except Exception as e:
+                log.exception("orchid routing failed for %s", tid)
+                self.store.set_status(tid, "error")
+                self.store.add_event(tid, "error", f"orchid: {type(e).__name__}: {short(e, 300)}")
+                await self.say(tid, f"⚠️ Orchid hand-off failed ({type(e).__name__}); not running it locally. Tap Resume to try again.",
+                               self.task_buttons(tid, "error"), kind="status")
+                sess.turn = None
+                return
         fresh = bool(task) and not (task["session_id"] or task["started_at"])
         try:
             self.avail_probe(self.turn_provider(turn))
@@ -2469,6 +2487,8 @@ class Bot:
             self.store.set_status(key, "skipped", priority=0)
             self.store.kv_set(f"pending:{key}", None)
         await self.release_task(key, "skipped")
+        if self.orchid is not None:
+            await self.orchid.cancel_active(key)                 # Skip also cancels the task in Orchid
 
     async def release_lock(self, arg: str) -> str:
         """Free a deploy slot by hand; returns what to tell the owner."""
@@ -3241,12 +3261,13 @@ class Bot:
     async def stop_sessions(self, want: str | None = None) -> list[str]:
         """Interrupt running task sessions (one, or all when want is None); returns the task ids interrupted."""
         live = [o for o in self.slots.values() if o.client and (o.busy or o.turn or o.bg_waiting) and (want is None or o.tid == want)]
+        remote = await self.orchid.cancel_active(want) if self.orchid is not None else []   # /stop reaches tasks Orchid is running
         for o in live:
             o.stop_requested = True
             if o.bg:
                 self.store.add_event(o.tid, "error", f"/stop while {len(o.bg)} background job(s) were running: they are cut off")
             await self.executor.interrupt(o.client)
-        return [o.tid for o in live]
+        return list(dict.fromkeys([o.tid for o in live] + remote))
 
     async def set_paused(self, on: bool) -> None:
         self.paused = on
@@ -3261,6 +3282,9 @@ class Bot:
         t = next((x for x in self.ordered_turns() if x.task_id == tid and x.kind != "chat"), None)
         if t is None:
             return None
+        held = self.orchid.held_reason(tid) if self.orchid is not None else None
+        if held:
+            return f"routed to Orchid, which is not taking it: {held}"
         now = dt.datetime.now()
         if tid in self.term_hold:
             return "you have its session open in a terminal"
@@ -3680,7 +3704,7 @@ class Bot:
         tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(),
                                                   self.team.run(), self.terminal_watcher(), self.jira_watcher(),
                                                   self.account_watcher(), self.slackio.run(), self.mentions.run(), self.power_guard(),
-                                                  self.job_watch())]
+                                                  self.job_watch(), *([self.orchid.watch()] if self.orchid is not None else []))]
         await self.stop_event.wait()
         for t in tasks:
             t.cancel()

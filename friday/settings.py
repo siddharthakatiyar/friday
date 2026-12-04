@@ -18,8 +18,9 @@ Notes are collected, not logged, because logging is not set up when `config` is 
 from __future__ import annotations
 
 import os
+import re
 import tomllib
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -143,6 +144,35 @@ class Github:
 
 
 @dataclass(frozen=True)
+class OrchidRepo:
+    """One `[orchid.repos.<name>]` entry: a repository directory name that may be handed to Orchid, and what Orchid needs to know about it."""
+    name: str
+    url: str                                              # clone URL Orchid fetches (https://, ssh:// or git@); never a local path
+    owned_files: tuple[str, ...]                          # paths or globs the candidate may change
+    required_tests: tuple[dict, ...]                      # {test_id, command: [..], timeout_seconds, required}
+    base_ref: str = "main"
+    prohibited_files: tuple[str, ...] = (".github/**",)
+    frozen_interfaces: tuple[dict, ...] = ()              # {interface_id, rule, locations}; empty = derived from prohibited_files
+    risk: str = "ordinary"                                # ordinary | high_risk
+
+
+@dataclass(frozen=True)
+class Orchid:
+    """`[orchid]`: the optional hand-off of tasks to Orchid's Execution API v1 (docs/ORCHID.md). Off by default.
+
+    The token is a secret and never lives here: `token_file` is a path to a file that holds it."""
+    enabled: bool = False
+    url: str = "http://127.0.0.1:8765"
+    token_file: str = ""
+    poll_seconds: int = 5
+    retry_seconds: int = 120                              # wait before a task whose submit could not reach Orchid is tried again
+    attempts: int = 3
+    wall_clock_seconds: int = 7200
+    usd: float = 0.0                                      # 0 = no dollar budget on the task
+    repos: tuple[OrchidRepo, ...] = ()                    # the routing allowlist; empty = nothing goes to Orchid
+
+
+@dataclass(frozen=True)
 class Settings:
     owner: Owner = field(default_factory=Owner)
     workspace: Workspace = field(default_factory=Workspace)
@@ -152,6 +182,7 @@ class Settings:
     chat: Chat = field(default_factory=Chat)
     jira: Jira = field(default_factory=Jira)
     github: Github = field(default_factory=Github)
+    orchid: Orchid = field(default_factory=Orchid)
     source: str = "environment"                           # "friday.toml: <path>" or "environment"
     config_dir: Path | None = None                        # directory of friday.toml, for relative paths
     notes: tuple[str, ...] = ()                           # deprecation notes, one per legacy variable in use
@@ -234,10 +265,21 @@ _FIELDS: tuple[_F, ...] = (
     _F(("github", "accounts"), "strlist", "WORKBOT_GH_ACCOUNTS"),
     _F(("github", "alt_user"), "str", "WORKBOT_GH_ALT_USER"),
     _F(("github", "org"), "str", "WORKBOT_GH_ORG"),
+    _F(("orchid", "enabled"), "bool"),
+    _F(("orchid", "url"), "str"),
+    _F(("orchid", "token_file"), "str"),
+    _F(("orchid", "poll_seconds"), "int", lo=1),
+    _F(("orchid", "retry_seconds"), "int", lo=5),
+    _F(("orchid", "attempts"), "int", lo=1, hi=20),
+    _F(("orchid", "wall_clock_seconds"), "int", lo=60, hi=604800),
+    _F(("orchid", "usd"), "float", lo=0, hi=10000),
 )
 
 # `dev.policy` is the one key that is not a scalar: an inline table with the dev policy's own schema (config.validate_dev_policy).
 _DEV_POLICY_KEY = ("dev", "policy")
+# `orchid.repos` is the other one: a table of tables (one per repository), validated by `_orchid_repos` below.
+_ORCHID_REPOS_KEY = ("orchid", "repos")
+_FREE_TABLES = (_DEV_POLICY_KEY, _ORCHID_REPOS_KEY)
 
 # Variables that stay in the environment on purpose: secrets, and process wiring that is not policy.
 ENV_ONLY = ("ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "TELEGRAM_BOT_TOKEN", "WORKBOT_SLACK_BOT_TOKEN", "WORKBOT_SLACK_APP_TOKEN", "WORKBOT_ENV_FILE", "FRIDAY_CONFIG")
@@ -335,13 +377,13 @@ def _read_toml(path: Path) -> dict:
 def _walk_unknown(data: dict, path: str = "") -> None:
     """Reject unknown sections and keys. Strict on purpose: a misspelt key would otherwise silently drop a restriction."""
     known: dict[tuple[str, ...], _F] = {f.path: f for f in _FIELDS}
-    sections = {p[:i] for p in [*known, _DEV_POLICY_KEY] for i in range(1, len(p))}
+    sections = {p[:i] for p in [*known, *_FREE_TABLES] for i in range(1, len(p))}
 
     def visit(d: dict, prefix: tuple[str, ...]) -> None:
-        allowed_keys = sorted({p[len(prefix)] for p in [*known, _DEV_POLICY_KEY] if p[:len(prefix)] == prefix and len(p) > len(prefix)})
+        allowed_keys = sorted({p[len(prefix)] for p in [*known, *_FREE_TABLES] if p[:len(prefix)] == prefix and len(p) > len(prefix)})
         for k, v in d.items():
             full = prefix + (k,)
-            if full == _DEV_POLICY_KEY:
+            if full in _FREE_TABLES:
                 continue
             if full in sections:
                 if not isinstance(v, dict):
@@ -405,6 +447,14 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
         p = Path(values[("dev", "policy_file")]).expanduser()
         values[("dev", "policy_file")] = str(p if p.is_absolute() else path.parent / p)
 
+    present, raw_repos = _get(data, _ORCHID_REPOS_KEY)
+    orchid_repos: tuple[OrchidRepo, ...] = ()
+    if present:
+        try:
+            orchid_repos = _orchid_repos(raw_repos)
+        except SettingsError as e:
+            raise SettingsError(f"{path}: {e}") from None
+
     def build(cls: type, prefix: tuple[str, ...]) -> Any:
         kw: dict[str, Any] = {}
         for fl in fields(cls):
@@ -413,6 +463,8 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
                 kw[fl.name] = values[sub]
             elif sub == _DEV_POLICY_KEY:
                 kw[fl.name] = policy
+            elif sub == _ORCHID_REPOS_KEY:
+                kw[fl.name] = orchid_repos
             elif fl.type in ("Telegram", "Slack", "T3"):
                 kw[fl.name] = build({"Telegram": Telegram, "Slack": Slack, "T3": T3}[fl.type], sub)
         return cls(**kw)
@@ -426,16 +478,84 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
         raise SettingsError(f"{path}: chat.adapter must be one of {list(chat_registry.names())}, got {chat.adapter!r}")
     s = Settings(owner=build(Owner, ("owner",)), workspace=build(Workspace, ("workspace",)), dev=build(Dev, ("dev",)),
                  runtime=build(Runtime, ("runtime",)), providers=build(Providers, ("providers",)), chat=chat,
-                 jira=build(Jira, ("jira",)), github=build(Github, ("github",)),
+                 jira=build(Jira, ("jira",)), github=build(Github, ("github",)), orchid=build(Orchid, ("orchid",)),
                  source=f"friday.toml: {path}" if path else "environment",
                  config_dir=path.parent if path else None, notes=tuple(notes))
     if path is not None:
         _cross_check(s, str(path))
+        tf = s.orchid.token_file
+        if tf:                                            # relative to friday.toml, like dev.policy_file
+            p = Path(tf).expanduser()
+            s = replace(s, orchid=replace(s.orchid, token_file=str(p if p.is_absolute() else path.parent / p)))
     return s
+
+
+_REPO_URL = re.compile(r"^(https://|ssh://|git@)\S+$")
+_ORCHID_REPO_KEYS = {"url", "owned_files", "required_tests", "base_ref", "prohibited_files", "frozen_interfaces", "risk"}
+
+
+def _orchid_repos(raw: Any) -> tuple[OrchidRepo, ...]:
+    """`[orchid.repos.<name>]` tables -> OrchidRepo. Strict like the rest of the file: a typo must not silently widen what Orchid may change."""
+    if not isinstance(raw, dict):
+        raise SettingsError("orchid.repos must be a table of tables, one per repository directory name")
+
+    def strs(name: str, key: str, v: Any, *, need: bool = False) -> tuple[str, ...]:
+        if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
+            raise SettingsError(f"orchid.repos.{name}.{key} must be a list of non-empty strings")
+        if need and not v:
+            raise SettingsError(f"orchid.repos.{name}.{key} must not be empty")
+        return tuple(x.strip() for x in v)
+
+    out = []
+    for name, t in raw.items():
+        if "/" in name or name in (".", ".."):
+            raise SettingsError(f"orchid.repos keys are repo directory names, not paths: {name!r}")
+        if not isinstance(t, dict):
+            raise SettingsError(f"orchid.repos.{name} must be a table")
+        extra = sorted(set(t) - _ORCHID_REPO_KEYS)
+        if extra:
+            raise SettingsError(f"unknown key {extra[0]!r} in [orchid.repos.{name}]; allowed: {sorted(_ORCHID_REPO_KEYS)}")
+        url = t.get("url")
+        if not isinstance(url, str) or not _REPO_URL.match(url.strip()):
+            raise SettingsError(f"orchid.repos.{name}.url must be an https://, ssh:// or git@ clone URL (never a local path)")
+        if "owned_files" not in t or "required_tests" not in t:
+            raise SettingsError(f"orchid.repos.{name} needs owned_files and required_tests")
+        owned = strs(name, "owned_files", t["owned_files"], need=True)
+        tests = t["required_tests"]
+        if not isinstance(tests, list) or not tests:
+            raise SettingsError(f"orchid.repos.{name}.required_tests must be a non-empty list of tables")
+        norm = []
+        for i, ct in enumerate(tests):
+            ok = (isinstance(ct, dict) and isinstance(ct.get("test_id"), str) and ct["test_id"].strip()
+                  and isinstance(ct.get("command"), list) and ct["command"] and all(isinstance(c, str) for c in ct["command"])
+                  and isinstance(ct.get("timeout_seconds", 600), int) and not isinstance(ct.get("timeout_seconds", 600), bool))
+            if not ok:
+                raise SettingsError(f"orchid.repos.{name}.required_tests[{i}] needs test_id (string) and command (list of strings)")
+            norm.append({"test_id": ct["test_id"].strip(), "command": list(ct["command"]),
+                         "timeout_seconds": int(ct.get("timeout_seconds", 600)), "required": bool(ct.get("required", True))})
+        prohibited = strs(name, "prohibited_files", t["prohibited_files"], need=True) if "prohibited_files" in t else (".github/**",)
+        frozen = t.get("frozen_interfaces", [])
+        if not isinstance(frozen, list) or not all(
+                isinstance(f, dict) and isinstance(f.get("interface_id"), str) and isinstance(f.get("rule"), str)
+                and isinstance(f.get("locations"), list) and f["locations"] for f in frozen):
+            raise SettingsError(f"orchid.repos.{name}.frozen_interfaces must be a list of {{interface_id, rule, locations}} tables")
+        risk = t.get("risk", "ordinary")
+        if risk not in ("ordinary", "high_risk"):
+            raise SettingsError(f"orchid.repos.{name}.risk must be 'ordinary' or 'high_risk', got {risk!r}")
+        base = t.get("base_ref", "main")
+        if not isinstance(base, str) or not base.strip():
+            raise SettingsError(f"orchid.repos.{name}.base_ref must be a branch name")
+        out.append(OrchidRepo(name, url.strip(), owned, tuple(norm), base.strip(), prohibited, tuple(dict(f) for f in frozen), risk))
+    return tuple(out)
 
 
 def _cross_check(s: Settings, path: str) -> None:
     """Rules that span keys."""
+    if s.orchid.enabled:
+        if not s.orchid.url.startswith(("http://", "https://")):
+            raise SettingsError(f"{path}: orchid.url must be an http:// or https:// URL")
+        if not s.orchid.token_file:
+            raise SettingsError(f"{path}: orchid.enabled = true needs orchid.token_file (a path; the token itself never goes in friday.toml)")
     if s.dev.policy_file and s.dev.policy is not None:
         raise SettingsError(f"{path}: set either dev.policy_file or [dev.policy], not both")
     if s.chat.adapter == "slack" and not (s.chat.slack.owner_id or s.chat.slack.owner_name):

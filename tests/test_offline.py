@@ -7379,6 +7379,484 @@ async def test_task_notes_are_l1_ordered_stably_and_frozen_at_task_start():
         assert "newer lesson" in b.default_prompt(b.store.get("T-8"), turn, fresh=True)                          # a new task picks it up
 
 
+# ───────────────────────── OrchidExecutor (fake Orchid server built from Orchid's contract examples) ─────────────────────────
+
+from fake_orchid import FakeOrchid, errors as orchid_errors, load as orchid_load  # noqa: E402
+from friday.executors import orchid as orchidmod  # noqa: E402
+from friday.settings import OrchidRepo  # noqa: E402
+
+OTID = "FRIDAY-1421"                      # the correlation id of Orchid's own examples; its Orchid task is FRIDAY-1421-r1
+OREPO = OrchidRepo("acme-api", "https://github.com/acme/api.git", ("src/auth/**", "tests/auth/**"),
+                   ({"test_id": "auth-unit", "command": ["npm", "test", "--", "tests/auth"], "timeout_seconds": 600, "required": True},),
+                   "main", ("src/auth/secrets.*", ".github/**"), ())
+
+
+def orchid_test(fn):
+    async def wrapper():
+        await asyncio.wait_for(fn(), 30)
+    wrapper.__name__ = fn.__name__
+    return test(wrapper)
+
+
+def orchid_setup(d, *, token=None, repos=(OREPO,), repo="/x/code/acme-api", status="triaged"):
+    """A fake Orchid, a token file, a bot with the bridge on, and the example task (its repo decides the route)."""
+    fake = FakeOrchid().start()
+    tokfile = Path(d) / "orchid.token"
+    tokfile.write_text((fake.token if token is None else token) + "\n")
+    cfg = orchidmod.OrchidConfig(fake.url, str(tokfile), poll_seconds=1, retry_seconds=60, repos=tuple(repos))
+    b = new_bot(Path(d))
+    b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+    b.store.create_task(OTID, "adhoc", "auth: rotate refresh tokens on use", {"description": "Rotate on every use."}, status=status)
+    if repo:
+        b.store.update(OTID, repo=repo)
+    return fake, cfg, b, tokfile
+
+
+def orchid_turn(b, kind="work", prompt=None):
+    return botmod.Turn(OTID, kind, prompt, 0, 1, 0.0)
+
+
+async def orchid_handoff(b):
+    sess = b.make_session(OTID)
+    return await b.orchid.route(sess, orchid_turn(b), b.store.get(OTID))
+
+
+def texts(b):
+    return [t for _, t, _ in b.tg.sent]
+
+
+@test
+def test_orchid_is_off_by_default_and_routes_nothing():
+    from friday import config as cfgmod
+    assert cfgmod.ORCHID.enabled is False and cfgmod.ORCHID.repos == () and cfgmod.ORCHID.token_file == ""
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        assert b.orchid is None                                               # no bridge, no follower, no imports of the Orchid code
+        b.store.create_task("T-1", "adhoc", "x", status="triaged")
+        b.store.update("T-1", repo="/x/code/acme-api")
+        assert b.wait_reason("T-1") is None
+    s = _load(None)
+    assert s.orchid.enabled is False and s.orchid.repos == ()
+    # enabled but nothing allowlisted: still routes nothing
+    cfg = orchidmod.OrchidConfig("http://127.0.0.1:9", "/nonexistent", repos=())
+    assert cfg.repo("acme-api") is None
+
+
+@test
+def test_orchid_settings_parse_and_validate():
+    tf = _toml("")                                                            # a path inside the fixture dir, so a relative token_file resolves next to it
+    text = f"""
+[orchid]
+enabled = true
+url = "http://127.0.0.1:8765"
+token_file = "orchid.token"
+poll_seconds = 3
+attempts = 2
+usd = 1.5
+[orchid.repos.acme-api]
+url = "https://github.com/acme/api.git"
+owned_files = ["src/auth/**"]
+required_tests = [{{ test_id = "auth-unit", command = ["npm", "test"], timeout_seconds = 300 }}]
+prohibited_files = [".github/**"]
+"""
+    s = _load(text)
+    o = s.orchid
+    assert o.enabled and o.poll_seconds == 3 and o.attempts == 2 and o.usd == 1.5
+    assert Path(o.token_file).is_absolute() and o.token_file.endswith("orchid.token")      # relative to friday.toml
+    r = o.repos[0]
+    assert r.name == "acme-api" and r.base_ref == "main" and r.owned_files == ("src/auth/**",)
+    assert r.required_tests[0] == {"test_id": "auth-unit", "command": ["npm", "test"], "timeout_seconds": 300, "required": True}
+    _bad("[orchid]\nenabled = true\n", "needs orchid.token_file")
+    _bad("[orchid]\ntoken = 'abc'\n", "belong in .env")                         # a token value in friday.toml is refused
+    _bad("[orchid]\nenabled = true\ntoken_file = 't'\nurl = 'ftp://x'\n", "orchid.url must be an http")
+    _bad("[orchid.repos.a]\nurl = '/home/me/a'\nowned_files = ['x']\nrequired_tests = []\n", "never a local path")
+    _bad("[orchid.repos.a]\nurl = 'https://h/a.git'\nrequired_tests = [{test_id='t', command=['x']}]\n", "needs owned_files and required_tests")
+    _bad("[orchid.repos.a]\nurl = 'https://h/a.git'\nowned_files = ['x']\nrequired_tests = [{test_id='t', command=['x']}]\nowner = 'x'\n", "unknown key 'owner'")
+    _bad("[orchid.repos.'a/b']\nurl = 'https://h/a.git'\nowned_files = ['x']\nrequired_tests = [{test_id='t', command=['x']}]\n", "not paths")
+    _bad("[orchid]\npoll_seconds = 0\n", "orchid.poll_seconds")
+    for bad_url in ("http://orchid.example.com:8765", "http://0.0.0.0:8765", "ftp://127.0.0.1"):
+        try:
+            orchidmod._check_base_url(bad_url)
+        except ValueError:
+            continue
+        raise AssertionError(bad_url)
+    orchidmod._check_base_url("http://127.0.0.1:8765")
+    orchidmod._check_base_url("https://orchid.example.com")
+
+
+@test
+def test_orchid_executor_implements_the_executor_seam_and_refuses_the_teammate():
+    from friday.executors import Executor
+    cfg = orchidmod.OrchidConfig("http://127.0.0.1:9", "/nonexistent", repos=(OREPO,))
+    ex = orchidmod.OrchidExecutor(cfg)
+    assert isinstance(ex, Executor) and (ex.name, ex.provider, ex.model) == ("orchid", "orchid", "orchid")
+    try:
+        build_executor("orchid")
+    except ValueError as e:
+        assert "unknown executor" in str(e)                                    # Orchid is routed per repo, not chosen as the global executor
+    else:
+        raise AssertionError("providers.executor = orchid must stay refused")
+    sess = types.SimpleNamespace(tid="TEAM")
+    try:
+        ex.session_options(None, sess)
+    except orchidmod.OrchidRefused:
+        pass
+    else:
+        raise AssertionError("the teammate must never run on Orchid")
+
+
+@test
+def test_orchid_submission_matches_the_contract_and_the_token_is_never_in_it():
+    cfg = orchidmod.OrchidConfig("http://127.0.0.1:9", "/nonexistent", attempts=3, wall_clock_seconds=7200, usd=5, repos=(OREPO,))
+    sub = orchidmod.build_submission(OTID, "auth: rotate refresh tokens on use", "Rotate on every use.", OREPO, cfg, 1, extra="Keep the response shape.")
+    assert orchid_errors("task_submission", sub) == []
+    assert sub["correlation_id"] == OTID and sub["revision"] == 1 and sub["requested_by"] == "friday"
+    assert sub["task"]["required_commit"]["trailers"] == {"Task-Id": OTID} and "Keep the response shape." in sub["task"]["objective"]
+    assert sub["provider"]["constraints"]["allow_switch"] is False and sub["budget"]["usd"] == 5
+    assert orchid_errors("task_submission", {k: v for k, v in sub.items() if k != "task"}) != []        # the validator is live
+    ex = orchid_load("task-submission")
+    assert orchid_errors("task_submission", ex) == [] and orchid_errors("task_submission", orchid_load("submission-missing-objective")) != []
+    assert orchid_errors("event_page", orchid_load("event-sequence-zero")) != [] and orchid_errors("event_page", orchid_load("event-page")) == []
+    try:
+        orchidmod.build_submission("bad id!", "t", "", OREPO, cfg)
+    except orchidmod.OrchidAPIError as e:
+        assert e.code == "invalid_task_id"
+    else:
+        raise AssertionError("an id Orchid cannot use must be refused before anything is sent")
+
+
+@orchid_test
+async def test_orchid_submit_then_idempotent_resubmit_then_new_revision():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            assert await orchid_handoff(b) is True
+            posts = [r for r in fake.requests if r[0] == "POST" and r[1] == "/v1/tasks"]
+            assert len(posts) == 1 and posts[0][2]["correlation_id"] == OTID and list(fake.tasks) == [f"{OTID}-r1"]
+            assert orchid_errors("task_submission", posts[0][2]) == []
+            row = b.store.get(OTID)
+            assert row["status"] == "working" and (row["provider"], row["model"]) == ("orchid", "orchid")
+            assert any("Handed to Orchid as FRIDAY-1421-r1" in t for t in texts(b))
+            assert orchidmod.load_binding(b.store, OTID) == {"task_id": "FRIDAY-1421-r1", "revision": 1, "ended": False, "state": "READY"}
+            assert b.store.kv_json("orchid:active") == [OTID]
+            # the same work turn again (a restart re-queued it): the same Orchid task, no new one, and it says so
+            assert await orchid_handoff(b) is True
+            assert len(fake.tasks) == 1 and any("already there" in t for t in texts(b))
+            assert [r[2] for r in fake.requests if r[1] == "/v1/tasks"][0] == [r[2] for r in fake.requests if r[1] == "/v1/tasks"][1]
+            # once that revision is over, the next work turn is revision 2 (a new Orchid task)
+            fake.push("done", f"{OTID}-r1", {"summary": "Rotation implemented."})
+            await b.orchid.poll_once()
+            assert orchidmod.load_binding(b.store, OTID)["ended"] is True and b.store.kv_json("orchid:active") == []
+            assert await orchid_handoff(b) is True
+            assert sorted(fake.tasks) == [f"{OTID}-r1", f"{OTID}-r2"] and orchidmod.load_binding(b.store, OTID)["revision"] == 2
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_events_map_to_status_and_thread_messages_and_replay_after_restart():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            n0 = len(b.tg.sent)
+            fake.push_example_events()                                         # accepted, state_changed READY->RUNNING, approval_required
+            assert await b.orchid.poll_once() == 3
+            msgs = texts(b)[n0:]
+            assert any("Orchid accepted FRIDAY-1421-r1" in m for m in msgs) and any("a worker is on it" in m for m in msgs)
+            assert any("needs a decision on gate independent_review" in m and "not wired yet" in m for m in msgs)
+            assert b.store.get(OTID)["status"] == "waiting"                    # approval_required: the owner is needed
+            assert b.store.kv_get("orchid:cursor") == "9043" and b.store.kv_get("orchid:seq") == "9043"     # Orchid's cursor is the last sequence
+            # more events: a gate, a PR, cost (running total), the end
+            fake.push("gate_result", f"{OTID}-r1", {"gate": "required_tests", "status": "passed"})
+            fake.push("pr_opened", f"{OTID}-r1", {"url": "https://github.com/acme/api/pull/812", "number": 812, "branch": "task/FRIDAY-1421/a2",
+                                                  "head_sha": "7a1b2c3d4e5f60718293a4b5c6d7e8f901234567", "draft": True})
+            fake.push("cost", f"{OTID}-r1", {"usd": 0.42, "input_tokens": 10, "output_tokens": 5, "provider": "openai", "model": "gpt_5_codex"})
+            fake.push("cost", f"{OTID}-r1", {"usd": 1.0, "provider": "openai", "model": "gpt_5_codex"})
+            fake.push("done", f"{OTID}-r1", {"summary": "Rotation implemented and reviewed."})
+            await b.orchid.poll_once()
+            msgs = texts(b)
+            assert any("gate required_tests: passed" in m for m in msgs) and any("opened a draft PR: https://github.com/acme/api/pull/812" in m for m in msgs)
+            assert b.store.kv_json(f"prs:{OTID}") == ["https://github.com/acme/api/pull/812"]
+            assert abs(b.store.get(OTID)["cost_usd"] - 1.0) < 1e-9             # a running total: 0.42, then +0.58
+            assert b.store.get(OTID)["status"] == "review" and any("Orchid finished" in m for m in msgs)
+            n1 = len(b.tg.sent)
+            # a restart: a new process (new bridge, same db) resumes from the persisted cursor and repeats nothing
+            b2 = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+            fake.since_seen.clear()
+            before = b.store.kv_get("orchid:cursor")
+            fake.push("pr_updated", f"{OTID}-r1", {"url": "https://github.com/acme/api/pull/812", "number": 812, "branch": "task/FRIDAY-1421/a2",
+                                                   "head_sha": "7a1b2c3d4e5f60718293a4b5c6d7e8f901234567", "draft": False})
+            await b2.poll_once()
+            assert fake.since_seen[0] == before                                # it asked from where it had stopped, not from the start
+            assert len(b.tg.sent) == n1 + 1 and "updated a PR" in b.tg.last()  # only the new event: nothing earlier is said twice
+            # a cursor lost but the sequence kept: the whole log replays and nothing is handled twice
+            b.store.kv_set("orchid:cursor", None)
+            n2 = len(b.tg.sent)
+            fake.since_seen.clear()
+            assert await b2.poll_once() == 0 and len(b.tg.sent) == n2 and fake.since_seen[0] is None
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_follower_resumes_from_the_stored_cursor_after_a_restart():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            fake.push_example_events()
+            await b.orchid.poll_once()
+            sent = len(b.tg.sent)
+            cur = b.store.kv_get("orchid:cursor")
+            fake.push("gate_result", f"{OTID}-r1", {"gate": "scope", "status": "passed"})
+            fresh = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))   # "restart": nothing but the db survives
+            fake.since_seen.clear()
+            assert await fresh.poll_once() == 1
+            assert cur == "9043" and fake.since_seen[0] == cur                     # asked from the stored cursor, not from the start
+            assert len(b.tg.sent) == sent + 1 and "gate scope: passed" in b.tg.last()
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_malformed_and_unknown_events_are_skipped_not_fatal():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            n0 = len(b.tg.sent)
+            tid = f"{OTID}-r1"
+            fake.push_raw("not an object")
+            fake.push_raw({"id": "e", "type": "gate_result", "task_id": tid, "timestamp": "t"})                          # no payload
+            fake.push_raw({"sequence": 0, "id": "e", "type": "done", "task_id": tid, "timestamp": "t", "payload": {}})    # sequence 0
+            fake.push_raw({"sequence": "9", "id": "e", "type": "done", "task_id": tid, "timestamp": "t", "payload": {}})  # sequence not an int
+            fake.push_raw({"id": "e", "type": "gate_result", "task_id": tid, "timestamp": "t", "payload": {"gate": "scope"}})   # payload missing status
+            fake.push_raw({"id": "e", "type": "pr_opened", "task_id": tid, "timestamp": "t", "payload": {"url": "javascript:alert(1)", "number": 1}})
+            fake.push_raw({"id": "e", "type": "state_changed", "task_id": tid, "timestamp": "t", "payload": {"from": "READY"}})   # no `to`
+            fake.push_raw({"id": "e", "type": "teleported", "task_id": tid, "timestamp": "t", "payload": {"x": 1}})              # a type this code does not know
+            fake.push_raw({"id": "e", "type": "gate_result", "task_id": "someone-elses-r1", "timestamp": "t", "payload": {"gate": "scope", "status": "passed"}})
+            fake.push("gate_result", tid, {"gate": "required_tests", "status": "passed"})                               # a good one after the bad ones
+            await b.orchid.poll_once()
+            new = texts(b)[n0:]
+            assert len(new) == 1 and "gate required_tests: passed" in new[0], new                                        # only the good event reaches Slack
+            assert b.store.get(OTID)["status"] == "working" and not b.store.kv_json(f"prs:{OTID}")
+            notes = [e["text"] for e in b.store.recent_events(OTID, 50) if e["kind"] == "note"]
+            assert any("'teleported' is not handled" in n for n in notes) and sum("teleported" in n for n in notes) == 1
+            assert int(b.store.kv_get("orchid:seq")) == fake.log[-1]["sequence"]                                         # the cursor moved past all of it
+            # a whole page that is not the contract: nothing is handled, the cursor stays, one notice, and recovery is announced
+            cur, n1 = b.store.kv_get("orchid:cursor"), len(b.tg.sent)
+            fake.bad_page = b"<html>proxy error</html>"
+            assert await b.orchid.poll_once() == 0 and b.store.kv_get("orchid:cursor") == cur
+            fake.bad_page = b"{\"schema_version\": \"orchid.execution-api/v1\", \"kind\": \"task\"}"
+            assert await b.orchid.poll_once() == 0 and b.store.kv_get("orchid:cursor") == cur
+            assert sum("lost contact with Orchid" in t for t in texts(b)[n1:]) == 1
+            fake.push("gate_result", tid, {"gate": "scope", "status": "passed"})
+            assert await b.orchid.poll_once() == 1 and any("reachable again" in t for t in texts(b)[n1:])
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_events_orchid_does_not_emit_yet_are_handled_when_they_arrive():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            tid = f"{OTID}-r1"
+            fake.push("question", tid, {"question_id": "q1", "text": "Which token store?", "options": ["redis", "sql"]})
+            fake.push("artifact", tid, {"kind": "test_report", "sha256": "9f2c1b7d4e6a8c0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a4c6e8b", "bytes": 120,
+                                        "url": "https://example.com/report.html"})
+            fake.push("blocked", tid, {"reason": "review requested a narrower change"})
+            fake.push("failed", tid, {"reason": "attempt budget exhausted", "retryable": True})
+            await b.orchid.poll_once()
+            t = "\n".join(texts(b))
+            assert "Orchid asks: Which token store?" in t and "redis, sql" in t and "https://example.com/report.html" in t
+            assert "Orchid is blocked: review requested a narrower change" in t and "Orchid failed: attempt budget exhausted" in t
+            assert b.store.get(OTID)["status"] == "error" and orchidmod.load_binding(b.store, OTID)["ended"] is True
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_auth_failure_keeps_the_task_queued_and_never_runs_it_locally():
+    with tempfile.TemporaryDirectory() as d:
+        secret = "wrong-token-SECRET-0123456789"
+        fake, cfg, b, tokfile = orchid_setup(d, token=secret)
+        ran_local = []
+
+        async def no_local(sess, task):
+            ran_local.append(1)
+            raise AssertionError("a routed task must never start a local session")
+        b.ensure_session = no_local
+        try:
+            await b._execute(b.make_session(OTID), orchid_turn(b))
+            assert not ran_local and fake.auth_failures == 1 and fake.tasks == {}
+            row = b.store.get(OTID)
+            assert row["status"] == "queued" and b.turns and b.turns[-1].task_id == OTID and b.turns[-1].not_before > time.time()
+            held = b.orchid.held_reason(OTID)
+            assert held and "refused the token" in held
+            assert b.wait_reason(OTID) is not None and "Orchid" in b.wait_reason(OTID)
+            say = [t for t in texts(b) if "routed to Orchid" in t]
+            assert len(say) == 1 and "does NOT run locally" in say[0]
+            # asked again with the same cause: still held, still not local, and not announced a second time
+            b.turns.clear()
+            await b._execute(b.make_session(OTID), orchid_turn(b))
+            assert not ran_local and len([t for t in texts(b) if "routed to Orchid" in t]) == 1 and b.store.get(OTID)["status"] == "queued"
+            # the token never reaches Slack, the event log, kv or the logs
+            blob = json.dumps([texts(b), [dict(e) for e in b.store.recent_events(OTID, 50)], [dict(r) for r in b.store.db.execute("SELECT * FROM kv")]])
+            assert secret not in blob and secret not in repr(b.orchid.ex.client) and secret not in repr(cfg)
+            # fixing the token file lets the next retry through
+            tokfile.write_text(fake.token)
+            await b._execute(b.make_session(OTID), orchid_turn(b))
+            assert list(fake.tasks) == [f"{OTID}-r1"] and b.store.get(OTID)["status"] == "working" and b.orchid.held_reason(OTID) is None
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_unreachable_and_5xx_keep_the_task_queued_with_a_clear_status():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            fake.stop()                                                        # nothing is listening any more
+            await orchid_handoff(b)
+            assert b.store.get(OTID)["status"] == "queued" and "did not answer" in b.orchid.held_reason(OTID)
+            assert any("stays queued and does NOT run locally" in t for t in texts(b))
+            fake.start(port=int(cfg.url.rsplit(":", 1)[1]))                    # back up on the same port, but failing
+            fake.fail_status = 503
+            b.turns.clear()
+            await orchid_handoff(b)
+            assert b.store.get(OTID)["status"] == "queued" and "Orchid failed (503" in b.orchid.held_reason(OTID)
+            fake.fail_status = None
+            b.turns.clear()
+            await orchid_handoff(b)
+            assert b.store.get(OTID)["status"] == "working" and list(fake.tasks) == [f"{OTID}-r1"]
+        finally:
+            fake.stop()
+    with tempfile.TemporaryDirectory() as d:                                   # a missing token file is a hold too
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            tokfile.unlink()
+            await orchid_handoff(b)
+            assert b.store.get(OTID)["status"] == "queued" and "orchid.token_file cannot be read" in b.orchid.held_reason(OTID) and fake.requests == []
+            tokfile.write_text("tiny\n")
+            b.turns.clear()
+            await orchid_handoff(b)
+            assert "usable token" in b.orchid.held_reason(OTID) and fake.requests == []     # a bad token is not even sent
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_contract_rejection_is_an_error_not_a_retry():
+    with tempfile.TemporaryDirectory() as d:
+        bad_repo = OrchidRepo("acme-api", "https://github.com/acme/api.git", ("src/**",), OREPO.required_tests, "main", (".github/**",), ())
+        fake, cfg, b, tokfile = orchid_setup(d, repos=(bad_repo,))
+        try:
+            real = orchidmod.build_submission
+            orchidmod.build_submission = lambda *a, **k: {**real(*a, **k), "task": {"contract_version": "1"}}      # an invalid document
+            await orchid_handoff(b)
+            orchidmod.build_submission = real
+            assert b.store.get(OTID)["status"] == "error" and not b.turns and fake.tasks == {}
+            assert any("Orchid refused this task (invalid_submission)" in t and "not run anywhere" in t for t in texts(b))
+        finally:
+            orchidmod.build_submission = real
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_routing_rule_only_allowlisted_repos_go_to_orchid():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            for name, repo in (("T-2", "/x/code/other-service"), ("T-3", "")):
+                b.store.create_task(name, "adhoc", "local one", status="triaged")
+                if repo:
+                    b.store.update(name, repo=repo)
+                t = botmod.Turn(name, "work", None, 0, 1, 0.0)
+                assert await b.orchid.route(b.make_session(name), t, b.store.get(name)) is False       # stays local: the caller carries on
+            assert fake.requests == []                                                                      # and Orchid was never contacted
+            assert b.orchid.repo_for(b.store.get(OTID)) is OREPO
+            # fix / ship turns of a task Orchid never owned stay local too
+            for kind in ("fix", "ship"):
+                assert await b.orchid.route(b.make_session(OTID), orchid_turn(b, kind), b.store.get(OTID)) is False
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_cancel_through_stop_and_skip_reaches_orchid():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            assert await b.stop_sessions(OTID) == [OTID]                                  # the existing /stop
+            acts = [r for r in fake.requests if r[1].endswith("/actions")]
+            assert len(acts) == 1 and acts[0][2]["action"] == "cancel" and acts[0][2]["idempotency_key"] == f"friday-cancel-{OTID}-r1"
+            assert fake.tasks[f"{OTID}-r1"]["state"] == "CANCELLED" and any("Cancel sent to Orchid" in t for t in texts(b))
+            await b.orchid.poll_once()                                                    # the CANCELLED event closes the loop
+            assert b.store.get(OTID)["status"] == "interrupted" and any("Orchid cancelled the task" in t for t in texts(b))
+            assert orchidmod.load_binding(b.store, OTID)["ended"] and b.orchid.active() == []
+            assert await b.stop_sessions(OTID) == []                                      # nothing left to cancel
+            # Skip cancels too, and a late event never reopens a skipped task
+            b.store.set_status(OTID, "triaged")
+            await orchid_handoff(b)                                                       # revision 2
+            await b.skip_task(OTID)
+            assert [r[2]["action"] for r in fake.requests if r[1].endswith("/actions")] == ["cancel", "cancel"]
+            assert b.store.get(OTID)["status"] == "skipped"
+            await b.orchid.poll_once()
+            assert b.store.get(OTID)["status"] == "skipped"
+            # a cancel Orchid refuses (already over) is reported, not hidden; a cancel it cannot be asked for is said too
+            fake.stop()
+            b.store.set_status(OTID, "triaged")
+            orchidmod.save_binding(b.store, OTID, {"task_id": f"{OTID}-r2", "revision": 2, "ended": False, "state": "RUNNING"})
+            assert await b.orchid.cancel(OTID) is False and any("could not cancel" in t for t in texts(b))
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_revise_is_501_today_and_said_plainly():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            t = orchid_turn(b, "chat", "keep the token store interface unchanged")
+            assert await b.orchid.route(b.make_session(OTID), t, b.store.get(OTID)) is True
+            acts = [r[2] for r in fake.requests if r[1].endswith("/actions")]
+            assert acts[0]["action"] == "revise" and acts[0]["feedback"].startswith("keep the token store") and orchid_errors("action_request", acts[0]) == []
+            assert "cannot take a revise request yet" in b.tg.last() and b.store.get(OTID)["status"] == "working"
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_executor_session_flow_submit_follow_and_result():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            ex = b.orchid.ex
+            sess = b.make_session(OTID)
+            run = await ex.start(b, sess)
+            assert sess.client is run and run.task_id == f"{OTID}-r1" and list(fake.tasks) == [run.task_id]
+            await ex.send(run, "the contract was the first prompt")                 # no second submission, no revise
+            assert [r for r in fake.requests if r[1].endswith("/actions")] == []
+            fake.push("state_changed", run.task_id, {"from": "READY", "to": "RUNNING", "reason": None})
+            fake.push("done", run.task_id, {"summary": "All gates passed."})
+            got = [m async for m in ex.events(run)]
+            assert [type(m).__name__ for m in got] == ["AssistantMessage", "AssistantMessage", "ResultMessage"] and got[-1].is_error is False
+            assert ex.usage(got[-1]) is got[-1] and ex.limit_info(got[-1]) is None
+            run2 = await ex.resume(b, b.make_session(OTID), session_id="x")        # a resumed session finds the same Orchid task
+            assert run2.task_id == run.task_id
+            await ex.send(run2, "second prompt")                                   # now a revise: 501 from Orchid
+            raise AssertionError("revise must surface Orchid's 501")
+        except orchidmod.OrchidNotImplemented as e:
+            assert e.status == 501 and e.code == "not_implemented"
+        finally:
+            fake.stop()
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

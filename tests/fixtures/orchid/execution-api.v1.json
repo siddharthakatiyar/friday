@@ -1,0 +1,1034 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/siddharthakatiyar/orchid/contracts/execution-api.v1.json",
+  "title": "Orchid Execution API v1",
+  "description": "Draft contract for the Orchid Execution API (PLATFORM_ROADMAP.md 3.2 A). One file covers every document shape; `kind` is the discriminator. Implemented by `orchidctl … --json` and by the loopback HTTP server `orchidctl serve` (docs/EXECUTION_API.md). Status: v1.",
+  "$comment": "All HTTP surfaces and every error share one schema_version const. Paths are repository-relative and always use forward slashes. Timestamps are UTC ISO-8601 with a trailing Z. All objects are closed (additionalProperties: false) except the trailer map, whose keys are chosen by the operator.",
+  "oneOf": [
+    { "$ref": "#/$defs/task_submission" },
+    { "$ref": "#/$defs/task" },
+    { "$ref": "#/$defs/action_request" },
+    { "$ref": "#/$defs/action_result" },
+    { "$ref": "#/$defs/event_page" },
+    { "$ref": "#/$defs/capacity" },
+    { "$ref": "#/$defs/error" }
+  ],
+  "$defs": {
+    "schema_version": {
+      "const": "orchid.execution-api/v1",
+      "description": "Contract version. Bumped only for breaking changes; additive optional fields do not bump it."
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "description": "Same constraint as Orchid's _SAFE_TASK_ID because the id becomes a branch and worktree name."
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "description": "Same constraint as Orchid's PROJECT_ID_PATTERN."
+    },
+    "alias": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$",
+      "description": "Same constraint as Orchid's ALIAS_PATTERN (engine, provider, model and account aliases)."
+    },
+    "opaque_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Opaque identifier chosen by the producer. Consumers must not parse it."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$",
+      "description": "UTC ISO-8601, always with a trailing Z. The pattern is authoritative; format is an annotation."
+    },
+    "git_oid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+      "description": "Full object id: 40 hex characters (SHA-1) or 64 (SHA-256). Abbreviated ids and ref names are rejected."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hex SHA-256 digest without a prefix."
+    },
+    "https_url": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://[^\\s]+$",
+      "description": "Absolute https URL. The pattern is authoritative; format is an annotation."
+    },
+    "repo_url": {
+      "type": "string",
+      "pattern": "^(https://|ssh://|git@)[^\\s]+$",
+      "description": "Clone URL for the repository. Orchid clones it; the submitting service never supplies a local path."
+    },
+    "branch_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^(?!-)(?!.*\\.\\.)[A-Za-z0-9._/-]+$",
+      "description": "Git branch name. `.` is allowed inside a name, but `..` is not."
+    },
+    "repo_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^(?!/)(?!\\.\\./)(?!.*/\\.\\./)(?!.*/\\.\\.$)(?!\\.git(/|$))(?!.*\\\\)(?!.*//).+$",
+      "description": "Repository-relative path or simple glob (fnmatch syntax). Absolute paths, `..`, backslashes, duplicate separators and `.git` are rejected, matching Orchid's _safe_relative_pattern."
+    },
+    "task_state": {
+      "type": "string",
+      "enum": [
+        "DRAFT",
+        "READY",
+        "RUNNING",
+        "SELF_TEST",
+        "REVIEW",
+        "INTEGRATION",
+        "DONE",
+        "PROVIDER_WAIT",
+        "RETRYABLE",
+        "BLOCKED",
+        "ESCALATED",
+        "CANCELLED"
+      ],
+      "description": "Orchid's TaskState enum (src/state/models.py). Uppercase on the wire; Orchid's internal config enums are lowercase and are not used here."
+    },
+    "capability": {
+      "type": "string",
+      "enum": [
+        "orchestration_complex",
+        "orchestration_standard",
+        "backend_standard",
+        "backend_complex",
+        "frontend_simple",
+        "frontend_complex",
+        "mechanical",
+        "documentation",
+        "test_generation",
+        "debugging",
+        "migration_sensitive",
+        "concurrency_sensitive",
+        "security_sensitive",
+        "infrastructure_standard",
+        "infrastructure_sensitive"
+      ],
+      "description": "Capability enum from Orchid's config schema (src/config/schema.py)."
+    },
+    "billing_mode": {
+      "type": "string",
+      "enum": ["subscription", "api"],
+      "description": "Whether the call bills a subscription window or metered API credit."
+    },
+    "on_exhausted": {
+      "type": "string",
+      "enum": ["provider_wait", "block", "escalate"],
+      "description": "What Orchid does when the pinned or selected provider becomes unavailable. `provider_wait` parks the task in PROVIDER_WAIT, matching the roadmap's default of waiting rather than switching."
+    },
+
+    "availability_status": {
+      "type": "string",
+      "enum": [
+        "READY",
+        "THROTTLED",
+        "COOLDOWN",
+        "CREDITS_EXHAUSTED",
+        "BUDGET_CAP",
+        "AUTH_REQUIRED",
+        "CIRCUIT_OPEN"
+      ],
+      "description": "The seven availability states of PLATFORM_ROADMAP.md 7.4. READY is the only state that carries neither a reason nor a retry time."
+    },
+    "reason_code": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$",
+      "description": "Machine-readable reason. Values are Orchid's RoutingReasonCode strings, for example `transient_failure`, `billing_unavailable`, `circuit_open`. Not enumerated here so a new reason code does not break the transport contract."
+    },
+
+    "task_submission": {
+      "type": "object",
+      "title": "POST /v1/tasks request body",
+      "description": "A task contract plus repo, provider policy and budget. The pair (correlation_id, revision) is the idempotency key: a second POST with the same pair returns the existing task instead of creating a new one.",
+      "required": [
+        "schema_version",
+        "kind",
+        "correlation_id",
+        "revision",
+        "repo",
+        "task",
+        "provider",
+        "budget"
+      ],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schema_version" },
+        "kind": { "const": "task_submission" },
+        "correlation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Stable id of the originating work item, for example a ticket key. Combined with revision it forms the idempotency key."
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Contract revision. A revise action or a recompile of the ticket increments it; Orchid treats a new revision of the same correlation_id as a new task."
+        },
+        "repo": {
+          "type": "object",
+          "required": ["url", "base_ref"],
+          "properties": {
+            "url": { "$ref": "#/$defs/repo_url" },
+            "base_ref": { "$ref": "#/$defs/branch_name" },
+            "base_sha": { "$ref": "#/$defs/git_oid" },
+            "default_branch": { "$ref": "#/$defs/branch_name" }
+          },
+          "additionalProperties": false,
+          "description": "base_ref is required. base_sha, when present, is the exact commit Orchid must check out and is verified to be reachable from base_ref; omitting it lets Orchid resolve base_ref at dispatch time."
+        },
+        "task": { "$ref": "#/$defs/task_contract" },
+        "provider": { "$ref": "#/$defs/provider_policy" },
+        "budget": { "$ref": "#/$defs/budget" },
+        "priority": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Dispatch priority. Higher runs first when capacity is scarce. Default 50."
+        },
+        "requested_by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Principal on whose behalf the task is submitted. Informational; the bearer token identifies the caller."
+        }
+      },
+      "additionalProperties": false
+    },
+
+    "task_contract": {
+      "type": "object",
+      "title": "Orchid task contract (wire form)",
+      "description": "The frozen fields of Orchid's task contract (src/contracts/task.py) that survive the move from a local caller to HTTP. `repo_path`, `base_sha` and `task_id` are deliberately absent: they are supplied by `repo` and by the task resource id, because the submitting service does not know Orchid's filesystem layout.",
+      "required": [
+        "contract_version",
+        "risk",
+        "objective",
+        "requirements",
+        "owned_files",
+        "prohibited_files",
+        "frozen_interfaces",
+        "non_goals",
+        "acceptance_criteria",
+        "required_tests",
+        "required_commit",
+        "required_report"
+      ],
+      "properties": {
+        "contract_version": {
+          "const": "1",
+          "description": "Orchid's CONTRACT_VERSION (src/contracts/worker.py). Pins the worker contract the task is executed under."
+        },
+        "risk": {
+          "type": "string",
+          "enum": ["ordinary", "high_risk"],
+          "description": "Orchid TaskRisk. `high_risk` requires the escalation policy and may block auto-merge."
+        },
+        "objective": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000,
+          "description": "One paragraph stating the intended change."
+        },
+        "requirements": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "What the candidate must do."
+        },
+        "owned_files": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/repo_path" },
+          "description": "Allowlist of repository paths or globs the candidate may modify."
+        },
+        "prohibited_files": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/repo_path" },
+          "description": "Denylist. Orchid also rejects a concrete owned path that a prohibited pattern matches; JSON Schema cannot express that cross-field rule, so it stays a server-side check."
+        },
+        "frozen_interfaces": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["interface_id", "rule", "locations"],
+            "properties": {
+              "interface_id": { "type": "string", "minLength": 1 },
+              "rule": { "type": "string", "minLength": 1 },
+              "locations": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "$ref": "#/$defs/repo_path" }
+              }
+            },
+            "additionalProperties": false
+          },
+          "description": "Interfaces the candidate must not change. Each location must be readable at the pinned base commit."
+        },
+        "non_goals": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "acceptance_criteria": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "required_tests": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["test_id", "command", "timeout_seconds", "required"],
+            "properties": {
+              "test_id": { "type": "string", "minLength": 1 },
+              "command": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 },
+                "description": "argv. Not a shell string, so no quoting or shell expansion is implied."
+              },
+              "timeout_seconds": { "type": "number", "exclusiveMinimum": 0 },
+              "required": {
+                "const": true,
+                "description": "The truth slice accepts only required test entries."
+              }
+            },
+            "additionalProperties": false
+          },
+          "description": "test_id values must be unique; JSON Schema cannot express uniqueness of a property, so Orchid still checks it."
+        },
+        "required_commit": {
+          "type": "object",
+          "required": ["minimum_count", "message_subject", "trailers"],
+          "properties": {
+            "minimum_count": { "type": "integer", "minimum": 1 },
+            "message_subject": { "type": "string", "minLength": 1 },
+            "trailers": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": { "type": "string", "minLength": 1 },
+              "description": "The only open-key object in this contract: trailer names are operator-chosen (for example `Task-Id`). Values must be non-empty strings."
+            }
+          },
+          "additionalProperties": false
+        },
+        "required_report": {
+          "type": "object",
+          "required": ["schema", "relative_path"],
+          "properties": {
+            "schema": { "const": "worker_output/v1" },
+            "relative_path": { "$ref": "#/$defs/repo_path" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+
+    "provider_policy": {
+      "type": "object",
+      "title": "Provider pin and constraints",
+      "description": "Either a pin, constraints, or both. A pin is a request, not a guarantee: Orchid reports the provider it actually used on the task resource. Constraints bound routing when no pin is given, or when the pinned provider is unavailable and `allow_switch` is true.",
+      "properties": {
+        "pin": {
+          "type": "object",
+          "minProperties": 1,
+          "properties": {
+            "engine": { "$ref": "#/$defs/alias" },
+            "provider": { "$ref": "#/$defs/alias" },
+            "model": { "$ref": "#/$defs/alias" },
+            "account": { "$ref": "#/$defs/alias" },
+            "billing_mode": { "$ref": "#/$defs/billing_mode" }
+          },
+          "additionalProperties": false,
+          "description": "Exact routing target. Model and account pin the availability key, so an exhausted pin parks the task rather than silently switching."
+        },
+        "constraints": {
+          "type": "object",
+          "minProperties": 1,
+          "properties": {
+            "allowed_engines": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/alias" }
+            },
+            "allowed_providers": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/alias" }
+            },
+            "allowed_models": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/alias" }
+            },
+            "denied_models": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/alias" }
+            },
+            "required_capabilities": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/capability" }
+            },
+            "allow_switch": {
+              "type": "boolean",
+              "description": "Whether Orchid may route to another allowed provider when the pin is unavailable. Default false, matching the roadmap's 'wait, do not switch'."
+            },
+            "on_exhausted": { "$ref": "#/$defs/on_exhausted" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false,
+      "anyOf": [{ "required": ["pin"] }, { "required": ["constraints"] }]
+    },
+
+    "budget": {
+      "type": "object",
+      "title": "Task budget",
+      "description": "Ceilings enforced by Orchid. Exceeding one moves the task to BLOCKED with reason_code `budget_cap`; it never auto-raises.",
+      "required": ["attempts"],
+      "properties": {
+        "attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "description": "Attempt budget. Maps to Orchid's attempt_budget."
+        },
+        "wall_clock_seconds": { "type": "integer", "minimum": 60, "maximum": 604800 },
+        "usd": { "type": "number", "minimum": 0, "maximum": 10000 },
+        "tokens": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+
+    "task": {
+      "type": "object",
+      "title": "GET /v1/tasks/{id} response body",
+      "required": [
+        "schema_version",
+        "kind",
+        "task_id",
+        "project_id",
+        "title",
+        "revision",
+        "state",
+        "attempts",
+        "created_at",
+        "updated_at"
+      ],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schema_version" },
+        "kind": { "const": "task" },
+        "task_id": { "$ref": "#/$defs/task_id" },
+        "project_id": { "$ref": "#/$defs/project_id" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "correlation_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "state": { "$ref": "#/$defs/task_state" },
+        "state_reason": {
+          "type": ["string", "null"],
+          "description": "Orchid's state_reason. Required for BLOCKED, ESCALATED and PROVIDER_WAIT transitions; always present here, null when the state carries no reason."
+        },
+        "attempts": {
+          "type": "object",
+          "required": ["limit", "used", "items"],
+          "properties": {
+            "limit": { "type": "integer", "minimum": 1 },
+            "used": { "type": "integer", "minimum": 0 },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["attempt_number", "status"],
+                "properties": {
+                  "attempt_number": { "type": "integer", "minimum": 1 },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "RUNNING",
+                      "COMPLETED",
+                      "PROVIDER_WAIT",
+                      "RETRYABLE",
+                      "BLOCKED",
+                      "ESCALATED",
+                      "CANCELLED"
+                    ],
+                    "description": "The values Orchid writes to task_attempts.status."
+                  },
+                  "worker_id": { "type": ["string", "null"] },
+                  "candidate_sha": { "oneOf": [{ "$ref": "#/$defs/git_oid" }, { "type": "null" }] },
+                  "started_at": { "oneOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }] },
+                  "finished_at": { "oneOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }] }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "candidate": {
+          "type": ["object", "null"],
+          "required": ["sha", "branch"],
+          "properties": {
+            "sha": { "$ref": "#/$defs/git_oid" },
+            "branch": { "$ref": "#/$defs/branch_name" },
+            "attempt_number": { "type": "integer", "minimum": 1 }
+          },
+          "additionalProperties": false,
+          "description": "The newest candidate commit and its branch (`task/<task_id>/a<n>`). Null before the first candidate exists."
+        },
+        "pull_request": {
+          "type": ["object", "null"],
+          "required": ["url", "number", "draft"],
+          "properties": {
+            "url": { "$ref": "#/$defs/https_url" },
+            "number": { "type": "integer", "minimum": 1 },
+            "draft": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        },
+        "provider": {
+          "type": ["object", "null"],
+          "required": ["engine", "provider", "model"],
+          "properties": {
+            "engine": { "$ref": "#/$defs/alias" },
+            "provider": { "$ref": "#/$defs/alias" },
+            "provider_org": { "type": ["string", "null"] },
+            "model": { "$ref": "#/$defs/alias" },
+            "account": { "type": ["string", "null"] },
+            "billing_mode": { "$ref": "#/$defs/billing_mode" }
+          },
+          "additionalProperties": false,
+          "description": "The provider actually used for the most recent attempt. Null while no execution has happened."
+        },
+        "gates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["gate", "status"],
+            "properties": {
+              "gate": { "type": "string", "minLength": 1 },
+              "status": {
+                "type": "string",
+                "enum": ["passed", "failed", "blocked", "not_run"]
+              },
+              "report_sha256": { "$ref": "#/$defs/sha256" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "cost": {
+          "type": "object",
+          "required": ["usd"],
+          "properties": {
+            "usd": { "type": "number", "minimum": 0 },
+            "input_tokens": { "type": "integer", "minimum": 0 },
+            "output_tokens": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "created_at": { "$ref": "#/$defs/timestamp" },
+        "updated_at": { "$ref": "#/$defs/timestamp" }
+      },
+      "additionalProperties": false
+    },
+
+    "action_request": {
+      "type": "object",
+      "title": "POST /v1/tasks/{id}/actions request body",
+      "description": "One operator action. `approve` and `revise` carry extra fields; the remaining actions carry none. Orchid validates the action against the current state and its transition table, so a syntactically valid action can still be refused.",
+      "required": ["schema_version", "kind", "idempotency_key", "action"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schema_version" },
+        "kind": { "const": "action_request" },
+        "idempotency_key": {
+          "$ref": "#/$defs/opaque_id",
+          "description": "Deduplicates a retried action. Two POSTs with the same key apply the action once."
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "cancel",
+            "pause",
+            "resume",
+            "approve",
+            "revise",
+            "retry",
+            "continue_review"
+          ]
+        },
+        "gate": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Gate being approved. Required for `approve`."
+        },
+        "decision": {
+          "type": "string",
+          "enum": ["approve", "reject"],
+          "description": "Decision for the named gate. Required for `approve`."
+        },
+        "feedback": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000,
+          "description": "Revision instructions. Required for `revise`."
+        },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 2000 }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "action": { "const": "approve" } } },
+          "then": { "required": ["gate", "decision"] }
+        },
+        {
+          "if": { "properties": { "action": { "const": "revise" } } },
+          "then": { "required": ["feedback"] }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": { "enum": ["cancel", "pause", "resume", "retry", "continue_review"] }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                { "required": ["gate"] },
+                { "required": ["decision"] },
+                { "required": ["feedback"] }
+              ]
+            }
+          }
+        }
+      ]
+    },
+
+    "action_result": {
+      "type": "object",
+      "title": "POST /v1/tasks/{id}/actions response body",
+      "required": [
+        "schema_version",
+        "kind",
+        "action",
+        "task_id",
+        "accepted",
+        "state",
+        "event_sequence"
+      ],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schema_version" },
+        "kind": { "const": "action_result" },
+        "action": {
+          "type": "string",
+          "enum": [
+            "cancel",
+            "pause",
+            "resume",
+            "approve",
+            "revise",
+            "retry",
+            "continue_review"
+          ]
+        },
+        "task_id": { "$ref": "#/$defs/task_id" },
+        "accepted": {
+          "type": "boolean",
+          "description": "False when the action was queued but refused by the transition table. A refused action is still reported, with the reason."
+        },
+        "state": {
+          "$ref": "#/$defs/task_state",
+          "description": "State after applying the action (unchanged when accepted is false)."
+        },
+        "event_sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Sequence number of the event this action produced, so a caller can resume the event stream from it."
+        },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 2000 }
+      },
+      "additionalProperties": false
+    },
+
+    "event_page": {
+      "type": "object",
+      "title": "GET /v1/events?since=<cursor> response body",
+      "$comment": "`events[].sequence` is a single monotonic counter over the whole Orchid instance: strictly increasing within a page, and every event sequence is greater than the previous page's last sequence. `next_cursor` is opaque; passing it back as `since` resumes with the first event after it. `next_cursor` is null only when the caller is caught up.",
+      "required": ["schema_version", "kind", "next_cursor", "events"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schema_version" },
+        "kind": { "const": "event_page" },
+        "next_cursor": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "Opaque cursor for the next page, or null when caught up."
+        },
+        "events": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/event" }
+        }
+      },
+      "additionalProperties": false
+    },
+
+    "event": {
+      "type": "object",
+      "required": ["sequence", "id", "type", "task_id", "timestamp", "payload"],
+      "properties": {
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Monotonic sequence. The event log is append-only, so a sequence is never reused."
+        },
+        "id": { "$ref": "#/$defs/opaque_id" },
+        "type": {
+          "type": "string",
+          "enum": [
+            "accepted",
+            "state_changed",
+            "gate_result",
+            "approval_required",
+            "question",
+            "artifact",
+            "pr_opened",
+            "pr_updated",
+            "cost",
+            "done",
+            "blocked",
+            "failed"
+          ],
+          "description": "The event types listed in PLATFORM_ROADMAP.md 3.2 A."
+        },
+        "task_id": { "$ref": "#/$defs/task_id" },
+        "timestamp": { "$ref": "#/$defs/timestamp" },
+        "actor": {
+          "type": "string",
+          "enum": ["supervisor", "worker", "operator", "system"]
+        },
+        "payload": {
+          "type": "object",
+          "description": "Typed by `type`; see the if/then branches on this object."
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "accepted" } } },
+          "then": { "properties": { "payload": { "$ref": "#/$defs/payload_accepted" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "state_changed" } } },
+          "then": { "properties": { "payload": { "$ref": "#/$defs/payload_state_changed" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "gate_result" } } },
+          "then": { "properties": { "payload": { "$ref": "#/$defs/payload_gate_result" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "approval_required" } } },
+          "then": { "properties": { "payload": { "$ref": "#/$defs/payload_approval_required" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "question" } } },
+          "then": { "properties": { "payload": { "$ref": "#/$defs/payload_question" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "artifact" } } },
+          "then": { "properties": { "payload": { "$ref": "#/$defs/payload_artifact" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "pr_opened" } } },
+          "then": { "properties": { "payload": { "$ref": "#/$defs/payload_pull_request" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "pr_updated" } } },
+          "then": { "properties": { "payload": { "$ref": "#/$defs/payload_pull_request" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "cost" } } },
+          "then": { "properties": { "payload": { "$ref": "#/$defs/payload_cost" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "done" } } },
+          "then": { "properties": { "payload": { "$ref": "#/$defs/payload_done" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "blocked" } } },
+          "then": { "properties": { "payload": { "$ref": "#/$defs/payload_blocked" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "failed" } } },
+          "then": { "properties": { "payload": { "$ref": "#/$defs/payload_failed" } } }
+        }
+      ]
+    },
+
+    "payload_accepted": {
+      "type": "object",
+      "required": ["revision"],
+      "properties": {
+        "revision": { "type": "integer", "minimum": 1 },
+        "resolved_base_sha": { "$ref": "#/$defs/git_oid" }
+      },
+      "additionalProperties": false
+    },
+    "payload_state_changed": {
+      "type": "object",
+      "required": ["from", "to"],
+      "properties": {
+        "from": { "$ref": "#/$defs/task_state" },
+        "to": { "$ref": "#/$defs/task_state" },
+        "reason": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "payload_gate_result": {
+      "type": "object",
+      "required": ["gate", "status"],
+      "properties": {
+        "gate": { "type": "string", "minLength": 1 },
+        "status": { "type": "string", "enum": ["passed", "failed", "blocked", "not_run"] },
+        "report_sha256": { "$ref": "#/$defs/sha256" }
+      },
+      "additionalProperties": false
+    },
+    "payload_approval_required": {
+      "type": "object",
+      "required": ["gate", "summary", "decisions"],
+      "properties": {
+        "gate": { "type": "string", "minLength": 1 },
+        "summary": { "type": "string", "minLength": 1 },
+        "decisions": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "enum": ["approve", "reject"] }
+        }
+      },
+      "additionalProperties": false
+    },
+    "payload_question": {
+      "type": "object",
+      "required": ["question_id", "text"],
+      "properties": {
+        "question_id": { "$ref": "#/$defs/opaque_id" },
+        "text": { "type": "string", "minLength": 1 },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      },
+      "additionalProperties": false
+    },
+    "payload_artifact": {
+      "type": "object",
+      "required": ["kind", "sha256", "bytes"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["log", "screenshot", "test_report", "diff", "other"]
+        },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "url": { "$ref": "#/$defs/https_url" }
+      },
+      "additionalProperties": false
+    },
+    "payload_pull_request": {
+      "type": "object",
+      "required": ["url", "number", "branch", "head_sha", "draft"],
+      "properties": {
+        "url": { "$ref": "#/$defs/https_url" },
+        "number": { "type": "integer", "minimum": 1 },
+        "branch": { "$ref": "#/$defs/branch_name" },
+        "head_sha": { "$ref": "#/$defs/git_oid" },
+        "draft": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "payload_cost": {
+      "type": "object",
+      "required": ["usd", "provider", "model"],
+      "properties": {
+        "usd": { "type": "number", "minimum": 0 },
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "output_tokens": { "type": "integer", "minimum": 0 },
+        "provider": { "$ref": "#/$defs/alias" },
+        "model": { "$ref": "#/$defs/alias" }
+      },
+      "additionalProperties": false
+    },
+    "payload_done": {
+      "type": "object",
+      "required": ["summary"],
+      "properties": {
+        "summary": { "type": "string", "minLength": 1 },
+        "integrated_sha": { "$ref": "#/$defs/git_oid" }
+      },
+      "additionalProperties": false
+    },
+    "payload_blocked": {
+      "type": "object",
+      "required": ["reason"],
+      "properties": {
+        "reason": { "type": "string", "minLength": 1 },
+        "reason_code": { "$ref": "#/$defs/reason_code" },
+        "retry_at": { "$ref": "#/$defs/timestamp" }
+      },
+      "additionalProperties": false
+    },
+    "payload_failed": {
+      "type": "object",
+      "required": ["reason", "retryable"],
+      "properties": {
+        "reason": { "type": "string", "minLength": 1 },
+        "retryable": { "type": "boolean" },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "SUCCESS",
+            "FAILED",
+            "RATE_LIMITED",
+            "SESSION_LIMIT",
+            "TIMEOUT",
+            "CANCELLED",
+            "INVALID_OUTPUT",
+            "NEEDS_HUMAN"
+          ],
+          "description": "Orchid's NormalizedOutcome (src/contracts/worker.py)."
+        }
+      },
+      "additionalProperties": false
+    },
+
+    "error": {
+      "type": "object",
+      "title": "Error response body (every non-2xx HTTP response; `orchidctl --json` failures)",
+      "$comment": "`code` is a stable machine string. HTTP responses carry `status` (the HTTP status); the CLI carries `exit_code`. `not_implemented` (HTTP 501) means the contract defines the action but the engine cannot perform it yet.",
+      "required": ["schema_version", "kind", "code", "message"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schema_version" },
+        "kind": { "const": "error" },
+        "code": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+        "message": { "type": "string", "minLength": 1 },
+        "details": { "type": "array", "items": { "type": "string" } },
+        "status": { "type": "integer", "minimum": 400, "maximum": 599 },
+        "exit_code": { "type": "integer", "minimum": 1, "maximum": 6 }
+      },
+      "additionalProperties": false
+    },
+
+    "capacity": {
+      "type": "object",
+      "title": "GET /v1/capacity response body",
+      "description": "Live capacity and per-provider availability. `status` and `retry_at` follow PLATFORM_ROADMAP.md 7.4: READY carries no reason and no retry time; AUTH_REQUIRED and BUDGET_CAP are not polled automatically, so they carry a reason but no retry time; the remaining states name the next moment Orchid intends to probe.",
+      "required": ["schema_version", "kind", "observed_at", "workers", "providers"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schema_version" },
+        "kind": { "const": "capacity" },
+        "observed_at": { "$ref": "#/$defs/timestamp" },
+        "workers": {
+          "type": "object",
+          "required": ["slots_total", "slots_free", "running"],
+          "properties": {
+            "slots_total": { "type": "integer", "minimum": 1 },
+            "slots_free": { "type": "integer", "minimum": 0 },
+            "running": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "providers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/provider_capacity" }
+        },
+        "budget": {
+          "type": "object",
+          "required": ["window", "cap_usd", "used_usd"],
+          "properties": {
+            "window": { "type": "string", "enum": ["day", "week", "month"] },
+            "cap_usd": { "type": "number", "minimum": 0 },
+            "used_usd": { "type": "number", "minimum": 0 },
+            "resets_at": { "$ref": "#/$defs/timestamp" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+
+    "provider_capacity": {
+      "type": "object",
+      "required": ["key", "status"],
+      "properties": {
+        "key": {
+          "type": "object",
+          "required": ["engine", "provider"],
+          "properties": {
+            "engine": { "$ref": "#/$defs/alias" },
+            "provider": { "$ref": "#/$defs/alias" },
+            "account": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "model": { "$ref": "#/$defs/alias" }
+          },
+          "additionalProperties": false,
+          "description": "The availability key: engine/provider/account/model. Each account is its own key, matching the roadmap's note that account switching is a policy setting."
+        },
+        "status": { "$ref": "#/$defs/availability_status" },
+        "reason_code": { "$ref": "#/$defs/reason_code" },
+        "retry_at": {
+          "oneOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }],
+          "description": "When Orchid next intends to probe this key. Present and non-null for THROTTLED, COOLDOWN, CREDITS_EXHAUSTED, BUDGET_CAP and CIRCUIT_OPEN; null or absent for READY and AUTH_REQUIRED."
+        },
+        "last_probe_at": { "oneOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }] },
+        "probe_count": { "type": "integer", "minimum": 0 },
+        "window_used_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "credit_balance": { "type": "number", "minimum": 0 }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "READY" } } },
+          "then": {
+            "properties": { "reason_code": false, "retry_at": { "type": "null" } }
+          }
+        },
+        {
+          "if": { "properties": { "status": { "const": "AUTH_REQUIRED" } } },
+          "then": {
+            "required": ["reason_code"],
+            "properties": { "retry_at": { "type": "null" } }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": { "enum": ["THROTTLED", "COOLDOWN", "CREDITS_EXHAUSTED", "BUDGET_CAP", "CIRCUIT_OPEN"] }
+            }
+          },
+          "then": {
+            "required": ["reason_code", "retry_at"],
+            "properties": { "retry_at": { "$ref": "#/$defs/timestamp" } }
+          }
+        }
+      ]
+    }
+  }
+}

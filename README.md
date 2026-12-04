@@ -56,7 +56,7 @@ Telegram (long poll) or Slack (Socket Mode) -> friday/bot.py (`python -m friday`
    |-- friday/teammate.py        the conversational teammate: snapshot + `team` MCP tools + read-only guard
    |-- friday/availability.py    per provider/account limit records, signal parsers, polling policy
    |-- friday/llmapi.py          small direct Anthropic / DeepSeek API calls, prompt-cache breakpoints, per-call token accounting
-   |-- friday/executors/        Executor protocol; LocalClaudeExecutor, optional T3Executor (chosen once, `providers.executor`)
+   |-- friday/executors/        Executor protocol; LocalClaudeExecutor, optional T3Executor (chosen once, `providers.executor`), optional OrchidExecutor (routed per repo, `[orchid]`)
    |-- scheduler                 slots; each running task = one Session = one asyncio task owning its executor run
    |-- friday/safety/            gate.py, devpolicy.py, repoguard.py, targets.py, termguard.py, deploy_guard.py
    |-- friday/prs.py             gh reads (the only write is `gh pr ready` during a hand-off you tapped)
@@ -135,6 +135,7 @@ the bot at startup with the key named, and it never falls back to something loos
 | `[dev]` | `deploy_dir`, `policy_file` or inline `[dev.policy]`, `restore_branch`, `restore_timeout` | `WORKBOT_DEPLOY_DIR`, `WORKBOT_DEV_POLICY`, `WORKBOT_RESTORE_BRANCH`, `_RESTORE_TIMEOUT` |
 | `[runtime]` | `always_on`, `quit_hour`, `start_hour`, `parallel`, `portal_port`, `learn` | `WORKBOT_ALWAYS_ON`, `_QUIT_HOUR`, `_START_HOUR`, `_PARALLEL`, `_PORTAL_PORT`, `_LEARN` |
 | `[providers]`, `[providers.t3]` | `executor` (`local_claude`, or the optional `t3`, see [docs/T3.md](docs/T3.md)), `model`, `effort`; `api_calls`, `api_provider`, `api_anthropic_model`, `api_deepseek_model`, `api_cache_ttl`; `t3`: `instance`, `project_id`, `routine_approvals` | `WORKBOT_EXECUTOR`; model and effort were constants. Pinned on a task when it starts. The `api_*` keys are the small direct API calls below (off by default) |
+| `[orchid]`, `[orchid.repos.<name>]` | optional, off by default ([docs/ORCHID.md](docs/ORCHID.md)): `enabled`, `url`, `token_file` (a path), `poll_seconds`, `retry_seconds`, `attempts`, `wall_clock_seconds`, `usd`; one table per repository allowed to go to Orchid | none. The token stays in a file, never in friday.toml |
 | `[chat]` | `adapter` (`telegram` or `slack`) | `WORKBOT_CHAT` |
 | `[chat.telegram]` | `chat_id` | `TELEGRAM_CHAT_ID` |
 | `[chat.slack]` | `owner_id`, `owner_name`, `reviewer_id`, `reviewer_name`, `bot_name`, `custom_name`, `handoff_channel`, `handoff_target`, `pr_post`, `test_notes`, `mention_poll_seconds`, `mention_backfill_hours` | `WORKBOT_SLACK_*`, `WORKBOT_MENTION_*` |

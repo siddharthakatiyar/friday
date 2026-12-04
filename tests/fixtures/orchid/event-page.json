@@ -1,0 +1,45 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "event_page",
+  "next_cursor": "9044",
+  "events": [
+    {
+      "sequence": 9041,
+      "id": "evt_01JEX9Z6K4",
+      "type": "accepted",
+      "task_id": "FRIDAY-1421-r1",
+      "timestamp": "2026-12-04T09:05:03Z",
+      "actor": "supervisor",
+      "payload": {
+        "revision": 1,
+        "resolved_base_sha": "4d07286c3f4f0f9d8f8f0e3c2b1a9c8d7e6f5a4b"
+      }
+    },
+    {
+      "sequence": 9042,
+      "id": "evt_01JEX9Z7M1",
+      "type": "state_changed",
+      "task_id": "FRIDAY-1421-r1",
+      "timestamp": "2026-12-04T09:06:10Z",
+      "actor": "supervisor",
+      "payload": {
+        "from": "READY",
+        "to": "RUNNING",
+        "reason": null
+      }
+    },
+    {
+      "sequence": 9043,
+      "id": "evt_01JEXA0B7Q",
+      "type": "approval_required",
+      "task_id": "FRIDAY-1421-r1",
+      "timestamp": "2026-12-04T10:03:01Z",
+      "actor": "supervisor",
+      "payload": {
+        "gate": "independent_review",
+        "summary": "Reviewer blocked on the token store change; owner decision needed.",
+        "decisions": ["approve", "reject"]
+      }
+    }
+  ]
+}
