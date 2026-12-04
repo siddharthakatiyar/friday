@@ -204,6 +204,31 @@ class Learner:
         return added
 
     async def _reflect_llm(self, tid: str, title: str, known: str, material: str) -> list[dict]:
+        """Lessons for one task. With `[providers] api_calls` on (and a key, and the provider free) this is one small direct API
+        call; on any API failure, or with the feature off (the default), it is the Claude CLI query below, as before."""
+        small = getattr(self.bot, "small", None)
+        if small is not None and small.ready():
+            try:
+                return await self._reflect_api(small, tid, title, known, material)
+            except Exception as e:  # noqa: BLE001  (the CLI path is the fallback; never str(e) a response into the log)
+                log.warning("learn %s: direct API call failed (%s); using the Claude CLI", tid, type(e).__name__)
+        return await self._reflect_cli(tid, title, known, material)
+
+    async def _reflect_api(self, small: Any, tid: str, title: str, known: str, material: str) -> list[dict]:
+        """The same prompt as the CLI path, split stable-first for prompt caching: the instructions are the system text, and
+        the transcript is the volatile tail. The reply is parsed as the SCHEMA's JSON (a reply that is not raises, which falls back)."""
+        head, _, tail = PROMPT.partition("Existing notes")
+        system = head.format(n=MAX_NEW, owner=config.OWNER_NAME) + (
+            "Reply with ONLY a JSON object of the form " + json.dumps({"lessons": [{"scope": "general", "note": "..."}]}) + ".")
+        prompt = "Existing notes" + tail.format(known=known, tid=tid, title=title, material=material, owner=config.OWNER_NAME)
+        got, res = await small.complete_json("learn", prompt, system=system, task_id=tid, max_tokens=1024)
+        self.bot.add_cost(None, res.cost_usd)
+        lessons = got.get("lessons") if isinstance(got, dict) else None
+        if not isinstance(lessons, list):
+            raise ValueError("no lessons list")
+        return [x for x in lessons if isinstance(x, dict)]
+
+    async def _reflect_cli(self, tid: str, title: str, known: str, material: str) -> list[dict]:
         from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, query
         result = None
         async for m in query(

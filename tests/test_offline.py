@@ -6274,6 +6274,328 @@ async def test_availability_limited_pinned_provider_waits_instead_of_failing_and
         assert b.rl_paused() and b.rl_until == clk.t + 100 and b.rl_soft()
 
 
+# ───────────────────────── direct API calls (friday/llmapi.py): mocked HTTP only, no network ─────────────────────────
+
+# Response shapes copied from the providers' documented formats (Anthropic Messages API, DeepSeek chat completions).
+ANTHROPIC_OK = {
+    "id": "msg_01XFDUDYJgAACzvnptvVoYEL", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+    "content": [{"type": "text", "text": "{\"lessons\": [{\"scope\": \"general\", \"note\": \"Run the offline suite before pushing.\"}]}"}],
+    "stop_reason": "end_turn", "stop_sequence": None,
+    "usage": {"input_tokens": 120, "cache_creation_input_tokens": 2000, "cache_read_input_tokens": 3000, "output_tokens": 50,
+              "cache_creation": {"ephemeral_5m_input_tokens": 2000, "ephemeral_1h_input_tokens": 0}, "service_tier": "standard"}}
+DEEPSEEK_OK = {
+    "id": "930c60df-bf64-41c9-a88e-3ec75f81e00e", "object": "chat.completion", "created": 1705651092, "model": "deepseek-chat",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Short title"}, "logprobs": None, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1000, "completion_tokens": 20, "total_tokens": 1020,
+              "prompt_cache_hit_tokens": 896, "prompt_cache_miss_tokens": 104}}
+
+
+def small_calls(tmp, transport, enabled=True, provider="anthropic", clk=None, keys=None, ttl="5m"):
+    from friday import llmapi
+    store = Store(tmp / "api.db")
+    avail = __import__("friday.availability", fromlist=["x"]).Availability(store, clock=clk or time.time, rng=lambda a, b: 0.0)
+    env = {"ANTHROPIC_API_KEY": "sk-ant-test", "DEEPSEEK_API_KEY": "sk-ds-test"} if keys is None else keys
+    cfg = llmapi.SmallCallConfig(enabled=enabled, provider=provider, cache_ttl=ttl)
+    return llmapi.SmallCalls(store, avail, cfg, env=env, transport=transport, clock=clk or time.time), store, avail
+
+
+def mock(status=200, body=None, headers=None, seen=None):
+    import httpx
+
+    def handler(req):
+        if seen is not None:
+            seen.append(req)
+        return httpx.Response(status, json=body, headers=headers or {})
+    return httpx.MockTransport(handler)
+
+
+@test
+async def test_api_calls_are_off_by_default_and_refuse_without_sending():
+    from friday import llmapi, settings as fsettings
+    assert fsettings.Providers().api_calls is False and config.API_CALLS is False
+    assert llmapi.SmallCallConfig().enabled is False
+    with tempfile.TemporaryDirectory() as d:
+        seen = []
+        sc, store, _ = small_calls(Path(d), mock(body=ANTHROPIC_OK, seen=seen), enabled=False)
+        assert not sc.ready()
+        try:
+            await sc.complete("t", "hi")
+            raise AssertionError("must refuse")
+        except llmapi.ApiUnavailable as e:
+            assert "disabled" in str(e)
+        assert seen == [] and store.api_usage() == []                              # nothing sent, nothing recorded
+        (Path(d) / "nokey").mkdir()
+        sc, *_ = small_calls(Path(d) / "nokey", mock(body=ANTHROPIC_OK, seen=seen), keys={})        # enabled, but no key
+        assert not sc.ready()
+        try:
+            await sc.complete("t", "hi")
+            raise AssertionError("must refuse")
+        except llmapi.ApiUnavailable as e:
+            assert "ANTHROPIC_API_KEY" in str(e) and "sk-" not in str(e)
+        assert seen == []
+        # the bot builds it from friday.toml and the learner stays on the CLI path
+        (Path(d) / "bot").mkdir()
+        b = new_bot(Path(d) / "bot")
+        assert b.small.enabled is False and not b.small.ready()
+
+
+@test
+def test_api_settings_keys_come_from_toml_not_secrets():
+    from friday import settings as fsettings
+    toml = Path(_FIX) / "api.toml"
+    toml.write_text('[providers]\napi_calls = true\napi_provider = "deepseek"\napi_deepseek_model = "deepseek-chat"\napi_cache_ttl = "1h"\n')
+    st = fsettings.load_settings({"FRIDAY_CONFIG": str(toml)}, Path(_FIX))
+    p = st.providers
+    assert (p.api_calls, p.api_provider, p.api_cache_ttl) == (True, "deepseek", "1h")
+    toml.write_text('[providers]\nanthropic_api_key = "sk-x"\n')
+    try:
+        fsettings.load_settings({"FRIDAY_CONFIG": str(toml)}, Path(_FIX))
+        raise AssertionError("a key in friday.toml must be rejected")
+    except fsettings.SettingsError as e:
+        assert "anthropic_api_key" in str(e)
+    assert "ANTHROPIC_API_KEY" in fsettings.ENV_ONLY and "DEEPSEEK_API_KEY" in fsettings.ENV_ONLY
+    ex = fsettings.load_settings({"FRIDAY_CONFIG": str(Path(botmod.HOME) / "friday.example.toml")}, Path(_FIX))
+    assert ex.providers.api_calls is False
+
+
+@test
+def test_anthropic_cache_breakpoints_are_placed_stable_first_and_never_on_the_volatile_tail():
+    from friday import llmapi
+    c = llmapi.CLIENTS["anthropic"]
+    req = c.build_request("claude-haiku-5-5", "VOLATILE", system="SYSTEM", context="CONTEXT", ttl="5m")
+    assert req["system"] == [{"type": "text", "text": "SYSTEM", "cache_control": {"type": "ephemeral"}}]
+    content = req["messages"][0]["content"]
+    assert [b["text"] for b in content] == ["CONTEXT", "VOLATILE"]
+    assert content[0]["cache_control"] == {"type": "ephemeral"} and "cache_control" not in content[-1]
+    assert json.dumps(req).count("cache_control") == 2                           # two of the four allowed
+    one_h = c.build_request("m", "p", system="S", context="C", ttl="1h")
+    assert one_h["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert one_h["messages"][0]["content"][0]["cache_control"]["ttl"] == "1h"
+    off = c.build_request("m", "p", system="S", context="C", ttl=None)
+    assert "cache_control" not in json.dumps(off)
+    bare = c.build_request("m", "p")
+    assert "system" not in bare and bare["messages"][0]["content"] == [{"type": "text", "text": "p"}]
+    # prefix stability: two calls that differ only in the volatile prompt share every byte up to the last breakpoint
+    a = c.build_request("m", "first", system="S", context="C")
+    b = c.build_request("m", "second", system="S", context="C")
+    assert a["system"] == b["system"] and a["messages"][0]["content"][0] == b["messages"][0]["content"][0]
+    # TTL choice: short for a tool loop, 1h only when 3+ calls reuse it, nothing for a wait on a human
+    assert llmapi.choose_ttl(5) == "5m" and llmapi.choose_ttl(900, 2) is None and llmapi.choose_ttl(900, 3) == "1h"
+    assert llmapi.choose_ttl(4 * 3600, 10) is None
+    # DeepSeek: automatic caching, so no markers, and the same stable-first order
+    d = llmapi.CLIENTS["deepseek"].build_request("deepseek-chat", "VOLATILE", system="SYSTEM", context="CONTEXT")
+    assert "cache_control" not in json.dumps(d)
+    assert [m["role"] for m in d["messages"]] == ["system", "user"] and d["messages"][1]["content"].startswith("CONTEXT")
+
+
+@test
+async def test_api_call_sends_the_request_and_persists_per_call_accounting():
+    from friday import llmapi
+    with tempfile.TemporaryDirectory() as d:
+        seen = []
+        sc, store, avail = small_calls(Path(d), mock(body=ANTHROPIC_OK, seen=seen))
+        assert sc.ready()
+        r = await sc.complete("learn", "VOLATILE", system="SYSTEM", context="CONTEXT", task_id="T-1")
+        req = seen[0]
+        assert req.url == "https://api.anthropic.com/v1/messages" and req.headers["x-api-key"] == "sk-ant-test"
+        assert req.headers["anthropic-version"] == "2023-06-01"
+        sent = json.loads(req.content)
+        assert sent["model"] == "claude-haiku-5-5" and sent["system"][0]["cache_control"] == {"type": "ephemeral"}
+        u = r.usage
+        assert (u.input, u.output, u.cache_write, u.cache_read) == (120, 50, 2000, 3000) and u.total_input == 5120
+        assert r.text.startswith("{") and r.stop_reason == "end_turn"
+        # cost: 120 in + 50 out + 3000 read at 0.1x + 2000 5m-write at 1.25x (haiku 0.10 / 0.50 per million)
+        want = (120 * 0.10 + 50 * 0.50 + 3000 * 0.10 * 0.1 + 2000 * 0.10 * 1.25) / 1e6
+        assert abs(r.cost_usd - want) < 1e-12
+        row = store.db.execute("SELECT * FROM api_calls").fetchone()
+        assert (row["provider"], row["model"], row["purpose"], row["task_id"]) == ("anthropic", "claude-haiku-5-5", "learn", "T-1")
+        assert (row["input_tokens"], row["output_tokens"], row["cache_write_tokens"], row["cache_read_tokens"]) == (120, 50, 2000, 3000)
+        assert row["ok"] == 1 and row["latency_ms"] >= 0 and abs(row["cost_usd"] - want) < 1e-12
+        # the query the bot reports from
+        rows = store.api_usage_today()
+        assert len(rows) == 1 and rows[0]["calls"] == 1 and rows[0]["cache_read_tokens"] == 3000
+        assert abs(rows[0]["cache_hit"] - 3000 / 5120) < 1e-9
+        await sc.complete("learn", "again", system="SYSTEM", context="CONTEXT")
+        assert store.api_usage()[0]["calls"] == 2 and store.api_usage("2999", None) == []
+        text = llmapi.format_usage(store.api_usage())
+        assert "anthropic/claude-haiku-5-5: 2 calls" in text and "cache hit" in text
+        # a 1-hour write is priced at 2x
+        one_h = llmapi.Usage(input=0, output=0, cache_write=1000, cache_write_1h=1000)
+        assert abs(llmapi.estimate_cost("anthropic", "claude-sonnet-5-5", one_h) - 1000 * 2.0 * 2.0 / 1e6) < 1e-12
+        # the key is never in the stored rows
+        assert "sk-ant-test" not in json.dumps([dict(r) for r in store.db.execute("SELECT * FROM api_calls")])
+
+
+@test
+async def test_deepseek_cache_hit_and_miss_fields_are_recorded():
+    from friday import llmapi
+    with tempfile.TemporaryDirectory() as d:
+        seen = []
+        sc, store, _ = small_calls(Path(d), mock(body=DEEPSEEK_OK, seen=seen), provider="deepseek")
+        r = await sc.complete("title", "VOLATILE", system="SYSTEM", context="CONTEXT")
+        assert seen[0].url == "https://api.deepseek.com/chat/completions" and seen[0].headers["authorization"] == "Bearer sk-ds-test"
+        assert "cache_control" not in seen[0].content.decode()
+        assert r.text == "Short title" and r.model == "deepseek-chat"
+        assert (r.usage.input, r.usage.cache_read, r.usage.cache_write, r.usage.output) == (104, 896, 0, 20)
+        want = (104 * 0.28 + 896 * 0.28 * 0.1 + 20 * 0.42) / 1e6
+        assert abs(r.cost_usd - want) < 1e-12
+        row = store.api_usage()[0]
+        assert row["provider"] == "deepseek" and row["cache_read_tokens"] == 896 and row["input_tokens"] == 104
+        assert abs(row["cache_hit"] - 0.896) < 1e-9
+        # a response with no cache fields counts the whole prompt as uncached
+        no_cache = {**DEEPSEEK_OK, "usage": {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55}}
+        (Path(d) / "b").mkdir()
+        sc2, store2, _ = small_calls(Path(d) / "b", mock(body=no_cache), provider="deepseek")
+        r2 = await sc2.complete("title", "x")
+        assert (r2.usage.input, r2.usage.cache_read) == (50, 0)
+
+
+@test
+async def test_429_with_retry_after_maps_to_availability_and_blocks_the_next_call():
+    from friday import availability as av, llmapi
+    clk = FakeClock()
+    err = {"type": "error", "error": {"type": "rate_limit_error", "message": "Number of request tokens has exceeded your per-minute rate limit"}}
+    with tempfile.TemporaryDirectory() as d:
+        seen = []
+        sc, store, avail = small_calls(Path(d), mock(429, err, {"retry-after": "30"}, seen), clk=clk)
+        try:
+            await sc.complete("learn", "hi")
+            raise AssertionError("must raise")
+        except llmapi.ApiError as e:
+            assert e.status == 429 and e.signal.state is av.State.LIMITED and "sk-" not in str(e)
+        rec = avail.get("anthropic_api", "default")
+        assert rec.state is av.State.LIMITED and rec.retry_at == clk.t + 30 and rec.source == "http:429"
+        assert avail.blocked_until("anthropic_api") == clk.t + 30 + 0.0                # rng pinned to 0 jitter in the test
+        assert avail.blocked_until("claude") is None                                    # the CLI's subscription window is a separate pool
+        row = store.db.execute("SELECT ok, error, input_tokens FROM api_calls").fetchone()
+        assert row["ok"] == 0 and row["error"].startswith("429") and row["input_tokens"] == 0
+        n = len(seen)
+        try:
+            await sc.complete("learn", "hi")
+            raise AssertionError("must be refused while limited")
+        except llmapi.ApiUnavailable as e:
+            assert e.blocked_until == clk.t + 30
+        assert len(seen) == n and not sc.ready()                                        # nothing sent while waiting
+        clk.advance(31)
+        assert sc.ready()
+
+
+@test
+def test_api_parsers_map_limits_overload_and_credits():
+    from friday import availability as av
+    A, D, now = av.ANTHROPIC_API, av.DEEPSEEK, 1000.0
+    assert av.parser_for("anthropic_api") is A and av.parser_for("deepseek") is D
+    assert isinstance(A, av.SignalParser) and isinstance(D, av.SignalParser) and A.from_event(object()) is None
+    s = A.from_http(429, {"Retry-After": "12"}, {"type": "error", "error": {"type": "rate_limit_error", "message": "x"}}, now)
+    assert (s.state, s.retry_at, s.reason) == (av.State.LIMITED, 1012.0, "rate limited")
+    s = A.from_http(429, {}, None, now)
+    assert s.state is av.State.LIMITED and s.retry_at is None                     # no hint: the tracker's backoff applies
+    s = A.from_http(529, {}, {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}, now)
+    assert s.state is av.State.LIMITED and s.reason == "overloaded"
+    s = A.from_http(429, {"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"}, {}, 1_700_000_000.0)
+    assert s.retry_at is not None and s.retry_at > 1_700_000_000.0
+    low = {"type": "error", "error": {"type": "invalid_request_error", "message": "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}
+    assert A.from_http(400, {}, low, now).state is av.State.CREDITS_EXHAUSTED
+    assert A.from_http(402, {}, {"type": "error", "error": {"type": "billing_error", "message": "x"}}, now).state is av.State.CREDITS_EXHAUSTED
+    assert A.from_http(400, {}, {"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens: too large"}}, now) is None
+    assert A.from_http(401, {}, {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}}, now) is None
+    # DeepSeek: 402 Insufficient Balance, 429, 503
+    s = D.from_http(402, {}, {"error": {"message": "Insufficient Balance", "type": "unknown_error", "code": "invalid_request_error"}}, now)
+    assert s.state is av.State.CREDITS_EXHAUSTED
+    assert D.from_http(429, {"retry-after": "5"}, {"error": {"message": "Rate Limit Reached"}}, now).retry_at == 1005.0
+    assert D.from_http(503, {}, {"error": {"message": "Server Overloaded"}}, now).state is av.State.LIMITED
+    assert D.from_http(400, {}, {"error": {"message": "Invalid Format"}}, now) is None
+    assert D.from_http(529, {}, None, now) is None                                # 529 is Anthropic's; DeepSeek does not use it
+
+
+@test
+async def test_insufficient_balance_marks_credits_exhausted_and_topped_up_clears_it():
+    from friday import availability as av, llmapi
+    clk = FakeClock()
+    with tempfile.TemporaryDirectory() as d:
+        sc, store, avail = small_calls(Path(d), mock(402, {"error": {"message": "Insufficient Balance", "type": "unknown_error"}}), provider="deepseek", clk=clk)
+        try:
+            await sc.complete("title", "x")
+            raise AssertionError("must raise")
+        except llmapi.ApiError as e:
+            assert e.status == 402
+        rec = avail.get("deepseek")
+        assert rec.state is av.State.CREDITS_EXHAUSTED and avail.blocked_until("deepseek") == clk.t + 15 * 60
+        avail.request_probe("deepseek")                                                   # the owner says it is topped up
+        assert avail.may_probe("deepseek") and sc.ready()
+        sc.transport = mock(body=DEEPSEEK_OK)
+        await sc.complete("title", "x")
+        assert avail.get("deepseek").state is av.State.AVAILABLE
+
+
+@test
+async def test_network_failure_is_recorded_without_leaking_the_error_text():
+    import httpx
+    from friday import llmapi
+
+    def boom(req):
+        raise httpx.ConnectError("connection refused for sk-ant-test")
+    with tempfile.TemporaryDirectory() as d:
+        sc, store, avail = small_calls(Path(d), httpx.MockTransport(boom))
+        try:
+            await sc.complete("learn", "hi")
+            raise AssertionError("must raise")
+        except llmapi.ApiError as e:
+            assert e.status == 0 and "sk-ant-test" not in str(e)
+        row = store.db.execute("SELECT ok, error FROM api_calls").fetchone()
+        assert row["ok"] == 0 and row["error"] == "ConnectError" and avail.get("anthropic_api") is None   # an outage is not a limit
+
+
+@test
+def test_extract_json_tolerates_fences_and_prose():
+    from friday import llmapi
+    assert llmapi.extract_json('{"a": 1}') == {"a": 1}
+    assert llmapi.extract_json('```json\n{"a": [1, 2]}\n```') == {"a": [1, 2]}
+    assert llmapi.extract_json('Here you go: {"lessons": []} done') == {"lessons": []}
+    try:
+        llmapi.extract_json("no json here")
+        raise AssertionError("must raise")
+    except ValueError:
+        pass
+
+
+@test
+async def test_learner_uses_the_api_when_enabled_and_falls_back_to_the_cli_otherwise():
+    from friday import llmapi, learn
+    reply = {**ANTHROPIC_OK}
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d)); L = b.learner
+        seen = []
+        b.small = llmapi.SmallCalls(b.store, b.avail, llmapi.SmallCallConfig(enabled=True), env={"ANTHROPIC_API_KEY": "sk-ant-test"},
+                                    transport=mock(body=reply, seen=seen))
+        got = await L._reflect_llm("T-1", "title", "(none)", "🧑 please fix it")
+        assert got == [{"scope": "general", "note": "Run the offline suite before pushing."}]
+        sent = json.loads(seen[0].content)
+        assert "Existing notes" not in sent["system"][0]["text"] and "workbot" in sent["system"][0]["text"]
+        assert "please fix it" in sent["messages"][0]["content"][-1]["text"] and "cache_control" not in sent["messages"][0]["content"][-1]
+        assert b.store.db.execute("SELECT purpose, task_id FROM api_calls").fetchone()["purpose"] == "learn" and b.cost_today > 0
+        # an API failure (here: not JSON) falls back to the CLI path
+        cli = []
+
+        async def fake_cli(*a):
+            cli.append(a)
+            return [{"scope": "general", "note": "from the cli"}]
+        L._reflect_cli = fake_cli
+        b.small.transport = mock(body={**ANTHROPIC_OK, "content": [{"type": "text", "text": "sorry, no"}]})
+        assert (await L._reflect_llm("T-1", "t", "k", "m"))[0]["note"] == "from the cli" and len(cli) == 1
+        # a limited provider is skipped without sending
+        b.small.transport = mock(body=reply, seen=seen)
+        n = len(seen)
+        b.avail.observe("anthropic_api", "default", __import__("friday.availability", fromlist=["x"]).Signal(
+            __import__("friday.availability", fromlist=["x"]).State.LIMITED, time.time() + 600, "test"))
+        await L._reflect_llm("T-1", "t", "k", "m")
+        assert len(seen) == n and len(cli) == 2
+        # off by default: the CLI path, no API call
+        b.small.cfg = llmapi.SmallCallConfig()
+        await L._reflect_llm("T-1", "t", "k", "m")
+        assert len(seen) == n and len(cli) == 3
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

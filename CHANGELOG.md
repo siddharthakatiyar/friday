@@ -14,6 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Small direct API calls with per-call cache-token accounting (`friday/llmapi.py`): a thin client each for the Anthropic Messages
+  API (explicit `cache_control` breakpoints on the system text and a repeated context block, 5 minute TTL by default, 1 hour
+  optional) and the DeepSeek API (automatic context caching; cache hit and miss tokens recorded). Every call stores an
+  `api_calls` row (uncached input, output, cache-write and cache-read tokens, model, latency, estimated cost), `/status` reports
+  today's totals and cache-hit ratio, and the cost counts toward the day's spend. 429/529/503 with `retry-after` and
+  insufficient-balance errors feed the availability tracker through new `anthropic_api` and `deepseek` parsers. Off by default
+  (`[providers] api_calls`, `api_provider`, `api_anthropic_model`, `api_deepseek_model`, `api_cache_ttl`); keys come from
+  `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY` in `.env`. When on, the lesson notes written after a task use one direct call instead
+  of a Claude CLI query, and fall back to the CLI on any API failure.
 - Provider-neutral availability tracker (`friday/availability.py`): a durable record per provider/account (available, limited
   until `retry_at`, credits exhausted, unknown, with source and `observed_at`), a per-provider signal parser interface (Claude
   is the only one implemented) and the polling policy: no probe before `retry_at`, a 1 to 3 minute jittered wake after the

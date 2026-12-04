@@ -67,6 +67,23 @@ CREATE TABLE IF NOT EXISTS deploy_locks (
     task_id TEXT NOT NULL,
     since TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS api_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    purpose TEXT NOT NULL DEFAULT '',
+    task_id TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0,
+    ok INTEGER NOT NULL DEFAULT 1,
+    error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS api_calls_ts ON api_calls(ts);
 CREATE TABLE IF NOT EXISTS msg_map (
     message_id INTEGER PRIMARY KEY,
     task_id TEXT NOT NULL,
@@ -385,6 +402,41 @@ class Store:
 
     def day_cost(self, day: dt.date | None = None) -> float:
         return float(self.kv_get(f"cost:{(day or dt.date.today()).isoformat()}", "0") or 0)
+
+    # ── direct API calls: one row per call, with its own token accounting ──
+    def record_api_call(self, *, provider: str, model: str, purpose: str = "", task_id: str | None = None,
+                        input_tokens: int = 0, output_tokens: int = 0, cache_write_tokens: int = 0, cache_read_tokens: int = 0,
+                        latency_ms: int = 0, cost_usd: float = 0.0, ok: bool = True, error: str = "",
+                        now: dt.datetime | None = None) -> None:
+        """`input_tokens` is the uncached input (what the provider bills at the full rate); cache writes and reads are separate."""
+        self.db.execute(
+            "INSERT INTO api_calls(ts, provider, model, purpose, task_id, input_tokens, output_tokens, cache_write_tokens, "
+            "cache_read_tokens, latency_ms, cost_usd, ok, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now_str(now), provider, model, purpose, task_id, int(input_tokens), int(output_tokens), int(cache_write_tokens),
+             int(cache_read_tokens), int(latency_ms), float(cost_usd), 1 if ok else 0, error[:300]))
+
+    def api_usage(self, since: str | None = None, until: str | None = None) -> list[dict]:
+        """Per provider/model totals over [since, until) (timestamps as `now_str`; None = unbounded), busiest first.
+        `cache_hit` is cache reads over all input tokens (uncached + written + read); None when there was no input."""
+        q = ("SELECT provider, model, COUNT(*) calls, SUM(ok=0) failed, SUM(input_tokens) input_tokens, "
+             "SUM(output_tokens) output_tokens, SUM(cache_write_tokens) cache_write_tokens, "
+             "SUM(cache_read_tokens) cache_read_tokens, SUM(cost_usd) cost_usd, AVG(latency_ms) avg_latency_ms "
+             "FROM api_calls WHERE ts >= ? AND ts < ? GROUP BY provider, model ORDER BY calls DESC")
+        try:
+            rows = self.db.execute(q, (since or "", until or "9999")).fetchall()
+        except sqlite3.OperationalError:       # a database from before this table, opened read-only
+            return []
+        out = []
+        for r in rows:
+            d = {k: (r[k] or 0) for k in r.keys()}
+            total_in = d["input_tokens"] + d["cache_write_tokens"] + d["cache_read_tokens"]
+            d["cache_hit"] = d["cache_read_tokens"] / total_in if total_in else None
+            out.append(d)
+        return out
+
+    def api_usage_today(self, day: dt.date | None = None) -> list[dict]:
+        d = day or dt.date.today()
+        return self.api_usage(d.isoformat(), (d + dt.timedelta(days=1)).isoformat())
 
     # ── one-time legacy import ──
     def import_state_json(self, path: Path | str) -> int:

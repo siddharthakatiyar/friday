@@ -68,6 +68,7 @@ except config.DevPolicyError as _e:
 from friday import attach
 from friday import claudetrace as trace
 from friday import availability
+from friday import llmapi
 from friday import handoff
 from friday import learn
 from friday import morning
@@ -320,6 +321,8 @@ class Bot:
         self.executor = executor if executor is not None else build_executor()
         self.store = store or Store(DB_PATH, model=MODEL)
         self.avail = availability.Availability(self.store, clock=lambda: time.time())   # durable per provider/account limits
+        # small direct API calls (off unless [providers] api_calls); each call is accounted in the store's api_calls table
+        self.small = llmapi.SmallCalls(self.store, self.avail, llmapi.SmallCallConfig.from_settings(config.SETTINGS.providers))
         self.force = force
         self.always_on = ALWAYS_ON                  # 24x7 (WORKBOT_ALWAYS_ON=0 restores the 09:00-17:00 behaviour)
         self.work_dir = Path(work_dir) if work_dir else WORK_DIR
@@ -3094,7 +3097,8 @@ class Bot:
                 f"open questions: {len(self.ask_order)} · teammate: {'thinking' if self.team.turn_active else 'idle'}"
                 f"{f' ({len(self.team.pending)} waiting)' if self.team.pending else ''}\n"
                 f"usage limit: {self.rl_text()}\n"
-                f"paused: {self.paused} · home: {self.home_ok()} · overnight: {'always on' if self.always_on else self.overnight} · "
+                + (f"api calls today: {api_usage}\n" if (api_usage := llmapi.format_usage(self.store.api_usage_today()).replace(chr(10), '; ')) else "")
+                + f"paused: {self.paused} · home: {self.home_ok()} · overnight: {'always on' if self.always_on else self.overnight} · "
                 f"signs off: {self.quit_at:%a %H:%M} · spent today: ${self.cost_today:.2f}"
             )
         elif cmd == "/tasks":

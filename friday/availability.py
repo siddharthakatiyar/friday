@@ -5,8 +5,9 @@ needs to know one thing for each provider/account: may I start work on it now, a
 
 * `Record` is that answer: state, `retry_at` (the reset the provider reported), `wake_at` (when we next try), the signal's
   source and `observed_at`. It is stored in the bot's `kv` table (key `avail:<provider>/<account>`), so it survives a restart.
-* `SignalParser` turns what one provider emits (a stream event, an error text) into a `Signal`. Claude is the only parser
-  implemented; others register with `register_parser`.
+* `SignalParser` turns what one provider emits (a stream event, an error text) into a `Signal`. Claude (the CLI), the
+  Anthropic API and DeepSeek have parsers; others register with `register_parser`. The two API parsers also read a failed
+  HTTP response (`from_http`: status, headers, body): 429/503/529 with `retry-after`, and "insufficient balance".
 * `Availability` applies the polling policy:
     - reset time known: wake at `retry_at` plus 60 to 180 s of jitter, and nothing is tried before that;
     - limited with no hint: back off 30 s, 60 s, 120 s ... capped at 15 min;
@@ -147,8 +148,90 @@ class ClaudeParser(StatusEventParser):
         return Signal(State.LIMITED, None, "turn-error", "rate limited") if hit else None
 
 
+def parse_retry_after(value: Any, now: float) -> float | None:
+    """The epoch a `retry-after` header names: delta-seconds or an HTTP date. None for anything else or a past time."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        secs = float(text)
+        return now + secs if secs > 0 else None
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        when = parsedate_to_datetime(text).timestamp()
+        return when if when > now else None
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+class HttpApiParser:
+    """Base for a provider reached over its HTTP API. `from_http(status, headers, body, now)` is the one reading that matters;
+    the harness-event and finished-turn methods of `SignalParser` find nothing here.
+
+    * rate limit / overloaded statuses -> LIMITED, with the `retry-after` reset when the provider sent one (else backoff);
+    * a balance error -> CREDITS_EXHAUSTED (no reset is ever reported; polled, or cleared by "topped up");
+    * any other failure (bad key, bad request, 5xx we do not know) says nothing about availability: None.
+    """
+
+    provider = "generic_api"
+    LIMIT_STATUSES: tuple[int, ...] = (429,)
+    CREDIT_STATUSES: tuple[int, ...] = ()
+    CREDIT_RE = re.compile(r"credit balance|insufficient (balance|credit)|billing|out of credit", re.I)
+
+    def from_event(self, info: Any) -> Signal | None:
+        return None
+
+    def from_outcome(self, result: Any, text: str) -> Signal | None:
+        return None
+
+    @staticmethod
+    def _headers(headers: Any) -> dict[str, str]:
+        return {str(k).lower(): str(v) for k, v in dict(headers or {}).items()}
+
+    def message(self, body: Any) -> str:
+        err = body.get("error") if isinstance(body, dict) else None
+        if isinstance(err, dict):
+            return f"{err.get('type', '')} {err.get('message', '')}".strip()
+        return str(err or "") if err else ""
+
+    def from_http(self, status: int, headers: Any, body: Any, now: float) -> Signal | None:
+        h = self._headers(headers)
+        msg = self.message(body)
+        src = f"http:{status}"
+        if status in self.CREDIT_STATUSES or (status in (400, 402, 403) and self.CREDIT_RE.search(msg)):
+            return Signal(State.CREDITS_EXHAUSTED, None, src, "insufficient credits")
+        if status in self.LIMIT_STATUSES:
+            reason = "overloaded" if status in (503, 529) else "rate limited"
+            return Signal(State.LIMITED, parse_retry_after(h.get("retry-after"), now), src, reason)
+        return None
+
+
+class AnthropicApiParser(HttpApiParser):
+    """The Anthropic Messages API: 429 `rate_limit_error` (with `retry-after`), 529 `overloaded_error`, and the low-balance
+    400 `invalid_request_error` ("Your credit balance is too low ...") or a `billing_error`. Kept apart from "claude" (the CLI
+    on a subscription window): credits and a usage window are different pools."""
+
+    provider = "anthropic_api"
+    LIMIT_STATUSES = (429, 529)
+    CREDIT_STATUSES = (402,)
+
+
+class DeepSeekParser(HttpApiParser):
+    """The DeepSeek API: 402 "Insufficient Balance", 429 rate limit, 503 server overloaded."""
+
+    provider = "deepseek"
+    LIMIT_STATUSES = (429, 503)
+    CREDIT_STATUSES = (402,)
+
+
 CLAUDE = ClaudeParser()
-_PARSERS: dict[str, SignalParser] = {"claude": CLAUDE}
+ANTHROPIC_API = AnthropicApiParser()
+DEEPSEEK = DeepSeekParser()
+_PARSERS: dict[str, SignalParser] = {"claude": CLAUDE, ANTHROPIC_API.provider: ANTHROPIC_API, DEEPSEEK.provider: DEEPSEEK}
 
 
 def register_parser(parser: SignalParser) -> None:

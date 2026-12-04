@@ -51,6 +51,7 @@ Telegram (long poll) or Slack (Socket Mode) -> friday/bot.py (`python -m friday`
    |-- friday/db.py              SQLite (WAL): tasks, events, kv, msg_map, deploy_locks
    |-- friday/teammate.py        the conversational teammate: snapshot + `team` MCP tools + read-only guard
    |-- friday/availability.py    per provider/account limit records, signal parsers, polling policy
+   |-- friday/llmapi.py          small direct Anthropic / DeepSeek API calls, prompt-cache breakpoints, per-call token accounting
    |-- friday/executors/        Executor protocol; LocalClaudeExecutor (chosen once, `providers.executor`)
    |-- scheduler                 slots; each running task = one Session = one asyncio task owning its executor run
    |-- friday/safety/            gate.py, devpolicy.py, repoguard.py, targets.py, termguard.py, deploy_guard.py
@@ -129,7 +130,7 @@ the bot at startup with the key named, and it never falls back to something loos
 | `[workspace]` | `dir`, `allowed_repos`, `allowed_paths` | `WORKBOT_CWD`; the two lists are new (empty = no extra limit) |
 | `[dev]` | `deploy_dir`, `policy_file` or inline `[dev.policy]`, `restore_branch`, `restore_timeout` | `WORKBOT_DEPLOY_DIR`, `WORKBOT_DEV_POLICY`, `WORKBOT_RESTORE_BRANCH`, `_RESTORE_TIMEOUT` |
 | `[runtime]` | `always_on`, `quit_hour`, `start_hour`, `parallel`, `portal_port`, `learn` | `WORKBOT_ALWAYS_ON`, `_QUIT_HOUR`, `_START_HOUR`, `_PARALLEL`, `_PORTAL_PORT`, `_LEARN` |
-| `[providers]` | `executor`, `model`, `effort` | `WORKBOT_EXECUTOR`; model and effort were constants. Pinned on a task when it starts |
+| `[providers]` | `executor`, `model`, `effort`; `api_calls`, `api_provider`, `api_anthropic_model`, `api_deepseek_model`, `api_cache_ttl` | `WORKBOT_EXECUTOR`; model and effort were constants. Pinned on a task when it starts. The `api_*` keys are the small direct API calls below (off by default) |
 | `[chat]` | `adapter` (`telegram` or `slack`) | `WORKBOT_CHAT` |
 | `[chat.telegram]` | `chat_id` | `TELEGRAM_CHAT_ID` |
 | `[chat.slack]` | `owner_id`, `owner_name`, `reviewer_id`, `reviewer_name`, `bot_name`, `custom_name`, `handoff_channel`, `handoff_target`, `pr_post`, `test_notes`, `mention_poll_seconds`, `mention_backfill_hours` | `WORKBOT_SLACK_*`, `WORKBOT_MENTION_*` |
@@ -155,6 +156,8 @@ settings (everything except the tokens and `HOME_GATEWAY_MACS`). Nothing that na
 
 | Key | Default | Meaning |
 |---|---|---|
+| `ANTHROPIC_API_KEY` | (optional) | key for small direct API calls to Anthropic; used only with `[providers] api_calls = true` and `api_provider = "anthropic"` |
+| `DEEPSEEK_API_KEY` | (optional) | the same for DeepSeek (`api_provider = "deepseek"`) |
 | `TELEGRAM_BOT_TOKEN` | (required for Telegram) | token from BotFather |
 | `TELEGRAM_CHAT_ID` | (required for Telegram) | your numeric Telegram user id (the chat allowlist) |
 | `HOME_GATEWAY_MACS` | (required unless `FORCE_ON`) | MAC(s) of your home router; the WFH gate (`python -m friday --gate`) |

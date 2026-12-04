@@ -76,6 +76,13 @@ class Providers:
     executor: str = "local_claude"
     model: str = "claude-sonnet-5-5"
     effort: str = "high"
+    # Small direct API calls (classification, summaries, titles) that skip the Claude CLI session. Off by default; the keys
+    # (ANTHROPIC_API_KEY, DEEPSEEK_API_KEY) stay in .env.
+    api_calls: bool = False
+    api_provider: str = "anthropic"                       # which API small calls go to: anthropic | deepseek
+    api_anthropic_model: str = "claude-haiku-5-5"
+    api_deepseek_model: str = "deepseek-chat"
+    api_cache_ttl: str = "5m"                             # Anthropic cache_control TTL: 5m | 1h
 
 
 @dataclass(frozen=True)
@@ -184,6 +191,11 @@ _FIELDS: tuple[_F, ...] = (
     _F(("providers", "executor"), "str", "WORKBOT_EXECUTOR", choices=KNOWN_EXECUTORS),
     _F(("providers", "model"), "str"),
     _F(("providers", "effort"), "str", choices=EFFORTS),
+    _F(("providers", "api_calls"), "bool"),
+    _F(("providers", "api_provider"), "str", lower=True, choices=("anthropic", "deepseek")),
+    _F(("providers", "api_anthropic_model"), "str"),
+    _F(("providers", "api_deepseek_model"), "str"),
+    _F(("providers", "api_cache_ttl"), "str", lower=True, choices=("5m", "1h")),
     _F(("chat", "adapter"), "str", "WORKBOT_CHAT", lower=True),
     _F(("chat", "telegram", "chat_id"), "int", "TELEGRAM_CHAT_ID"),
     _F(("chat", "slack", "owner_id"), "str", "WORKBOT_SLACK_OWNER"),
@@ -216,7 +228,7 @@ _FIELDS: tuple[_F, ...] = (
 _DEV_POLICY_KEY = ("dev", "policy")
 
 # Variables that stay in the environment on purpose: secrets, and process wiring that is not policy.
-ENV_ONLY = ("TELEGRAM_BOT_TOKEN", "WORKBOT_SLACK_BOT_TOKEN", "WORKBOT_SLACK_APP_TOKEN", "WORKBOT_ENV_FILE", "FRIDAY_CONFIG")
+ENV_ONLY = ("ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "TELEGRAM_BOT_TOKEN", "WORKBOT_SLACK_BOT_TOKEN", "WORKBOT_SLACK_APP_TOKEN", "WORKBOT_ENV_FILE", "FRIDAY_CONFIG")
 
 
 # ───────────────────────────── validation of one value ─────────────────────────────
