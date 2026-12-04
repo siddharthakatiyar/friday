@@ -96,7 +96,13 @@ class T3Wire:
                     f = json.loads(raw)
                 except ValueError:
                     continue
-                self._dispatch(f)
+                if not isinstance(f, dict):
+                    continue
+                try:
+                    self._dispatch(f)
+                except (AttributeError, TypeError, ValueError, KeyError):
+                    # a malformed frame (wrong shapes inside) is ignored; it must not drop the connection
+                    log.debug("ignored a malformed T3 frame (tag %r)", f.get("_tag"))
         except asyncio.CancelledError:
             raise
         except Exception as e:

@@ -6682,6 +6682,29 @@ async def test_t3_session_runs_to_completion_pinned_and_records_usage():
             await fake.stop()
 
 
+@t3_test
+async def test_t3_malformed_frames_and_events_are_ignored_not_fatal():
+    with tempfile.TemporaryDirectory() as d:
+        fake, ex, b = await t3_setup(d)
+
+        async def script(f, th, text):
+            for c in list(f.server.connections):                       # wire level: non-object frame, bad Exit shape
+                await c.send("[1, 2, 3]")
+                await c.send(json.dumps({"_tag": "Exit", "requestId": "nope", "exit": "boom"}))
+            f.emit(th, "message.assistant", "not-an-object")             # event level: payload not a dict
+            f.emit(th, "tool.use", {"id": "u1", "name": "Bash", "input": "not-a-dict"})
+            f.emit(th, "turn.usage", {"turnTokenUsage": "garbage"})
+            f.complete(th, "still fine")
+        fake.on_turn = script
+        try:
+            sess, task = await t3_turn(b, ex)
+            out = await task
+            assert out.result is not None and not out.result.is_error and out.text == "still fine"
+            await b.close_session(sess)
+        finally:
+            await fake.stop()
+
+
 async def _approval_case(decision_card: bool | None, command="gh pr create --title t", routine="ask", perm_timeout=None):
     with tempfile.TemporaryDirectory() as d:
         fake, ex, b = await t3_setup(d, routine=routine)

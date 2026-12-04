@@ -352,11 +352,17 @@ class T3Run:
                                             num_turns=0, session_id=self.session_id, result=text, errors=[text]))
 
     async def _handle(self, ev: dict) -> None:
-        seq = int(ev.get("sequence") or 0)
+        if not isinstance(ev, dict):                     # malformed event: ignore, never crash the pump
+            return
+        try:
+            seq = int(ev.get("sequence") or 0)
+        except (TypeError, ValueError):
+            return
         if seq <= self.seen:
             return
         self.seen = seq
-        kind, p = str(ev.get("type", "")), ev.get("payload") or {}
+        p = ev.get("payload")
+        kind, p = str(ev.get("type", "")), (p if isinstance(p, dict) else {})
         replay = seq <= self.head
         try:
             if kind == "message.assistant":
@@ -381,6 +387,9 @@ class T3Run:
                     await self._abort_unsafe(f"T3 thread changed after launch: runtimeMode={bad['runtimeMode']!r}")
             elif kind == "run.status" and p.get("status") in TERMINAL:
                 self._on_terminal(p, replay)
+        except (AttributeError, TypeError, ValueError, KeyError):
+            # wrong shapes inside a known event: ignore it rather than kill the event pump
+            log.debug("ignored a malformed T3 event (type %r, seq %s)", kind, seq)
         finally:
             self._persist()
 
