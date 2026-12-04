@@ -902,9 +902,7 @@ class Teammate:
                     return
             self.auth_told = False
             if bot.is_rate_limited(out):
-                r = bot.rl.get("resets_at") if bot.rl else None
-                until = float(r) if r and float(r) > time.time() else time.time() + 900
-                bot.rl_until = max(bot.rl_until, until)
+                until = bot.park_for_limit()
                 self.rl_told = bot.rl_until
                 self.pending[:0] = batch              # answer these first once the limit lifts
                 await self.send(f"⏳ I've hit my usage limit, so I'll pick your message up after "
@@ -920,6 +918,7 @@ class Teammate:
                 log.warning("teammate turn failed: %s", short(why, 200))
                 await self.send(f"😕 I hit a problem and couldn't finish that ({short(why, 120)}). Can you send it again?")
                 return
+            bot.avail_ok()
             text = out.text.strip()
             if text and text != "(no summary)":
                 await self.send(text)

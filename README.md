@@ -50,6 +50,7 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
 Telegram (long poll) or Slack (Socket Mode) -> friday/bot.py (`python -m friday`)
    |-- friday/db.py              SQLite (WAL): tasks, events, kv, msg_map, deploy_locks
    |-- friday/teammate.py        the conversational teammate: snapshot + `team` MCP tools + read-only guard
+   |-- friday/availability.py    per provider/account limit records, signal parsers, polling policy
    |-- friday/executors/        Executor protocol; LocalClaudeExecutor (chosen once, `providers.executor`)
    |-- scheduler                 slots; each running task = one Session = one asyncio task owning its executor run
    |-- friday/safety/            gate.py, devpolicy.py, repoguard.py, targets.py, termguard.py, deploy_guard.py

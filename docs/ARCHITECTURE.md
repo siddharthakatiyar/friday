@@ -212,6 +212,10 @@ Keeps the Mac awake with the lid closed via `sudo -n pmset -a disablesleep 1|0` 
 
 `is_network_failure(err)` (ENOTFOUND/ECONNREFUSED/ECONNRESET/ETIMEDOUT and similar patterns, httpx/socket errors), `net_decision(fails, reachable)` -> `wait|retry|giveup` (`MAX_NET_FAILS = 5`), `backoff_delays` (30 s doubling to 300 s), `reachable()` (TCP connect to `api.anthropic.com:443`). Used by `Bot` (network requeue, `net_probe`) and `friday/wakeup.py`.
 
+### 2.26b `friday/availability.py`
+
+`State`, `Signal`, `Record`, `SignalParser` (`from_event`, `from_outcome`), `StatusEventParser`, `ClaudeParser`, `register_parser`/`parser_for`, and `Availability(store, clock, rng)` with `observe`, `blocked_until`, `may_probe`, `begin_probe`, `finish_probe`, `mark_available`, `request_probe`, `records`, `clear`. See section 4.10. Time and randomness are injected for tests.
+
 ### 2.27 `friday/wakeup.py` (82 lines) and `scripts/wakeup.sh`
 
 07:00 Mon-Fri (launchd `com.workbot.wakeup`) -> `scripts/wakeup.sh` (also reachable via the root `wakeup.sh` shim) runs `python -m friday --gate` (skips off the home network) then `python -m friday.wakeup`: one "Reply with the single word: ok" message to `claude-haiku-5-5` (no tools, no settings sources) so the 5-hour usage window starts at 07:00. If the 5-hour window did not reset about 5 h later (`window_opened`), retries once with `claude-sonnet-5-5`. Network-class failures retry every 5 min for 1 h. Log: `logs/wakeup.log`.
@@ -313,6 +317,7 @@ Per-task keys (`<tid>` = task id):
 | `conflict_prev:<tid>` | Status before a conflict fix turn (restored after). |
 | `pending:<tid>` | JSON `{kind, prompt}` of the queued work/fix turn (rebuilds the in-memory queue). |
 | `not_before:<tid>` | Epoch before which the turn must not start (rate-limit / network / auth park). |
+| `avail:<provider>/<account>` | JSON availability `Record` (state, retry_at, wake_at, source, observed_at, probes). Cleared when the account switcher lifts the pause. |
 | `parked:<tid>` | JSON of a parked chat/ship turn (`kind, prompt, priority, not_before`). |
 | `interrupted_from:<tid>` | Status it was in when interrupted (`working` or `shipping`). |
 | `waiting_target:<tid>` | Deploy target a `deploy_wait` task is waiting for. |
@@ -418,8 +423,11 @@ For every unsettled open PR of tasks in `pr_open|review|waiting|job_wait|deploy_
 
 ### 4.10 Usage-limit pause, account switching
 
-- `RateLimitEvent` -> `note_rate_limit`: pause when status is `rejected`, or `allowed_warning` at utilisation >= `RL_PAUSE_UTIL` (0.95). `rl_until` = reset time (default now + 15 min). One notice; for a soft pause the message carries "▶️ Do it now" (`rl:go`), which sets `rl_override` for that window (stored in kv) so only a hard rejection pauses again. When the window passes `worker` sends "usage window reset: resuming".
-- A turn that comes back rate-limited (`is_rate_limited`) is re-queued with `not_before = reset` (status `interrupted`), or immediately if the session was on an old login (`epoch != account_epoch`).
+- The limit state lives in `friday/availability.py`: one durable `Record` per provider/account (`state` available / limited / credits_exhausted / unknown, `retry_at` as the provider reported it, `wake_at`, `source`, `observed_at`, `hard`, probe counters), stored in kv `avail:<provider>/<account>` so a restart keeps it. A `SignalParser` per provider reads that provider's signals; `ClaudeParser` is the only one implemented (unregistered providers fall back to the generic status-event reader). `Bot.rl_until` is a view of the executor provider's record.
+- `RateLimitEvent` -> `note_rate_limit` -> parser -> record: pause when status is `rejected`, or `allowed_warning` at utilisation >= `RL_PAUSE_UTIL` (0.95). One notice; for a soft pause the message carries "▶️ Do it now" (`rl:go`), which sets `rl_override` for that window (stored in kv) so only a hard rejection pauses again. When the window passes `worker` sends "usage window reset: resuming".
+- Polling policy: with a reset time the record waits until `retry_at` plus 60 to 180 s of jitter (drawn once and stored); nothing is tried earlier. With no hint it backs off 30 s, 60 s, ... capped at 15 min. Credits exhausted (a state for providers that report it; Claude does not) is probed at 15 min, 30 min, then hourly, or at once on `request_probe` ("topped up"). A wait is never shortened by a repeat of the same signal, and an "available" signal does not lift it before `wake_at`. The next real turn is the probe: `begin_probe` serialises it per key and counts it, `avail_ok` (a turn finished without a limit) makes the record available.
+- A turn that comes back rate-limited (`is_rate_limited`, the Claude parser) is re-queued with `not_before = wake_at` (status `interrupted`), or immediately if the session was on an old login (`epoch != account_epoch`).
+- Provider pinning: `turn_allowed` asks the record of the provider pinned on the task (else the executor's) and the account from `executor.account(bot)` (the active Claude login for `local_claude`). A task whose provider is limited stays queued and starts after `wake_at`; it is not failed. Another provider or another account is unaffected.
 - Account switcher: `account_watcher` reads `~/.claude.json` `oauthAccount.accountUuid` every 30 s; a change -> `on_account_switch`: `account_epoch += 1`, clears the pause and parked turns (`release_parked`), notice. Idle clients reconnect before their next turn (`run_slot`, `Teammate.attempt`); `is_auth_failed` outcomes reconnect and retry (0, 60, 120, 240 ... up to 1800 s; message after 5 failures; kv `authfail:<tid>`).
 - Network failures: `requeue_network` re-queues; `net_decision` "wait" starts `_net_watch` (blocks new turns, probes with backoff, messages once when down and once when back).
 

@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Usage-limit waits now follow the availability polling policy: a reset time gets 1 to 3 minutes of jitter before work resumes, and a
+  limit with no reset hint waits 30 s, doubling to 15 min, instead of a fixed 15 min.
+
 ### Added
 
+- Provider-neutral availability tracker (`friday/availability.py`): a durable record per provider/account (available, limited
+  until `retry_at`, credits exhausted, unknown, with source and `observed_at`), a per-provider signal parser interface (Claude
+  is the only one implemented) and the polling policy: no probe before `retry_at`, a 1 to 3 minute jittered wake after the
+  reset, 30 s to 15 min backoff when there is no hint. The usage-limit pause now survives a restart, and a task pinned to a
+  limited provider waits instead of failing. Claude behaviour is otherwise unchanged.
 - `friday.toml`: a typed, strict schema for policy (owner, workspace with allowed repos and paths, dev policy inline or as a
   file, provider pinning defaults, chat adapter and its settings, Jira, GitHub), with `friday.example.toml`. `.env` is for
   secrets only. Without a `friday.toml` the `WORKBOT_*` variables work exactly as before and each one that is set logs a
