@@ -1,12 +1,15 @@
 """WebSocket transport to a T3 Code server (its orchestration RPC), kept apart from the executor so it is one swap if T3 changes.
 
-Framing is Effect-RPC JSON, which is what T3's server speaks (read from its source at v0.1.13, never run against a live
-server by this project): the client sends `{"_tag":"Request","id","tag","payload","headers":[]}`; the server answers with
-`{"_tag":"Chunk","requestId","values":[...]}` for stream items and `{"_tag":"Exit","requestId","exit":{"_tag":"Success","value"}}`
-or `{"_tag":"Exit",...,"exit":{"_tag":"Failure","cause"}}` to end a call. `Ping` is answered with `Pong`.
+Framing is Effect-RPC JSON, recorded from a live T3 Code 0.1.13 server: the client sends
+`{"_tag":"Request","id","tag","payload","headers":[]}`; the server answers with `{"_tag":"Chunk","requestId","values":[...]}`
+for stream items (the client sends `{"_tag":"Ack","requestId"}` for each, and `{"_tag":"Interrupt","requestId"}` to end a
+stream) and `{"_tag":"Exit","requestId","exit":{"_tag":"Success","value"}}` or
+`{"_tag":"Exit",...,"exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":{...}} | {"_tag":"Die","defect"}]}}` to end a call.
+`Ping` is answered with `Pong`.
 
-The bearer token goes in the `Authorization` header of the upgrade request. It is never logged and never part of an error
-message; only the host of the URL is.
+Handshake (live): the upgrade URL needs `?orchestrationProtocol=2` (426 without it; added here when missing), and the bearer
+token goes in the `Authorization` header of the upgrade request: the server accepts it from a scoped session, so no
+short-lived `wsTicket` is needed. The token is never logged and never part of an error message; only the host of the URL is.
 """
 from __future__ import annotations
 
@@ -26,8 +29,18 @@ class T3Error(Exception):
     """Anything that goes wrong talking to T3. The message never carries the token."""
 
 
+PROTOCOL_PARAM, PROTOCOL_VERSION = "orchestrationProtocol", "2"
+
+
 def _host(url: str) -> str:
     return urlsplit(url).netloc or "t3"
+
+
+def with_protocol(url: str) -> str:
+    """The upgrade URL with the orchestration protocol version T3 requires (it answers 426 without it)."""
+    if f"{PROTOCOL_PARAM}=" in url:
+        return url
+    return f"{url}{'&' if '?' in url else '?'}{PROTOCOL_PARAM}={PROTOCOL_VERSION}"
 
 
 class T3Wire:
@@ -53,7 +66,7 @@ class T3Wire:
             import websockets
             connect = websockets.connect
         try:
-            self._ws = await connect(self._url, additional_headers={"Authorization": f"Bearer {self._token}"},
+            self._ws = await connect(with_protocol(self._url), additional_headers={"Authorization": f"Bearer {self._token}"},
                                      open_timeout=15, max_size=2 ** 24)
         except Exception as e:                       # the exception text may echo the URL: keep only its type and host
             raise T3Error(f"cannot connect to T3 at {_host(self._url)} ({type(e).__name__})") from None
@@ -89,20 +102,28 @@ class T3Wire:
         except Exception as e:
             raise T3Error(f"T3 send failed ({type(e).__name__})") from None
 
+    async def _send_quiet(self, frame: dict) -> None:
+        """A fire-and-forget frame (Ack, Pong): a connection that just closed is not an error worth a traceback."""
+        try:
+            await self._send(frame)
+        except T3Error:
+            pass
+
     async def _read(self) -> None:
         try:
             async for raw in self._ws:
                 try:
-                    f = json.loads(raw)
+                    parsed = json.loads(raw)
                 except ValueError:
                     continue
-                if not isinstance(f, dict):
-                    continue
-                try:
-                    self._dispatch(f)
-                except (AttributeError, TypeError, ValueError, KeyError):
-                    # a malformed frame (wrong shapes inside) is ignored; it must not drop the connection
-                    log.debug("ignored a malformed T3 frame (tag %r)", f.get("_tag"))
+                for f in parsed if isinstance(parsed, list) else [parsed]:
+                    if not isinstance(f, dict):
+                        continue
+                    try:
+                        self._dispatch(f)
+                    except (AttributeError, TypeError, ValueError, KeyError):
+                        # a malformed frame (wrong shapes inside) is ignored; it must not drop the connection
+                        log.debug("ignored a malformed T3 frame (tag %r)", f.get("_tag"))
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -112,12 +133,13 @@ class T3Wire:
     def _dispatch(self, f: dict) -> None:
         tag, rid = f.get("_tag"), str(f.get("requestId", ""))
         if tag == "Ping":
-            asyncio.get_running_loop().create_task(self._send({"_tag": "Pong"}))
+            asyncio.get_running_loop().create_task(self._send_quiet({"_tag": "Pong"}))
         elif tag == "Chunk":
             q = self._streams.get(rid)
             if q is not None:
                 for v in f.get("values") or []:
                     q.put_nowait(v)
+                asyncio.get_running_loop().create_task(self._send_quiet({"_tag": "Ack", "requestId": rid}))
         elif tag == "Exit":
             ex = f.get("exit") or {}
             ok = ex.get("_tag") == "Success"
@@ -162,12 +184,30 @@ class T3Wire:
                 yield item
         finally:
             self._streams.pop(rid, None)
+            if not self.closed and self._ws is not None:
+                try:
+                    await self._send({"_tag": "Interrupt", "requestId": rid})
+                except T3Error:
+                    pass
 
 
 def _cause(cause: Any) -> str:
-    """A short, token-free description of an Effect failure cause."""
-    if isinstance(cause, dict):
-        for k in ("message", "_tag", "defect"):
-            if cause.get(k):
-                return str(cause[k])[:200]
-    return str(cause)[:200] if cause else "unknown"
+    """A short, token-free description of an Effect failure cause (a list of `Fail{error}` / `Die{defect}` entries)."""
+    items = cause if isinstance(cause, list) else [cause]
+    parts: list[str] = []
+    for c in items:
+        if not isinstance(c, dict):
+            continue
+        err = c.get("error")
+        if isinstance(err, dict):
+            nested = err.get("cause")
+            deep = nested.get("message") if isinstance(nested, dict) else None
+            parts.append(": ".join(str(x) for x in (err.get("_tag"), err.get("message"), deep) if x))
+        elif c.get("defect"):
+            parts.append(str(c["defect"]).replace("\n", " "))
+        else:
+            for k in ("message", "_tag"):
+                if c.get(k):
+                    parts.append(str(c[k]))
+                    break
+    return (" | ".join(p for p in parts if p) or (str(cause) if cause else "unknown"))[:200]

@@ -6647,10 +6647,11 @@ async def test_t3_session_runs_to_completion_pinned_and_records_usage():
         logging.getLogger("workbot").addHandler(h)
 
         async def script(f, th, text):
-            f.emit(th, "message.assistant", {"text": "looking"})
-            f.emit(th, "tool.use", {"id": "u1", "name": "Bash", "input": {"command": "ls"}})
-            f.emit(th, "turn.usage", {"turnTokenUsage": {"inputTokens": 1000, "outputTokens": 50, "cachedInputTokens": 800,
-                                                         "cacheCreationTokens": 150, "usageStatus": "complete", "models": ["gpt-test"]}})
+            f.say(th, "looking")
+            f.tool(th, "u1", "ls")
+            f.usage(th, "turn-1", inputTokens=900, outputTokens=20, cachedInputTokens=700, cacheCreationTokens=100, usageStatus="partial")
+            f.usage(th, "turn-1", inputTokens=1000, outputTokens=50, cachedInputTokens=800,       # the same turn, updated: counts once
+                    cacheCreationTokens=150, usageStatus="complete", models=["gpt-test"])
             f.complete(th, "all done")
         fake.on_turn = script
         try:
@@ -6662,9 +6663,14 @@ async def test_t3_session_runs_to_completion_pinned_and_records_usage():
             assert launch["runtimeMode"] == "approval-required" and launch["modelSelection"]["instanceId"] == "codex"
             assert launch["modelSelection"]["model"] == "gpt-test" and "initialMessage" not in launch
             assert launch["workspaceStrategy"]["type"] == "existing_worktree" and launch["projectId"] == "proj-1"
-            (start,) = [c for c in fake.commands if c["type"] == "thread.turn.start"]
-            assert start["message"]["text"].endswith("do the thing") and "T3 Code" in start["message"]["text"]
+            assert "reuseExistingThread" not in launch and "options" not in launch["modelSelection"]
+            (start,) = [c for c in fake.commands if c["type"] == "message.dispatch"]
+            assert start["text"].endswith("do the thing") and "T3 Code" in start["text"]
+            assert (start["createdBy"], start["creationSource"], start["attachments"]) == ("user", "mcp", [])
+            assert start["dispatchMode"] == {"type": "start_immediately"} and "outputSchema" not in start
             assert b.store.kv_get(f"t3thread:{b.store.get('T3-1')['session_id']}") == start["threadId"]
+            # the handshake: protocol query on the upgrade, token in the header only, every stream chunk acked
+            assert fake.paths and all("orchestrationProtocol=2" in x and fake.token not in x for x in fake.paths) and fake.acks >= 1
             # provider pinning and the availability key
             assert (ex.provider, ex.model, ex.account(b)) == ("t3", "gpt-test", "codex/gpt-test")
             assert b.avail.key(ex.provider, ex.account(b)) == "avail:t3/codex/gpt-test"
@@ -6674,7 +6680,8 @@ async def test_t3_session_runs_to_completion_pinned_and_records_usage():
                            "cache_creation_input_tokens": 150, "status": "complete", "model": "gpt-test"}]
             assert out.result.usage["cache_read_input_tokens"] == 800
             assert b.store.kv_json("t3usage:T3-1")["cache_creation_input_tokens"] == 150
-            assert fake.bad_auth == 0 and int(b.store.kv_get(f"t3seq:{start['threadId']}")) == 4
+            assert fake.bad_auth == 0 and fake.dispatch_failures == 0
+            assert int(b.store.kv_get(f"t3seq:{start['threadId']}")) == fake.events[start["threadId"]][-1]["sequence"]
             await b.close_session(sess)
             assert not any(fake.token in x for x in logs) and fake.token not in repr(ex.cfg) and fake.token not in repr(ex.wire_factory(ex.cfg))
         finally:
@@ -6690,10 +6697,11 @@ async def test_t3_malformed_frames_and_events_are_ignored_not_fatal():
         async def script(f, th, text):
             for c in list(f.server.connections):                       # wire level: non-object frame, bad Exit shape
                 await c.send("[1, 2, 3]")
+                await c.send(json.dumps({"_tag": "Chunk", "requestId": "nope", "values": "boom"}))
                 await c.send(json.dumps({"_tag": "Exit", "requestId": "nope", "exit": "boom"}))
-            f.emit(th, "message.assistant", "not-an-object")             # event level: payload not a dict
-            f.emit(th, "tool.use", {"id": "u1", "name": "Bash", "input": "not-a-dict"})
-            f.emit(th, "turn.usage", {"turnTokenUsage": "garbage"})
+            f.emit(th, "turn-item.updated", "not-an-object")             # event level: payload not a dict
+            f.emit(th, "turn-item.updated", {"id": "u1", "type": "dynamic_tool", "toolName": "X", "input": "not-a-dict"})
+            f.emit(th, "provider-turn.updated", {"id": "t1", "turnTokenUsage": "garbage"})
             f.complete(th, "still fine")
         fake.on_turn = script
         try:
@@ -6774,7 +6782,7 @@ async def test_t3_runtime_mode_mismatch_aborts_before_any_prompt():
                 raise AssertionError("expected a safety abort")
             except t3mod.T3SafetyError as e:
                 assert "runtimeMode='full-access'" in str(e)
-            assert not [c for c in fake.commands if c["type"] == "thread.turn.start"]       # no prompt reached the thread
+            assert not [c for c in fake.commands if c["type"] == "message.dispatch"]       # no prompt reached the thread
             assert run.closed and any("aborted before any prompt" in e["text"] for e in b.store.recent_events("T3-1", 5))
         finally:
             await fake.stop()
@@ -6798,9 +6806,8 @@ async def test_t3_usage_limit_makes_the_pinned_task_wait():
         reset = int(time.time()) + 3600
 
         async def script(f, th, text):
-            f.emit(th, "run.status", {"status": "failed", "providerFailure": {
-                "class": "usage_limit", "message": "weekly limit", "retryable": True,
-                "resetAt": dt.datetime.fromtimestamp(reset, dt.timezone.utc).isoformat()}})
+            f.fail(th, {"class": "usage_limit", "message": "weekly limit", "code": None, "retryable": True,
+                        "resetAt": dt.datetime.fromtimestamp(reset, dt.timezone.utc).isoformat()})
         fake.on_turn = script
         try:
             b.store.pin_provider("T3-1", "t3", "gpt-test")
@@ -6832,10 +6839,10 @@ async def test_t3_restart_resumes_from_the_stored_sequence():
         fake, ex, b = await t3_setup(d, routine="accept")
 
         async def first(f, th, text):
-            f.emit(th, "message.assistant", {"text": "hello"})                                # seq 1
-            await f.request(th, "r0", "command", command="ls")                                # seq 2, answered
-            f.emit(th, "message.assistant", {"text": "between"})                              # seq 3
-            await f.request(th, "r1", "command", command="gh pr merge 5")                     # seq 4, never answered
+            f.say(th, "hello")
+            await f.request(th, "r0", "command", command="ls")                                # answered
+            f.say(th, "between")
+            await f.request(th, "r1", "command", command="gh pr merge 5")                     # never answered
         fake.on_turn = first
         try:
             sess, task = await t3_turn(b, ex)
@@ -6844,18 +6851,19 @@ async def test_t3_restart_resumes_from_the_stored_sequence():
             sid = b.store.get("T3-1")["session_id"]
             thread = b.store.kv_get(f"t3thread:{sid}")
             assert b.store.kv_get(f"t3answered:r0") == "accept" and not b.store.kv_get("t3answered:r1")
-            assert int(b.store.kv_get(f"t3seq:{thread}")) == 3          # held back just before the waiting request
+            r1_seq = next(i["sequence"] for i in fake.events[thread] if i["event"]["payload"].get("id") == "r1" and i["event"]["payload"].get("status") == "pending")
+            assert int(b.store.kv_get(f"t3seq:{thread}")) == r1_seq - 1  # held back just before the waiting request
             task.cancel()
             await b.close_session(sess)                                  # the bot goes away with r1 still unanswered
-            assert int(b.store.kv_get(f"t3seq:{thread}")) == 3 and not b.store.kv_get("t3answered:r1")
+            assert int(b.store.kv_get(f"t3seq:{thread}")) == r1_seq - 1 and not b.store.kv_get("t3answered:r1")
             # a restarted bot: a new process state (no cards), a new executor, the same database
             ex2 = t3mod.T3Executor(ex.cfg, reconnect_delays=(0.05,))
             b = new_bot(Path(d))
             b.executor = ex2
             sess2 = b.make_session("T3-1")
             await b.ensure_session(sess2, b.store.get("T3-1"))
-            await _until(lambda: len(fake.subscribes) == 2)
-            assert fake.subscribes[-1]["afterSequence"] == 3 and len(fake.launches) == 1     # resumed, not relaunched
+            await _until(lambda: len(fake.subscribes) == 4)              # (head snapshot + events) twice
+            assert fake.subscribes[-1]["afterSequence"] == r1_seq - 1 and len(fake.launches) == 1     # resumed, not relaunched
             run2 = sess2.client
             pid = await _until(lambda: next(iter(b.card_info), None))                        # r1 replayed, asked again
             assert "gh pr merge" in b.tg.sent[-1][1]
@@ -6883,24 +6891,61 @@ async def test_t3_reconnects_and_follows_on_from_the_last_sequence():
         gate = asyncio.Event()
 
         async def script(f, th, text):
-            f.emit(th, "message.assistant", {"text": "part one"})
+            f.say(th, "part one")
             await gate.wait()
-            f.emit(th, "message.assistant", {"text": "part two"})
+            f.say(th, "part two")
             f.complete(th, "joined")
         fake.on_turn = script
         try:
             sess, task = await t3_turn(b, ex)
-            await _until(lambda: sess.last_activity_at or len(fake.events.get("thr-1", [])) >= 1)
+            await _until(lambda: len(fake.events.get("thr-1", [])) >= 3)         # run.created, run.updated, "part one"
             await asyncio.sleep(0.1)
+            last, before = fake.events["thr-1"][-1]["sequence"], len(fake.subscribes)
             fake.drop_connections()
-            await _until(lambda: len(fake.subscribes) >= 2)
-            assert fake.subscribes[-1]["afterSequence"] == 1
+            await _until(lambda: len(fake.subscribes) > before)
+            assert fake.subscribes[-1]["afterSequence"] == last
             gate.set()
             out = await task
             assert out.text == "joined" and not out.result.is_error
             await b.close_session(sess)
         finally:
             await fake.stop()
+
+
+@t3_test
+async def test_t3_recorded_frames_from_a_live_server_are_understood():
+    """tests/fixtures/t3_recorded.json: events recorded from a live T3 Code 0.1.13 (a declined and an accepted command)."""
+    rec = json.loads((Path(__file__).resolve().parent / "fixtures" / "t3_recorded.json").read_text())
+    assert rec["t3_version"] == "0.1.13" and rec["provenance"].startswith("RECORDED")
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T3-1", "adhoc", "t", status="working")
+        ex = t3mod.T3Executor(t3mod.T3Config("ws://x/ws", "tok", "claudeAgent", "claude-haiku-5-5", "p"))
+        run = t3mod.T3Run(ex, b, b.make_session("T3-1"), "sid", thread_id="th")
+        asked = []
+        run._on_request = lambda seq, p: asked.append((p["id"], run._request_detail(p), p.get("nativeRequestRef", {}).get("nativeId")))
+        for item in rec["stream_items"]:
+            await run._handle(item)
+        msgs = []
+        while not run.queue.empty():
+            msgs.append(run.queue.get_nowait())
+        # the command is on the tool item that precedes the request, not on the request itself
+        assert len(asked) == 2 and all(detail == ("command", "touch recorded.txt") for _, detail, _ in asked)
+        tools = [blk for m in msgs if isinstance(m, botmod.AssistantMessage) for blk in m.content if isinstance(blk, botmod.ToolUseBlock)]
+        assert [(t.name, t.input) for t in tools] == [("Bash", {"command": "touch recorded.txt"})] * 2
+        assert any(isinstance(blk, botmod.TextBlock) and blk.text for m in msgs if isinstance(m, botmod.AssistantMessage) for blk in m.content)
+        # a run's completed status arrives twice: one result each; usage is the provider turn's latest, counted once
+        results = [m for m in msgs if isinstance(m, ResultMessage)]
+        assert [r.subtype for r in results] == ["success", "success"] and not any(r.is_error for r in results)
+        assert all(r.usage["input_tokens"] >= r.usage["cache_read_input_tokens"] > 0 and r.usage["output_tokens"] > 0 for r in results)
+        assert results[0].usage != results[1].usage or results[0].usage["input_tokens"] > 0
+        assert run.run_id is None and run.seen == rec["stream_items"][-1]["sequence"]
+        # the usage-limit failure (synthesised from the schema, not recorded) is an `error` item before the failed run
+        run2 = t3mod.T3Run(ex, b, b.make_session("T3-1"), "sid2", thread_id="th2")
+        await run2._handle({"kind": "event", "sequence": 1, "event": {"type": "turn-item.updated", "payload": rec["synthesised"]["usage_limit_error_item"]}})
+        await run2._handle({"kind": "event", "sequence": 2, "event": {"type": "run.updated", "payload": {"id": "r", "status": "failed"}}})
+        out = [run2.queue.get_nowait() for _ in range(run2.queue.qsize())]
+        assert isinstance(out[0], botmod.RateLimitEvent) and out[1].api_error_status == 429
 
 
 @t3_test
