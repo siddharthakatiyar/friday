@@ -78,6 +78,8 @@ class Record:
     def from_json(cls, raw: str) -> "Record | None":
         try:
             d = json.loads(raw)
+            if not isinstance(d, dict):  # valid JSON but not a record ("null", "[]", "123"): ignore it
+                return None
             known = {f.name for f in fields(cls)}
             rec = cls(**{k: v for k, v in d.items() if k in known})
             rec.state = State(rec.state)
@@ -208,6 +210,9 @@ class Availability:
         rec.source, rec.observed_at, rec.reason = sig.source, now, sig.reason
         if sig.utilization is not None:
             rec.utilization = sig.utilization
+        if sig.state in (State.LIMITED, State.CREDITS_EXHAUSTED):
+            # A fresh limit ends any probe in flight (e.g. the probe turn itself was rate-limited and re-queued).
+            self._probing.discard(self.key(provider, account))
         if sig.state is State.LIMITED:
             self._limited(rec, sig, now, waiting, jitter)
         elif sig.state is State.CREDITS_EXHAUSTED:

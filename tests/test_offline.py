@@ -6162,6 +6162,22 @@ def test_availability_credits_exhausted_probes_at_15_30_60_minutes_and_topped_up
 
 
 @test
+def test_availability_ignores_non_object_records_and_a_limited_probe_frees_the_probe_slot():
+    from friday import availability as av
+    for raw in ("null", "[]", "123", '"x"', "not json"):
+        assert av.Record.from_json(raw) is None
+    clk, kv = FakeClock(), _KV()
+    a = av.Availability(kv, clock=clk, rng=lambda lo, hi: lo)
+    a.observe("claude", "acct", av.Signal(av.State.LIMITED, clk.t + 60))
+    clk.t += 60 + 60
+    assert a.begin_probe("claude", "acct")
+    # the probe turn itself is rate-limited again and re-queued: the next wait must be able to probe later
+    a.observe("claude", "acct", av.Signal(av.State.LIMITED, clk.t + 60))
+    clk.t += 60 + 60
+    assert a.may_probe("claude", "acct") and a.begin_probe("claude", "acct")
+
+
+@test
 async def test_availability_survives_a_restart_with_the_same_wake_time():
     from claude_agent_sdk import RateLimitInfo
     clk = FakeClock()
