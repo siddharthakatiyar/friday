@@ -27,12 +27,12 @@ _FIX_DEPLOY = _FIX_WORK / "deploy-scripts"
     "_comment": "test fixture",
     "dev1": {"alice": {"compose_services": ["alice"], "repo_path": "~/code/acme-backend"},
              "backend": {"compose_services": ["backend"], "repo_path": "~/code/acme-backend"},
-             "chunksworker": {"compose_services": ["chunksworker"], "repo_path": "~/code/chunks-service"},
-             "autofile": {"compose_services": ["autofile", "autourl"], "repo_path": "~/code/autofile"}},
+             "worker": {"compose_services": ["worker"], "repo_path": "~/code/worker-service"},
+             "filesvc": {"compose_services": ["filesvc", "filesvc-url"], "repo_path": "~/code/filesvc"}},
     "dev2": {"alice": {"compose_services": ["alice"], "repo_path": "~/code/acme-backend"},
              "backend": {"compose_services": ["backend"], "repo_path": "~/code/acme-backend"},
-             "chunksworker": {"compose_services": ["chunksworker"], "repo_path": "~/code/chunks-service"},
-             "autofile": {"compose_services": ["autofile"], "repo_path": "~/code/autofile"}},
+             "worker": {"compose_services": ["worker"], "repo_path": "~/code/worker-service"},
+             "filesvc": {"compose_services": ["filesvc"], "repo_path": "~/code/filesvc"}},
     "scanprod": {"public-scans": {"compose_services": ["public-scans"]}, "aggregator": {"compose_services": ["aggregator"]}}}))
 (_FIX_DEPLOY / "config" / "api-testing.json").write_text(json.dumps({
     "user": {"base_url": "https://api-alice.dev.example.com/api/v2"}, "org": {"base_url": "https://dev2-alice.dev.example.com/api/v2"}}))
@@ -49,7 +49,7 @@ os.environ.update({
     "WORKBOT_ENV_FILE": os.devnull, "WORKBOT_CWD": str(_FIX_WORK), "WORKBOT_DEPLOY_DIR": str(_FIX_DEPLOY),
     "WORKBOT_DEV_POLICY": str(_FIX / "dev-policy.json"), "WORKBOT_OWNER_NAME": "Alex", "WORKBOT_COMPANY": "acme", "WORKBOT_JIRA_PROJECT": "ABC",
     "WORKBOT_SLACK_OWNER_NAME": "Alex Doe", "WORKBOT_SLACK_REVIEWER_NAME": "Robin Roe",
-    "WORKBOT_JIRA_REVIEWER_ID": "712020:test-reviewer", "WORKBOT_GH_ACCOUNTS": "alex-work,alex-personal",
+    "WORKBOT_JIRA_REVIEWER_ID": "000000:test-reviewer", "WORKBOT_GH_ACCOUNTS": "alex-work,alex-personal",
     "WORKBOT_GH_ALT_USER": "alex-work", "WORKBOT_GH_ORG": "acme-org",
 })
 for _k in [k for k in os.environ if k.startswith("WORKBOT_") and k not in (
@@ -680,7 +680,7 @@ def test_dev_autoallow_list():
     A = lambda c, cwd=None: devpolicy.dev_allowed("Bash", {"command": c}, cwd)  # noqa: E731
     allowed = [
         f"{DS}/deploy.sh dev1 alice feature/x build", f"cd {DS} && ./deploy.sh dev2 alice feature/x",
-        f"{DS}/deploy.sh dev1 chunksworker main up --dry-run", f"{DS}/deploy.sh dev1 autofile",
+        f"{DS}/deploy.sh dev1 worker main up --dry-run", f"{DS}/deploy.sh dev1 filesvc",
         f"{DS}/list.sh dev1",
         f'TOKEN=$({DS}/login.sh user) && curl -s https://api-alice.dev.example.com/api/v2/viewProfile -H "Authorization: Bearer $TOKEN" | jq .',
         f"{DS}/login.sh org --json | jq -r .token | head -c 5",
@@ -697,7 +697,7 @@ def test_dev_autoallow_list():
     ]
     denied = [
         # prod / shared / not-configured deploy targets
-        f"{DS}/deploy.sh dev1 backend feature/x", f"{DS}/deploy.sh dev2 backend", f"{DS}/deploy.sh dev2 chunksworker",
+        f"{DS}/deploy.sh dev1 backend feature/x", f"{DS}/deploy.sh dev2 backend", f"{DS}/deploy.sh dev2 worker",
         f"{DS}/deploy.sh scanprod public-scans main", f"{DS}/deploy.sh dev1 alice main down", f"{DS}/deploy.sh dev1 nope",
         f"{DS}/deploy.sh dev1 alice main build; rm -rf /", f"{DS}/deploy.sh dev1 alice $(whoami)", "./deploy.sh dev1 alice",
         # ssh to anything but the dev aliases, or risky remote commands
@@ -908,9 +908,9 @@ async def test_deploy_locks_flow():
         await b.on_command("/done A-1")
         assert b.store.lock_holder("dev2-host:alice") is None
         b.store.create_task("D-4", "jira", "d", status="queued")
-        b.claim_deploy("services:autofile", "D-4")
+        b.claim_deploy("services:filesvc", "D-4")
         await b.on_command("/skip D-4")
-        assert b.store.lock_holder("services:autofile+autourl") is None
+        assert b.store.lock_holder("services:filesvc+filesvc-url") is None
         # slot freed while the agent was finishing -> straight back into the queue instead of parking
         b.store.create_task("E-5", "jira", "e", status="working")
         b.turns.clear()
@@ -933,7 +933,7 @@ def test_stop_hook_guard_and_options_env():
         assert run("A-1", "dev1", "alice") == 0   # free: claims it for A-1
         assert run("A-1", "dev1", "alice") == 0   # same task
         assert run("B-2", "dev1", "alice") == 1   # held by another task: hook must skip the deploy
-        assert run("B-2", "dev1", "chunksworker") == 0
+        assert run("B-2", "dev1", "worker") == 0
         b = new_bot(Path(d))
         env = b.work_options(b.make_session("ABC-5")).env
         assert env["WORKBOT_TASK"] == "ABC-5" and env["WORKBOT_DB"] == str(b.store.path)
@@ -1104,10 +1104,10 @@ async def test_parallel_scheduler_and_conflicts():
         b.store.kv_set_json("approved_repos:E-5", ["some-other-repo"])
         b.store.claim_lock("frontend-org:3001", "D-4")
         assert b.conflicts(e5) is None or "deploy target" in b.conflicts(e5)
-        b.store.kv_set_json("approved_repos:E-5", ["autofile"])           # predicted target services:autofile+autourl
-        b.store.kv_set_json("approved_repos:D-4", ["autofile"])
+        b.store.kv_set_json("approved_repos:E-5", ["filesvc"])           # predicted target services:filesvc+filesvc-url
+        b.store.kv_set_json("approved_repos:D-4", ["filesvc"])
         c = b.conflicts(e5)
-        assert c and ("repo autofile" in c)
+        assert c and ("repo filesvc" in c)
         b.slots.clear()
 
 
@@ -1521,7 +1521,7 @@ async def test_bypass_nothing_prod_like_asks():
 
 # ───────────────────────── /attach ─────────────────────────
 
-SID = "b11bf38f-52c8-4cd2-93e6-47d5d1190503"
+SID = "a1b2c3d4-0000-4000-8000-000000000001"
 
 
 def make_session_file(root: Path, work: Path) -> Path:
@@ -2001,7 +2001,7 @@ async def test_team_tools_call_existing_functions():
         await tools["set_overnight"]({"on": True})
         await tools["triage_now"]({})
         await asyncio.sleep(0)
-        await tools["attach"]({"id": "T-2", "session_uuid": "b11bf38f-52c8-4cd2-93e6-47d5d1190503"})
+        await tools["attach"]({"id": "T-2", "session_uuid": "a1b2c3d4-0000-4000-8000-000000000001"})
         await tools["release_lock"]({"target": "dev1:alice"})
         await tools["resume_task"]({"id": "T-2", "extra": "and add tests"})
         await tools["fix_pr"]({"id": "T-2"})
@@ -2011,7 +2011,7 @@ async def test_team_tools_call_existing_functions():
             ("resolve_ask", "a7", "use Go"), ("resolve_card", "p3", True), ("start_ship", "T-2", ""), ("release_task", "T-2", "tested"),
             ("done_task", "T-2"), ("skip_task", "ABC-9"), ("stop_sessions", "T-1"), ("stop_sessions", None), ("set_paused", True),
             ("set_paused", False), ("set_overnight", True), ("triage",),
-            ("attach_session", "T-2", "b11bf38f-52c8-4cd2-93e6-47d5d1190503"), ("release_lock", "dev1:alice"),
+            ("attach_session", "T-2", "a1b2c3d4-0000-4000-8000-000000000001"), ("release_lock", "dev1:alice"),
             ("resume_task", "T-2", "and add tests"), ("start_fix", "T-2"), ("send_digest",)], calls
         # read-only / bookkeeping tools work against the real state
         out = await tools["list_tasks"]({})
@@ -3294,7 +3294,7 @@ def test_tgformat_table_becomes_bullet_lines():
 @test
 def test_tgformat_underscores_and_ids_are_not_italic():
     import tgformat as tf
-    for t in ("acme_cronjob and SLACK_ERROR_WEBHOOK", "T-3 asm_aggregator_v2 ABC-1558", "a * b * c", "src/*.py and *.ts"):
+    for t in ("acme_cronjob and SLACK_ERROR_WEBHOOK", "T-3 job_aggregator_v2 ABC-1558", "a * b * c", "src/*.py and *.ts"):
         assert "<i>" not in tf.render(t), t
     assert tf.render("acme_cronjob") == "acme_cronjob"
     assert tf.render("(_x_) and _y_.") == "(<i>x</i>) and <i>y</i>."
@@ -4961,10 +4961,10 @@ async def test_gh_retries_with_the_other_account_for_reads_and_writes():
             return 0, "tok-" + args[3] + "\n", ""
         if tok == "tok-alex-work":
             return 0, '{"state":"OPEN","isDraft":true}', ""
-        return 1, "", "GraphQL: Could not resolve to a Repository with the name 'acme-org/autofile'. (repository)"
+        return 1, "", "GraphQL: Could not resolve to a Repository with the name 'acme-org/filesvc'. (repository)"
     with patched((prs, "_gh", fake_gh)):
         assert json.loads(await prs._gh_read(["pr", "view", "u"]))["state"] == "OPEN"             # read falls back
-        rc, _, _ = await prs._gh_retry(["pr", "ready", "https://github.com/acme-org/autofile/pull/105"])   # a write falls back too (was the bug)
+        rc, _, _ = await prs._gh_retry(["pr", "ready", "https://github.com/acme-org/filesvc/pull/105"])   # a write falls back too (was the bug)
         assert rc == 0
     assert [x for x in seen if x[0] == ("pr", "ready")] == [(("pr", "ready"), "active"), (("pr", "ready"), "tok-alex-work")], seen
     assert not any(x[1] == "tok-alex-personal" for x in seen)                                  # never retries with the account already active
