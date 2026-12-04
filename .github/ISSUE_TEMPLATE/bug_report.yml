@@ -1,0 +1,60 @@
+name: Bug report
+description: Something does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please do not paste tokens, `.env` contents, chat transcripts with customer data, or anything else secret.
+        Security problems go to private vulnerability reporting instead (see SECURITY.md).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Set WORKBOT_... in .env
+        2. Send "..." to the bot
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines
+      description: From `logs/workbot.log`, with secrets and personal data removed.
+      render: text
+  - type: dropdown
+    id: chat
+    attributes:
+      label: Chat transport
+      options:
+        - Telegram
+        - Slack
+        - Not relevant
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit or version
+      placeholder: "git rev-parse --short HEAD"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "macOS 15.x, Python 3.13.x, uv 0.x, claude-agent-sdk 0.x"
+  - type: checkboxes
+    id: tests
+    attributes:
+      label: Checks
+      options:
+        - label: "`uv run --frozen python tests/test_offline.py` passes on my machine"

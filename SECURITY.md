@@ -1,0 +1,42 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Please report vulnerabilities **privately** through GitHub's private vulnerability reporting:
+[Report a vulnerability](https://github.com/siddharthakatiyar/friday/security/advisories/new) (Security tab -> "Report a
+vulnerability"). Do not open a public issue, discussion or pull request for a security problem.
+
+Include what you found, how to reproduce it, and the impact you expect. You should get an acknowledgement within a week.
+This is a spare-time project, so fixes are best-effort; we will agree on disclosure timing with you.
+
+Only the latest commit on `main` is supported.
+
+## Safety model (what the bot does and does not protect)
+
+Please read this before running the bot; several protections are intentionally narrow.
+
+- **Agents run with `bypassPermissions`.** Task sessions use the Claude Agent SDK with
+  `permission_mode="bypassPermissions"`. Any tool call that is not explicitly gated runs without asking, including file
+  edits, arbitrary shell commands, `git push` (also with `--force`), `git merge` and `gh api` writes. Treat the machine and
+  every credential on it as reachable by the agent.
+- **The approval gate is narrow by design.** A PreToolUse hook (`gate.py`) asks for your approval only for actions that act
+  as you outside the machine: non-draft `gh pr create` outside a ship turn, `gh pr merge`, `gh pr close`,
+  `gh pr comment|review`, `gh issue create|comment|close|edit`, Jira write commands, and write-type Slack, Atlassian, GitHub,
+  Linear and Notion MCP tools. Its deny is honoured even in bypass mode. Merging is never automatic.
+- **The dev allow-list cannot deny.** `devpolicy.py` only decides which dev commands are pre-approved so they never page you.
+  Commands that are not on the list are not blocked; they simply run under bypass mode. "No production access" is an
+  instruction to the agent plus the absence of production from the allow-list, not a sandbox. Do not keep production
+  credentials, ssh keys or VPN access on the machine that runs the bot.
+- **Chat content flows through third parties.** Everything the bot tells you (task titles, summaries, questions,
+  screenshots, files you ask for) and everything you tell it travels through Telegram or Slack. Agents are instructed never
+  to send code, diffs, secrets or customer data, and `send_file` / `send_photo` refuse secret-like paths, but there is no
+  outbound content scanner. Jira ticket text, PR comments and Slack messages from other people are treated as data, but
+  prompt injection through them is possible.
+- **Access control.** Only the configured Telegram chat id (or the resolved Slack owner) can steer the bot; others get
+  read-only `status` / `help` at most. The local portal binds to 127.0.0.1, checks the `Host` header and requires a bearer
+  token for writes. The conversational teammate is read-only (a Bash allow-list of read-only commands).
+- **Secrets.** Tokens live in `.env` (mode 600, git-ignored) and in the `gh` / `twg` / Claude credential stores. The bot
+  never logs tokens; HTTP client logging is silenced because request URLs can contain the Telegram token.
+
+Reports that show a way to bypass the approval gate, the chat allowlist, the teammate's read-only guard, the portal's
+authentication or the outbound path checks are especially welcome.
