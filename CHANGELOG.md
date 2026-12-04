@@ -16,7 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   status, PRs, cost and messages in the task's thread, and sends `/stop` and Skip as Orchid's `cancel`. Events Orchid does not emit yet are handled
   when they arrive; malformed or unknown ones are skipped. If Orchid is unreachable, rejects the token or fails, a routed task stays `queued` with the
   reason shown and is never run locally. Tests use a fake Orchid server built from Orchid's contract examples (`tests/fixtures/orchid/`).
-  Deferred: answering approvals and questions from chat, `revise`, ticket compiler (see docs/ORCHID.md).
+  Deferred: answering approvals and questions from chat, ticket compiler (see docs/ORCHID.md).
+- Orchid `revise` (roadmap 3.2 C): for a task Orchid owns, PR review comments and CI failures (what the PR watcher already detects) and follow-up
+  messages are sent to Orchid as `revise {feedback}` instead of starting a local fix session, one idempotency key per feedback item, the text cleaned,
+  capped and labelled, passed as untrusted data. A finished (`DONE`) Orchid task is revised in place. PR feedback Orchid cannot take yet (task still
+  running, a revision pending, Orchid unreachable) is kept and retried. The fake Orchid server and the pinned contract follow Orchid's real revise
+  contract (no more `501`). Fixes `OrchidExecutor.start`, which counted the contract as already sent and would have turned the first prompt into a revise.
+- Optional promote-on-merge (roadmap 3.4 step 4, `[contextos] promote_on_merge`, off by default, docs/CONTEXTOS.md): when a task's PR merges the
+  bot runs `contextos task promote <task-id> --merge-commit <sha> --yes` in the background, posts a promoted/dropped digest in the task thread, and on a
+  missing binary or failure logs it and tells the thread once. It never blocks the hand-off.
+- Lessons to ContextOS as proposed facts (roadmap 3.4 step 7) is **not** implemented: ContextOS's CLI has no command that adds a proposed fact
+  (docs/CONTEXTOS.md records the gap and what it would need). `learn.py` is unchanged.
 
 ### Fixed
 

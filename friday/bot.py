@@ -66,6 +66,7 @@ except config.DevPolicyError as _e:
     sys.exit(f"workbot: refusing to start: {_e}")
 
 from friday import attach
+from friday import contextos
 from friday import claudetrace as trace
 from friday import availability
 from friday import layers, llmapi
@@ -2736,12 +2737,19 @@ class Bot:
         self.store.set_status(tid, "done")
         self.store.add_event(tid, "pr", f"all {len(urls)} PRs settled ({len(merged)} merged, {closed} closed without merge)")
         await self.release_task(tid, "merged")
+        self.promote_knowledge(tid, merged)
         if len(urls) == 1:
             await self.say(tid, f"🎉 The PR is merged ({urls[0]}). I've marked the task done.", kind="pr")
         else:
             await self.say(tid, f"🎉 All {len(urls)} PRs are in ({len(merged)} merged"
                                 + (f", {closed} closed without merge" if closed else "") + "). I've marked the task done.", kind="pr")
         return True
+
+    def promote_knowledge(self, tid: str, urls: list[str]) -> None:
+        """Merged: optionally promote the task's ContextOS knowledge ([contextos] promote_on_merge, off by default). Runs in the
+        background and never raises, so it cannot hold up or break the hand-off."""
+        if contextos.enabled():
+            self.spawn(contextos.promote_on_merge(self, tid, urls))
 
     async def slack_sync(self) -> None:
         """Hand-off posts on Slack: status suffix + thread note, reactions (handoff.sync_all). Off without a bot token."""
@@ -2771,11 +2779,16 @@ class Bot:
             self.store.add_event(tid, "pr", "merged")
             await self.release_task(tid, "merged")
             await self.say(tid, f"🎉 It's merged: {url}\nI've marked the task done.", kind="pr")
+            self.promote_knowledge(tid, [url])
         elif "closed" in ev:
             self.store.set_status(tid, "review")
             self.store.add_event(tid, "pr", "closed without merge")
             await self.say(tid, f"🚫 Someone closed the PR without merging: {url}\nI've put the task back in review.",
                            self.task_buttons(tid, "review"), kind="pr")
+        elif ("ci_failed" in ev or "review_feedback" in ev) and self.orchid is not None \
+                and await self.orchid.pr_feedback(tid, url, d["feedback"], new.get("head") or ""):
+            self.store.kv_set(f"pr_feedback:{tid}", d["feedback"])       # an Orchid task: the feedback went to Orchid as `revise`, no local fix
+            self.store.add_event(tid, "pr", short(d["feedback"], 500))
         elif "ci_failed" in ev or "review_feedback" in ev:
             self.store.kv_set(f"pr_feedback:{tid}", d["feedback"])
             self.store.add_event(tid, "pr", short(d["feedback"], 500))

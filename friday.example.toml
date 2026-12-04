@@ -69,6 +69,12 @@ api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x
 # prohibited_files = [".github/**"]
 # required_tests = [{ test_id = "unit", command = ["npm", "test"], timeout_seconds = 600 }]
 
+# Optional: after a task's PR merges, run `contextos task promote <task> --merge-commit <sha> --yes` (docs/CONTEXTOS.md). Off by default; best effort.
+# [contextos]
+# promote_on_merge = true
+# binary = "contextos"
+# timeout_seconds = 120
+
 [chat]
 adapter = "telegram"          # telegram | slack (friday/chat/registry.py)
 

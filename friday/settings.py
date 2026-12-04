@@ -173,6 +173,14 @@ class Orchid:
 
 
 @dataclass(frozen=True)
+class ContextOS:
+    """`[contextos]`: optional ContextOS hooks (docs/CONTEXTOS.md). Off by default; nothing here runs unless `promote_on_merge` is true."""
+    promote_on_merge: bool = False                        # run `contextos task promote <id> --merge-commit <sha> --yes` when a task's PR merges
+    binary: str = "contextos"                             # the executable (a name on PATH or a path)
+    timeout_seconds: int = 120
+
+
+@dataclass(frozen=True)
 class Settings:
     owner: Owner = field(default_factory=Owner)
     workspace: Workspace = field(default_factory=Workspace)
@@ -183,6 +191,7 @@ class Settings:
     jira: Jira = field(default_factory=Jira)
     github: Github = field(default_factory=Github)
     orchid: Orchid = field(default_factory=Orchid)
+    contextos: ContextOS = field(default_factory=ContextOS)
     source: str = "environment"                           # "friday.toml: <path>" or "environment"
     config_dir: Path | None = None                        # directory of friday.toml, for relative paths
     notes: tuple[str, ...] = ()                           # deprecation notes, one per legacy variable in use
@@ -273,6 +282,9 @@ _FIELDS: tuple[_F, ...] = (
     _F(("orchid", "attempts"), "int", lo=1, hi=20),
     _F(("orchid", "wall_clock_seconds"), "int", lo=60, hi=604800),
     _F(("orchid", "usd"), "float", lo=0, hi=10000),
+    _F(("contextos", "promote_on_merge"), "bool"),
+    _F(("contextos", "binary"), "str"),
+    _F(("contextos", "timeout_seconds"), "int", lo=5, hi=3600),
 )
 
 # `dev.policy` is the one key that is not a scalar: an inline table with the dev policy's own schema (config.validate_dev_policy).
@@ -478,7 +490,7 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
         raise SettingsError(f"{path}: chat.adapter must be one of {list(chat_registry.names())}, got {chat.adapter!r}")
     s = Settings(owner=build(Owner, ("owner",)), workspace=build(Workspace, ("workspace",)), dev=build(Dev, ("dev",)),
                  runtime=build(Runtime, ("runtime",)), providers=build(Providers, ("providers",)), chat=chat,
-                 jira=build(Jira, ("jira",)), github=build(Github, ("github",)), orchid=build(Orchid, ("orchid",)),
+                 jira=build(Jira, ("jira",)), github=build(Github, ("github",)), orchid=build(Orchid, ("orchid",)), contextos=build(ContextOS, ("contextos",)),
                  source=f"friday.toml: {path}" if path else "environment",
                  config_dir=path.parent if path else None, notes=tuple(notes))
     if path is not None:

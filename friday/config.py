@@ -68,6 +68,7 @@ MODEL = _S.providers.model
 EFFORT = _S.providers.effort
 API_CALLS = _S.providers.api_calls                 # small calls go straight to the provider API (off by default)
 EXECUTOR = _S.providers.executor                      # which Executor runs a task session
+CONTEXTOS = _S.contextos                              # optional ContextOS hooks (off by default, docs/CONTEXTOS.md)
 ORCHID = _S.orchid                                    # optional hand-off of routed tasks to Orchid (off by default, docs/ORCHID.md)
 JQL = _S.jira.jql                                     # which Jira tickets the 09:00 triage looks at
 ASK_TIMEOUT = 4 * 3600

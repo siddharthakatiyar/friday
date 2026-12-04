@@ -23,13 +23,13 @@ anywhere except in the `Authorization` header of a loopback (or https) request.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
 import os
 import re
 import time
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Mapping
@@ -51,6 +51,7 @@ ACTIVE_CLOSE = frozenset({"done", "skipped"})                        # F.R.I.D.A
 EVENT_TYPES = frozenset({"accepted", "state_changed", "gate_result", "approval_required", "question", "artifact", "pr_opened",
                          "pr_updated", "cost", "done", "blocked", "failed"})
 MAX_PAGES_PER_POLL = 20
+PENDING_MAX_AGE = 24 * 3600                                          # queued PR feedback is dropped (and said) after a day
 
 
 # ───────────────────────────── errors ─────────────────────────────
@@ -272,6 +273,24 @@ class Update:
     needs_human: bool = False
 
 
+MAX_FEEDBACK = 12000                                                # the contract allows 20000; leave room for the framing line
+_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+REVISABLE_STATES = ("DONE", "BLOCKED", "ESCALATED")                  # what Orchid accepts `revise` in (docs/EXECUTION_API.md)
+
+
+def feedback_text(text: str, source: str = "") -> str:
+    """The `feedback` of a revise request. It is untrusted text (PR comments, CI output, a chat message): it is cleaned of control
+    characters, length-capped and passed as DATA with a label saying where it came from. Orchid frames it again for the worker and
+    can never let it widen the task's contract."""
+    body = _CTRL.sub("", str(text or "")).strip()[:MAX_FEEDBACK]
+    return f"[{source}]\n{body}" if source and body else body
+
+
+def revise_key(task_id: str, feedback: str) -> str:
+    """One idempotency key per feedback item: the same item (a retry, a re-seen snapshot) is the same key and body, so Orchid applies it once."""
+    return f"friday-revise-{task_id}-{hashlib.sha256(feedback.encode()).hexdigest()[:24]}"
+
+
 def _s(v: Any, n: int = 300) -> str:
     return " ".join(str(v).split())[:n]
 
@@ -301,6 +320,8 @@ def map_event(ev: Mapping[str, Any]) -> Update:
         if typ == "state_changed":
             to, why = str(p["to"]), p.get("reason")
             tail = f": {_s(why)}" if why else ""
+            if p.get("from") == to and str(why or "").startswith("revision requested"):
+                return Update(status="working", text="🔁 Orchid queued the revision.")      # same state in and out: not the end of the task
             if to in ("RUNNING", "SELF_TEST", "INTEGRATION", "RETRYABLE", "READY"):
                 label = {"RUNNING": "a worker is on it", "SELF_TEST": "running its own tests", "INTEGRATION": "integrating",
                          "RETRYABLE": "that attempt failed, retrying", "READY": "queued in Orchid"}[to]
@@ -429,7 +450,7 @@ class OrchidExecutor:
         self.refuse_teammate(sess)
         run, _ = await self.submit_task(bot, sess.tid)
         run.sess = sess
-        run.sent = True                                   # the task contract is the first prompt
+        run.sent = False                                  # the task contract is the first prompt: `send` swallows it, a later one is a revise
         sess.cost_fresh, sess.epoch, sess.client = True, bot.account_epoch, run
         return run
 
@@ -449,7 +470,8 @@ class OrchidExecutor:
         if not run.sent:
             run.sent = True
             return
-        await self.client.action(run.task_id, "revise", f"friday-revise-{run.task_id}-{uuid.uuid4().hex[:8]}", feedback=prompt[:4000])
+        fb = feedback_text(prompt, "follow-up message from the owner")
+        await self.client.action(run.task_id, "revise", revise_key(run.task_id, fb), feedback=fb)
 
     async def events(self, run: OrchidRun) -> AsyncIterator[Any]:
         """Poll the log until the task ends; yield one text message per mapped update and a final `ResultMessage`."""
@@ -495,6 +517,11 @@ def repo_name(task: Any) -> str:
     except (KeyError, IndexError):
         r = ""
     return Path(str(r)).name if r else ""
+
+
+def revisable(b: dict) -> bool:
+    """A task Orchid still owns (running, or finished DONE: Orchid accepts `revise` there). A cancelled or failed one is over."""
+    return not b.get("ended") or b.get("state") == "DONE"
 
 
 def load_binding(store: Any, tid: str) -> dict | None:
@@ -543,7 +570,7 @@ class OrchidBridge:
             store.set_status(tid, "review", priority=0)
             await self.bot.say(tid, "Orchid owns this task's branch and draft PR, so I'm not shipping it from here.", kind="status")
             return True
-        if bound is not None and not bound.get("ended") and turn.kind in ("chat", "fix"):
+        if bound is not None and revisable(bound) and turn.kind in ("chat", "fix"):
             await self.revise(tid, bound, turn.prompt or "")
             return True
         await self.handoff(turn, task)
@@ -590,19 +617,108 @@ class OrchidBridge:
         else:
             log.info("orchid hand-off for %s still held: %s", tid, why)
 
-    async def revise(self, tid: str, bound: dict, feedback: str) -> None:
-        if not feedback.strip():
-            return
+    async def revise(self, tid: str, bound: dict, feedback: str, *, source: str = "follow-up message from the owner",
+                     durable: bool = False) -> bool:
+        """Send `feedback` to Orchid as a `revise` action (untrusted text, passed as data, one idempotency key per item). True when
+        Orchid queued it. With `durable` (PR feedback), an item Orchid cannot take right now (unreachable, or the task is not in a
+        state it can revise yet) is kept and retried by `flush_pending`; a chat message is not, the owner is told to resend."""
+        fb = feedback_text(feedback, source)
+        if not fb:
+            return False
+        key = revise_key(bound["task_id"], fb)
         try:
-            res = await self.ex.client.action(bound["task_id"], "revise", f"friday-revise-{bound['task_id']}-{uuid.uuid4().hex[:8]}",
-                                              feedback=feedback[:4000])
-            msg = "📝 Sent your feedback to Orchid." if res.get("accepted") else f"Orchid did not take the feedback: {_s(res.get('reason') or 'refused', 200)}"
+            res = await self.ex.client.action(bound["task_id"], "revise", key, feedback=fb)
         except OrchidNotImplemented:
-            msg = ("Orchid cannot take a revise request yet (it answers 501), so I did not send your message anywhere. "
-                   "Cancel with /stop and re-submit the task, or wait for Orchid's revise loop.")
+            await self.bot.say(tid, "Orchid cannot take a revise request (it answers 501), so I did not send the feedback anywhere. "
+                                    "Cancel with /stop and re-submit the task.", kind="status")
+            return False
         except OrchidError as e:
-            msg = f"Could not reach Orchid with your message ({_s(e, 160)}). Nothing was sent; try again."
-        await self.bot.say(tid, msg, kind="status")
+            if durable:
+                self.queue_pending(tid, key, fb, f"Orchid could not be reached ({_s(e, 120)})")
+                return False
+            await self.bot.say(tid, f"Could not reach Orchid with your message ({_s(e, 160)}). Nothing was sent; try again.", kind="status")
+            return False
+        if res.get("accepted"):
+            self.after_revise(tid, bound)
+            await self.bot.say(tid, "📝 Sent the feedback to Orchid as a revise request; I'll post its progress here.", kind="status")
+            return True
+        why = _s(res.get("reason") or "refused", 200)
+        if durable:
+            self.queue_pending(tid, key, fb, f"Orchid did not take it yet: {why}")
+        else:
+            await self.bot.say(tid, f"Orchid did not take the feedback: {why}", kind="status")
+        return False
+
+    def after_revise(self, tid: str, bound: dict) -> None:
+        """Orchid accepted a revision: the task is live again (it goes back to READY), so follow its events once more."""
+        store = self.bot.store
+        save_binding(store, tid, {**bound, "ended": False, "state": "READY"})
+        if (row := store.get(tid)) is not None and row["status"] not in ACTIVE_CLOSE:
+            store.set_status(tid, "working", priority=0)
+
+    async def pr_feedback(self, tid: str, url: str, feedback: str, head: str = "") -> bool:
+        """PR review comments and CI failures for a task Orchid owns: forwarded as `revise` instead of a local fix session. True when
+        the task is Orchid's (handled here, queued or sent); False for any other task (the caller shows its Fix card as before)."""
+        bound = load_binding(self.bot.store, tid)
+        if bound is None or not revisable(bound):
+            return False
+        self.bot.store.add_event(tid, "note", "pr feedback forwarded to Orchid as revise")
+        await self.revise(tid, bound, feedback, durable=True,
+                          source=f"GitHub PR feedback on {url}" + (f" (head {head[:10]})" if head else ""))
+        return True
+
+    # ── PR feedback Orchid could not take yet: kept in kv, retried from the watch loop ──
+    def queue_pending(self, tid: str, key: str, fb: str, why: str) -> None:
+        store = self.bot.store
+        items = store.kv_json(f"orchid:revise_pending:{tid}", []) or []
+        if any(i.get("key") == key for i in items):
+            return
+        items.append({"key": key, "fb": fb, "at": time.time()})
+        store.kv_set_json(f"orchid:revise_pending:{tid}", items)
+        idx = [t for t in (store.kv_json("orchid:revise_pending", []) or []) if t != tid] + [tid]
+        store.kv_set_json("orchid:revise_pending", idx)
+        store.add_event(tid, "note", f"orchid revise queued: {why}")
+        self.bot.spawn(self.bot.say(tid, f"⏳ Feedback for Orchid is queued: {why}. I'll send it as soon as Orchid can take it.", kind="status"))
+
+    async def flush_pending(self) -> int:
+        """Retry queued revise items, oldest first, one task at a time (Orchid refuses a second while one is pending). Returns how many were sent."""
+        store, sent = self.bot.store, 0
+        for tid in list(store.kv_json("orchid:revise_pending", []) or []):
+            items = store.kv_json(f"orchid:revise_pending:{tid}", []) or []
+            bound = load_binding(store, tid)
+            row = store.get(tid)
+            closed = row is None or row["status"] in ("done", "skipped")   # the owner closed it in F.R.I.D.A.Y.: feedback is moot
+            keep: list[dict] = []
+            dropped = 0
+            for n, it in enumerate(items):
+                if closed or bound is None or not revisable(bound) or time.time() - float(it.get("at", 0)) > PENDING_MAX_AGE:
+                    dropped += 1
+                    continue
+                try:
+                    res = await self.ex.client.action(bound["task_id"], "revise", it["key"], feedback=it["fb"])
+                except OrchidAPIError as e:   # understood and refused (4xx/501): permanent, retrying cannot help
+                    log.warning("orchid revise for %s refused permanently: %s", tid, e)
+                    dropped += 1
+                    continue
+                except OrchidError:
+                    keep += items[n:]
+                    break
+                if res.get("accepted"):
+                    self.after_revise(tid, bound)
+                    bound = load_binding(store, tid) or bound
+                    sent += 1
+                    await self.bot.say(tid, "📝 Sent the queued PR feedback to Orchid as a revise request.", kind="status")
+                else:
+                    keep += items[n:]
+                    break
+            if dropped and not closed:
+                await self.bot.say(tid, f"⚠️ I could not deliver {dropped} queued PR feedback item{'s' if dropped != 1 else ''} to Orchid "
+                                        "(the task is over, Orchid refused it, or it waited too long). Send it again if it still matters.",
+                                   kind="status")
+            store.kv_set_json(f"orchid:revise_pending:{tid}", keep)
+            if not keep:
+                store.kv_set_json("orchid:revise_pending", [t for t in (store.kv_json("orchid:revise_pending", []) or []) if t != tid])
+        return sent
 
     # ── cancel (the existing /stop and Skip land here) ──
     def active(self, want: str | None = None) -> list[str]:
@@ -634,6 +750,8 @@ class OrchidBridge:
             try:
                 if self.active():
                     await self.poll_once()
+                if self.bot.store.kv_json("orchid:revise_pending", []):
+                    await self.flush_pending()
             except asyncio.CancelledError:
                 raise
             except Exception:
