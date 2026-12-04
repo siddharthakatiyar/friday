@@ -35,7 +35,7 @@ portal_port = 47821           # 127.0.0.1 only
 learn = true                  # write lessons to state/notes after tasks
 
 [providers]                   # pinned onto a task and its sessions when it starts
-executor = "local_claude"     # only local_claude exists today (Claude Agent SDK on this machine)
+executor = "local_claude"     # local_claude (Claude Agent SDK on this machine) | t3 (optional, docs/T3.md)
 model = "claude-sonnet-5-5"
 effort = "high"               # low | medium | high | xhigh | max
 # Small direct API calls (lesson notes today) go to the provider's API instead of a Claude CLI session. Off by default.
@@ -45,6 +45,12 @@ api_provider = "anthropic"    # anthropic | deepseek
 api_anthropic_model = "claude-haiku-5-5"
 api_deepseek_model = "deepseek-chat"
 api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x to write; see docs/ARCHITECTURE.md)
+
+# Only read when executor = "t3". The server URL and token are secrets: FRIDAY_T3_URL and FRIDAY_T3_TOKEN in .env.
+# [providers.t3]
+# instance = "codex"          # T3 provider instance id; tasks are pinned to it and to providers.model
+# project_id = ""             # T3 project that holds the workspace
+# routine_approvals = "ask"   # ask | accept: what a request the approval gate has no opinion on gets
 
 [chat]
 adapter = "telegram"          # telegram | slack (friday/chat/registry.py)

@@ -5903,7 +5903,7 @@ def test_friday_toml_rejects_invalid_config():
     _bad("[runtime]\nalways_on = 1\n", "runtime.always_on must be true or false")
     _bad("[workspace]\nallowed_repos = 'alpha'\n", "workspace.allowed_repos must be a list of strings")
     _bad("[workspace]\nallowed_repos = ['a/b']\n", "repo directory names, not paths")
-    _bad("[providers]\nexecutor = 'orchid'\n", "providers.executor must be one of ['local_claude']")
+    _bad("[providers]\nexecutor = 'orchid'\n", "providers.executor must be one of ['local_claude', 't3']")
     _bad("[providers]\neffort = 'turbo'\n", "providers.effort must be one of")
     _bad("[chat]\nadapter = 'irc'\n", "chat.adapter must be one of")
     _bad("[chat]\nadapter = 'slack'\n", 'needs chat.slack.owner_id or chat.slack.owner_name')
@@ -6594,6 +6594,378 @@ async def test_learner_uses_the_api_when_enabled_and_falls_back_to_the_cli_other
         b.small.cfg = llmapi.SmallCallConfig()
         await L._reflect_llm("T-1", "t", "k", "m")
         assert len(seen) == n and len(cli) == 3
+# ───────────────────────── T3Executor (fake T3 server, no real T3) ─────────────────────────
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fake_t3 import FakeT3  # noqa: E402
+from friday.executors import build_executor  # noqa: E402
+from friday.executors import t3 as t3mod  # noqa: E402
+
+
+async def _until(pred, secs=5.0):
+    end = time.time() + secs
+    while time.time() < end:
+        v = pred()
+        if v:
+            return v
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached in time")
+
+
+def t3_test(fn):
+    """Run an async T3 test under a hard deadline so a hung socket fails instead of stalling the suite."""
+    async def wrapper():
+        await asyncio.wait_for(fn(), 30)
+    wrapper.__name__ = fn.__name__
+    return test(wrapper)
+
+
+async def t3_setup(d, *, routine="ask", **fake_kw):
+    fake = await FakeT3(**fake_kw).start()
+    cfg = t3mod.T3Config(fake.url, fake.token, "codex", "gpt-test", "proj-1", routine)
+    ex = t3mod.T3Executor(cfg, reconnect_delays=(0.05, 0.05, 0.05))
+    b = new_bot(Path(d))
+    b.executor = ex
+    b.store.create_task("T3-1", "adhoc", "t3 task", status="working")
+    return fake, ex, b
+
+
+async def t3_turn(b, ex, prompt="do the thing", tid="T3-1"):
+    sess = b.make_session(tid)
+    await b.ensure_session(sess, b.store.get(tid))
+    return sess, asyncio.ensure_future(b.run_prompt(sess, prompt))
+
+
+@t3_test
+async def test_t3_session_runs_to_completion_pinned_and_records_usage():
+    with tempfile.TemporaryDirectory() as d:
+        fake, ex, b = await t3_setup(d)
+        logs: list[str] = []
+        import logging
+        h = logging.Handler()
+        h.emit = lambda r: logs.append(r.getMessage())
+        logging.getLogger("workbot").addHandler(h)
+
+        async def script(f, th, text):
+            f.emit(th, "message.assistant", {"text": "looking"})
+            f.emit(th, "tool.use", {"id": "u1", "name": "Bash", "input": {"command": "ls"}})
+            f.emit(th, "turn.usage", {"turnTokenUsage": {"inputTokens": 1000, "outputTokens": 50, "cachedInputTokens": 800,
+                                                         "cacheCreationTokens": 150, "usageStatus": "complete", "models": ["gpt-test"]}})
+            f.complete(th, "all done")
+        fake.on_turn = script
+        try:
+            sess, task = await t3_turn(b, ex)
+            out = await task
+            assert out.result is not None and not out.result.is_error and out.text == "all done" and out.saw_output
+            # one thread, pinned to the instance and model, in approval-required mode, launched with no prompt
+            (launch,) = fake.launches
+            assert launch["runtimeMode"] == "approval-required" and launch["modelSelection"]["instanceId"] == "codex"
+            assert launch["modelSelection"]["model"] == "gpt-test" and "initialMessage" not in launch
+            assert launch["workspaceStrategy"]["type"] == "existing_worktree" and launch["projectId"] == "proj-1"
+            (start,) = [c for c in fake.commands if c["type"] == "thread.turn.start"]
+            assert start["message"]["text"].endswith("do the thing") and "T3 Code" in start["message"]["text"]
+            assert b.store.kv_get(f"t3thread:{b.store.get('T3-1')['session_id']}") == start["threadId"]
+            # provider pinning and the availability key
+            assert (ex.provider, ex.model, ex.account(b)) == ("t3", "gpt-test", "codex/gpt-test")
+            assert b.avail.key(ex.provider, ex.account(b)) == "avail:t3/codex/gpt-test"
+            # per-turn tokens and cache usage
+            ev = [json.loads(e["text"]) for e in b.store.recent_events("T3-1", 20) if e["kind"] == "usage"]
+            assert ev == [{"input_tokens": 1000, "output_tokens": 50, "cache_read_input_tokens": 800,
+                           "cache_creation_input_tokens": 150, "status": "complete", "model": "gpt-test"}]
+            assert out.result.usage["cache_read_input_tokens"] == 800
+            assert b.store.kv_json("t3usage:T3-1")["cache_creation_input_tokens"] == 150
+            assert fake.bad_auth == 0 and int(b.store.kv_get(f"t3seq:{start['threadId']}")) == 4
+            await b.close_session(sess)
+            assert not any(fake.token in x for x in logs) and fake.token not in repr(ex.cfg) and fake.token not in repr(ex.wire_factory(ex.cfg))
+        finally:
+            logging.getLogger("workbot").removeHandler(h)
+            await fake.stop()
+
+
+async def _approval_case(decision_card: bool | None, command="gh pr create --title t", routine="ask", perm_timeout=None):
+    with tempfile.TemporaryDirectory() as d:
+        fake, ex, b = await t3_setup(d, routine=routine)
+        seen: dict = {}
+
+        async def script(f, th, text):
+            seen["decision"] = await f.request(th, "r1", "command", command=command)
+            f.complete(th, f"decision={seen['decision']}")
+        fake.on_turn = script
+        real = botmod.PERM_TIMEOUT, config.PERM_TIMEOUT
+        if perm_timeout:
+            botmod.PERM_TIMEOUT = config.PERM_TIMEOUT = perm_timeout
+        try:
+            sess, task = await t3_turn(b, ex)
+            if decision_card is not None:
+                pid = await _until(lambda: next(iter(b.card_info), None))
+                assert command in b.tg.sent[-1][1] and "OK" in b.tg.sent[-1][1]      # the usual 🔐 card
+                await b.resolve_card(pid, decision_card)
+            out = await task
+            cards = [m for m in b.tg.sent if "🔐" in m[1]]
+            return seen["decision"], out, [c for c in fake.commands if c["type"] == "runtime-request.respond"], cards, b
+        finally:
+            botmod.PERM_TIMEOUT, config.PERM_TIMEOUT = real
+            await fake.stop()
+
+
+@t3_test
+async def test_t3_approval_allowed():
+    decision, out, responses, cards, b = await _approval_case(True)
+    assert decision == "accept" and out.text == "decision=accept" and len(cards) == 1
+    assert [r["decision"] for r in responses] == ["accept"]            # one-shot accept, never "for session" or "always"
+
+
+@t3_test
+async def test_t3_approval_denied():
+    decision, out, responses, cards, b = await _approval_case(False)
+    assert decision == "decline" and len(cards) == 1 and responses[0]["feedback"]
+    assert any("denied" in e["text"] for e in b.store.recent_events("T3-1", 10) if e["kind"] == "approval")
+
+
+@t3_test
+async def test_t3_approval_timeout_is_deny():
+    decision, out, responses, cards, b = await _approval_case(None, perm_timeout=0.2)
+    assert decision == "decline" and [r["decision"] for r in responses] == ["decline"]
+    assert any("No answer" in e[1] for e in b.tg.edits)                # the card was closed as "so I said no"
+
+
+@t3_test
+async def test_t3_routine_requests_follow_the_configured_policy():
+    # the gate has no opinion on `ls`: "ask" (default) pages the owner, "accept" does not
+    with tempfile.TemporaryDirectory():
+        decision, out, responses, cards, b = await _approval_case(True, command="ls", routine="ask")
+        assert decision == "accept" and len(cards) == 1
+        decision, out, responses, cards, b = await _approval_case(None, command="ls", routine="accept")
+        assert decision == "accept" and not cards
+
+
+@t3_test
+async def test_t3_runtime_mode_mismatch_aborts_before_any_prompt():
+    with tempfile.TemporaryDirectory() as d:
+        fake, ex, b = await t3_setup(d, runtime_mode="full-access")
+        try:
+            sess = b.make_session("T3-1")
+            run = await ex.start(b, sess)
+            try:
+                await ex.send(run, "do the thing")
+                raise AssertionError("expected a safety abort")
+            except t3mod.T3SafetyError as e:
+                assert "runtimeMode='full-access'" in str(e)
+            assert not [c for c in fake.commands if c["type"] == "thread.turn.start"]       # no prompt reached the thread
+            assert run.closed and any("aborted before any prompt" in e["text"] for e in b.store.recent_events("T3-1", 5))
+        finally:
+            await fake.stop()
+    with tempfile.TemporaryDirectory() as d:                                                # a different model is refused too
+        fake, ex, b = await t3_setup(d, model="other-model")
+        try:
+            run = await ex.start(b, b.make_session("T3-1"))
+            try:
+                await ex.send(run, "x")
+                raise AssertionError("expected a safety abort")
+            except t3mod.T3SafetyError:
+                pass
+        finally:
+            await fake.stop()
+
+
+@t3_test
+async def test_t3_usage_limit_makes_the_pinned_task_wait():
+    with tempfile.TemporaryDirectory() as d:
+        fake, ex, b = await t3_setup(d)
+        reset = int(time.time()) + 3600
+
+        async def script(f, th, text):
+            f.emit(th, "run.status", {"status": "failed", "providerFailure": {
+                "class": "usage_limit", "message": "weekly limit", "retryable": True,
+                "resetAt": dt.datetime.fromtimestamp(reset, dt.timezone.utc).isoformat()}})
+        fake.on_turn = script
+        try:
+            b.store.pin_provider("T3-1", "t3", "gpt-test")
+            b.store.create_task("C-1", "adhoc", "claude task", status="review")
+            b.store.pin_provider("C-1", "claude", "m")
+            sess, task = await t3_turn(b, ex)
+            out = await task
+            assert out.result.is_error and out.result.api_error_status == 429 and b.is_rate_limited(out)
+            rec = b.avail.get("t3", "codex/gpt-test")
+            assert rec.state.value == "limited" and rec.retry_at == reset and rec.source.startswith("event")
+            assert b.store.kv_get("avail:t3/codex/gpt-test")                                    # keyed t3/<instance>/<model>
+            await b.finish_turn(sess, botmod.Turn("T3-1", "work", None, 0), b.store.get("T3-1"), "queued", out)
+            assert b.store.get("T3-1")["status"] == "queued" and b.turns[-1].not_before >= reset
+            t_wait, t_other = botmod.Turn("T3-1", "chat", "x", 50), botmod.Turn("C-1", "chat", "x", 50)
+            assert b.turn_provider(t_wait) == "t3" and not b.turn_allowed(t_wait) and b.turn_allowed(t_other)
+            assert b.provider_wait("t3") >= reset
+        finally:
+            await fake.stop()
+    # the parser on its own: a failure with no reset time still limits, other classes do not
+    assert t3mod.T3_PARSER.from_failure({"class": "usage_limit"}).state.value == "limited"
+    assert t3mod.T3_PARSER.from_failure({"class": "provider_error"}) is None
+    assert t3mod.parse_reset("2026-12-04T21:30:00Z") == 1796419800.0 and t3mod.parse_reset(1_796_419_800_000) == 1796419800.0
+    assert botmod.availability.parser_for("t3") is t3mod.T3_PARSER
+
+
+@t3_test
+async def test_t3_restart_resumes_from_the_stored_sequence():
+    with tempfile.TemporaryDirectory() as d:
+        fake, ex, b = await t3_setup(d, routine="accept")
+
+        async def first(f, th, text):
+            f.emit(th, "message.assistant", {"text": "hello"})                                # seq 1
+            await f.request(th, "r0", "command", command="ls")                                # seq 2, answered
+            f.emit(th, "message.assistant", {"text": "between"})                              # seq 3
+            await f.request(th, "r1", "command", command="gh pr merge 5")                     # seq 4, never answered
+        fake.on_turn = first
+        try:
+            sess, task = await t3_turn(b, ex)
+            await _until(lambda: "r1" in fake.responses and b.card_info)
+            await asyncio.sleep(0.05)
+            sid = b.store.get("T3-1")["session_id"]
+            thread = b.store.kv_get(f"t3thread:{sid}")
+            assert b.store.kv_get(f"t3answered:r0") == "accept" and not b.store.kv_get("t3answered:r1")
+            assert int(b.store.kv_get(f"t3seq:{thread}")) == 3          # held back just before the waiting request
+            task.cancel()
+            await b.close_session(sess)                                  # the bot goes away with r1 still unanswered
+            assert int(b.store.kv_get(f"t3seq:{thread}")) == 3 and not b.store.kv_get("t3answered:r1")
+            # a restarted bot: a new process state (no cards), a new executor, the same database
+            ex2 = t3mod.T3Executor(ex.cfg, reconnect_delays=(0.05,))
+            b = new_bot(Path(d))
+            b.executor = ex2
+            sess2 = b.make_session("T3-1")
+            await b.ensure_session(sess2, b.store.get("T3-1"))
+            await _until(lambda: len(fake.subscribes) == 2)
+            assert fake.subscribes[-1]["afterSequence"] == 3 and len(fake.launches) == 1     # resumed, not relaunched
+            run2 = sess2.client
+            pid = await _until(lambda: next(iter(b.card_info), None))                        # r1 replayed, asked again
+            assert "gh pr merge" in b.tg.sent[-1][1]
+            await b.resolve_card(pid, False)
+            await _until(lambda: fake.responses["r1"].done())
+            assert fake.responses["r1"].result() == "decline"
+            fake.complete(thread, "finished after restart")
+            seen = []
+            async for m in ex2.events(run2):
+                seen.append(m)
+                if isinstance(m, ResultMessage):
+                    break
+            texts = [blk.text for m in seen if isinstance(m, botmod.AssistantMessage) for blk in m.content]
+            assert "hello" not in texts and "between" not in texts                           # nothing at or below the stored sequence
+            assert seen[-1].result == "finished after restart" and not seen[-1].origin
+            await b.close_session(sess2)
+        finally:
+            await fake.stop()
+
+
+@t3_test
+async def test_t3_reconnects_and_follows_on_from_the_last_sequence():
+    with tempfile.TemporaryDirectory() as d:
+        fake, ex, b = await t3_setup(d)
+        gate = asyncio.Event()
+
+        async def script(f, th, text):
+            f.emit(th, "message.assistant", {"text": "part one"})
+            await gate.wait()
+            f.emit(th, "message.assistant", {"text": "part two"})
+            f.complete(th, "joined")
+        fake.on_turn = script
+        try:
+            sess, task = await t3_turn(b, ex)
+            await _until(lambda: sess.last_activity_at or len(fake.events.get("thr-1", [])) >= 1)
+            await asyncio.sleep(0.1)
+            fake.drop_connections()
+            await _until(lambda: len(fake.subscribes) >= 2)
+            assert fake.subscribes[-1]["afterSequence"] == 1
+            gate.set()
+            out = await task
+            assert out.text == "joined" and not out.result.is_error
+            await b.close_session(sess)
+        finally:
+            await fake.stop()
+
+
+@t3_test
+async def test_t3_bad_token_fails_without_leaking_it():
+    with tempfile.TemporaryDirectory() as d:
+        fake, ex, b = await t3_setup(d)
+        bad = t3mod.T3Config(fake.url, "wrong-secret-xyz", "codex", "gpt-test", "proj-1")
+        try:
+            try:
+                await t3mod.T3Executor(bad).start(b, b.make_session("T3-1"))
+                raise AssertionError("expected a connection error")
+            except t3mod.T3Error as e:
+                assert "wrong-secret-xyz" not in str(e) and "wrong-secret-xyz" not in repr(bad) and fake.bad_auth == 1
+        finally:
+            await fake.stop()
+
+
+@t3_test
+async def test_t3_refuses_the_teammate():
+    from friday import teammate
+    with tempfile.TemporaryDirectory() as d:
+        fake, ex, b = await t3_setup(d)
+        try:
+            for call in (lambda: ex.start(b, b.make_session("TEAM")), lambda: ex.resume(b, b.make_session("TEAM"), session_id="s")):
+                try:
+                    await call()
+                    raise AssertionError("the teammate was accepted on T3")
+                except t3mod.T3Refused:
+                    pass
+            try:
+                ex.session_options(b, b.make_session("TEAM"))
+                raise AssertionError("the teammate was given T3 options")
+            except t3mod.T3Refused:
+                pass
+            assert not fake.launches and not fake.subscribes                       # nothing was even connected
+            try:
+                build_executor("t3", purpose="teammate")
+                raise AssertionError("build_executor handed T3 to the teammate")
+            except ValueError as e:
+                assert "teammate" in str(e)
+            assert build_executor("local_claude", purpose="teammate").name == "local_claude"
+            # even with T3 as the task executor, the real teammate still builds its own Claude client
+            real = teammate.ClaudeSDKClient
+            teammate.ClaudeSDKClient = FakeClient
+            FakeClient.instances = []
+            try:
+                t = teammate.Teammate(b)
+                await t._connect()
+                assert len(FakeClient.instances) == 1 and t.sess.client is FakeClient.instances[0]
+            finally:
+                teammate.ClaudeSDKClient = real
+        finally:
+            await fake.stop()
+
+
+@test
+def test_t3_is_disabled_by_default_and_optional():
+    import subprocess
+    from friday import settings as st
+    s = st.load_settings({}, Path(tempfile.gettempdir()))
+    assert s.providers.executor == "local_claude" and not s.providers.t3.instance
+    assert build_executor("local_claude").name == "local_claude"
+    # selecting it without its configuration is a clear error, not a half-working executor
+    try:
+        build_executor("t3")
+        raise AssertionError("t3 built without configuration")
+    except ValueError as e:
+        assert "FRIDAY_T3_URL" in str(e) and "FRIDAY_T3_TOKEN" in str(e)
+    try:
+        t3mod.T3Config.load(s, {"FRIDAY_T3_URL": "http://x", "FRIDAY_T3_TOKEN": "t"})
+    except ValueError as e:
+        assert "providers.t3.instance" in str(e)
+    cfgdir = Path(tempfile.mkdtemp(dir=_FIX))
+    (cfgdir / "friday.toml").write_text('[providers]\nexecutor = "t3"\n')
+    try:
+        st.load_settings({"FRIDAY_CONFIG": str(cfgdir / "friday.toml")}, cfgdir)
+        raise AssertionError("executor t3 accepted without instance and project")
+    except st.SettingsError as e:
+        assert "providers.t3.instance" in str(e)
+    (cfgdir / "friday.toml").write_text('[providers]\nexecutor = "t3"\n[providers.t3]\ninstance = "codex"\nproject_id = "p"\n')
+    ok = st.load_settings({"FRIDAY_CONFIG": str(cfgdir / "friday.toml")}, cfgdir)
+    assert ok.providers.executor == "t3" and ok.providers.t3.routine_approvals == "ask"
+    # with no T3 selected, no T3 code is even imported
+    code = ("import sys, friday.executors as e; e.build_executor(); "
+            "assert 'friday.executors.t3' not in sys.modules and 'friday.executors.t3_wire' not in sys.modules")
+    env = {**os.environ, "WORKBOT_ENV_FILE": os.devnull, "FRIDAY_CONFIG": "off", "PYTHONPATH": str(Path(__file__).resolve().parent.parent)}
+    r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
 
 
 if __name__ == "__main__":

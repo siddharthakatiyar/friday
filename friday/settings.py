@@ -71,6 +71,14 @@ class Runtime:
 
 
 @dataclass(frozen=True)
+class T3:
+    """`[providers.t3]`, read only when `providers.executor = "t3"`. The server URL and token are secrets: FRIDAY_T3_URL, FRIDAY_T3_TOKEN."""
+    instance: str = ""                                    # T3 provider instance id the tasks are pinned to (with providers.model)
+    project_id: str = ""                                  # T3 project that holds the workspace
+    routine_approvals: str = "ask"                        # ask | accept: a request the approval gate has no opinion on
+
+
+@dataclass(frozen=True)
 class Providers:
     """Defaults pinned onto a task and its sessions when it starts (see `Executor.provider` / `Executor.model`)."""
     executor: str = "local_claude"
@@ -83,6 +91,7 @@ class Providers:
     api_anthropic_model: str = "claude-haiku-5-5"
     api_deepseek_model: str = "deepseek-chat"
     api_cache_ttl: str = "5m"                             # Anthropic cache_control TTL: 5m | 1h
+    t3: T3 = field(default_factory=T3)
 
 
 @dataclass(frozen=True)
@@ -196,6 +205,9 @@ _FIELDS: tuple[_F, ...] = (
     _F(("providers", "api_anthropic_model"), "str"),
     _F(("providers", "api_deepseek_model"), "str"),
     _F(("providers", "api_cache_ttl"), "str", lower=True, choices=("5m", "1h")),
+    _F(("providers", "t3", "instance"), "str"),
+    _F(("providers", "t3", "project_id"), "str"),
+    _F(("providers", "t3", "routine_approvals"), "str", choices=("ask", "accept")),
     _F(("chat", "adapter"), "str", "WORKBOT_CHAT", lower=True),
     _F(("chat", "telegram", "chat_id"), "int", "TELEGRAM_CHAT_ID"),
     _F(("chat", "slack", "owner_id"), "str", "WORKBOT_SLACK_OWNER"),
@@ -401,8 +413,8 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
                 kw[fl.name] = values[sub]
             elif sub == _DEV_POLICY_KEY:
                 kw[fl.name] = policy
-            elif fl.type in ("Telegram", "Slack"):
-                kw[fl.name] = build({"Telegram": Telegram, "Slack": Slack}[fl.type], sub)
+            elif fl.type in ("Telegram", "Slack", "T3"):
+                kw[fl.name] = build({"Telegram": Telegram, "Slack": Slack, "T3": T3}[fl.type], sub)
         return cls(**kw)
 
     chat = build(Chat, ("chat",))
@@ -428,6 +440,8 @@ def _cross_check(s: Settings, path: str) -> None:
         raise SettingsError(f"{path}: set either dev.policy_file or [dev.policy], not both")
     if s.chat.adapter == "slack" and not (s.chat.slack.owner_id or s.chat.slack.owner_name):
         raise SettingsError(f"{path}: chat.adapter = \"slack\" needs chat.slack.owner_id or chat.slack.owner_name")
+    if s.providers.executor == "t3" and not (s.providers.t3.instance and s.providers.t3.project_id):
+        raise SettingsError(f"{path}: providers.executor = \"t3\" needs providers.t3.instance and providers.t3.project_id")
     for r in s.workspace.allowed_repos:
         if "/" in r or r in (".", ".."):
             raise SettingsError(f"{path}: workspace.allowed_repos entries are repo directory names, not paths: {r!r}")
