@@ -38,7 +38,11 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
   PR links, deploy locks, cost, live transcripts, and a read-only Jira board page at `/jira`.
 - **Slack.** `WORKBOT_CHAT=slack` moves the owner chat to a private DM with your Slack app (`friday/chat/slackchat.py`, same interface as
   `friday/chat/tgapi.py`; buttons are Block Kit; type `!status` because Slack eats a typed `/`, or use `/workbot status`). Others may only ask
-  `status <ticket>` and `help`. A mention watcher turns Slack messages that mention you into triaged nudges.
+  `status <ticket>` and `help`. A mention watcher turns Slack messages that mention you into triaged nudges. When *you* tag the bot in a
+  channel it reads the thread, or the last few messages before a top-level mention (alerts from bots included), and treats that as quoted
+  data. That needs the `channels:history` scope (public channels) and `groups:history` (private channels), plus `im:history` for DM
+  threads; the bot must be a member of the channel. Without them it still answers from your text and tells you which scope is missing.
+  The bot scopes are listed in [docs/slack-app-manifest.yml](docs/slack-app-manifest.yml); after adding one, reinstall the app.
 - **Housekeeping.** Evening digest, 09:00 Jira triage, `git fetch` of workspace repos, stale-worktree cleanup, leftover `next dev`
   servers (asks first), lessons learned per repo (`state/notes`).
 - **Always on.** 24x7 by default; usage-aware pausing (pauses at the Claude usage limit, resumes at the reset); a 07:00 wake-up

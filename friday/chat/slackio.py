@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from friday import config, handoff
+from friday.chat import mentions
 from friday.config import short
 
 log = logging.getLogger("workbot")
@@ -58,7 +59,7 @@ def event_of(ev: dict, bot_user: str) -> dict | None:
         return None
     if ev["type"] == "message" and ev.get("channel_type") != "im":
         return None
-    return {"user": ev["user"], "text": ev["text"], "channel": ev["channel"], "dm": ev["type"] == "message",
+    return {"user": ev["user"], "text": ev["text"], "channel": ev["channel"], "dm": ev["type"] == "message", "ts": ev.get("ts"),
             "thread_ts": ev.get("thread_ts") or (None if ev["type"] == "message" else ev.get("ts"))}
 
 
@@ -67,6 +68,8 @@ class SlackIO:
         self.bot = bot
         self.seen: collections.deque = collections.deque(maxlen=200)
         self.stop = False
+        self.names: dict[str, str] = {}
+        self.warned: set[str] = set()      # error codes already logged for context fetches (once each)
 
     # ── identity ──
     async def owner_id(self) -> str | None:
@@ -137,6 +140,31 @@ class SlackIO:
     def to_teammate(self, text: str, origin: dict) -> None:
         self.bot.team.submit(clean_text(text), via="slack", origin=origin)
 
+    async def context_for(self, m: dict, ts: str | None, budget: int = mentions.CTX_BUDGET_CHARS) -> str:
+        """The owner's mention in a channel or DM thread, with what led up to it: the thread (parent always kept), or for a
+        top-level channel message the last few messages before it. Never raises: Slack errors (missing_scope, not_in_channel)
+        are logged once per code and become a note the teammate relays to the owner. '' when there is nothing to add."""
+        ch, th = m["channel"], m.get("thread_ts")
+        in_thread = bool(th and ts and th != ts)
+        if not in_thread and (m.get("dm") or not ts):
+            return ""
+        try:
+            msgs = await (mentions.fetch_thread(ch, th) if in_thread else mentions.fetch_before(ch, ts))
+            msgs = [x for x in msgs if x.get("ts") != ts or in_thread]
+            if not msgs:
+                return ""
+            body = await mentions.render_messages(msgs, self.names, mark_ts=ts if in_thread else None, budget=budget)
+            if not in_thread:
+                body += "\n(the owner's request follows this block)"
+            return mentions.wrap_untrusted(body)
+        except Exception as e:  # noqa: BLE001
+            code = mentions.error_code(e)
+            if code not in self.warned:
+                self.warned.add(code)
+                log.warning("slack context fetch: %s", code)
+            return mentions.wrap_untrusted("(unavailable)", f"NOTE for your reply: I could not read the surrounding Slack messages "
+                                                              f"because {mentions.scope_hint(ch, code)}. Tell the owner this, briefly.")
+
     async def on_message(self, m: dict) -> str:
         """Event from events_api. Returns what happened (for tests): ignored|owner|status|help|refused."""
         owner = await self.is_owner(m["user"])
@@ -146,7 +174,8 @@ class SlackIO:
             await self.post(m["channel"], HELP if cmd else "Yes?", m["thread_ts"])
             return "help"
         if owner:
-            self.to_teammate(m["text"], where)
+            ctx = await self.context_for(m, m.get("ts"))
+            self.to_teammate(f"{ctx}\n\nThe owner's request:\n{clean_text(m['text'])}" if ctx else m["text"], where)
             return "owner"
         if cmd == "status":
             await self.post(m["channel"], public_status(self.bot.store, rest), m["thread_ts"])
@@ -212,6 +241,9 @@ class SlackIO:
                 if (chat and ev.get("type") == "message" and ev.get("channel_type") == "im" and not ev.get("bot_id")
                         and ev.get("subtype") in (None, "file_share") and ev.get("user") and ev["user"] != await self.bot_user()
                         and await self.is_owner(ev["user"])):
+                    if ev.get("thread_ts") and ev["thread_ts"] != ev.get("ts"):       # a reply inside a DM / assistant thread
+                        if q := await self.context_for({"channel": ev["channel"], "thread_ts": ev["thread_ts"], "dm": True}, ev.get("ts"), 3400):
+                            ev = {**ev, "_quote": q}                  # the earlier thread messages ride along as the quoted context
                     self.bot.tg.feed_message(ev)                  # the owner's private DM is the chat
                     return "chat"
                 m = event_of(p.get("event") or {}, await self.bot_user())

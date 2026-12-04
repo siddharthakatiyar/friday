@@ -205,7 +205,7 @@ class SlackChat:
         text = from_slack(ev.get("text") or "")
         m: dict[str, Any] = {"message_id": ts_to_id(ev.get("ts") or ""), "chat": {"id": self.chat_id}, "from": {"id": self.chat_id}, "text": text}
         if ev.get("thread_ts") and ev["thread_ts"] != ev.get("ts"):
-            m["reply_to_message"] = {"message_id": ts_to_id(ev["thread_ts"])}
+            m["reply_to_message"] = {"message_id": ts_to_id(ev["thread_ts"]), **({"text": ev["_quote"]} if ev.get("_quote") else {})}
         for f in ev.get("files") or []:
             url = f.get("url_private_download") or f.get("url_private") or ""
             if (f.get("mimetype") or "").startswith("image/"):
