@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import config
 from config import PORTAL_PORT, PORTAL_TOKEN_PATH, short
 import attach
 import claudetrace as trace
@@ -104,7 +105,8 @@ def steps_of(st: Any, row: Any, running: bool, limit: int = 12) -> list[dict]:
         if e["kind"] == "answer" and e["text"].startswith("(chat) "):
             if steps[-1]["state"] == "open" and not steps[-1]["result"] and len(steps) == 1 and not steps[0]["ts"]:
                 steps.pop()
-            steps.append({"title": short(re.sub(r"^Owner says: ?", "", e["text"][7:]), 160), "ts": e["ts"], "state": "open", "result": ""})
+            steps.append({"title": short(re.sub(rf"^{re.escape(config.OWNER_NAME)} says: ?", "", e["text"][7:], flags=re.I), 160),
+                          "ts": e["ts"], "state": "open", "result": ""})
         elif e["kind"] == "turn":
             m = _TURN_END.match(e["text"])
             op = next((x for x in reversed(steps) if x["state"] == "open"), None)
@@ -411,7 +413,7 @@ class Portal:
             r = tasks.get(t["key"])
             out.append({**t, "task": r["status"] if r else None, "prs": len(st.pr_urls(t["key"])) if r else 0})
         return {"tickets": out, "total": len(out), "fetched": dt.datetime.fromtimestamp(c[0]).isoformat(timespec="seconds") if c[0] else None,
-                "error": c[2], "site": "https://jira.example.com/browse/"}
+                "error": c[2], "site": f"{config.JIRA_SITE}/browse/" if config.JIRA_SITE else "", "mycol": config.JIRA_BOARD_COLUMN}
 
     async def jira_item(self, key: str) -> tuple[int, dict]:
         import re as _re

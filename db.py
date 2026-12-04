@@ -147,7 +147,7 @@ class Store:
         return {r[0] for r in self.db.execute("SELECT session_id FROM tasks WHERE session_id IS NOT NULL")}
 
     def resolve(self, tid: str) -> sqlite3.Row | None:
-        """Task row for an exact id, or a bare number that uniquely matches a task id ending in -<number> ("1557" -> PROJ-1557)."""
+        """Task row for an exact id, or a bare number that uniquely matches a task id ending in -<number> ("1557" -> ABC-1557)."""
         tid = (tid or "").strip().upper()
         if not tid:
             return None

@@ -6,6 +6,7 @@ import asyncio
 import json
 from typing import Any
 
+import config
 from config import JQL
 
 
@@ -126,7 +127,7 @@ async def move_for_review(key: str, status: str, assignee: str) -> list[str]:
 # ── board view for the portal (read-only) ──
 
 _BOARD_FIELDS = "summary,status,labels,assignee,issuetype,priority,updated,created,resolution,resolutiondate,reporter"
-BOARD_JQL = "project = PROJ OR assignee = currentUser() ORDER BY updated DESC"
+BOARD_JQL = config.JIRA_BOARD_JQL          # WORKBOT_JIRA_BOARD_JQL (default: WORKBOT_JIRA_PROJECT's tickets + yours)
 
 
 def _person(u: Any) -> dict | None:
@@ -147,7 +148,7 @@ def _ticket_row(it: dict) -> dict:
 
 
 async def board_snapshot() -> dict:
-    """Every ticket on the PROJ board plus anything assigned to the owner elsewhere, flagged `mine`."""
+    """Every ticket on the board (BOARD_JQL) plus anything assigned to the owner elsewhere, flagged `mine`."""
     allq = _issues(await twg_json("jira", "workitem", "query", "--jql", BOARD_JQL, "--fields", _BOARD_FIELDS, "-n", "500"))
     mineq = _issues(await twg_json("jira", "workitem", "query", "--jql", "assignee = currentUser()", "--fields", "summary", "-n", "500"))
     mine = {i["key"] for i in mineq}

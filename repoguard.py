@@ -1,6 +1,6 @@
 """Which git repo does a tool call touch? Used to enforce the owner's multi-repo approval rule.
 
-Repo name = the *main* repo's directory name, so a worktree of acme-frontend counts as acme-frontend.
+Repo name = the *main* repo's directory name, so a worktree of web-app counts as web-app.
 """
 from __future__ import annotations
 

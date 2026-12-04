@@ -1,6 +1,6 @@
 """Small dependency-free markdown -> Telegram-HTML converter (plus a plain-text mode for the fallback).
 
-Supported: **bold**, *italic* / _italic_ (underscores only at word edges, so acme_cronjob / SLACK_ERROR_WEBHOOK are safe),
+Supported: **bold**, *italic* / _italic_ (underscores only at word edges, so app_cronjob / SLACK_ERROR_WEBHOOK are safe),
 `code`, fenced code -> <pre>, [text](url), #/## headings -> bold lines, "- " / "* " bullets -> "•", and markdown tables ->
 one bullet line per row ("• tools: lost 0, dupes 5, Pass"). Everything else is HTML-escaped (& < >).
 Chunking happens on the SOURCE (line boundaries), then each chunk is converted, so a tag or entity is never split.

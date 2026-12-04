@@ -7,11 +7,11 @@ import json
 import subprocess
 from pathlib import Path
 
+import targets
 from config import WORK_DIR
 from db import Store
 
-BASES = ("origin/community", "origin/edition/enterprise", "origin/main", "origin/master")
-DEV_PORTS = {3000: "frontend-community:3000", 3001: "frontend-org:3001"}
+DEV_PORTS = {port: f"{name}:{port}" for name, port in targets.FRONTENDS.items()}   # the configured local frontends
 
 
 def _git(args: list[str], cwd: str | Path | None = None, timeout: int = 60) -> tuple[int, str]:
@@ -109,9 +109,9 @@ def scan_worktrees(store: Store, root: Path = WORK_DIR) -> tuple[list[tuple[str,
 
 
 def leftover_dev_servers(held_targets: set[str], busy_repos: set[str]) -> list[dict]:
-    """`next dev` listeners on 3000/3001 not covered by a deploy lock or a running task in acme-frontend."""
+    """`next dev` listeners on the frontend ports not covered by a deploy lock or a running task in the frontend repo."""
     out = []
-    if "acme-frontend" in busy_repos:
+    if targets.FRONTEND_REPO and targets.FRONTEND_REPO in busy_repos:
         return out
     for port, target in DEV_PORTS.items():
         if target in held_targets:

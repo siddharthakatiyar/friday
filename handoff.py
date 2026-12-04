@@ -24,7 +24,7 @@ ICONS = {DONE: "✅", ALREADY: "☑️", SKIPPED: "⏭", FAILED: "⚠️"}
 NO_LINKS = "Links are on the Jira ticket."
 STEP_NAMES = {"jira": "Jira comment", "ready": "PRs ready for review", "slack": "Slack message", "move": "Jira status & assignee", "closed": "Closed PRs"}
 HISTORY_WANTED = 200
-REVIEWER_NAME = "reviewer name"
+REVIEWER_NAME = config.SLACK_REVIEWER_NAME   # WORKBOT_SLACK_REVIEWER_NAME (lowercased); "" = WORKBOT_SLACK_REVIEWER must be set
 _ID = re.compile(r"^[CGD][A-Z0-9]{6,}$")
 
 
@@ -86,6 +86,8 @@ async def resolve_reviewer(store: Any) -> str:
         return config.SLACK_REVIEWER.strip()
     if cached := store.kv_get("slack:reviewer"):
         return cached
+    if not REVIEWER_NAME:
+        raise RuntimeError("no Slack reviewer configured (set WORKBOT_SLACK_REVIEWER or WORKBOT_SLACK_REVIEWER_NAME)")
     for u in await _paged("users.list", "members", {"limit": 200}):
         prof = u.get("profile") or {}
         if REVIEWER_NAME in {(u.get("real_name") or "").lower(), (prof.get("real_name") or "").lower(),
@@ -131,7 +133,7 @@ async def resolve_target(store: Any) -> str:
 
 
 def describe(text: str, words: int = 8) -> str:
-    """A few words for a task with no ticket id: the title, minus a trailing "(PROJ-1 follow-up)" note and colons, cut to `words`."""
+    """A few words for a task with no ticket id: the title, minus a trailing "(ABC-1 follow-up)" note and colons, cut to `words`."""
     t = re.sub(r"\s*\([^)]*\)\s*$", "", text or "").replace(": ", ", ").replace(":", " ").strip(" -.,")
     w = t.split()
     return " ".join(w[:words]) + ("…" if len(w) > words else "")
@@ -193,7 +195,7 @@ def slack_text(reviewer: str, tid: str, links: list[str], desc: str = "") -> str
 
 
 def _who(tid: str, desc: str = "") -> dict:
-    return {"username": f"Owner (bot) · {desc or tid}"[:80]} if config.SLACK_CUSTOM_NAME else {}
+    return {"username": f"{config.SLACK_BOT_NAME} · {desc or tid}"[:80]} if config.SLACK_CUSTOM_NAME else {}
 
 
 # ── post records (kv slack_post:<tid>), live status, reactions ──
@@ -399,6 +401,8 @@ async def step_move(key: str) -> tuple[str, str]:
     """Move the ticket to the review status and assign the reviewer. Only when there is a Jira ticket; idempotent."""
     if not key:
         return SKIPPED, "no Jira ticket found for this task"
+    if not config.JIRA_REVIEWER_ID:
+        return SKIPPED, "no reviewer configured (set WORKBOT_JIRA_REVIEWER_ID)"
     try:
         did = await jira.move_for_review(key, config.JIRA_REVIEW_STATUS, config.JIRA_REVIEWER_ID)
         return (DONE, f"{key}: " + ", ".join(did)) if did else (ALREADY, f"{key} already {config.JIRA_REVIEW_STATUS} and assigned to the reviewer")

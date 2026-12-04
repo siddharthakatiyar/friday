@@ -3,7 +3,7 @@
 `caffeinate -i` (run.sh) only stops IDLE sleep; closing the lid still sleeps the Mac. `pmset -a disablesleep 1` stops
 that too, but needs root, so the owner installs a sudoers rule allowing exactly these two commands, nothing else:
 
-    owner ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 1, /usr/bin/pmset -a disablesleep 0
+    <your macOS user> ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 1, /usr/bin/pmset -a disablesleep 0
 
 On AC it always keeps it awake. On battery it keeps it awake only while that is useful and safe: the bot is online
 (Telegram answered recently), the battery is above LID_AWAKE_MIN_BATTERY, and macOS reports no thermal pressure. A laptop

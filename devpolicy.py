@@ -1,23 +1,23 @@
 """Explicit auto-ALLOW list for dev deploy / dev smoke-test commands (so they never page for a 🔐 tap).
 
-Built from what is actually configured (deploy-scripts hosts.json / components.json / api-testing.json,
-CLAUDE.md's fixed frontend ports), not from guesses. Rules:
+Built from what is actually configured (deploy-scripts hosts.json / components.json / api-testing.json and the
+dev policy file, see targets.py), not from guesses. With no dev policy nothing is auto-allowed. Rules:
   * GATED_* (gate.py) is checked first and always wins; this module is only consulted for non-gated calls.
   * Whitelist only. Anything not recognised returns False, which leaves the call to normal auto mode
-    (it is NOT denied here). Prod is never allowed: `freetier` env, org-backend-host, anything prod-named,
-    the shared `backend` service anywhere, and on org-env anything but `owner`.
+    (it is NOT denied here). Prod is never allowed: envs not in `dev_envs`, anything prod-named or matching
+    `ssh_deny`, the `never_components` services anywhere, and on `env_component_only` envs anything not listed.
   * A command is allowed only if EVERY simple command in it (incl. $(...) substitutions) is either a
     recognised dev command or a harmless utility, and at least one recognised dev command is present.
 
 Auto-allowed dev commands (see tests for exact forms):
-  deploy.sh <dev-env|org-env|services> <component> [branch] [build|up|pull|logs|clogs] [--dry-run]
-      (component configured for that env; org-env: owner only; never `backend`; never `down`)
-  list.sh <dev env>;  login.sh user|org [--json] [--refresh]
-  ssh dev-host|org-host|services <remote cmd>   (remote cmd screened, see _SSH_DENY)
-  curl/http(s) to the dev API hosts in api-testing.json and localhost:3000/3001
-  next dev on port 3000/3001 only (npx next dev / next dev / npm run dev), matching backend if pinned;
-      lsof/kill of whatever listens on 3000/3001
-  headless Chrome / `npx playwright screenshot` of localhost:3000/3001 or the dev API hosts
+  deploy.sh <dev env> <component> [branch] [build|up|pull|logs|clogs] [--dry-run]
+      (component configured for that env and allowed by the policy; never `down`)
+  list.sh <dev env>;  login.sh <login profile> [--json] [--refresh]
+  ssh <ssh alias of a dev env> <remote cmd>   (remote cmd screened, see _SSH_DENY)
+  curl/http(s) to the dev API hosts in api-testing.json and localhost:<frontend port>
+  next dev on a configured frontend port only (npx next dev / next dev / npm run dev), matching backend if pinned;
+      lsof/kill of whatever listens on those ports
+  headless Chrome / `npx playwright screenshot` of localhost:<frontend port> or the dev API hosts
 """
 from __future__ import annotations
 
@@ -26,10 +26,11 @@ import shlex
 import tempfile
 from pathlib import Path
 
+import config
 import targets
 
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-LOCAL_PORTS = {3000, 3001}
+LOCAL_PORTS = set(targets.FRONTENDS.values())
 DEPLOY_ACTIONS = {"build", "up", "pull", "logs", "clogs"}   # not `down`
 BENIGN = {"jq", "head", "tail", "grep", "wc", "sort", "uniq", "cut", "tr", "echo", "printf", "sleep",
           "true", "false", "test", "["}
@@ -44,13 +45,14 @@ _SSH_DENY = [
     r"\bsudo\b", r"\brm\s+-\w*[rf]", r"\bmkfs|\bdd\s+if=|\bshutdown\b|\breboot\b|:\(\)\s*\{",
     r"\bdocker\s+(system|volume|network|image|container)\s", r"--volumes|\bdown\b.*\s-v\b",
     r"\bdocker\s+(compose\s+)?(stop|kill|rm|down|pause)\b",          # lifecycle goes through deploy.sh
-    r"(?<![\w/.-])backend(?![\w/.-])",                                # the shared `backend` service
-    r"prod|apac|freetier|free-scans|radar",
+    *(rf"(?<![\w/.-]){re.escape(c)}(?![\w/.-])" for c in sorted(targets.NEVER_COMPONENTS)),   # shared services
+    r"prod",
+    *targets.SSH_DENY_EXTRA,                                          # policy: other non-dev hosts/services
     r"\bprintenv\b|\benv\b|/proc/\d+/environ|\.env\b|\bsecret|password",
     r"\bpsql\b|redis-cli|\bmysql\b|mongo",
     r"git\s+(push|merge|reset|clean)\b",
 ]
-_SSH_NEEDS_OWNER = re.compile(r"\bdocker\s+(compose\s+)?(restart|up|build|rebuild)\b")
+_SSH_NEEDS_OWNER_COMPONENT = re.compile(r"\bdocker\s+(compose\s+)?(restart|up|build|rebuild)\b")
 _CHROME_FLAGS = ("--headless", "--disable-gpu", "--hide-scrollbars", "--window-size=", "--virtual-time-budget=",
                  "--screenshot=", "--force-device-scale-factor=", "--default-background-color=", "--timeout=",
                  "--run-all-compositor-stages-before-draw", "--no-sandbox", "--user-data-dir=", "--lang=")
@@ -139,7 +141,7 @@ def _has_bare_redirect(seg: str) -> bool:
 
 def _tmp_roots() -> list[Path]:
     return [Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve(), Path("/private/tmp").resolve(),
-            Path("~/code").expanduser().resolve(), Path("~/temp/friday").expanduser().resolve()]
+            config.WORK_DIR.resolve(), config.HOME.resolve()]
 
 
 def _under_roots(p: str) -> bool:
@@ -151,7 +153,7 @@ def _under_roots(p: str) -> bool:
 
 
 def _url_allowed(tok: str) -> bool:
-    """URL (or bare host[:port]) must be a dev API host, or localhost:3000/3001."""
+    """URL (or bare host[:port]) must be a dev API host, or localhost:<frontend port>."""
     m = re.match(r"^(?:https?://)?([A-Za-z0-9.-]+)(?::(\d+))?(?:[/?#].*)?$", tok)
     if not m:
         return False
@@ -207,7 +209,7 @@ def _check_list(args: list[str]) -> bool:
 
 
 def _check_login(args: list[str]) -> bool:
-    if not args or args[0] not in ("user", "org"):
+    if not args or args[0] not in targets.LOGIN_PROFILES:
         return False
     return all(a in ("--json", "--refresh") for a in args[1:])
 
@@ -230,7 +232,8 @@ def _check_ssh(args: list[str]) -> bool:
     for pat in _SSH_DENY:
         if re.search(pat, remote, re.I):
             return False
-    if _SSH_NEEDS_OWNER.search(remote) and not re.search(r"\bowner\b", remote):
+    if _SSH_NEEDS_OWNER_COMPONENT.search(remote) and not (
+            targets.OWNER_COMPONENT and re.search(rf"\b{re.escape(targets.OWNER_COMPONENT)}\b", remote)):
         return False
     return True
 
@@ -292,16 +295,16 @@ def _check_next_dev(args: list[str], envs: dict[str, str]) -> bool:
             i += 2
         else:
             return False
-    base = envs.get("NEXT_PUBLIC_BASE_URL")
+    spec = targets.FRONTEND_SPECS[targets.PORT_FRONTEND[port]]
+    base = envs.get(targets.FRONTEND_BASE_URL_ENV)
     if base is not None:
-        hosts_ = {"community": "dev-owner.example.com", "org": "org-dev-owner.example.com"}
         m = re.match(r"https?://([^/:]+)", base)
-        want = hosts_[targets.PORT_EDITION[port]]
-        if not m or m.group(1).lower() != want or want not in targets.dev_api_hosts():
+        want = (spec.get("api_host") or "").lower()
+        if not m or not want or m.group(1).lower() != want or want not in targets.dev_api_hosts():
             return False
-    ent = envs.get("NEXT_PUBLIC_ENTERPRISE")
-    if ent is not None and ent.lower() != ("true" if port == 3001 else "false"):
-        return False
+    for k, v in (spec.get("env") or {}).items():     # pinned env values for this frontend (e.g. an edition flag)
+        if k in envs and envs[k].lower() != str(v).lower():
+            return False
     url = envs.get("NEXTAUTH_URL")
     if url is not None and not re.fullmatch(rf"http://(localhost|127\.0\.0\.1):{port}/?", url):
         return False
@@ -428,7 +431,7 @@ def _segment_kind(seg: str, cwd: Path, subs: dict[str, str], prev_kind: str | No
     if cmd == "lsof":
         return ("dev" if _is_lsof_port(toks) else "bad"), cwd
     if cmd == "kill":
-        # kill [-9|-KILL|-TERM|-15] $(lsof -ti :3000|3001)  -- only for substitutions that are port lookups
+        # kill [-9|-KILL|-TERM|-15] $(lsof -ti :<frontend port>)  -- only for substitutions that are port lookups
         rest = [a for a in args if not re.fullmatch(r"-(9|15|KILL|TERM)", a)]
         if len(rest) == 1 and rest[0] in subs:
             it = _tokens(_strip_redirects(subs[rest[0]]))
@@ -474,7 +477,7 @@ def dev_allowed(tool_name: str, tool_input: dict, cwd: str | None = None) -> boo
     if not cmd.strip() or len(cmd) > 4000:
         return False
     try:
-        return bool(_analyse(cmd, Path(cwd or "~/code").expanduser()))
+        return bool(_analyse(cmd, Path(cwd).expanduser() if cwd else config.WORK_DIR))
     except Exception:
         return False
 

@@ -1,5 +1,5 @@
-"""Slack Socket Mode (two-way). The OWNER (Owner) is routed to the teammate as if he typed on Telegram, and the teammate's
-reply is mirrored back to where he asked; everyone else only gets read-only `status` / `help`. Fail-closed: no resolvable owner id
+"""Slack Socket Mode (two-way). The OWNER is routed to the teammate as if they typed on Telegram, and the teammate's
+reply is mirrored back to where they asked; everyone else only gets read-only `status` / `help`. Fail-closed: no resolvable owner id
 = nobody is the owner. Slack text is untrusted. Off unless both WORKBOT_SLACK_APP_TOKEN and the bot token are set. Secrets are never
 logged; connection errors log the exception type only."""
 from __future__ import annotations
@@ -19,10 +19,10 @@ from config import short
 
 log = logging.getLogger("workbot")
 
-OWNER_NAME = "owner name"
-NOT_OWNER = "I only take instructions from Owner."
-HELP = ("I'm Owner's work bot. Anyone can ask `status PROJ-123` (title, state and PR links) or `help`. "
-        "Everything else only Owner can ask.")
+OWNER_NAME = config.SLACK_OWNER_NAME      # WORKBOT_SLACK_OWNER_NAME (lowercased); "" = only WORKBOT_SLACK_OWNER identifies the owner
+NOT_OWNER = f"I only take instructions from {config.OWNER_NAME}."
+HELP = (f"I'm {config.OWNER_NAME}'s work bot. Anyone can ask `status {config.example_ticket()}` (title, state and PR links) or `help`. "
+        f"Everything else only {config.OWNER_NAME} can ask.")
 _TICKET = re.compile(r"\b([A-Za-z][A-Za-z0-9]{1,9}-\d+)\b")
 _MENTION = re.compile(r"<@[A-Z0-9]+(\|[^>]*)?>")
 HOOKS = "https://hooks.slack.com/"
@@ -42,7 +42,7 @@ def public_status(store: Any, arg: str) -> str:
     """Public-safe: task title, status word and PR links only."""
     m = _TICKET.search(arg or "") or re.search(r"\b(T-\d+)\b", arg or "")
     if not m:
-        return "Usage: `status PROJ-123`"
+        return f"Usage: `status {config.example_ticket()}`"
     tid = m.group(1).upper()
     row = store.get(tid)
     if row is None:
@@ -76,6 +76,8 @@ class SlackIO:
             return config.SLACK_OWNER.strip()
         if c := st.kv_get("slack:owner"):
             return c
+        if not OWNER_NAME:
+            return None
         try:
             for u in await handoff._paged("users.list", "members", {"limit": 200}):
                 p = u.get("profile") or {}

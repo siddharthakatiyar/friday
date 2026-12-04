@@ -43,7 +43,7 @@ def in_use(path: Path, sid: str) -> str | None:
         return f"open by pid {', '.join(pids[:3])}"
     ps = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=15).stdout
     # only a process that RESUMES the session can write to it; a session's own background shells (dev servers etc.) carry
-    # its id in scratchpad paths but never touch the JSONL (2026-11-23: an orphaned `next dev` blocked PROJ-1595's attach)
+    # its id in scratchpad paths but never touch the JSONL (an orphaned `next dev` once blocked an attach this way)
     holder = re.compile(r"(?:^|\s)(?:--resume|-r|--session-id)(?:\s+|=)" + re.escape(sid) + r"\b")
     for line in ps.splitlines():
         if holder.search(line) and not line.strip().startswith(str(os.getpid())):

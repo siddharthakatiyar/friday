@@ -30,7 +30,9 @@ from claude_agent_sdk import (
 
 import devpolicy
 import gate
+import config
 import prs
+import targets
 from config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
 from prompts import team_rules
 
@@ -578,7 +580,7 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         r = await bot.start_fix(tid)
         return "queued a fix for the PR feedback." if r == "queued" else f"error: {r}"
 
-    idp = {"id": {**S, "description": "task id, e.g. T-3 or PROJ-1558"}}
+    idp = {"id": {**S, "description": f"task id, e.g. T-3 or {config.example_ticket()}"}}
     return {
         "list_tasks": ("List the open tasks (id, status, title, repo@branch, PR and CI state, last summary line). "
                        "include_closed=true adds recently finished ones.", _obj({"include_closed": Bo}), list_tasks),
@@ -624,7 +626,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                    "session_uuid = full uuid or a unique prefix (>= 6 hex chars); omit it to send him a picker of his recent "
                    "sessions. If the session is still open it attaches by itself once he closes it.",
                    _obj({**idp, "session_uuid": S}, ()), attach),
-        "release_lock": ("Free a dev deploy slot (target like dev-env:owner); hands it to the oldest waiting task.",
+        "release_lock": (f"Free a dev deploy slot (target like {(targets.example_targets() or ['<env>:<component>'])[0]}); "
+                         "hands it to the oldest waiting task.",
                          _obj({"target": S}, ("target",)), release_lock),
         "focus": ("Remember which task he is currently talking about (empty id clears it).", _obj({"id": S}), focus),
         "resume_task": ("Continue an interrupted/waiting/finished task's agent, optionally with extra instructions.",

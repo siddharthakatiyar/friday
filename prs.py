@@ -8,6 +8,7 @@ import os
 import re
 from typing import Any
 
+import config
 from config import short
 
 log = logging.getLogger("workbot")
@@ -15,8 +16,8 @@ log = logging.getLogger("workbot")
 PR_VIEW_FIELDS = "state,mergedAt,statusCheckRollup,reviews,comments,reviewDecision,headRefOid"
 FAIL_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
 FAIL_STATES = {"FAILURE", "ERROR"}
-ALT_GH_USER = "example-user-work"
-ACCOUNTS = ("example-user-work", "example-user")      # the owner's own gh accounts
+ALT_GH_USER = config.GH_ALT_USER          # WORKBOT_GH_ALT_USER: account to retry with when a repo is not visible
+ACCOUNTS = config.GH_ACCOUNTS             # WORKBOT_GH_ACCOUNTS: the owner's own gh accounts
 _URL = re.compile(r"github\.com/([^/\s]+)/([^/\s]+)/pull/(\d+)")
 
 
@@ -40,10 +41,12 @@ NOT_VISIBLE = re.compile(r"not found|Could not resolve to a Repository|HTTP 404"
 
 
 async def _alt_envs() -> list[dict[str, str]]:
-    """For 'Repository not found' (the active gh account can't see a example-org repo): one env per OTHER logged-in account, each carrying
+    """For 'Repository not found' (the active gh account can't see a work-org repo): one env per OTHER logged-in account, each carrying
     that account's token for a single call. Never a global `gh auth switch` (it would change what every other process uses).
     Tokens are never logged."""
-    accounts = list(dict.fromkeys((ALT_GH_USER, *ACCOUNTS)))
+    accounts = [a for a in dict.fromkeys((ALT_GH_USER, *ACCOUNTS)) if a]
+    if not accounts:
+        return []
     rc, out, err = await _gh(["auth", "status"])
     active = re.search(r"Logged in to \S+ account (\S+)[^\n]*\n(?:[^\n]*\n)*?\s*- Active account: true", out + err)
     envs = []

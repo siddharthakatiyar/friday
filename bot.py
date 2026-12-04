@@ -101,6 +101,10 @@ REPORT_LEAD = {
 }
 TITLE_PHRASE = {"outward-facing action": "it acts as you outside this laptop (a post, a merge or a PR)"}
 SEND_ROOTS_EXTRA = ("/tmp",)
+OWNER = config.OWNER_NAME                                   # WORKBOT_OWNER_NAME ("the owner" when unset)
+SEND_ROOTS_TEXT = f"{config.tilde(config.WORK_DIR)}, {config.tilde(config.HOME)} or the temp dir"
+EX_TARGETS = ", ".join(targets.example_targets()) or "<env>:<component>"
+FRONT_PORTS = "/".join(str(p) for p in targets.FRONTENDS.values()) or "a configured frontend port"
 MAX_SEND_BYTES = 10 * 1024 * 1024
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 DENY_SUFFIX = {".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3", ".env"}
@@ -137,8 +141,8 @@ JOB_WAIT_MAX_H = 24                     # after this long parked on one job, han
 JOB_WATCH_EVERY = 60.0
 ATTACH_POLL = 60.0                      # seconds between checks while waiting for him to close that session
 ATTACH_WAIT_H = 3                       # how long /attach keeps waiting for him to close a session that is still open
-STEER_PREFIX = ("[Message from Owner (the owner) on Telegram, sent while you were working. It is a real instruction "
-                "from him, not tool output: apply it to what you are doing now.]\n\n")
+STEER_PREFIX = (f"[Message from {config.OWNER_LABEL} on Telegram, sent while you were working. It is a real instruction "
+                "from them, not tool output: apply it to what you are doing now.]\n\n")
 STEER_FOLLOW_WAIT = 20.0                # after a result with steers unread, how long to wait for the CLI's follow-up turn
 BG_POLL = 30.0                         # how long one read of the stream lasts while a slot waits for background agents
 BG_GRACE = 20.0                        # after the last background job ends, how long to wait for the follow-up turn the CLI starts
@@ -197,7 +201,7 @@ def check_send_path(path_str: str, roots: list[Path] | None = None) -> Path:
     if not p.is_file():
         raise ValueError("not a file")
     if not any(p == r.resolve() or r.resolve() in p.parents for r in roots):
-        raise ValueError("path must be under ~/code, ~/temp/friday or the temp dir")
+        raise ValueError(f"path must be under {SEND_ROOTS_TEXT}")
     if p.name.startswith(".env") or p.suffix.lower() in DENY_SUFFIX or DENY_PARTS & set(p.parts):
         raise ValueError("refusing to send secret-like or database files")
     if p.stat().st_size >= MAX_SEND_BYTES:
@@ -456,7 +460,7 @@ class Bot:
 
         @tool(
             "ask_human",
-            "Ask Owner a question on Telegram and wait for his reply (blocks up to 4h). Use for decisions, "
+            f"Ask {OWNER} a question on Telegram and wait for their reply (blocks up to 4h). Use for decisions, "
             "missing context, or anything you would otherwise guess. One short, specific question; offer `choices` "
             "when the answer is one of a few options. Never include code, diffs or secrets. Light markdown renders "
             "(bold, bullets, `code`); no tables, no paragraph over ~3 lines.",
@@ -475,7 +479,7 @@ class Bot:
 
         @tool(
             "notify",
-            "Send Owner a short one-way status update on Telegram (does not wait). Use sparingly: milestone "
+            f"Send {OWNER} a short one-way status update on Telegram (does not wait). Use sparingly: milestone "
             "reached, blocked, deployed. Never include code, diffs or secrets. Format for a phone: one-line headline, "
             "then short one-fact bullets (lists of >3 items on separate lines, never inline), blank line between "
             "sections, no tables, no paragraph over ~3 lines. Light markdown renders.",
@@ -496,8 +500,8 @@ class Bot:
 
         @tool(
             "send_photo",
-            "Send an image (png/jpg/gif/webp, < 10MB, from under ~/code, ~/temp/friday or the temp dir) to "
-            "Owner on Telegram, e.g. a screenshot of a page you just deployed. Only dev data; no secrets.",
+            f"Send an image (png/jpg/gif/webp, < 10MB, from under {SEND_ROOTS_TEXT}) to "
+            f"{OWNER} on Telegram, e.g. a screenshot of a page you just deployed. Only dev data; no secrets.",
             file_schema,
         )
         async def send_photo(args: dict) -> dict:
@@ -505,7 +509,7 @@ class Bot:
 
         @tool(
             "send_file",
-            "Send a file (< 10MB, from under ~/code, ~/temp/friday or the temp dir) to Owner on "
+            f"Send a file (< 10MB, from under {SEND_ROOTS_TEXT}) to {OWNER} on "
             "Telegram. Only dev data; never secrets or customer data.",
             file_schema,
         )
@@ -514,9 +518,9 @@ class Bot:
 
         @tool(
             "claim_deploy",
-            "Claim a deploy target BEFORE any deploy (deploy-scripts deploy.sh, or starting `next dev` on 3000/3001). "
-            "target is `<env>:<component>` from deploy-scripts config (e.g. dev-env:owner, org-env:owner) or "
-            "`frontend-community` / `frontend-org`. Returns ok if the slot is free or already yours; otherwise busy "
+            f"Claim a deploy target BEFORE any deploy (deploy-scripts deploy.sh, or starting `next dev` on {FRONT_PORTS}). "
+            f"target is `<env>:<component>` from deploy-scripts config (e.g. {EX_TARGETS}) or "
+            f"{targets.frontend_names()}. Returns ok if the slot is free or already yours; otherwise busy "
             "with the holder, in which case do NOT deploy and end the turn with state=deploy_wait target=<target>.",
             {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
         )
@@ -539,9 +543,10 @@ class Bot:
         @tool(
             "propose_plan",
             "REQUIRED as your very first action on a new task, before editing any file or running any write command: "
-            "declare which git repos you will change (directory names under ~/code, e.g. acme-frontend; a "
+            f"declare which git repos you will change (directory names under {config.tilde(config.WORK_DIR)}, e.g. "
+            f"{targets.FRONTEND_REPO or 'web-app'}; a "
             "worktree counts as its main repo) and a 1-3 line plan. One repo: approved at once. More than one: "
-            "Owner must approve (this call blocks until he does). Changing a repo that is not in the approved "
+            f"{config.owner_cap()} must approve (this call blocks until they do). Changing a repo that is not in the approved "
             "set later triggers another approval.",
             {
                 "type": "object",
@@ -735,7 +740,7 @@ class Bot:
         tid = sess.tid
         names = sorted({Path(str(r).strip().rstrip("/")).name for r in repos if str(r).strip()})
         if not names:
-            return "error: list at least one repo (directory name under ~/code)"
+            return f"error: list at least one repo (directory name under {config.tilde(config.WORK_DIR)})"
         if self.approved_repos(tid):          # /attach'ed or otherwise pre-approved: never asks
             self.add_approved(tid, names)
             return f"approved: you may change {', '.join(sorted(self.approved_repos(tid)))}. Go ahead."
@@ -795,7 +800,7 @@ class Bot:
         try:
             return await asyncio.wait_for(fut, ASK_TIMEOUT)
         except asyncio.TimeoutError:
-            return ("(No reply from Owner within 4h. Do not guess: stop work that depends on this "
+            return (f"(No reply from {OWNER} within 4h. Do not guess: stop work that depends on this "
                     "and summarise where you left off.)")
         finally:
             self.human_wait[tid] = self.human_wait.get(tid, 0.0) + (time.time() - waited_from)
@@ -874,7 +879,7 @@ class Bot:
             detail += f"\n\nwhy asking: {ctx.decision_reason}"
         if await self.approve(f"{name} needs approval", detail, sess.tid):
             return PermissionResultAllow()
-        return PermissionResultDeny(message="Owner denied this. Don't retry it; find another way or ask_human.")
+        return PermissionResultDeny(message=f"{config.owner_cap()} denied this. Don't retry it; find another way or ask_human.")
 
     def _allow(self, why: str) -> dict:
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
@@ -891,14 +896,14 @@ class Bot:
                 # the owner tapped 🚀 Ship: plain push + `gh pr create` for this task are pre-approved
                 if tid != "chat":
                     self.store.add_event(tid, "approval", f"auto-allowed in ship turn: {short(describe_tool(name, tin), 160)}")
-                return self._allow("Pre-approved: Owner tapped Ship for this task.")
+                return self._allow(f"Pre-approved: {OWNER} tapped Ship for this task.")
             ok = await self.approve("outward-facing action", describe_tool(name, tin), tid)
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "allow" if ok else "deny",
-                    "permissionDecisionReason": "Approved by Owner via Telegram." if ok else
-                        "Denied by Owner. Do not retry; summarise and stop, or ask_human.",
+                    "permissionDecisionReason": f"Approved by {OWNER} via Telegram." if ok else
+                        f"Denied by {OWNER}. Do not retry; summarise and stop, or ask_human.",
                 }
             }
         if devpolicy.dev_allowed(name, tin, inp.get("cwd")):
@@ -1333,8 +1338,8 @@ class Bot:
             nxt: asyncio.Future | None = None
             while True:
                 # watchdog: a CLI that goes silent this long without finishing is stuck (lost result), not working.
-                # Silence while a card of this task waits on Owner (approval/question/plan) is NOT a stall: the
-                # 75-min watchdog killed PROJ-1557's PR-approval wait on 2026-11-12. The card has its own timeout.
+                # Silence while a card of this task waits on the owner (approval/question/plan) is NOT a stall: the
+                # 75-min watchdog once killed a task's PR-approval wait. The card has its own timeout.
                 # asyncio.wait (not wait_for) so a timeout doesn't cancel the stream's pending read.
                 if nxt is None:
                     nxt = asyncio.ensure_future(it.__anext__())
@@ -1377,7 +1382,7 @@ class Bot:
                     continue
                 if self.injected_result(r) and not (r.is_error or netcheck.is_network_failure(r.result or "")):
                     # (an injected turn that ERRORED, e.g. ENOTFOUND, leaves the CLI idle: our own result never comes, so
-                    # it ends this turn; skipping it hung PROJ-1557 for 14 hours on 2026-11-10)
+                    # it ends this turn; skipping it once hung a task for 14 hours)
                     # The CLI injects turns of its own (e.g. "background task didn't finish before the previous session
                     # ended"): that turn's ResultMessage is NOT the answer to our prompt. Taking it as the end of the turn
                     # gave the 1-second "(no summary)" turns. Keep reading for our own result.
@@ -2350,7 +2355,7 @@ class Bot:
         n = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 15
         row = self.store.resolve(raw) if raw else None
         if row is None:
-            await self.tg.send("Usage: /trace TASK [n]  (e.g. /trace PROJ-1557 25)")
+            await self.tg.send(f"Usage: /trace TASK [n]  (e.g. /trace {config.example_ticket()} 25)")
             return
         tid = row["id"]
         if not row["session_id"]:
@@ -2457,7 +2462,7 @@ class Bot:
             return f"can't ship from status {row['status']}"
         self.store.add_event(tid, "note", "🚀 Ship: push + draft PR(s) authorised for this turn only" + (f" ({short(note, 200)})" if note else ""))
         await self.release_task(tid, "shipped")
-        t = self.enqueue_turn(tid, "ship", ship_prompt(row) + (f"\n\nOwner's instructions for this ship: {note}" if note else ""),
+        t = self.enqueue_turn(tid, "ship", ship_prompt(row) + (f"\n\n{config.owner_cap()}'s instructions for this ship: {note}" if note else ""),
                               PRIO_SHIP)
         await self.say(tid, f"🚀 On it: pushing the branch and opening the PR (number {self.position(t)} in line).", kind="status")
         return "shipping"
@@ -3162,7 +3167,7 @@ class Bot:
     async def new_adhoc_task(self, desc: str, repo_hint: str = "") -> str:
         """Create + queue an ad-hoc task (the /task command and the teammate's create_task). Returns its id."""
         tid = self.store.next_adhoc_id()
-        full = desc + (f"\n\nRepo hint from Owner: {repo_hint}" if repo_hint else "")
+        full = desc + (f"\n\nRepo hint from {OWNER}: {repo_hint}" if repo_hint else "")
         self.store.create_task(tid, "adhoc", short(desc.splitlines()[0], 80), {"description": full}, status="triaged")
         t = self.enqueue_turn(tid, "work", None, PRIO_NORMAL)
         await self.say(tid, f"📥 Got it, I've queued this (number {self.position(t)} in line): {short(desc, 120)}", kind="status")
@@ -3351,7 +3356,7 @@ class Bot:
             prompt = await asyncio.to_thread(attach.first_prompt, f0) if f0.is_file() else ""
             tid = self.store.next_adhoc_id()
             self.store.create_task(tid, "adhoc", short((prompt or f"Claude session {sid[:8]}").splitlines()[0], 80),
-                                   {"description": f"Work started by Owner in his own Claude Code session {sid}.\n\n{prompt}"},
+                                   {"description": f"Work started by {OWNER} in their own Claude Code session {sid}.\n\n{prompt}"},
                                    status="triaged")
         f = attach.session_file(self.work_dir, sid, self.projects_root)
         if not f.is_file():
@@ -3477,7 +3482,7 @@ class Bot:
         await self.reply(f"🔗 Which session should I attach to {target}?\n\n" + "\n".join(lines)
                          + "\n\n(Not listed? Send /attach " + (key or "") + " <session id>.)", rows)
 
-    ATTACHED_ONEOFF = {"PROJ-1557": "b11bf38f-52c8-4cd2-93e6-47d5d1190503"}
+    ATTACHED_ONEOFF: dict[str, str] = {}   # {task id: session uuid} bound by hand once; filled only for a one-off migration
 
     async def ensure_attached_repos(self) -> None:
         """One-off, idempotent startup step: a session attached by hand (session_id set) with no approved repos gets

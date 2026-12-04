@@ -3,7 +3,7 @@ from, and whether two writers have forked the conversation.
 
 Every entry has uuid / parentUuid, so one JSONL can hold several branches. A resume loads ONE branch. When an
 interactive `claude --resume <sid>` and the bot (entrypoint sdk-py) both resume the same session, each resume starts
-from whatever its own loader picks, and the other writer's branch becomes invisible to it (observed live on PROJ-1557:
+from whatever its own loader picks, and the other writer's branch becomes invisible to it (observed live on one task:
 594 leaves, the bot's 06:29 turn on a branch the terminal never showed).
 
 Decision (see Bot.resume_leaf): the bot resumes at the LAST TRANSCRIPT ENTRY WRITTEN, whoever wrote it. Once the

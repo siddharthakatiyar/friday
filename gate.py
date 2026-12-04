@@ -194,7 +194,7 @@ _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][\w-]*)\1[^\n]*\n(.*?)\n[ \t]*\
 
 def strip_heredocs(cmd: str) -> str:
     """Drop heredoc bodies: they are data fed to a command (a PR body, a file), not commands, so words like "push" in them
-    must not page him (a draft PR's body carded PROJ-1557 on 2026-11-13). An unquoted body that expands $(...) or `...`
+    must not page the owner (a draft PR's body once raised a card). An unquoted body that expands $(...) or `...`
     does run code, so it is kept and screened like any other text."""
     def cut(m: re.Match) -> str:
         body = m.group(3)
@@ -212,7 +212,7 @@ _CAT_QUOTED_HEREDOC = re.compile(r"""\$\(\s*cat\s+<<-?\s*(['"])([A-Za-z_][\w-]*)
 def bash_needs_gate(cmd: str, turn_kind: str, branch: str | None = None) -> bool:
     if not GATED_BASH.search(cmd):
         return False
-    cmd = _CAT_QUOTED_HEREDOC.sub("HEREDOC_TEXT", cmd)   # a draft PR with such a --body carded PROJ-1581 twice (2026-11-14)
+    cmd = _CAT_QUOTED_HEREDOC.sub("HEREDOC_TEXT", cmd)   # a draft PR with such a --body once raised a card twice
     cmd = strip_heredocs(cmd)
     if not GATED_BASH.search(cmd):
         return False

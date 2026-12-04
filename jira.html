@@ -74,8 +74,8 @@ h3{font-family:var(--display);font-size:16px;margin:0 0 6px}
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const MYCOL="OWNER";            // the "BE/FE - OWNER" column
-let D={tickets:[],site:""},tab="board",labs=new Set();
+let MYCOL="";                       // part of your own board column's status name (WORKBOT_JIRA_BOARD_COLUMN; "" = any open status)
+let D={tickets:[],site:"",mycol:""},tab="board",labs=new Set();
 const done=t=>t.resolved||t.status==="COMPLETED";
 const onBoard=t=>t.mine&&!done(t)&&t.status.includes(MYCOL);
 const TABS=[
@@ -87,7 +87,7 @@ const TABS=[
 function ago(iso){if(!iso)return"";const s=(Date.now()-new Date(iso))/1000;if(s<3600)return Math.max(1,Math.round(s/60))+"m ago";if(s<86400)return Math.round(s/3600)+"h ago";const d=Math.round(s/86400);return d<45?d+"d ago":new Date(iso).toLocaleDateString()}
 function statusPill(t){const s=t.status;const c=done(t)?"mint":s.includes(MYCOL)?"blue":s==="DISCUSSION"?"amber":"";return `<span class="pill ${c}">${esc(s)}</span>`}
 function load(refresh){
-  fetch("/api/jira"+(refresh?"?refresh=1":""),{cache:"no-store"}).then(r=>r.json()).then(d=>{D=d;render()}).catch(()=>{$("meta").textContent="bot unreachable"});
+  fetch("/api/jira"+(refresh?"?refresh=1":""),{cache:"no-store"}).then(r=>r.json()).then(d=>{D=d;MYCOL=d.mycol||"";render()}).catch(()=>{$("meta").textContent="bot unreachable"});
 }
 function base(){const f=TABS.find(x=>x[0]===tab)[2];return D.tickets.filter(f)}
 function filtered(){
@@ -144,7 +144,7 @@ async function openT(k){
     const P=d.prs||[],cnt={};P.forEach(p=>{const k=p.state==="merged"?"merged":p.state==="closed"?"closed":p.state==="unknown"?"unknown":"open";cnt[k]=(cnt[k]||0)+1});
     const cls={merged:"mint",closed:"coral",unknown:"",open:"blue",approved:"mint",changes:"amber"};
     const prs=P.length?`<div><h3>Pull requests · ${P.length} (${["merged","open","closed","unknown"].filter(k=>cnt[k]).map(k=>cnt[k]+" "+k).join(", ")})</h3>${[...P].sort((a,b)=>(a.state==="merged")-(b.state==="merged")).map(p=>`<div class="kv" style="margin:3px 0"><span class="pill ${cls[p.state]||"blue"}" style="min-width:92px;text-align:center">${esc(p.state==="changes"?"changes requested":p.state)}${p.draft&&p.state==="open"?" · draft":""}</span><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.repo)} #${p.num}</a></div>`).join("")}</div>`:"";
-    $("dbody").innerHTML=`<div class="kv">${statusPill(d)}<span>${esc(d.type)}</span><span>${esc(d.priority)}</span><span>assignee: ${esc(d.assignee?d.assignee.name:"none")}</span><span>reporter: ${esc(d.reporter?d.reporter.name:"?")}</span><span>created ${ago(d.created)}</span><span>updated ${ago(d.updated)}</span><a href="${esc((D.site||"")+k)}" target="_blank" rel="noopener">Open in Jira ↗</a></div>
+    $("dbody").innerHTML=`<div class="kv">${statusPill(d)}<span>${esc(d.type)}</span><span>${esc(d.priority)}</span><span>assignee: ${esc(d.assignee?d.assignee.name:"none")}</span><span>reporter: ${esc(d.reporter?d.reporter.name:"?")}</span><span>created ${ago(d.created)}</span><span>updated ${ago(d.updated)}</span>${D.site?`<a href="${esc(D.site+k)}" target="_blank" rel="noopener">Open in Jira ↗</a>`:""}</div>
      <div>${d.labels.map(l=>`<span class="chip lab static">${esc(l)}</span>`).join(" ")||'<span class="meta">no labels</span>'}</div>${task}${prs}
      <div><h3>Description</h3><div class="desc">${esc(d.description)||'<span class="meta">empty</span>'}</div></div>
      <div><h3>Conversation (${d.comments.length})</h3>${d.comments.map(c=>`<div class="cm"><div class="w"><b>${esc(c.author)}</b> · ${ago(c.at)}</div>${esc(c.text)}</div>`).join("")||'<span class="meta">No comments yet</span>'}</div>`;

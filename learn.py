@@ -29,16 +29,16 @@ SCHEMA = {
     "properties": {"lessons": {"type": "array", "items": {
         "type": "object",
         "properties": {
-            "scope": {"type": "string", "description": "a repo directory name (e.g. acme-frontend), or 'general'"},
+            "scope": {"type": "string", "description": "a repo directory name (e.g. web-app), or 'general'"},
             "note": {"type": "string", "description": "one self-contained line, imperative, under 220 characters"},
         },
         "required": ["scope", "note"], "additionalProperties": False}}},
     "required": ["lessons"], "additionalProperties": False,
 }
 
-PROMPT = """You are reviewing the transcript of an autonomous coding agent ("workbot") that works Jira tickets for Owner. \
+PROMPT = """You are reviewing the transcript of an autonomous coding agent ("workbot") that works Jira tickets for {owner}. \
 Extract at most {n} DURABLE lessons that would save a future task time or a mistake. Good lessons: a command or approach that failed \
-and the one that worked; a repo/environment quirk found the hard way (build, test, deploy, auth, ports); something Owner corrected \
+and the one that worked; a repo/environment quirk found the hard way (build, test, deploy, auth, ports); something {owner} corrected \
 or insisted on. Bad lessons, which you must NOT write: facts about this one ticket, what the code does, anything obvious or already in the \
 existing notes, anything speculative, and any secret, token, password or personal detail. If nothing qualifies, return an empty list; \
 that is the usual, correct answer for a smooth task.
@@ -50,7 +50,7 @@ Existing notes (do not repeat or paraphrase these):
 {known}
 
 Task {tid}: {title}
-Transcript (oldest first; 🧑 = Owner or the harness, 💬 = agent, 🔧 = tool call, ↳ = result):
+Transcript (oldest first; 🧑 = {owner} or the harness, 💬 = agent, 🔧 = tool call, ↳ = result):
 {material}
 """
 
@@ -122,7 +122,7 @@ def notes_block(repos: list[str] | None = None, root: Path | None = None) -> str
 
 
 def material_of(events: list[dict], since: int) -> str:
-    """The part of a transcript worth reading: Owner's lines, the agent's words, tool errors; passing tool output is cut."""
+    """The part of a transcript worth reading: the owner's lines, the agent's words, tool errors; passing tool output is cut."""
     keep = []
     for e in events:
         if e["n"] <= since:
@@ -207,7 +207,7 @@ class Learner:
         from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, query
         result = None
         async for m in query(
-            prompt=PROMPT.format(n=MAX_NEW, known=known, tid=tid, title=title, material=material),
+            prompt=PROMPT.format(n=MAX_NEW, known=known, tid=tid, title=title, material=material, owner=config.OWNER_NAME),
             options=ClaudeAgentOptions(cwd=str(config.STATE_DIR), setting_sources=[], tools=[], model=config.MODEL, effort="low",
                                        output_format={"type": "json_schema", "schema": SCHEMA}),
         ):

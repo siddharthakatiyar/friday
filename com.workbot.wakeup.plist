@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.workbot.wakeup</string>
-  <key>ProgramArguments</key><array><string>/Users/user/temp/friday/wakeup.sh</string></array>
+  <key>ProgramArguments</key><array><string>__FRIDAY_DIR__/wakeup.sh</string></array>
   <key>StartCalendarInterval</key>
   <array>
     <dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>7</integer><key>Minute</key><integer>0</integer></dict>
@@ -12,7 +12,7 @@
     <dict><key>Weekday</key><integer>4</integer><key>Hour</key><integer>7</integer><key>Minute</key><integer>0</integer></dict>
     <dict><key>Weekday</key><integer>5</integer><key>Hour</key><integer>7</integer><key>Minute</key><integer>0</integer></dict>
   </array>
-  <key>StandardOutPath</key><string>/Users/user/temp/friday/logs/wakeup.launchd.out.log</string>
-  <key>StandardErrorPath</key><string>/Users/user/temp/friday/logs/wakeup.launchd.err.log</string>
+  <key>StandardOutPath</key><string>__FRIDAY_DIR__/logs/wakeup.launchd.out.log</string>
+  <key>StandardErrorPath</key><string>__FRIDAY_DIR__/logs/wakeup.launchd.err.log</string>
 </dict>
 </plist>
