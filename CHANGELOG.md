@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`[providers] api_calls`, `api_provider`, `api_anthropic_model`, `api_deepseek_model`, `api_cache_ttl`); keys come from
   `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY` in `.env`. When on, the lesson notes written after a task use one direct call instead
   of a Claude CLI query, and fall back to the CLI on any API failure.
+- Optional `T3Executor` (`friday/executors/t3.py`, `t3_wire.py`), selected with `providers.executor = "t3"` and `[providers.t3]`; off by
+  default and not imported unless selected. Each task session is one T3 thread pinned to a provider instance and model, launched
+  with `runtimeMode = "approval-required"` (a mismatch aborts before any prompt), followed over T3's WebSocket API with replay from a
+  persisted sequence. Approval requests go through the existing approval gate (same cards, deny after the timeout); `usage_limit`
+  with `resetAt` is recorded in the availability tracker as `t3/<instance>/<model>` through a new T3 `SignalParser`; per-turn token and
+  cache usage is recorded. URL and token come from `FRIDAY_T3_URL`/`FRIDAY_T3_TOKEN`. The teammate is never routed to T3.
+  Tested against a fake T3 server only: see docs/T3.md for setup, cautions and the live-verification checklist.
 - Provider-neutral availability tracker (`friday/availability.py`): a durable record per provider/account (available, limited
   until `retry_at`, credits exhausted, unknown, with source and `observed_at`), a per-provider signal parser interface (Claude
   is the only one implemented) and the polling policy: no probe before `retry_at`, a 1 to 3 minute jittered wake after the

@@ -636,7 +636,7 @@ The toml key that replaces each variable is in the README table (`friday.toml` s
 | `WORKBOT_QUIT_HOUR` | `17` | Sign-off hour; also digest hour in always-on mode. |
 | `WORKBOT_START_HOUR` | `9` | No queued `work` turn before this hour unless overnight; morning routine hour. |
 | `WORKBOT_PARALLEL` | `0` (unlimited) | Cap on concurrent task sessions (`UNLIMITED = 1_000_000`). |
-| `WORKBOT_EXECUTOR` | `local_claude` | Executor for task sessions. `friday/executors/build_executor` is the only selection point. |
+| `WORKBOT_EXECUTOR` | `local_claude` | Executor for task sessions (`local_claude` or the optional `t3`, see docs/T3.md; `FRIDAY_T3_URL`/`FRIDAY_T3_TOKEN` in `.env`). `friday/executors/build_executor` is the only selection point; the teammate is always `local_claude`. |
 | `WORKBOT_RESTORE_BRANCH` | `main` | Branch redeployed after a dev slot is released with no waiter; empty disables. |
 | `WORKBOT_RESTORE_TIMEOUT` | `1200` | Seconds allowed for `deploy.sh` in `run_deploy`. |
 | `WORKBOT_JQL` | `assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC` | Triage query (typically your board column). |
