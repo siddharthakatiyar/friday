@@ -8,7 +8,7 @@ import os
 import re
 from pathlib import Path
 
-HOME = Path(__file__).resolve().parent
+HOME = Path(__file__).resolve().parent.parent
 STATE_DIR = HOME / "state"
 LOG_DIR = HOME / "logs"
 STATE_DIR.mkdir(exist_ok=True)

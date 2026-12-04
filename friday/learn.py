@@ -12,8 +12,8 @@ import re
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-import claudetrace as trace
-import config
+from friday import claudetrace as trace
+from friday import config
 
 log = logging.getLogger("workbot.learn")
 
@@ -179,7 +179,7 @@ class Learner:
         row = self.store.get(tid)
         if row is None or not row["session_id"]:
             return 0
-        import attach
+        from friday import attach
         path = attach.session_file(self.bot.work_dir, row["session_id"], self.bot.projects_root)
         events = await asyncio.to_thread(trace.read_events, path)
         since = int(self.store.kv_get(f"learned:{tid}", "-1") or -1)

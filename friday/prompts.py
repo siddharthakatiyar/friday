@@ -6,9 +6,9 @@ import os
 import shutil
 from pathlib import Path
 
-import config
-import targets
-from config import COAUTHOR, PR_FOOTER, WORK_DIR
+from friday import config
+from friday.config import COAUTHOR, PR_FOOTER, WORK_DIR
+from friday.safety import targets
 
 OWNER = config.OWNER_NAME                      # WORKBOT_OWNER_NAME ("the owner" when unset)
 OWNER_CAP = config.owner_cap()

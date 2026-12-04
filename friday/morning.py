@@ -7,9 +7,9 @@ import json
 import subprocess
 from pathlib import Path
 
-import targets
-from config import WORK_DIR
-from db import Store
+from friday.config import WORK_DIR
+from friday.db import Store
+from friday.safety import targets
 
 DEV_PORTS = {port: f"{name}:{port}" for name, port in targets.FRONTENDS.items()}   # the configured local frontends
 

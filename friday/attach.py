@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-import repoguard
+from friday.safety import repoguard
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 RECENT_WRITE_S = 120

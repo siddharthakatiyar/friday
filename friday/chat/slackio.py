@@ -13,9 +13,8 @@ from typing import Any
 
 import httpx
 
-import config
-import handoff
-from config import short
+from friday import config, handoff
+from friday.config import short
 
 log = logging.getLogger("workbot")
 

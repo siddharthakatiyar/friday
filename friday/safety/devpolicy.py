@@ -26,8 +26,8 @@ import shlex
 import tempfile
 from pathlib import Path
 
-import config
-import targets
+from friday import config
+from friday.safety import targets
 
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 LOCAL_PORTS = set(targets.FRONTENDS.values())
@@ -364,7 +364,7 @@ def _check_playwright(args: list[str]) -> bool:
 # ───────────── command-level analysis ─────────────
 
 def _split_segments(cmd: str) -> list[str]:
-    from gate import split_segments
+    from friday.safety.gate import split_segments
     return split_segments(cmd)
 
 

@@ -27,10 +27,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-import config
-from config import PORTAL_PORT, PORTAL_TOKEN_PATH, short
-import attach
-import claudetrace as trace
+from friday import attach
+from friday import claudetrace as trace
+from friday import config
+from friday.config import PORTAL_PORT, PORTAL_TOKEN_PATH, short
 
 log = logging.getLogger("workbot")
 
@@ -398,7 +398,7 @@ class Portal:
 
     async def jira_board(self, refresh: bool = False) -> dict:
         """Cached (90 s) read-only board view, each ticket joined to the workbot task that works it."""
-        import jira as _jira
+        from friday import jira as _jira
         c = getattr(self, "_jira_cache", None)
         if refresh or not c or time.time() - c[0] > self.JIRA_TTL:
             try:
@@ -417,7 +417,7 @@ class Portal:
 
     async def jira_item(self, key: str) -> tuple[int, dict]:
         import re as _re
-        import jira as _jira
+        from friday import jira as _jira
         if not _re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", key or ""):
             return 400, {"error": "bad key"}
         try:
@@ -434,7 +434,7 @@ class Portal:
 
     async def pr_states(self, urls: list[str]) -> list[dict]:
         """Merged/open/closed per PR (gh, 8 at a time, each result kept 60 s). A PR that cannot be read is 'unknown', never an error."""
-        import prs as _prs
+        from friday import prs as _prs
         cache = self.__dict__.setdefault("_pr_cache", {})
         sem = asyncio.Semaphore(8)
 

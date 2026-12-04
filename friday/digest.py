@@ -6,9 +6,9 @@ import json
 import os
 from typing import Iterable
 
-from config import ALWAYS_ON, short
-from db import Store
-import prs
+from friday import prs
+from friday.config import ALWAYS_ON, short
+from friday.db import Store
 
 
 ICON = {

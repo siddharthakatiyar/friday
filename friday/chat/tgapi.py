@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-import tgformat
+from friday.chat import tgformat
 
 log = logging.getLogger("workbot")
 

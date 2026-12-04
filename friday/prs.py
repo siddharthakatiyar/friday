@@ -8,8 +8,8 @@ import os
 import re
 from typing import Any
 
-import config
-from config import short
+from friday import config
+from friday.config import short
 
 log = logging.getLogger("workbot")
 
