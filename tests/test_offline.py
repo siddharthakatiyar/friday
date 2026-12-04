@@ -195,6 +195,18 @@ def test_state_json_import_and_schema():
 
 
 @test
+def test_frozen_notes_are_dropped_when_a_task_ends():
+    with tempfile.TemporaryDirectory() as d:
+        s = Store(Path(d) / "w.db")
+        for tid in ("A-1", "A-2"):
+            s.create_task(tid, "jira", tid, status="working")
+            s.kv_set(f"notes:{tid}", "lessons")
+        s.set_status("A-1", "done")
+        s.set_status("A-2", "review")
+        assert s.kv_get("notes:A-1") is None and s.kv_get("notes:A-2") == "lessons"
+
+
+@test
 def test_queue_ordering_and_priority():
     with tempfile.TemporaryDirectory() as d:
         s = Store(Path(d) / "w.db")

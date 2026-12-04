@@ -283,6 +283,8 @@ class Store:
             extra["started_at"] = now_str()
         if status == "done":
             extra["done_at"] = now_str()
+        if status in ("done", "skipped"):
+            self.kv_set(f"notes:{id}", None)   # the task's frozen lessons block (bot.task_notes) is no longer needed
         self.update(id, status=status, **extra)
 
     def merge_details(self, id: str, **kw: Any) -> dict:
