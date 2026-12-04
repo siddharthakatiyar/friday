@@ -77,7 +77,7 @@ const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&
 let MYCOL="";                       // part of your own board column's status name (WORKBOT_JIRA_BOARD_COLUMN; "" = any open status)
 let D={tickets:[],site:"",mycol:""},tab="board",labs=new Set();
 const done=t=>t.resolved||t.status==="COMPLETED";
-const onBoard=t=>t.mine&&!done(t)&&t.status.includes(MYCOL);
+const onBoard=t=>t.mine&&!done(t)&&(!MYCOL||t.status.includes(MYCOL));
 const TABS=[
  ["board","On my board",t=>onBoard(t)],
  ["else","Mine, elsewhere",t=>t.mine&&!done(t)&&!onBoard(t)],
@@ -85,7 +85,7 @@ const TABS=[
  ["all","Whole board",t=>!done(t)],
 ];
 function ago(iso){if(!iso)return"";const s=(Date.now()-new Date(iso))/1000;if(s<3600)return Math.max(1,Math.round(s/60))+"m ago";if(s<86400)return Math.round(s/3600)+"h ago";const d=Math.round(s/86400);return d<45?d+"d ago":new Date(iso).toLocaleDateString()}
-function statusPill(t){const s=t.status;const c=done(t)?"mint":s.includes(MYCOL)?"blue":s==="DISCUSSION"?"amber":"";return `<span class="pill ${c}">${esc(s)}</span>`}
+function statusPill(t){const s=t.status;const c=done(t)?"mint":(MYCOL&&s.includes(MYCOL))?"blue":s==="DISCUSSION"?"amber":"";return `<span class="pill ${c}">${esc(s)}</span>`}
 function load(refresh){
   fetch("/api/jira"+(refresh?"?refresh=1":""),{cache:"no-store"}).then(r=>r.json()).then(d=>{D=d;MYCOL=d.mycol||"";render()}).catch(()=>{$("meta").textContent="bot unreachable"});
 }
@@ -112,7 +112,7 @@ function render(){
   const rows=filtered();
   if(!rows.length){$("list").innerHTML='<div class="empty">Nothing here with these filters.</div>';return}
   const g={};rows.forEach(t=>(g[t.status]=g[t.status]||[]).push(t));
-  const order=Object.keys(g).sort((a,c)=>(a.includes(MYCOL)?0:1)-(c.includes(MYCOL)?0:1)||g[c].length-g[a].length);
+  const order=Object.keys(g).sort((a,c)=>(MYCOL&&a.includes(MYCOL)?0:1)-(MYCOL&&c.includes(MYCOL)?0:1)||g[c].length-g[a].length);
   $("list").innerHTML=order.map(s=>`<div class="grp">${esc(s)}<span class="c">${g[s].length}</span></div>`+g[s].map(row).join("")).join("");
 }
 function row(t){

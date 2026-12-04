@@ -8,7 +8,9 @@ Where things come from (nothing here is hard-coded to one company):
     config/hosts.json ({env: {ssh_alias}}), config/components.json ({env: {component: {compose_services, container_names,
     repo_path}}}) and config/api-testing.json ({profile: {base_url}}).
   * WORKBOT_DEV_POLICY: an optional JSON file saying which of those envs are DEV and what may be touched there. Without it
-    no env is dev, so nothing is auto-allowed and every deploy target is refused. Keys (all optional):
+    no env is dev, so nothing is auto-allowed, every deploy target is refused and api-testing.json is ignored (no dev API
+    host may be curled). A policy that is set but missing, not JSON or not matching the schema below makes the import of
+    this module raise config.DevPolicyError (the bot refuses to start, deploy_guard.py denies). Keys (all optional):
       dev_envs            ["dev1", ...]            envs that are dev (anything else, e.g. prod, is never auto-allowed)
       never_components    ["backend", ...]         shared services that are never deployed or restarted
       env_component_only  {"dev2": ["api"]}        on these envs only the listed components
@@ -92,8 +94,11 @@ def components() -> dict:
 
 
 def dev_api_hosts() -> set[str]:
-    """Hostnames of the dev APIs from api-testing.json (user / org envs)."""
-    out = set()
+    """Hostnames of the dev APIs from api-testing.json (user / org envs). Empty without a dev policy: api-testing.json is
+    only trusted as the list of dev hosts once WORKBOT_DEV_POLICY says which envs are dev."""
+    out: set[str] = set()
+    if not POLICY:
+        return out
     for v in _load(API_TESTING_JSON).values():
         if isinstance(v, dict) and v.get("base_url"):
             m = re.match(r"https?://([^/:]+)", v["base_url"])

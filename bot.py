@@ -57,8 +57,14 @@ from claude_agent_sdk import (
     tool,
 )
 
-import attach
 import config
+
+try:   # a set-but-broken WORKBOT_DEV_POLICY must stop the bot with a clear message, never degrade to a permissive default
+    config.load_dev_policy()
+except config.DevPolicyError as _e:
+    sys.exit(f"workbot: refusing to start: {_e}")
+
+import attach
 import devpolicy
 import handoff
 import learn

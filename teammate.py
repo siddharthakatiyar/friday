@@ -106,7 +106,7 @@ def _git_ok(toks: list[str]) -> bool:
 
 def _gh_ok(toks: list[str]) -> bool:
     if len(toks) >= 4 and toks[1:3] == ["auth", "switch"]:      # the owner's own two accounts (workspace memory)
-        return toks[3] == "--user" and len(toks) == 5 and toks[4] in prs.ACCOUNTS
+        return toks[3] == "--user" and len(toks) == 5 and toks[4].lower() in prs.ACCOUNTS_LC
     if len(toks) >= 3 and (toks[1], toks[2]) in GH_READ:
         return not ({"--web", "-w"} & set(toks))
     if len(toks) >= 2 and toks[1] == "api":

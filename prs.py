@@ -18,6 +18,7 @@ FAIL_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"
 FAIL_STATES = {"FAILURE", "ERROR"}
 ALT_GH_USER = config.GH_ALT_USER          # WORKBOT_GH_ALT_USER: account to retry with when a repo is not visible
 ACCOUNTS = config.GH_ACCOUNTS             # WORKBOT_GH_ACCOUNTS: the owner's own gh accounts
+ACCOUNTS_LC = frozenset(a.lower() for a in ACCOUNTS)   # GitHub logins are case-insensitive
 _URL = re.compile(r"github\.com/([^/\s]+)/([^/\s]+)/pull/(\d+)")
 
 
@@ -99,7 +100,7 @@ async def slack_view(url: str) -> dict:
              "changes" if dec == "CHANGES_REQUESTED" else "approved" if dec == "APPROVED" else "open")
     fb = [x for x in (d.get("reviews") or []) if (x.get("state") or "").upper() != "PENDING"] + (d.get("comments") or [])
     return {"state": state, "draft": bool(d.get("isDraft")),
-            "feedback": sum(1 for x in fb if _login(x.get("author")).lower() not in ACCOUNTS)}
+            "feedback": sum(1 for x in fb if _login(x.get("author")).lower() not in ACCOUNTS_LC)}
 
 
 async def pr_title(url: str) -> str:

@@ -908,9 +908,10 @@ async def test_deploy_locks_flow():
         await b.on_command("/done A-1")
         assert b.store.lock_holder("dev2-host:alice") is None
         b.store.create_task("D-4", "jira", "d", status="queued")
-        b.claim_deploy("services:filesvc", "D-4")
+        assert b.claim_deploy("dev1:worker", "D-4").startswith("ok")
+        assert b.store.lock_holder("dev1-host:worker") == "D-4"
         await b.on_command("/skip D-4")
-        assert b.store.lock_holder("services:filesvc+filesvc-url") is None
+        assert b.store.lock_holder("dev1-host:worker") is None
         # slot freed while the agent was finishing -> straight back into the queue instead of parking
         b.store.create_task("E-5", "jira", "e", status="working")
         b.turns.clear()
@@ -1104,7 +1105,7 @@ async def test_parallel_scheduler_and_conflicts():
         b.store.kv_set_json("approved_repos:E-5", ["some-other-repo"])
         b.store.claim_lock("frontend-org:3001", "D-4")
         assert b.conflicts(e5) is None or "deploy target" in b.conflicts(e5)
-        b.store.kv_set_json("approved_repos:E-5", ["filesvc"])           # predicted target services:filesvc+filesvc-url
+        b.store.kv_set_json("approved_repos:E-5", ["filesvc"])           # predicted target dev1-host:filesvc+filesvc-url
         b.store.kv_set_json("approved_repos:D-4", ["filesvc"])
         c = b.conflicts(e5)
         assert c and ("repo filesvc" in c)
@@ -2718,9 +2719,9 @@ async def test_ship_from_pr_open_with_note_and_paused_notice():
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         b.store.create_task("ABC-7", "jira", "seven", status="pr_open")
-        assert await b.start_ship("ABC-7", "only ssl-recon and payment") == "shipping"
+        assert await b.start_ship("ABC-7", "only search and payment") == "shipping"
         t = b.turns[-1]
-        assert t.kind == "ship" and "--draft" in t.prompt and "only ssl-recon and payment" in t.prompt
+        assert t.kind == "ship" and "--draft" in t.prompt and "only search and payment" in t.prompt
         assert (await b.start_ship("ABC-7")).startswith("can't ship")          # a ship already queued
         b.store.create_task("ABC-8", "jira", "eight", status="triaged")
         assert (await b.start_ship("ABC-8")).startswith("can't ship")          # never started
@@ -5214,6 +5215,218 @@ async def test_steer_never_read_is_queued_and_idle_task_is_queued():
             assert await b.queue_chat("T-1", "next") == "queued"
         finally:
             botmod.STEER_FOLLOW_WAIT = old
+
+
+# ───────────────────────── fail-closed configuration (each case in its own interpreter) ─────────────────────────
+
+def _py(code: str, env_over: dict, *, drop: tuple = ()) -> "subprocess.CompletedProcess":
+    """Run `code` in a fresh interpreter in the checkout with the tests' env, minus `drop`, plus `env_over`."""
+    import subprocess
+    env = {k: v for k, v in os.environ.items() if k not in drop}
+    env.update(env_over)
+    return subprocess.run([sys.executable, "-c", code], cwd=str(botmod.HOME), env=env, capture_output=True, text=True, timeout=120)
+
+
+def _guard(env_over: dict, db: str, *, drop: tuple = ()) -> "subprocess.CompletedProcess":
+    import subprocess
+    env = {k: v for k, v in os.environ.items() if k not in drop}
+    env.update(env_over, WORKBOT_DB=db, WORKBOT_TASK="A-1")
+    return subprocess.run([sys.executable, str(Path(botmod.HOME) / "deploy_guard.py"), "dev1", "alice"], env=env,
+                          capture_output=True, text=True, timeout=60)
+
+
+_ALLOW_PROBE = r"""
+import devpolicy, targets, teammate
+curl = "curl -s https://api-alice.dev.example.com/api/v2/x"
+shot = "npx playwright screenshot https://dev2-alice.dev.example.com/x /tmp/x.png"
+print(sorted(targets.dev_api_hosts()), devpolicy.dev_allowed("Bash", {"command": curl}),
+      devpolicy.dev_allowed("Bash", {"command": shot}), teammate.team_bash_allowed(curl)[0], targets.normalize_target("dev1:alice")[0])
+"""
+
+
+@test
+def test_no_dev_policy_ignores_api_testing_hosts():
+    # api-testing.json is in the fixture deploy dir; without WORKBOT_DEV_POLICY none of its hosts may be curled/screenshotted
+    out = _py(_ALLOW_PROBE, {}, drop=("WORKBOT_DEV_POLICY",))
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.split() == ["[]", "False", "False", "False", "None"], out.stdout
+    # control: the same probe with the policy set allows them (so the denial above is the policy's absence, not the probe)
+    out = _py(_ALLOW_PROBE, {})
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.startswith("['api-alice.dev.example.com', 'dev2-alice.dev.example.com'] True True True dev1-host:alice"), out.stdout
+
+
+_GOOD_POLICY = json.loads((_FIX / "dev-policy.json").read_text())
+_BAD_POLICIES = {      # name -> (file content, text the error must contain)
+    "never_components_str": (json.dumps({**_GOOD_POLICY, "never_components": "backend"}), "never_components"),
+    "dev_envs_str": (json.dumps({**_GOOD_POLICY, "dev_envs": "dev1"}), "dev_envs"),
+    "ssh_deny_str": (json.dumps({**_GOOD_POLICY, "ssh_deny": "scanprod"}), "ssh_deny"),
+    "login_profiles_mixed": (json.dumps({**_GOOD_POLICY, "login_profiles": ["user", 1]}), "login_profiles"),
+    "eco_values_str": (json.dumps({**_GOOD_POLICY, "env_component_only": {"dev2": "alice"}}), "env_component_only"),
+    "eco_list": (json.dumps({**_GOOD_POLICY, "env_component_only": ["dev2"]}), "env_component_only"),
+    "owner_component_list": (json.dumps({**_GOOD_POLICY, "owner_component": ["alice"]}), "owner_component"),
+    "frontend_repo_num": (json.dumps({**_GOOD_POLICY, "frontend_repo": 3}), "frontend_repo"),
+    "base_url_env_null": (json.dumps({**_GOOD_POLICY, "frontend_base_url_env": None}), "frontend_base_url_env"),
+    "pr_base_hint_list": (json.dumps({**_GOOD_POLICY, "pr_base_hint": ["x"]}), "pr_base_hint"),
+    "frontends_list": (json.dumps({**_GOOD_POLICY, "frontends": ["frontend-org"]}), "frontends"),
+    "frontend_port_str": (json.dumps({**_GOOD_POLICY, "frontends": {"frontend-org": {"port": "3001"}}}), "frontends.frontend-org.port"),
+    "frontend_aliases_str": (json.dumps({**_GOOD_POLICY, "frontends": {"frontend-org": {"port": 3001, "aliases": "frontend-enterprise"}}}),
+                             "frontends.frontend-org.aliases"),
+    "frontend_env_list": (json.dumps({**_GOOD_POLICY, "frontends": {"frontend-org": {"port": 3001, "env": ["A=1"]}}}),
+                          "frontends.frontend-org.env"),
+    "bad_regex": (json.dumps({**_GOOD_POLICY, "ssh_deny": ["scanprod|("]}), "not a valid regex"),
+    "misspelt_key": (json.dumps({**_GOOD_POLICY, "never_component": ["backend"]}), "unknown key"),
+    "not_object": ("[]", "JSON object"),
+    "invalid_json": ("{\"dev_envs\": [\"dev1\",]", "not valid JSON"),
+}
+
+
+@test
+def test_dev_policy_schema_rejects_every_wrong_type():
+    assert config.validate_dev_policy(_GOOD_POLICY) is _GOOD_POLICY
+    assert config.validate_dev_policy({}) == {} and config.validate_dev_policy({"_comment": "x"}) == {"_comment": "x"}
+    for name, (content, want) in _BAD_POLICIES.items():
+        try:
+            d = json.loads(content)
+        except ValueError:
+            continue                      # invalid JSON: covered by load_dev_policy below
+        try:
+            config.validate_dev_policy(d)
+        except config.DevPolicyError as e:
+            assert want in str(e), (name, str(e))
+        else:
+            raise AssertionError(f"{name} was accepted")
+    with tempfile.TemporaryDirectory() as d:
+        for name, (content, want) in _BAD_POLICIES.items():
+            p = Path(d) / f"{name}.json"
+            p.write_text(content)
+            try:
+                config.load_dev_policy(str(p))
+            except config.DevPolicyError as e:
+                assert want in str(e) and str(p) in str(e), (name, str(e))
+            else:
+                raise AssertionError(f"{name} was loaded")
+        try:
+            config.load_dev_policy(str(Path(d) / "missing.json"))
+        except config.DevPolicyError as e:
+            assert "cannot read" in str(e)
+        else:
+            raise AssertionError("a missing policy file was loaded")
+
+
+@test
+def test_malformed_dev_policy_fails_closed_in_bot_and_deploy_guard():
+    with tempfile.TemporaryDirectory() as d:
+        db = str(Path(d) / "g.db")
+        cases = {"missing": (None, "cannot read")}
+        for name in ("never_components_str", "eco_values_str", "frontend_aliases_str", "bad_regex", "invalid_json", "misspelt_key"):
+            cases[name] = _BAD_POLICIES[name]
+        for name, (content, want) in cases.items():
+            p = Path(d) / f"{name}.json"
+            if content is not None:
+                p.write_text(content)
+            env = {"WORKBOT_DEV_POLICY": str(p)}
+            out = _py("import bot", env)
+            assert out.returncode != 0 and "refusing to start" in out.stderr and want in out.stderr, (name, out.returncode, out.stderr[-500:])
+            assert "Traceback" not in out.stderr, (name, out.stderr[-500:])
+            g = _guard(env, db)
+            assert g.returncode == 1 and "DevPolicyError" in g.stderr and want in g.stderr, (name, g.returncode, g.stderr)
+            # the modules that apply the policy refuse to import too (no permissive fallback anywhere)
+            for mod in ("targets", "devpolicy", "teammate"):
+                out = _py(f"import {mod}", env)
+                assert out.returncode != 0 and "DevPolicyError" in out.stderr, (name, mod, out.stderr[-300:])
+        # control: the good policy lets the guard claim the slot
+        assert _guard({}, db).returncode == 0
+        assert Store(db).lock_holder("dev1-host:alice") == "A-1"
+
+
+_OWNER_PROBE = r"""
+import asyncio, handoff, slackio
+calls = []
+async def _paged(*a, **k):
+    calls.append(a)
+    return [{"id": "U1", "real_name": "", "profile": {"real_name": "", "display_name": ""}}]
+handoff._paged = _paged
+class St:
+    def kv_get(self, k): return None
+    def kv_set(self, k, v): raise AssertionError("cached an owner")
+class B: store = St()
+io = slackio.SlackIO(B())
+print(asyncio.run(io.owner_id()), asyncio.run(io.is_owner("U1")), asyncio.run(io.is_owner("")), len(calls))
+"""
+
+
+@test
+def test_unset_slack_owner_name_means_no_owner():
+    out = _py(_OWNER_PROBE, {}, drop=("WORKBOT_SLACK_OWNER_NAME", "WORKBOT_SLACK_OWNER"))
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.split() == ["None", "False", "False", "0"], out.stdout   # no users.list lookup, nobody is the owner
+
+
+_MOVE_PROBE = r"""
+import asyncio, config, handoff, jira, prs
+moved = []
+async def move(*a): moved.append(a); return ["moved"]
+jira.move_for_review = move
+async def step_ok(*a, **k): return (handoff.DONE, "ok")
+handoff.step_jira = handoff.step_ready = handoff.step_slack = step_ok
+async def key(*a): return "ABC-1"
+handoff.ticket_key = key
+async def kept(links): return links, []
+handoff.drop_closed = kept
+class St:
+    def pr_urls(self, t): return ["https://github.com/o/r/pull/1"]
+    def add_event(self, *a): pass
+    def kv_json(self, *a): return None
+    def kv_set_json(self, *a): pass
+links, res = asyncio.run(handoff.run_handoff(St(), "ABC-1"))
+print(config.JIRA_REVIEW_MOVE, repr(config.JIRA_REVIEWER_ID), res["move"][0] == handoff.SKIPPED, "WORKBOT_JIRA_REVIEWER_ID" in res["move"][1], len(moved))
+"""
+
+
+@test
+def test_unset_jira_reviewer_skips_the_handoff_move():
+    out = _py(_MOVE_PROBE, {"WORKBOT_JIRA_REVIEW_MOVE": "1"}, drop=("WORKBOT_JIRA_REVIEWER_ID",))
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.split() == ["True", "''", "True", "True", "0"], out.stdout
+    out = _py(_MOVE_PROBE, {"WORKBOT_JIRA_REVIEW_MOVE": "1"})                  # control: with a reviewer the move runs
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.split() == ["True", "'000000:test-reviewer'", "False", "False", "1"], out.stdout
+
+
+@test
+def test_gh_accounts_match_case_insensitively():
+    import teammate
+    assert prs.ACCOUNTS_LC == {"alex-work", "alex-personal"}
+    assert teammate._gh_ok(["gh", "auth", "switch", "--user", "Alex-Work"])
+    assert not teammate._gh_ok(["gh", "auth", "switch", "--user", "someone-else"])
+    out = _py("import prs; print(sorted(prs.ACCOUNTS_LC))", {"WORKBOT_GH_ACCOUNTS": "Alex-Work, ALEX-personal"})
+    assert out.stdout.split() == ["['alex-personal',", "'alex-work']"], (out.stdout, out.stderr)
+    old = prs._gh_read
+
+    async def fake(args):
+        return json.dumps({"state": "OPEN", "reviews": [{"state": "COMMENTED", "author": {"login": "ALEX-WORK"}}],
+                           "comments": [{"author": {"login": "Alex-Personal"}}, {"author": {"login": "robin"}}]})
+    prs._gh_read = fake
+    try:
+        assert asyncio.run(prs.slack_view("https://github.com/o/r/pull/1"))["feedback"] == 1   # only robin's comment
+    finally:
+        prs._gh_read = old
+
+
+
+@test
+def test_empty_env_values_mean_the_default():
+    code = ("import config; print(config.CHAT, config.QUIT_HOUR, config.START_HOUR, config.RESTORE_TIMEOUT, config.SLACK_TARGET, "
+            "config.JIRA_REVIEW_MOVE, repr(config.JIRA_REVIEW_STATUS), 'currentUser()' in config.JQL)")
+    empty = {k: "" for k in ("WORKBOT_CHAT", "WORKBOT_QUIT_HOUR", "WORKBOT_START_HOUR", "WORKBOT_RESTORE_TIMEOUT", "WORKBOT_SLACK_TARGET",
+                             "WORKBOT_JIRA_REVIEW_MOVE", "WORKBOT_JIRA_REVIEW_STATUS", "WORKBOT_JQL")}
+    out = _py(code, empty)
+    assert out.stdout.split() == ["telegram", "17", "9", "1200", "channel", "False", "'PR", "Reviewing'", "True"], (out.stdout, out.stderr)
+    for val, want in (("1", "True"), ("on", "True"), ("YES", "True"), ("0", "False"), ("maybe", "False"), ("2", "False")):
+        out = _py("import config; print(config.JIRA_REVIEW_MOVE)", {"WORKBOT_JIRA_REVIEW_MOVE": val})
+        assert out.stdout.strip() == want, (val, out.stdout, out.stderr)
+
 
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
