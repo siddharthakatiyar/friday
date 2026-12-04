@@ -196,7 +196,7 @@ After a successful turn ending in `review|pr_open|done`, `Learner.schedule(tid)`
 
 ### 2.23 `targets.py` (158 lines): deploy targets
 
-Reads `<WORKBOT_DEPLOY_DIR>/config/{hosts,components,api-testing}.json` (mtime-cached; default deploy dir `<WORKBOT_CWD>/deploy-scripts`) and the optional dev policy JSON named by `WORKBOT_DEV_POLICY` (keys: `dev_envs`, `never_components`, `env_component_only`, `owner_component`, `ssh_deny`, `login_profiles`, `frontend_repo`, `frontends` with `port`/`edition`/`aliases`/`api_host`/`env`, `frontend_base_url_env`, `pr_base_hint`; documented in the module docstring and the README). Without a policy no env is dev, so nothing is auto-allowed and every deploy target is refused. `normalize_target(raw)` accepts `<env>:<component>`, `<env>/<component>`, canonical `<ssh alias>:<services>`, or a configured frontend name or alias `[:port]`. Canonical forms: `<ssh_alias>:<compose services joined by +>` and `<frontend>:<port>`. `component_allowed` refuses envs outside `dev_envs`, `never_components` (also when named in a component's services/containers) and, on `env_component_only` envs, unlisted components. `predict_targets(repos)` (used by the scheduler conflict check), `target_to_component` (used by restore-to-main), `example_targets` (prompt examples), `dev_api_hosts`, `dev_ssh_aliases`. Imports only `config` and the stdlib because `deploy_guard.py` imports it.
+Reads `<WORKBOT_DEPLOY_DIR>/config/{hosts,components,api-testing}.json` (mtime-cached; default deploy dir `<WORKBOT_CWD>/deploy-scripts`) and the optional dev policy JSON named by `WORKBOT_DEV_POLICY` (keys: `dev_envs`, `never_components`, `env_component_only`, `owner_component`, `ssh_deny`, `login_profiles`, `frontend_repo`, `frontends` with `port`/`edition`/`aliases`/`api_host`/`env`, `frontend_base_url_env`, `pr_base_hint`; documented in the module docstring and the README). Without a policy no env is dev, so nothing is auto-allowed, every deploy target is refused and `dev_api_hosts()` is empty (api-testing.json is ignored). The policy is validated by `config.validate_dev_policy` (types of every key, `ssh_deny` regexes compile, no unknown keys except `_comment`-style ones); a set but missing/invalid file raises `config.DevPolicyError` on import, so `bot.py` exits with "refusing to start: ..." and `deploy_guard.py` exits 1. `normalize_target(raw)` accepts `<env>:<component>`, `<env>/<component>`, canonical `<ssh alias>:<services>`, or a configured frontend name or alias `[:port]`. Canonical forms: `<ssh_alias>:<compose services joined by +>` and `<frontend>:<port>`. `component_allowed` refuses envs outside `dev_envs`, `never_components` (also when named in a component's services/containers) and, on `env_component_only` envs, unlisted components. `predict_targets(repos)` (used by the scheduler conflict check), `target_to_component` (used by restore-to-main), `example_targets` (prompt examples), `dev_api_hosts`, `dev_ssh_aliases`. Imports only `config` and the stdlib because `deploy_guard.py` imports it.
 
 ### 2.24 `trailer.py` (33 lines)
 
@@ -244,7 +244,7 @@ Text only: `work_rules()` (the system-prompt addition for task agents), `initial
 
 ### 3.1 SQLite tables (`db.py`, `SCHEMA`)
 
-Only five tables exist. (The README mentions `seen_prs` and `error_sigs`; they are not in the code.)
+Only five tables exist.
 
 **`tasks`**
 
@@ -644,7 +644,7 @@ Environment is read in `config.py` (with `.env` loaded first through `setdefault
 | `WORKBOT_GH_ALT_USER` | first of `WORKBOT_GH_ACCOUNTS` | Account named in the ship prompt for "Repository not found". |
 | `WORKBOT_GH_ORG` | empty | GitHub org of the work repos (prompt wording only). |
 | `WORKBOT_DEPLOY_DIR` | `<WORKBOT_CWD>/deploy-scripts` | deploy-scripts checkout (`deploy.sh`, `list.sh`, `login.sh`, `config/*.json`). |
-| `WORKBOT_DEV_POLICY` | empty | Path of the dev policy JSON (2.23); empty = nothing is auto-allowed and no deploy target is accepted. |
+| `WORKBOT_DEV_POLICY` | empty | Path of the dev policy JSON (2.23); empty = nothing is auto-allowed and no deploy target is accepted; set but missing or malformed = the bot refuses to start and `deploy_guard.py` denies. |
 | `WORKBOT_TASK`, `WORKBOT_DB`, `WORKBOT_DEPLOY_GUARD` | set by the bot per agent session | Passed to every agent/teammate process: task id, DB path, path of `deploy_guard.sh`. Read by `deploy_guard.py` (and the external Stop hook). |
 
 Other: `GH_PROMPT_DISABLED=1` is set for every `gh` call; `GH_TOKEN` is set per call for the alternate-account retry. Files that act as switches: `FORCE_ON`, `FORCE_OFF` in the repo root.
@@ -762,12 +762,10 @@ Sections (comment banners) in order: db; routing; trailer; PR watcher; gate; dev
 ## 11. Discrepancies and gotchas found while reading the code
 
 1. **(Fixed 2026-12-04, `bot.py` `handed_off`.)** With `WORKBOT_SLACK_PR_POST` off the Slack step is `skipped`, and `handed_off` used to require it to be `done`, so an agent's "done" on a task with PRs was always forced back to `pr_open`. Now, with the Slack post off, a hand-off counts as finished when the `ready` step ran and no step failed; with the post on, only a sent Slack post counts. Test: `test_handed_off_without_slack_post_means_all_steps_ran_and_none_failed`.
-2. README says the DB has `seen_prs` and `error_sigs`; only `tasks, events, kv, deploy_locks, msg_map` exist.
-3. README says the portal refreshes every 10 s; `portal.html` polls every 3 s (the inline fallback `PAGE` polls every 10 s). README also omits `/jira`, `/api/jira*`, `/trace`, `/api/trace`, `/api/act`.
-4. `repoguard.tool_repos/bash_write_repos` are dead code in production; `bot.py` imports `repoguard` without using it. There is no mid-task repo check.
-5. `kv triage_date` is written but never read. `state/workbot.sock` exists on disk but no code references it.
-6. `devpolicy` and the safety statements in the README ("no prod access") are prompt/allow-list conventions; under `bypassPermissions` any non-gated command runs, including `git push --force` and `gh api` writes (the README states this is intentional).
-7. `team_rules()` lists 23 tools; the server exposes 24 (`handoff_task` is not in the prompt text).
-8. Restore-to-main runs only from `release_task` (Tested, Done, Skip, Ship, merge, or all PRs merged), not when the agent calls `release_deploy` or the owner uses `/release`.
-9. In Slack mode, bot messages are posted at top level of the DM, not inside the assistant thread. `SlackChat.edit` only re-renders the first 2800-char chunk of a long message.
-10. (Fixed.) The tests used to depend on the local time of day (10.2).
+2. `repoguard.tool_repos/bash_write_repos` are dead code in production; `bot.py` imports `repoguard` without using it. There is no mid-task repo check.
+3. `kv triage_date` is written but never read. `state/workbot.sock` exists on disk but no code references it.
+4. `devpolicy` and the safety statements in the README ("no prod access") are prompt/allow-list conventions; under `bypassPermissions` any non-gated command runs, including `git push --force` and `gh api` writes (the README states this is intentional).
+5. `team_rules()` lists 23 tools; the server exposes 24 (`handoff_task` is not in the prompt text).
+6. Restore-to-main runs only from `release_task` (Tested, Done, Skip, Ship, merge, or all PRs merged), not when the agent calls `release_deploy` or the owner uses `/release`.
+7. In Slack mode, bot messages are posted at top level of the DM, not inside the assistant thread. `SlackChat.edit` only re-renders the first 2800-char chunk of a long message.
+8. (Fixed.) The tests used to depend on the local time of day (10.2).

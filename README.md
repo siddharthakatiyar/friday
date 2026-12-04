@@ -134,12 +134,12 @@ already in the environment win. Nothing that names a person, company, account or
 | `WORKBOT_GH_ALT_USER` | first account | account for "Repository not found" retries / the ship prompt |
 | `WORKBOT_GH_ORG` | empty | GitHub org of the work repos (prompt wording) |
 | `WORKBOT_DEPLOY_DIR` | `<WORKBOT_CWD>/deploy-scripts` | deploy-scripts checkout |
-| `WORKBOT_DEV_POLICY` | empty | path of the dev policy JSON; empty = nothing auto-allowed, no deploy targets |
+| `WORKBOT_DEV_POLICY` | empty | path of the dev policy JSON; empty = nothing auto-allowed, no deploy targets; set but missing/invalid = the bot refuses to start |
 | `WORKBOT_RESTORE_BRANCH` / `WORKBOT_RESTORE_TIMEOUT` | `main` / `1200` | branch redeployed after a slot is released (empty disables) |
 | `WORKBOT_SLACK_BOT_TOKEN` / `WORKBOT_SLACK_APP_TOKEN` | empty | Slack bot (`xoxb-`) and app-level Socket Mode (`xapp-`) tokens |
 | `WORKBOT_SLACK_OWNER` / `WORKBOT_SLACK_OWNER_NAME` | empty | your Slack user id, or your Slack name to look it up (no match = nobody is owner) |
 | `WORKBOT_SLACK_REVIEWER` / `WORKBOT_SLACK_REVIEWER_NAME` | empty | hand-off reviewer id or name |
-| `WORKBOT_SLACK_BOT_NAME` | `<owner> (bot)` | display name of the bot's hand-off posts |
+| `WORKBOT_SLACK_BOT_NAME` | `<WORKBOT_OWNER_NAME> (bot)`, or `workbot` if that is unset | display name of the bot's hand-off posts |
 | `WORKBOT_SLACK_CHANNEL`, `WORKBOT_SLACK_TARGET`, `WORKBOT_SLACK_PR_POST` | empty, `channel`, `0` | hand-off ping |
 | `WORKBOT_MENTION_POLL` | `300` | Slack mention scan interval (`0` = off) |
 | `WORKBOT_LEARN` | `1` | write lessons to `state/notes` after tasks |
@@ -177,6 +177,12 @@ The policy file says which of those envs are dev and what may be touched there; 
 `docker compose restart|up|build` must name it); `ssh_deny` adds regexes refused in remote commands (`prod` always is);
 `frontends` are the local `next dev` servers (fixed port, the API host they must point at, pinned env values). Deploy targets are
 `<env>:<component>` or a frontend name; one task holds a target at a time (the **deploy lock**).
+
+The file is checked when the bot starts: every key above has the type shown (lists of strings, `{env: [component]}`,
+`{name: {port: <int>, ...}}`, strings), every `ssh_deny` entry must compile as a regex, and unknown keys are refused (keys
+starting with `_` are comments). A file that is missing, not JSON or off-schema stops the bot with the reason and makes the
+deploy guard refuse every deploy; it is never read as a looser policy. Without `WORKBOT_DEV_POLICY` the hosts in
+`api-testing.json` are not trusted either: no dev API may be curled or screenshotted.
 
 ## Commands
 
