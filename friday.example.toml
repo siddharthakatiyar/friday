@@ -38,6 +38,13 @@ learn = true                  # write lessons to state/notes after tasks
 executor = "local_claude"     # only local_claude exists today (Claude Agent SDK on this machine)
 model = "claude-sonnet-5-5"
 effort = "high"               # low | medium | high | xhigh | max
+# Small direct API calls (lesson notes today) go to the provider's API instead of a Claude CLI session. Off by default.
+# The keys are secrets and stay in .env: ANTHROPIC_API_KEY, DEEPSEEK_API_KEY. Never put them here.
+api_calls = false
+api_provider = "anthropic"    # anthropic | deepseek
+api_anthropic_model = "claude-haiku-5-5"
+api_deepseek_model = "deepseek-chat"
+api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x to write; see docs/ARCHITECTURE.md)
 
 [chat]
 adapter = "telegram"          # telegram | slack (friday/chat/registry.py)

@@ -214,7 +214,17 @@ Keeps the Mac awake with the lid closed via `sudo -n pmset -a disablesleep 1|0` 
 
 ### 2.26b `friday/availability.py`
 
-`State`, `Signal`, `Record`, `SignalParser` (`from_event`, `from_outcome`), `StatusEventParser`, `ClaudeParser`, `register_parser`/`parser_for`, and `Availability(store, clock, rng)` with `observe`, `blocked_until`, `may_probe`, `begin_probe`, `finish_probe`, `mark_available`, `request_probe`, `records`, `clear`. See section 4.10. Time and randomness are injected for tests.
+`State`, `Signal`, `Record`, `SignalParser` (`from_event`, `from_outcome`), `StatusEventParser`, `ClaudeParser`, `HttpApiParser` (`from_http(status, headers, body, now)`) with `AnthropicApiParser` and `DeepSeekParser`, `register_parser`/`parser_for`, and `Availability(store, clock, rng)` with `observe`, `blocked_until`, `may_probe`, `begin_probe`, `finish_probe`, `mark_available`, `request_probe`, `records`, `clear`. See section 4.10. Time and randomness are injected for tests.
+
+### 2.26c `friday/llmapi.py`
+
+Small direct API calls (classification, summaries, titles) that skip the Claude CLI session. Off by default: `[providers] api_calls = false`. Keys are read from the environment only (`ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, from `.env`), never from `friday.toml`, and are never logged, stored or put in an error message.
+
+- `AnthropicClient` / `DeepSeekClient`: build a request and parse a response; no I/O. `SmallCalls(store, avail, cfg, env=, transport=, clock=)` does the I/O: `complete(purpose, prompt, system=, context=, task_id=, ...)` and `complete_json(...)`; `ready()` is the cheap "enabled, key set, provider not waiting" check. Failures raise `ApiUnavailable` (nothing sent) or `ApiError`; callers fall back to the CLI path.
+- **Prompt caching.** Requests are laid out most-stable-first (roadmap 7.5): `system` (a `cache_control` breakpoint), an optional `context` block that repeats across calls (a second breakpoint), then the volatile `prompt` with no breakpoint. TTL is `api_cache_ttl` (`5m` default: writes 1.25x input, reads 0.1x; `1h`: writes 2x). `choose_ttl(gap_s, expected_calls)` is the rule: 5m inside the default window, 1h only past 5 minutes with 3 or more reusing calls, none for a long wait on a human. DeepSeek caches the prefix automatically; no markers are sent, and `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` are recorded as cache-read / uncached input.
+- **Accounting.** One `api_calls` row per call (also failed ones, `ok = 0`): provider, model, purpose, task id, uncached input, output, cache-write and cache-read tokens, latency, estimated cost (prices in `llmapi.py` are estimates; the provider's invoice is the truth). `Store.api_usage(since, until)` totals per provider/model with the cache-hit ratio (cache reads over all input); `/status` shows today's line, and the cost is added to the day's spend.
+- **Availability.** A failed response goes to `AnthropicApiParser` (`anthropic_api`) or `DeepSeekParser` (`deepseek`) in `friday/availability.py`: 429 / 529 / 503 are LIMITED (with `retry-after`, seconds or HTTP date, as the reset; else backoff), "credit balance is too low" / 402 "Insufficient Balance" are CREDITS_EXHAUSTED. Both are separate pools from the CLI's `claude` subscription window. While a provider waits, `complete` refuses without sending. Network errors and 401/400 are not limits.
+- **Used in one place:** `Learner._reflect_llm` (lesson notes after a task) makes one direct call when `api_calls` is on, a key is set and the provider is free, and otherwise, or on any failure, runs the Claude CLI query as before. To use it elsewhere: `await bot.small.complete_json("purpose", prompt, system=...)` after `bot.small.ready()`.
 
 ### 2.27 `friday/wakeup.py` (82 lines) and `scripts/wakeup.sh`
 
@@ -273,6 +283,8 @@ Six tables: the five below, plus `sessions` (provider pin per session id).
 Index `tasks_status`. `update()` rejects unknown fields (`_FIELDS`). Constants: `CLOSED = ("done","skipped")`; `NO_RETRIAGE` = every status except `triaged`, `error`; `open_tasks()` = not done/skipped/triaged.
 
 **`sessions`** (`session_id` PK, `task_id`, `provider`, `model`, `created_at`): one row per agent session, inserted once (`INSERT OR IGNORE`) when the session id is stored. A later resume that mints a new id adds a row; it does not change the task's pinned provider/model, and it does not update the old row. Backfilled from `tasks.session_id` on migrate.
+
+**`api_calls`** (`id` autoinc, `ts`, `provider`, `model`, `purpose`, `task_id`, `input_tokens`, `output_tokens`, `cache_write_tokens`, `cache_read_tokens`, `latency_ms`, `cost_usd`, `ok`, `error` max 300), index `ts`. One row per direct API call (section 2.26c), including failed ones. `Store.api_usage()` aggregates it.
 
 **`events`** (`id` autoinc, `task_id`, `ts`, `kind`, `text` max 4000), indexes `(task_id,id)` and `ts`. Kinds in use: `turn` (`<kind> -> <status>: <text>`), `note`, `error`, `question`, `answer` (`(chat) ...`, `(choice) ...`), `approval`, `pr`, `progress`. The portal builds "steps" from `answer` and `turn` events; the digest counts `turn` events.
 

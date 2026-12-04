@@ -66,6 +66,7 @@ RL_PAUSE_UTIL = 0.95                                              # pause new tu
 # Provider pinning defaults ([providers]): a task pins the executor's provider and model when it starts. Only local_claude exists today.
 MODEL = _S.providers.model
 EFFORT = _S.providers.effort
+API_CALLS = _S.providers.api_calls                 # small calls go straight to the provider API (off by default)
 EXECUTOR = _S.providers.executor                      # which Executor runs a task session
 JQL = _S.jira.jql                                     # which Jira tickets the 09:00 triage looks at
 ASK_TIMEOUT = 4 * 3600
