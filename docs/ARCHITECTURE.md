@@ -99,9 +99,11 @@ Imports every other module. Key pieces:
 - Live progress: `live_start`, `live_loop`, `live_edit`, `live_stop`, `live_text`, `progress_command`, `show_trace`.
 - Housekeeping/lifecycle: `morning_housekeeping`, `housekeeping_callback`, `morning_routine`, `housekeeping` (30 s tick), `recover`, `run`, `attach_session`, `attach_when_free`, `offer_sessions`, `ensure_attached_repos`, `park_for_job`, `check_job`, `job_watch`, `should_quit`.
 
-### 2.2 `friday/config.py` (273 lines)
+### 2.2 `friday/config.py` and `friday/settings.py`
 
-Loads `.env` from the repo root (`HOME = Path(__file__).resolve().parent.parent`, or the file named by `WORKBOT_ENV_FILE`) into `os.environ` with `setdefault` (existing environment wins), creates `state/` and `logs/` at the repo root, defines all settings (section 8), `setup_logging()` (called only from `friday.bot.main`), and `short(text, n)`. It also holds the identity and workspace settings (owner name, company, Jira project/site/board, GitHub accounts, deploy dir) and helpers derived from them (`owner_cap`, `owner_intro`, `example_ticket`, `tilde`, `claude_project_dir`), and `load_dev_policy()` (the optional JSON dev policy, see 2.23). Imported by nearly everything. Importing it has no network or logging side effects.
+`friday/settings.py` is the policy schema: frozen dataclasses (`Owner`, `Workspace`, `Dev`, `Runtime`, `Providers`, `Chat` with `Telegram` and `Slack`, `Jira`, `Github`) and `load_settings(environ, home)`. It reads `friday.toml` (`FRIDAY_CONFIG=<path>`, `off`, or `<repo>/friday.toml`), rejects unknown keys and wrong types with the key named (`SettingsError`), and for every key the file leaves out falls back to the legacy `WORKBOT_*` variable (same parsing as before). Each legacy variable that is set adds one entry to `Settings.notes`; `config.setup_logging()` logs them once. Secrets (`TELEGRAM_BOT_TOKEN`, the two Slack tokens) are not part of it. A broken file makes importing `config` exit with "refusing to start" (so `deploy_guard.py` denies too). The field table `_FIELDS` is the single list of keys, their types, ranges and legacy variables.
+
+`friday/config.py` loads `.env` from the repo root (`HOME = Path(__file__).resolve().parent.parent`, or the file named by `WORKBOT_ENV_FILE`) into `os.environ` with `setdefault` (existing environment wins), calls `settings.load_settings`, creates `state/` and `logs/` at the repo root, exposes the settings as the module constants everything imports (section 8; derived values such as `OWNER_NAME`, `SLACK_BOT_NAME`, `GH_ALT_USER`, `JIRA_BOARD_JQL`, `DEPLOY_DIR` stay computed here), including `ALLOWED_REPOS` and `ALLOWED_PATHS` (enforced in `Bot.propose_plan` and `check_send_path`), `setup_logging()` (called only from `friday.bot.main`), and `short(text, n)`. It also holds the identity and workspace settings (owner name, company, Jira project/site/board, GitHub accounts, deploy dir) and helpers derived from them (`owner_cap`, `owner_intro`, `example_ticket`, `tilde`, `claude_project_dir`), and `load_dev_policy()` (the optional JSON dev policy, see 2.23). Imported by nearly everything. Importing it has no network or logging side effects.
 
 ### 2.3 `friday/db.py` (336 lines)
 
@@ -500,6 +502,8 @@ Non-draft `gh pr create` outside a ship turn; `gh pr merge`; `gh pr close`; `gh 
 
 ### 6.1 Shared interface (what `friday/bot.py` calls on `self.tg`)
 
+The interface is `friday.chat.base.ChatAdapter` (a runtime-checkable `Protocol`). `Bot.__init__` builds the adapter with `friday.chat.registry.build(config.CHAT, bot)`; the registry maps a name to a `"module:factory"` string (`telegram` -> `tgapi.make_adapter`, `slack` -> `slackchat.make_adapter`) and imports it lazily, so `friday.settings` can validate `chat.adapter` without loading any chat code. `registry.register(name, "pkg.mod:factory")` adds another.
+
 | Method | Telegram (`tgapi.Telegram`) | Slack (`slackchat.SlackChat`) |
 |---|---|---|
 | `send_ids(text, buttons) -> list[int]` | Chunks via `tgformat.html_chunks`, HTML parse mode, falls back to plain text when Telegram rejects entities; `disable_web_page_preview`; inline keyboard on the last chunk. | `to_mrkdwn`, `chunks` (2800 chars), one `chat.postMessage` per chunk into the owner DM, `unfurl_links/media` off; Block Kit `blocks_for` only on the last chunk. Returns `ts_to_id(ts)` values. |
@@ -594,9 +598,11 @@ Progress math: `active_ms` (kv, plus the in-flight turn) and `eta = active * (10
 
 ## 8. Environment variables, files and constants
 
-Environment is read in `friday/config.py` (with `.env` loaded first through `setdefault`) except where noted. Values of secrets are never shown.
+Policy settings are read from `friday.toml` (section 2.2, schema in `friday/settings.py`, example in `friday.example.toml`). The `WORKBOT_*` variables in 8.1 are the **deprecated** fallback for the same keys (one deprecation note per variable in use); `.env` is loaded first through `setdefault`. Secrets (`TELEGRAM_BOT_TOKEN`, `WORKBOT_SLACK_BOT_TOKEN`, `WORKBOT_SLACK_APP_TOKEN`) are environment-only. `FRIDAY_CONFIG` names the toml file (or `off`). Values of secrets are never shown.
 
 ### 8.1 Environment variables
+
+The toml key that replaces each variable is in the README table (`friday.toml` section) and `friday/settings.py` (`_FIELDS`).
 
 | Name | Default | Meaning |
 |---|---|---|
@@ -743,11 +749,11 @@ The teammate's own built-in tools are `Read`, `Grep`, `Glob`, `Bash` under the g
 
 ## 10. Tests
 
-### 10.1 `tests/test_offline.py` (145 `@test` functions)
+### 10.1 `tests/test_offline.py` (158 `@test` functions)
 
-Runs as a script: `uv run python tests/test_offline.py`. The `@test` decorator executes each test immediately at import time (sync or `asyncio.run`), records `ok`/`FAIL` with a traceback, and the file ends with `N passed, M failed` and exit code 1 on any failure. No network, no real agent sessions: `FakeTG`, `FakeClient`/`QueueClient` (scripted SDK clients), `FakeSlack` (patches `handoff.slack_call`), `FakeVoiceTG`, temp dirs and temp DBs. Environment set before imports: a hermetic fixture (a temp workspace with a fake `deploy-scripts/config`, a dev policy with neutral names, `WORKBOT_ENV_FILE=/dev/null` so the checkout's `.env` is never read, every other `WORKBOT_*` variable removed), fake Telegram token, chat id 1, `WORKBOT_ALWAYS_ON=0` (older tests describe the 09:00-17:00 behaviour; always-on tests set `b.always_on` explicitly). `config.RESTORE_BRANCH = ""` and `b.run_deploy` is stubbed so nothing deploys; `prs.merge_state` is stubbed so nothing reaches `gh`; `JIRA_REVIEW_MOVE = False` by default.
+Runs as a script: `uv run python tests/test_offline.py`. The `@test` decorator executes each test immediately at import time (sync or `asyncio.run`), records `ok`/`FAIL` with a traceback, and the file ends with `N passed, M failed` and exit code 1 on any failure. No network, no real agent sessions: `FakeTG`, `FakeClient`/`QueueClient` (scripted SDK clients), `FakeSlack` (patches `handoff.slack_call`), `FakeVoiceTG`, temp dirs and temp DBs. Environment set before imports: a hermetic fixture (a temp workspace with a fake `deploy-scripts/config`, a dev policy with neutral names, `WORKBOT_ENV_FILE=/dev/null` so the checkout's `.env` is never read, `FRIDAY_CONFIG=off` so a real `friday.toml` is never read, every other `WORKBOT_*` variable removed), fake Telegram token, chat id 1, `WORKBOT_ALWAYS_ON=0` (older tests describe the 09:00-17:00 behaviour; always-on tests set `b.always_on` explicitly). `config.RESTORE_BRANCH = ""` and `b.run_deploy` is stubbed so nothing deploys; `prs.merge_state` is stubbed so nothing reaches `gh`; `JIRA_REVIEW_MOVE = False` by default.
 
-Sections (comment banners) in order: db; routing; trailer; PR watcher; gate; dev auto-allow; deploy locks; v4 (repoguard, plan/multi-repo, parallel scheduler, working-hours gate, usage limit, network failure, parked turns); v4 stage B (triage cards, morning housekeeping, README/.env.example checks); bypass mode; `/attach`; the conversational teammate (snapshot, routing, tools, guard, options/hook, typing/batching/resume, cost, restore-to-main); always-on; single-writer guard, resume leaf, empty turns, background jobs; cost baselines and running markers; `tgformat` and Telegram HTML send; live progress; portal (ETA math, HTTP auth, busy port); hand-off; Slack (post records, status sync, reactions, upload, assistant thread, `SlackChat`, `SlackIO` event filtering/access control/slash/mirroring/socket backoff and no secret in logs); Slack mentions and trace; steps and dashboard actions; gh account retry; learn; job_wait; steering. `test_readme_and_env_example` asserts README and `.env.example` mention certain settings, so doc edits there can fail tests.
+Sections (comment banners) in order: db; routing; trailer; PR watcher; gate; dev auto-allow; deploy locks; v4 (repoguard, plan/multi-repo, parallel scheduler, working-hours gate, usage limit, network failure, parked turns); v4 stage B (triage cards, morning housekeeping, README/.env.example checks); bypass mode; `/attach`; the conversational teammate (snapshot, routing, tools, guard, options/hook, typing/batching/resume, cost, restore-to-main); always-on; single-writer guard, resume leaf, empty turns, background jobs; cost baselines and running markers; `tgformat` and Telegram HTML send; live progress; portal (ETA math, HTTP auth, busy port); hand-off; Slack (post records, status sync, reactions, upload, assistant thread, `SlackChat`, `SlackIO` event filtering/access control/slash/mirroring/socket backoff and no secret in logs); Slack mentions and trace; steps and dashboard actions; gh account retry; learn; job_wait; steering; executor seam; `friday.toml` (schema, env fallback and notes, invalid config, adapter registry, allowed repos/paths). `test_readme_and_env_example` asserts README and `.env.example` mention certain settings, so doc edits there can fail tests.
 
 ### 10.2 Time of day
 

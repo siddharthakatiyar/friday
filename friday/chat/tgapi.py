@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from friday import config
 from friday.chat import tgformat
 
 log = logging.getLogger("workbot")
@@ -154,3 +155,8 @@ class Telegram:
         if offset is not None:
             params["offset"] = offset
         return await self.call("getUpdates", **params) or []
+
+
+def make_adapter(bot: Any) -> Telegram:
+    """Registry factory (friday.chat.registry): the token comes from .env, the chat id from friday.toml."""
+    return Telegram(config.TOKEN, config.CHAT_ID)

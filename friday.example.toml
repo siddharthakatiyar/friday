@@ -1,0 +1,76 @@
+# friday.toml: policy for your F.R.I.D.A.Y. Copy to friday.toml (next to pyproject.toml, or point FRIDAY_CONFIG at it).
+# Secrets do NOT go here: bot tokens stay in .env (TELEGRAM_BOT_TOKEN, WORKBOT_SLACK_BOT_TOKEN, WORKBOT_SLACK_APP_TOKEN).
+# Every key is optional; the value shown is the default (placeholders where there is none). An unknown key or a value of the
+# wrong type stops the bot at startup. A key left out falls back to its legacy WORKBOT_* variable (deprecated, one note each).
+
+[owner]
+name = "Alex"                 # how prompts and messages name you ("" = "the owner")
+role = "backend engineer"     # "" = "software engineer"
+company = "Acme"              # named in prompts ("" = none)
+
+[workspace]
+dir = "~/code"                # every repo the agents work in, and their cwd
+allowed_repos = []            # repo directory names a plan may change; [] = any repo under dir
+allowed_paths = []            # extra directories files may be sent from, besides dir, your home and the temp dir
+
+[dev]
+deploy_dir = ""               # deploy-scripts checkout ("" = <workspace.dir>/deploy-scripts)
+policy_file = ""              # dev policy JSON (README "Dev policy file"); relative paths resolve against this file
+restore_branch = "main"       # redeployed after a dev slot is released with no waiter ("" disables)
+restore_timeout = 1200        # seconds allowed for that deploy
+
+# Or give the dev policy inline instead of policy_file (same keys as the JSON file; set one or the other, not both):
+# [dev.policy]
+# dev_envs = ["dev1", "dev2"]
+# never_components = ["shared-db"]
+# owner_component = "api"
+# login_profiles = ["user"]
+
+[runtime]
+always_on = true              # false = 09:00-17:00 hours
+quit_hour = 17
+start_hour = 9
+parallel = 0                  # concurrent task sessions; 0 = no limit
+portal_port = 47821           # 127.0.0.1 only
+learn = true                  # write lessons to state/notes after tasks
+
+[providers]                   # pinned onto a task and its sessions when it starts
+executor = "local_claude"     # only local_claude exists today (Claude Agent SDK on this machine)
+model = "claude-sonnet-5-5"
+effort = "high"               # low | medium | high | xhigh | max
+
+[chat]
+adapter = "telegram"          # telegram | slack (friday/chat/registry.py)
+
+[chat.telegram]
+chat_id = 123456789           # your numeric Telegram user id; the only chat served (0 = unset)
+
+[chat.slack]
+owner_id = "U00000000"        # your Slack user id, or owner_name to look it up
+owner_name = ""               # case-insensitive
+reviewer_id = ""
+reviewer_name = ""
+bot_name = ""                 # "" = "<owner.name> (bot)", or "workbot"
+custom_name = true            # needs chat:write.customize
+handoff_channel = ""          # "#dev-prs" or a channel id
+handoff_target = "channel"    # channel | dm
+pr_post = false               # hand-off posts a link-free ping
+test_notes = false            # upload <TID>-testing.md in the hand-off thread
+mention_poll_seconds = 300    # 0 = off
+mention_backfill_hours = 2.0
+
+[jira]
+project = "ABC"               # examples and the default board query
+jql = "assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC"   # 09:00 triage
+board_jql = ""                # the portal's /jira page ("" = project + your tickets)
+site = "https://your-site.atlassian.net"
+board_column = ""             # part of your board column's status name
+poll_seconds = 300
+review_move = false           # hand-off moves the ticket to review_status and assigns reviewer_id
+review_status = "PR Reviewing"
+reviewer_id = ""
+
+[github]
+accounts = ["alex-work"]      # your own gh accounts (their reviews are not "feedback")
+alt_user = ""                 # "" = first of accounts
+org = "acme"                  # named in prompts only

@@ -1,0 +1,421 @@
+"""`friday.toml`: the typed schema and loader for everything that is policy rather than code or a secret.
+
+The core never names a person, company, account, host or repo; the owner's values live in `friday.toml`. Secrets (bot tokens)
+stay in `.env`. Where the file is looked for:
+
+  * `FRIDAY_CONFIG=<path>`  explicit file; missing or unreadable is an error
+  * `FRIDAY_CONFIG=off`     never read a file (the offline tests use this)
+  * unset                   `<checkout>/friday.toml` if it exists
+
+Without a file every value comes from the legacy `WORKBOT_*` variables (and `TELEGRAM_CHAT_ID`) exactly as before, and each
+legacy variable that is set produces one deprecation note. With a file, a key it sets wins; a key it leaves out still falls
+back to its legacy variable (with the same note), so a move to `friday.toml` can be done one key at a time.
+
+Importing this module has no side effects. A bad file raises `SettingsError`; callers must not fall back to a default.
+Notes are collected, not logged, because logging is not set up when `config` is imported: `Settings.notes` is logged once by
+`config.setup_logging()`.
+"""
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from friday.chat import registry as chat_registry
+from friday.executors import KNOWN_EXECUTORS
+
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+HANDOFF_TARGETS = ("channel", "dm")
+DEFAULT_FILENAME = "friday.toml"
+
+
+class SettingsError(ValueError):
+    """friday.toml (or a legacy variable standing in for it) is unreadable or malformed. Never caught into a default."""
+
+
+# ───────────────────────────── the typed schema ─────────────────────────────
+
+@dataclass(frozen=True)
+class Owner:
+    name: str = ""            # how prompts and messages name the owner ("" = "the owner")
+    role: str = ""            # "" = "software engineer"
+    company: str = ""         # team/company named in prompts ("" = none)
+
+
+@dataclass(frozen=True)
+class Workspace:
+    dir: str = "~/code"                                   # every repo the agents work in, and their cwd
+    allowed_repos: tuple[str, ...] = ()                   # repo directory names a plan may touch; () = any repo in dir
+    allowed_paths: tuple[str, ...] = ()                   # extra directories files may be sent from (on top of dir, home, tmp)
+
+
+@dataclass(frozen=True)
+class Dev:
+    deploy_dir: str = ""                                  # deploy-scripts checkout ("" = <workspace.dir>/deploy-scripts)
+    policy_file: str = ""                                 # dev policy JSON; relative paths resolve against friday.toml
+    policy: dict | None = None                            # or the same policy inline as [dev.policy]
+    restore_branch: str = "main"                          # redeployed after a slot is released ("" disables)
+    restore_timeout: int = 1200
+
+
+@dataclass(frozen=True)
+class Runtime:
+    always_on: bool = True
+    quit_hour: int = 17
+    start_hour: int = 9
+    parallel: int = 0                                     # concurrent task sessions; 0 = no limit
+    portal_port: int = 47821
+    learn: bool = True
+
+
+@dataclass(frozen=True)
+class Providers:
+    """Defaults pinned onto a task and its sessions when it starts (see `Executor.provider` / `Executor.model`)."""
+    executor: str = "local_claude"
+    model: str = "claude-sonnet-5-5"
+    effort: str = "high"
+
+
+@dataclass(frozen=True)
+class Telegram:
+    chat_id: int = 0                                      # the only chat id ever served
+
+
+@dataclass(frozen=True)
+class Slack:
+    owner_id: str = ""
+    owner_name: str = ""
+    reviewer_id: str = ""
+    reviewer_name: str = ""
+    bot_name: str = ""                                    # "" = "<owner.name> (bot)", or "workbot"
+    custom_name: bool = True
+    handoff_channel: str = ""
+    handoff_target: str = "channel"
+    pr_post: bool = False
+    test_notes: bool = False
+    mention_poll_seconds: int = 300
+    mention_backfill_hours: float = 2.0
+
+
+@dataclass(frozen=True)
+class Chat:
+    adapter: str = "telegram"                             # a name in friday.chat.registry
+    telegram: Telegram = field(default_factory=Telegram)
+    slack: Slack = field(default_factory=Slack)
+
+
+@dataclass(frozen=True)
+class Jira:
+    project: str = ""
+    jql: str = "assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC"
+    board_jql: str = ""
+    site: str = ""
+    board_column: str = ""
+    poll_seconds: int = 300
+    review_move: bool = False
+    review_status: str = "PR Reviewing"
+    reviewer_id: str = ""
+
+
+@dataclass(frozen=True)
+class Github:
+    accounts: tuple[str, ...] = ()
+    alt_user: str = ""
+    org: str = ""
+
+
+@dataclass(frozen=True)
+class Settings:
+    owner: Owner = field(default_factory=Owner)
+    workspace: Workspace = field(default_factory=Workspace)
+    dev: Dev = field(default_factory=Dev)
+    runtime: Runtime = field(default_factory=Runtime)
+    providers: Providers = field(default_factory=Providers)
+    chat: Chat = field(default_factory=Chat)
+    jira: Jira = field(default_factory=Jira)
+    github: Github = field(default_factory=Github)
+    source: str = "environment"                           # "friday.toml: <path>" or "environment"
+    config_dir: Path | None = None                        # directory of friday.toml, for relative paths
+    notes: tuple[str, ...] = ()                           # deprecation notes, one per legacy variable in use
+
+
+# ───────────────────────────── field table: key -> kind, legacy variable ─────────────────────────────
+
+def _truthy_words(v: str) -> bool:      # off unless 1/true/yes/on
+    return v.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _falsy_words(v: str) -> bool:       # on unless 0/false/no/off
+    return v.strip().lower() not in ("0", "false", "no", "off")
+
+
+@dataclass(frozen=True)
+class _F:
+    path: tuple[str, ...]                 # ("jira", "poll_seconds"), ("chat", "slack", "owner_id")
+    kind: str                             # str | int | float | bool | strlist
+    env: str = ""                         # legacy variable ("" = none)
+    parse: Callable[[str], Any] | None = None   # legacy value -> typed value (default: by kind)
+    lo: float | None = None
+    hi: float | None = None
+    choices: tuple[str, ...] = ()
+    keep_empty: bool = False              # a legacy variable that is set but empty still counts (restore_branch = "" disables)
+    lower: bool = False
+
+
+_FIELDS: tuple[_F, ...] = (
+    _F(("owner", "name"), "str", "WORKBOT_OWNER_NAME"),
+    _F(("owner", "role"), "str", "WORKBOT_OWNER_ROLE"),
+    _F(("owner", "company"), "str", "WORKBOT_COMPANY"),
+    _F(("workspace", "dir"), "str", "WORKBOT_CWD"),
+    _F(("workspace", "allowed_repos"), "strlist"),
+    _F(("workspace", "allowed_paths"), "strlist"),
+    _F(("dev", "deploy_dir"), "str", "WORKBOT_DEPLOY_DIR"),
+    _F(("dev", "policy_file"), "str", "WORKBOT_DEV_POLICY"),
+    _F(("dev", "restore_branch"), "str", "WORKBOT_RESTORE_BRANCH", keep_empty=True),
+    _F(("dev", "restore_timeout"), "int", "WORKBOT_RESTORE_TIMEOUT", lo=1),
+    _F(("runtime", "always_on"), "bool", "WORKBOT_ALWAYS_ON", parse=lambda v: v.strip() != "0"),
+    _F(("runtime", "quit_hour"), "int", "WORKBOT_QUIT_HOUR", lo=0, hi=23),
+    _F(("runtime", "start_hour"), "int", "WORKBOT_START_HOUR", lo=0, hi=23),
+    _F(("runtime", "parallel"), "int", "WORKBOT_PARALLEL", lo=0),
+    _F(("runtime", "portal_port"), "int", "WORKBOT_PORTAL_PORT", lo=1, hi=65535),
+    _F(("runtime", "learn"), "bool", "WORKBOT_LEARN", parse=_falsy_words),
+    _F(("providers", "executor"), "str", "WORKBOT_EXECUTOR", choices=KNOWN_EXECUTORS),
+    _F(("providers", "model"), "str"),
+    _F(("providers", "effort"), "str", choices=EFFORTS),
+    _F(("chat", "adapter"), "str", "WORKBOT_CHAT", lower=True),
+    _F(("chat", "telegram", "chat_id"), "int", "TELEGRAM_CHAT_ID"),
+    _F(("chat", "slack", "owner_id"), "str", "WORKBOT_SLACK_OWNER"),
+    _F(("chat", "slack", "owner_name"), "str", "WORKBOT_SLACK_OWNER_NAME", lower=True),
+    _F(("chat", "slack", "reviewer_id"), "str", "WORKBOT_SLACK_REVIEWER"),
+    _F(("chat", "slack", "reviewer_name"), "str", "WORKBOT_SLACK_REVIEWER_NAME", lower=True),
+    _F(("chat", "slack", "bot_name"), "str", "WORKBOT_SLACK_BOT_NAME"),
+    _F(("chat", "slack", "custom_name"), "bool", "WORKBOT_SLACK_CUSTOM_NAME", parse=_falsy_words),
+    _F(("chat", "slack", "handoff_channel"), "str", "WORKBOT_SLACK_CHANNEL"),
+    _F(("chat", "slack", "handoff_target"), "str", "WORKBOT_SLACK_TARGET", lower=True, choices=HANDOFF_TARGETS),
+    _F(("chat", "slack", "pr_post"), "bool", "WORKBOT_SLACK_PR_POST", parse=_truthy_words),
+    _F(("chat", "slack", "test_notes"), "bool", "WORKBOT_SLACK_TEST_NOTES", parse=lambda v: v == "1"),
+    _F(("chat", "slack", "mention_poll_seconds"), "int", "WORKBOT_MENTION_POLL", lo=0),
+    _F(("chat", "slack", "mention_backfill_hours"), "float", "WORKBOT_MENTION_BACKFILL_HOURS", lo=0),
+    _F(("jira", "project"), "str", "WORKBOT_JIRA_PROJECT"),
+    _F(("jira", "jql"), "str", "WORKBOT_JQL"),
+    _F(("jira", "board_jql"), "str", "WORKBOT_JIRA_BOARD_JQL"),
+    _F(("jira", "site"), "str", "WORKBOT_JIRA_SITE"),
+    _F(("jira", "board_column"), "str", "WORKBOT_JIRA_BOARD_COLUMN"),
+    _F(("jira", "poll_seconds"), "int", "WORKBOT_JIRA_POLL", lo=1),
+    _F(("jira", "review_move"), "bool", "WORKBOT_JIRA_REVIEW_MOVE", parse=_truthy_words),
+    _F(("jira", "review_status"), "str", "WORKBOT_JIRA_REVIEW_STATUS"),
+    _F(("jira", "reviewer_id"), "str", "WORKBOT_JIRA_REVIEWER_ID"),
+    _F(("github", "accounts"), "strlist", "WORKBOT_GH_ACCOUNTS"),
+    _F(("github", "alt_user"), "str", "WORKBOT_GH_ALT_USER"),
+    _F(("github", "org"), "str", "WORKBOT_GH_ORG"),
+)
+
+# `dev.policy` is the one key that is not a scalar: an inline table with the dev policy's own schema (config.validate_dev_policy).
+_DEV_POLICY_KEY = ("dev", "policy")
+
+# Variables that stay in the environment on purpose: secrets, and process wiring that is not policy.
+ENV_ONLY = ("TELEGRAM_BOT_TOKEN", "WORKBOT_SLACK_BOT_TOKEN", "WORKBOT_SLACK_APP_TOKEN", "WORKBOT_ENV_FILE", "FRIDAY_CONFIG")
+
+
+# ───────────────────────────── validation of one value ─────────────────────────────
+
+def _dotted(path: tuple[str, ...]) -> str:
+    return ".".join(path)
+
+
+def _check(f: _F, v: Any, where: str) -> Any:
+    """A value of the right type and range, or SettingsError naming the key."""
+    key = _dotted(f.path)
+    def bad(msg: str) -> SettingsError:
+        return SettingsError(f"{where}{key} {msg}")
+    if f.kind == "str":
+        if not isinstance(v, str):
+            raise bad(f"must be a string, got {type(v).__name__}")
+        v = v.strip()
+        if f.lower:
+            v = v.lower()
+        if f.choices and v not in f.choices and not (f.keep_empty and v == ""):
+            raise bad(f"must be one of {list(f.choices)}, got {v!r}")
+        return v
+    if f.kind == "bool":
+        if not isinstance(v, bool):
+            raise bad(f"must be true or false, got {v!r}")
+        return v
+    if f.kind in ("int", "float"):
+        ok = isinstance(v, int) if f.kind == "int" else isinstance(v, (int, float))
+        if not ok or isinstance(v, bool):
+            raise bad(f"must be {'an integer' if f.kind == 'int' else 'a number'}, got {v!r}")
+        if (f.lo is not None and v < f.lo) or (f.hi is not None and v > f.hi):
+            rng = f">= {f.lo:g}" if f.hi is None else f"between {f.lo:g} and {f.hi:g}"
+            raise bad(f"must be {rng}, got {v!r}")
+        return float(v) if f.kind == "float" else v
+    if f.kind == "strlist":
+        if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+            raise bad("must be a list of strings")
+        return tuple(x.strip() for x in v if x.strip())
+    raise AssertionError(f.kind)
+
+
+def _from_legacy(f: _F, raw: str) -> Any:
+    """Parse a legacy variable's text the way config.py always did, then check it like a TOML value."""
+    key = _dotted(f.path)
+    try:
+        if f.parse is not None:
+            v: Any = f.parse(raw)
+        elif f.kind == "str":
+            v = raw.strip()
+        elif f.kind == "int":
+            v = int(raw.strip())
+        elif f.kind == "float":
+            v = float(raw.strip())
+        elif f.kind == "strlist":
+            v = [a.strip() for a in raw.split(",") if a.strip()]
+        else:
+            raise AssertionError(f.kind)
+    except ValueError:
+        raise SettingsError(f"{f.env} (for {key}) is not a valid {f.kind}: {raw!r}") from None
+    try:
+        return _check(f, v, "")
+    except SettingsError as e:
+        raise SettingsError(f"{f.env}: {e}") from None
+
+
+# ───────────────────────────── the loader ─────────────────────────────
+
+def find_config(environ: Mapping[str, str], home: Path) -> Path | None:
+    """The friday.toml to read, or None. `FRIDAY_CONFIG=off` disables the lookup; an explicit path must exist."""
+    explicit = environ.get("FRIDAY_CONFIG", "").strip()
+    if explicit.lower() == "off":
+        return None
+    if explicit:
+        p = Path(explicit).expanduser()
+        if not p.is_file():
+            raise SettingsError(f"FRIDAY_CONFIG={explicit}: no such file")
+        return p
+    p = home / DEFAULT_FILENAME
+    return p if p.is_file() else None
+
+
+def _read_toml(path: Path) -> dict:
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except OSError as e:
+        raise SettingsError(f"{path}: cannot read: {e.strerror or e}") from None
+    except tomllib.TOMLDecodeError as e:
+        raise SettingsError(f"{path}: not valid TOML: {e}") from None
+    return data
+
+
+def _walk_unknown(data: dict, path: str = "") -> None:
+    """Reject unknown sections and keys. Strict on purpose: a misspelt key would otherwise silently drop a restriction."""
+    known: dict[tuple[str, ...], _F] = {f.path: f for f in _FIELDS}
+    sections = {p[:i] for p in [*known, _DEV_POLICY_KEY] for i in range(1, len(p))}
+
+    def visit(d: dict, prefix: tuple[str, ...]) -> None:
+        allowed_keys = sorted({p[len(prefix)] for p in [*known, _DEV_POLICY_KEY] if p[:len(prefix)] == prefix and len(p) > len(prefix)})
+        for k, v in d.items():
+            full = prefix + (k,)
+            if full == _DEV_POLICY_KEY:
+                continue
+            if full in sections:
+                if not isinstance(v, dict):
+                    raise SettingsError(f"{_dotted(full)} must be a table, got {type(v).__name__}")
+                visit(v, full)
+            elif full not in known:
+                hint = " (secrets such as bot tokens belong in .env, not here)" if "token" in k.lower() else ""
+                where = f"[{_dotted(prefix)}]" if prefix else "top level"
+                raise SettingsError(f"unknown key {k!r} at {where}; allowed: {allowed_keys}{hint}")
+            elif isinstance(v, dict):
+                raise SettingsError(f"{_dotted(full)} must not be a table")
+    visit(data, ())
+
+
+def _get(data: dict, path: tuple[str, ...]) -> tuple[bool, Any]:
+    cur: Any = data
+    for k in path:
+        if not isinstance(cur, dict) or k not in cur:
+            return False, None
+        cur = cur[k]
+    return True, cur
+
+
+def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = None) -> Settings:
+    """Settings from friday.toml where it sets a key, from the legacy variables elsewhere, else the documented default."""
+    environ = os.environ if environ is None else environ
+    home = home or Path(__file__).resolve().parent.parent
+    path = find_config(environ, home)
+    data: dict = {}
+    if path is not None:
+        data = _read_toml(path)
+        try:
+            _walk_unknown(data)
+        except SettingsError as e:
+            raise SettingsError(f"{path}: {e}") from None
+    notes: list[str] = []
+    values: dict[tuple[str, ...], Any] = {}
+    for f in _FIELDS:
+        present, raw = _get(data, f.path)
+        env_raw = environ.get(f.env, "") if f.env else ""
+        env_set = bool(env_raw.strip()) or (f.keep_empty and f.env in environ)
+        if present:
+            try:
+                values[f.path] = _check(f, raw, "")
+            except SettingsError as e:
+                raise SettingsError(f"{path}: {e}") from None
+            if env_set:
+                notes.append(f"{f.env} is deprecated and ignored because friday.toml sets {_dotted(f.path)}; remove it from the environment")
+        elif env_set:
+            values[f.path] = _from_legacy(f, env_raw)
+            notes.append(f"{f.env} is deprecated; set `{_dotted(f.path)}` in friday.toml instead (see friday.example.toml)")
+    present, inline = _get(data, _DEV_POLICY_KEY)
+    policy: dict | None = None
+    if present:
+        if not isinstance(inline, dict):
+            raise SettingsError(f"{path}: dev.policy must be a table")
+        policy = inline
+        if not _get(data, ("dev", "policy_file"))[0]:
+            values.pop(("dev", "policy_file"), None)    # the inline table wins over a legacy WORKBOT_DEV_POLICY
+    if path is not None and _get(data, ("dev", "policy_file"))[0] and values.get(("dev", "policy_file")):
+        p = Path(values[("dev", "policy_file")]).expanduser()
+        values[("dev", "policy_file")] = str(p if p.is_absolute() else path.parent / p)
+
+    def build(cls: type, prefix: tuple[str, ...]) -> Any:
+        kw: dict[str, Any] = {}
+        for fl in fields(cls):
+            sub = prefix + (fl.name,)
+            if sub in values:
+                kw[fl.name] = values[sub]
+            elif sub == _DEV_POLICY_KEY:
+                kw[fl.name] = policy
+            elif fl.type in ("Telegram", "Slack"):
+                kw[fl.name] = build({"Telegram": Telegram, "Slack": Slack}[fl.type], sub)
+        return cls(**kw)
+
+    chat = build(Chat, ("chat",))
+    if path is None and chat.adapter not in chat_registry.names():
+        # Today any WORKBOT_CHAT other than "slack" runs Telegram; keep that, but say so.
+        notes.append(f"WORKBOT_CHAT={chat.adapter!r} is not a known chat adapter {chat_registry.names()}; using 'telegram'")
+        chat = Chat(adapter="telegram", telegram=chat.telegram, slack=chat.slack)
+    elif chat.adapter not in chat_registry.names():
+        raise SettingsError(f"{path}: chat.adapter must be one of {list(chat_registry.names())}, got {chat.adapter!r}")
+    s = Settings(owner=build(Owner, ("owner",)), workspace=build(Workspace, ("workspace",)), dev=build(Dev, ("dev",)),
+                 runtime=build(Runtime, ("runtime",)), providers=build(Providers, ("providers",)), chat=chat,
+                 jira=build(Jira, ("jira",)), github=build(Github, ("github",)),
+                 source=f"friday.toml: {path}" if path else "environment",
+                 config_dir=path.parent if path else None, notes=tuple(notes))
+    if path is not None:
+        _cross_check(s, str(path))
+    return s
+
+
+def _cross_check(s: Settings, path: str) -> None:
+    """Rules that span keys."""
+    if s.dev.policy_file and s.dev.policy is not None:
+        raise SettingsError(f"{path}: set either dev.policy_file or [dev.policy], not both")
+    if s.chat.adapter == "slack" and not (s.chat.slack.owner_id or s.chat.slack.owner_name):
+        raise SettingsError(f"{path}: chat.adapter = \"slack\" needs chat.slack.owner_id or chat.slack.owner_name")
+    for r in s.workspace.allowed_repos:
+        if "/" in r or r in (".", ".."):
+            raise SettingsError(f"{path}: workspace.allowed_repos entries are repo directory names, not paths: {r!r}")
