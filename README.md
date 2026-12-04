@@ -1,168 +1,241 @@
-# workbot
+# F.R.I.D.A.Y.
 
-A personal, Telegram-steered coding bot. It runs on your own laptop, picks up Jira tickets and ad-hoc tasks,
-works them with the [Claude Agent SDK](https://docs.claude.com) in your own repos, and talks to you over Telegram
-(long polling). It deploys to **dev** and tests there and watches your PRs. A small local web portal shows every
-task's progress, time spent and ETA. **It never posts anywhere as you**: anything that could be mistaken for you
-(PR comments, Jira text, Slack) is gated behind an approval card.
+A personal, chat-steered coding bot. It runs on your own Mac, picks up Jira tickets and ad-hoc tasks, works them with the
+[Claude Agent SDK](https://docs.claude.com) in your own repositories, deploys to **dev** and tests there, opens **draft** pull
+requests, and talks to you over Telegram or a private Slack DM. A small local web portal shows every task's progress, time
+spent and ETA.
 
-## What it does
+**It never posts anywhere as you**: anything that could be mistaken for you (PR comments and reviews, merges, Jira writes,
+Slack posts) is behind an approval card. Read the [safety model](#safety-model) before you run it: task sessions run with
+`bypassPermissions`, so the approval gate is deliberately narrow.
 
-- **A teammate you just talk to.** Text, English / Hindi / Hinglish, no commands needed: "what are you working on?",
-  "answer the pending question: use Go", "start T-2, keep it small", "pause everything", "T-1 ko bolo README bhi update kare".
-  Every unthreaded message goes to one persistent agent session (the *teammate*, `teammate.py`) that behaves like a junior engineer
-  on the team: it sees a fresh snapshot of tasks, running work, queue, deploy locks, pending questions and approval cards on every
-  message, steers the work bot through a `team` tool set, and can read code, PRs and dev logs itself (read-only). It never edits code:
-  it creates or messages tasks. Photos you send are saved under `state/tmp/inbox/` (deleted after 7 days) and handed over by path.
-- **Tasks.** Jira tickets (read-only via the `twg` CLI) and `/task` ad-hoc tasks live in a SQLite DB. Each task has its own
-  Claude session, resumed across days. Any number of tasks run at once (`WORKBOT_PARALLEL` caps it if set), never in the same repo or
-  on the same deploy target.
-- **Plan first.** A new task must call `propose_plan(repos, summary)` before editing. It is approved at once; a multi-repo
-  plan sends you a notice (say stop to hold). On dev the agent deploys and tests on its own and only asks real product questions.
-- **Build, deploy to dev, verify.** Backend: calls the changed endpoints on the dev host. Frontend: starts `next dev` on
-  the edition's fixed port and sends a screenshot.
-- **Ship.** 🚀 Ship (or saying "ship" / "raise PRs" to the teammate) pushes and opens DRAFT PRs, one per changed repo, with no
-  approval cards; it works from review, pr_open, waiting and error, and takes a scope note.
-  A PR watcher then reports CI failures, review comments, green checks and merges, with 🔧 Fix / 🙈 Ignore.
-- **Back to main after testing.** When a task's dev deploy slot is released (🧪 Tested, Done, skip, Ship, merged) and no other task is waiting for that target, the bot runs `deploy.sh <env> <component> main build` itself, holding the slot meanwhile, and tells you the result. `WORKBOT_RESTORE_BRANCH` sets the branch (empty disables it), `WORKBOT_RESTORE_TIMEOUT` the time limit. Frontend dev servers are not touched.
-- **Hand-off (since 2026-12-02).** Links go only on the Jira ticket (one comment). No Slack message is sent for PRs at all (`WORKBOT_SLACK_PR_POST=1` re-enables a link-free ping). The ticket is no longer moved to another board/status by the bot (`WORKBOT_JIRA_REVIEW_MOVE=1` brings the move back). Jira labels for the new review flow are pending.
-- **Jira page.** `http://127.0.0.1:<portal port>/jira` (link on the main dashboard): your board column, your tickets elsewhere (backlog/discussion), past/completed, and the whole PROJ board, with label chips, search, status/assignee filters, and a detail view with the description and every comment. Read-only, cached 90 s (Refresh button), each ticket shows its workbot task and PR count.
-- **Slack as the chat.** `WORKBOT_CHAT=slack` moves the owner chat from Telegram to a private DM with the bot (`slackchat.py`: same interface as `tgapi.py`; buttons are Block Kit, replies to a message are thread replies, type `!status` for `/status` because Slack eats a typed `/`, or use `/workbot status`). Needs the Slack app to have Interactivity on and the `files:read` scope (to receive pictures). Tagging the bot in a channel still works as before. Default stays `telegram`.
-- **Digests and housekeeping.** Evening digest, 09:00 Jira triage, `git fetch` of workspace repos, stale-worktree
-  cleanup, leftover `next dev` servers (asks first).
-- **Overnight mode, usage-aware pausing** (pauses at the Claude usage limit and resumes at the reset), a 7am wake-up ping.
+> Status: a single-user tool that grew out of daily use. macOS-first (launchd, `caffeinate`, `pmset`), Python 3.13 and
+> [uv](https://docs.astral.sh/uv/). The codebase still says "workbot" in many identifiers (`WORKBOT_*` settings, launchd
+> labels, the `/workbot` Slack command), on purpose.
+
+## Features
+
+- **A teammate you just talk to.** Plain text, no commands needed (English, Hindi or Hinglish): "what are you working on?",
+  "answer the pending question: use Go", "start ABC-2, keep it small", "pause everything". Every unthreaded message goes to one
+  persistent, read-only agent session (the *teammate*, `teammate.py`). It sees a fresh snapshot of tasks, running work, queue,
+  deploy locks, pending questions and approval cards on every message, steers the work through a `team` tool set, and can read
+  code, PRs and dev logs itself. It never edits code: it creates or messages tasks. Photos you send are handed over by path.
+- **Tasks.** Jira tickets (read through the Atlassian `twg` CLI) and `/task` ad-hoc tasks live in a SQLite DB. Each task has its
+  own Claude session, resumed across days. Any number of tasks run at once (`WORKBOT_PARALLEL` caps it), never two in the same
+  repo or on the same deploy target.
+- **Plan first.** A new task must call `propose_plan(repos, summary)` before editing. It is approved at once; a multi-repo plan
+  sends you a notice (say stop to hold it).
+- **Build, deploy to dev, verify.** Backend: calls the changed endpoints on the dev host. Frontend: starts `next dev` on the
+  frontend's fixed port and sends you a screenshot. What counts as "dev" comes from your [dev policy file](#dev-policy-file).
+- **Ship.** 🚀 Ship (or "ship" / "raise PRs" to the teammate) pushes and opens DRAFT PRs, one per changed repo. A PR watcher then
+  reports CI failures, review comments, green checks, conflicts and merges, with 🔧 Fix / 🙈 Ignore.
+- **Hand-off.** On your tap: the PR links go on the Jira ticket as one comment and draft PRs are marked ready. Optional: a
+  link-free Slack ping to a reviewer (`WORKBOT_SLACK_PR_POST=1`) and moving the ticket to a review status
+  (`WORKBOT_JIRA_REVIEW_MOVE=1`).
+- **Back to main after testing.** When a task's dev deploy slot is released and nobody waits for it, the bot redeploys
+  `WORKBOT_RESTORE_BRANCH` (default `main`) to that target so dev returns to a known state.
+- **Portal.** `http://127.0.0.1:47821/` (loopback only): status, what needs you, running work, every task with progress, ETA and
+  PR links, deploy locks, cost, live transcripts, and a read-only Jira board page at `/jira`.
+- **Slack.** `WORKBOT_CHAT=slack` moves the owner chat to a private DM with your Slack app (`slackchat.py`, same interface as
+  `tgapi.py`; buttons are Block Kit; type `!status` because Slack eats a typed `/`, or use `/workbot status`). Others may only ask
+  `status <ticket>` and `help`. A mention watcher turns Slack messages that mention you into triaged nudges.
+- **Housekeeping.** Evening digest, 09:00 Jira triage, `git fetch` of workspace repos, stale-worktree cleanup, leftover `next dev`
+  servers (asks first), lessons learned per repo (`state/notes`).
+- **Always on.** 24x7 by default; usage-aware pausing (pauses at the Claude usage limit, resumes at the reset); a 07:00 wake-up
+  ping; keeps the Mac awake with the lid closed while useful and safe (`power.py`).
 
 ## Architecture
 
 ```
-Telegram (long poll) -> bot.py
+Telegram (long poll) or Slack (Socket Mode) -> bot.py
    |-- db.py        SQLite (WAL): tasks, events, kv, msg_map, deploy_locks
-   |-- teammate.py  the conversational teammate: snapshot + `team` MCP tools (wrap existing Bot methods) + read-only guard
-   |-- scheduler    PARALLEL slots; each running task = one Session = one asyncio task owning its ClaudeSDKClient
-   |                (connect/query/disconnect in the same task: anyio cancel scopes are task-bound)
-   |-- gate.py / devpolicy.py / repoguard.py     PreToolUse safety hooks (see below)
-   |-- prs.py                                    gh reader (no LLM, no writes)
-   |-- morning.py, digest.py, targets.py, trailer.py, prompts.py, jira.py, tgapi.py, config.py
+   |-- teammate.py  the conversational teammate: snapshot + `team` MCP tools (wrap Bot methods) + read-only guard
+   |-- scheduler    slots; each running task = one Session = one asyncio task owning its ClaudeSDKClient
+   |-- gate.py / devpolicy.py / repoguard.py     PreToolUse safety hooks (see Safety model)
+   |-- targets.py   deploy targets from deploy-scripts config + the dev policy file
+   |-- prs.py       gh reads (the only write is `gh pr ready` during a hand-off you tapped)
+   |-- jira.py      twg reads (writes only the hand-off comment / optional move)
+   |-- portal.py    local web portal + JSON API (127.0.0.1)
+   |-- slackio.py, slackchat.py, mentions.py, handoff.py   Slack
+   |-- morning.py, digest.py, learn.py, prompts.py, trailer.py, config.py, ...
 ```
 
-Reply routing: every message the bot sends about a task is recorded in `msg_map` (message id -> task); routing is by message id, so
-the task id is just a quiet `— T-1` footer line (the useful words come first in a phone notification). A reply to such a message
-goes straight to that task's session; a reply to a question's own message answers it; **everything else (plain text,
-photos, replies to the teammate's own messages or to approval cards) goes to the teammate**, who sees the pending questions and
-cards in its snapshot and resolves them with `answer_question` / `decide_card`. The teammate runs outside the parallel task slots
-(always responsive, one turn at a time, messages sent while it thinks are queued and batched), shows "typing…" while it works,
-and is resumed across restarts from a stored session id. The agent ends every turn with a machine-readable trailer
-(`WORKBOT: repo=.. branch=.. worktree=.. state=review|waiting|blocked|done|deploy_wait pr=.. target=..`).
+Every message the bot sends about a task is recorded in `msg_map` (message id -> task), so a reply to it goes straight to that
+task's session; everything else goes to the teammate. Each agent turn ends with a machine-readable trailer
+(`WORKBOT: repo=.. branch=.. worktree=.. state=review|waiting|blocked|done|deploy_wait|job_wait pr=.. target=..`).
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the code-level reference.
 
 ## Setup
 
-1. **Python/uv**: Python 3.13, [uv](https://docs.astral.sh/uv/). `cd workbot && uv sync`.
-2. **Telegram bot**: talk to **@BotFather**, `/newbot`, copy the token. Send your new bot any message, then find your numeric
-   user id (e.g. via @userinfobot). Only that chat id is ever served.
-3. **`.env`**: `cp .env.example .env && chmod 600 .env` and fill it in:
-
-   | Key | Required | Meaning |
-   |---|---|---|
-   | `TELEGRAM_BOT_TOKEN` | yes | token from BotFather |
-   | `TELEGRAM_CHAT_ID` | yes | your numeric Telegram user id (the chat allowlist) |
-   | `HOME_GATEWAY_MACS` | yes | MAC(s) of your home router; the WFH gate (`bot.py --gate`) |
-   | `WORKBOT_CWD` | no | workspace root (default `~/code`) |
-   | `WORKBOT_PORTAL_PORT` | no | local portal port (default 47821) |
-   | `WORKBOT_QUIT_HOUR` / `WORKBOT_START_HOUR` | no | sign-off 17 / morning routine 9 |
-   | `WORKBOT_ALWAYS_ON` | no | `1` (default): runs 24x7, never signs off, any turn kind starts at any hour/day (like a permanent `/overnight`), triage still at 09:00 and the digest at 17:00 on weekdays (once a day, no quit). `0`: old 09:00-17:00 hours, digest-and-quit at 17:00 |
-   | `WORKBOT_PARALLEL` | no | cap on concurrent task sessions (default: no limit) |
-   | `WORKBOT_JQL` | no | Jira query for triage |
-
-4. **Jira**: install and authenticate the Atlassian `twg` CLI (`twg auth login`); the bot only reads (`workitem query/get`).
-5. **GitHub**: `gh auth login` for each account you use (PR watcher uses `gh auth token --user X` per call, never
-   `gh auth switch`). The account names are in `prs.py` (`ACCOUNTS`, `ALT_GH_USER`).
-6. **deploy-scripts**: the dev deploy/auto-allow policy is built from `deploy-scripts/config/*.json` in the workspace
-   (`targets.py`, `devpolicy.py`). Adjust the paths there for another workspace.
-7. **Run**: `./run.sh` (wraps `caffeinate -i uv run --frozen python bot.py`). Flags: `--gate` (print whether the WFH gate
+1. **Python/uv**: Python 3.13 and [uv](https://docs.astral.sh/uv/). Clone, then `uv sync`.
+2. **Claude**: the Claude Agent SDK uses your Claude Code login (`claude` must work in a terminal).
+3. **Telegram bot** (default chat): talk to **@BotFather**, `/newbot`, copy the token. Send your bot any message, then find your
+   numeric user id (e.g. via @userinfobot). Only that chat id is ever served. For Slack instead, create the app from
+   [docs/slack-app-manifest.yml](docs/slack-app-manifest.yml) and set the Slack keys below.
+4. **`.env`**: `cp .env.example .env && chmod 600 .env` and fill it in (table below). At minimum `TELEGRAM_BOT_TOKEN`,
+   `TELEGRAM_CHAT_ID` and `HOME_GATEWAY_MACS` (or create an empty `FORCE_ON` file in the checkout to skip the home-network gate).
+5. **Workspace**: put the repos the agents may work on under one directory and set `WORKBOT_CWD` (default `~/code`). The agents
+   follow that workspace's `CLAUDE.md`, skills and memory like an interactive Claude Code session would.
+6. **Jira** (optional): install and authenticate the Atlassian `twg` CLI (`twg auth login`); set `WORKBOT_JQL` and the other
+   `WORKBOT_JIRA_*` keys.
+7. **GitHub**: `gh auth login` for each account you use. List them in `WORKBOT_GH_ACCOUNTS`; the PR watcher retries a repo it
+   cannot see with the next account's token for that one call (never a global `gh auth switch`).
+8. **Dev environments** (optional): a `deploy-scripts` directory (`WORKBOT_DEPLOY_DIR`, default `<WORKBOT_CWD>/deploy-scripts`)
+   and a [dev policy file](#dev-policy-file) (`WORKBOT_DEV_POLICY`). Without them nothing is pre-approved as a dev deploy.
+9. **Run**: `./run.sh` (wraps `caffeinate -i uv run --frozen python bot.py`). Flags: `--gate` (print whether the WFH gate
    passes), `--force` (skip it), `--selftest` (live end-to-end check, see Tests).
 
-### launchd (always on: starts at load, restarts after a crash; wake-up ping at 07:00)
+### launchd (always on, plus a 07:00 wake-up ping)
 
-`com.workbot.plist` has `RunAtLoad`, `KeepAlive` with `SuccessfulExit=false` (restart after a crash or non-zero exit; a clean `/quit` stays stopped) and `ThrottleInterval` 30. The old 09:00 calendar starts are gone: the single-instance flock would make them no-ops anyway. With `WORKBOT_ALWAYS_ON=0` restore them if you want the 09:00-17:00 routine.
+`com.workbot.plist` has `RunAtLoad`, `KeepAlive` with `SuccessfulExit=false` (restart after a crash; a clean `/quit` stays stopped)
+and `ThrottleInterval` 30. `com.workbot.wakeup.plist` runs `wakeup.sh` at 07:00 Mon-Fri: one tiny Haiku message so the Claude
+usage window starts at 7. Both contain a `__FRIDAY_DIR__` placeholder for the checkout path:
 
 ```
-cp com.workbot.plist ~/Library/LaunchAgents/            # starts at load, KeepAlive -> run.sh
-cp com.workbot.wakeup.plist ~/Library/LaunchAgents/     # 07:00 Mon-Fri -> wakeup.sh (one tiny Haiku message so the usage window starts at 7)
-launchctl load ~/Library/LaunchAgents/com.workbot.plist
-launchctl load ~/Library/LaunchAgents/com.workbot.wakeup.plist
+cd /path/to/friday
+for p in com.workbot.plist com.workbot.wakeup.plist; do
+  sed "s#__FRIDAY_DIR__#$PWD#g" "$p" > ~/Library/LaunchAgents/"$p"
+  launchctl load ~/Library/LaunchAgents/"$p"
+done
 ```
 
-Edit the absolute paths in both plists first. launchd only fires while the Mac is awake; to wake it for the 7:00 ping and
-the 9:00 routine, optionally: `sudo pmset repeat wakeorpoweron MTWRF 06:58:00`. Logs: `logs/workbot.log`, `logs/wakeup.log`.
+launchd only fires while the Mac is awake; to wake it for the 07:00 ping: `sudo pmset repeat wakeorpoweron MTWRF 06:58:00`.
+To keep the Mac awake with the lid closed (`WORKBOT_LID_AWAKE=1`, default) add a sudoers rule for exactly
+`/usr/bin/pmset -a disablesleep 1` and `/usr/bin/pmset -a disablesleep 0` (see `power.py`). Logs: `logs/workbot.log`,
+`logs/wakeup.log`.
+
+## Configuration
+
+All settings are environment variables, read from `.env` in the checkout (or the file named by `WORKBOT_ENV_FILE`); values
+already in the environment win. Nothing that names a person, company, account or host is hard-coded.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | (required for Telegram) | token from BotFather |
+| `TELEGRAM_CHAT_ID` | (required for Telegram) | your numeric Telegram user id (the chat allowlist) |
+| `HOME_GATEWAY_MACS` | (required unless `FORCE_ON`) | MAC(s) of your home router; the WFH gate (`bot.py --gate`) |
+| `WORKBOT_CHAT` | `telegram` | `telegram` or `slack` (private DM with the Slack app) |
+| `WORKBOT_CWD` | `~/code` | workspace root: every repo the agents work in, and their cwd |
+| `WORKBOT_PORTAL_PORT` | `47821` | local portal port (127.0.0.1 only) |
+| `WORKBOT_ALWAYS_ON` | `1` | runs 24x7, never signs off, any turn starts at any hour; triage still at 09:00 and the digest at 17:00 on weekdays. `0`: 09:00-17:00 hours, digest-and-quit at 17:00 |
+| `WORKBOT_QUIT_HOUR` / `WORKBOT_START_HOUR` | `17` / `9` | sign-off (digest) hour / morning routine hour |
+| `WORKBOT_PARALLEL` | unlimited | cap on concurrent task sessions |
+| `WORKBOT_OWNER_NAME` | `the owner` | how prompts and messages name you |
+| `WORKBOT_OWNER_ROLE` | `software engineer` | your role, where prompts introduce you |
+| `WORKBOT_COMPANY` | empty | team/company name in prompts |
+| `WORKBOT_JQL` | your open tickets | Jira query for the 09:00 triage |
+| `WORKBOT_JIRA_PROJECT` | empty | project key (examples, default board query) |
+| `WORKBOT_JIRA_BOARD_JQL` | project + your tickets | query of the portal's `/jira` page |
+| `WORKBOT_JIRA_SITE` | empty | `https://<site>.atlassian.net` for "Open in Jira" links |
+| `WORKBOT_JIRA_BOARD_COLUMN` | empty | part of your board column's status name ("On my board" tab) |
+| `WORKBOT_JIRA_POLL` | `300` | seconds between Jira board checks |
+| `WORKBOT_JIRA_REVIEW_MOVE` / `_STATUS` / `_REVIEWER_ID` | `0` / `PR Reviewing` / empty | hand-off moves the ticket and assigns a reviewer |
+| `WORKBOT_GH_ACCOUNTS` | empty | your own gh accounts, comma-separated |
+| `WORKBOT_GH_ALT_USER` | first account | account for "Repository not found" retries / the ship prompt |
+| `WORKBOT_GH_ORG` | empty | GitHub org of the work repos (prompt wording) |
+| `WORKBOT_DEPLOY_DIR` | `<WORKBOT_CWD>/deploy-scripts` | deploy-scripts checkout |
+| `WORKBOT_DEV_POLICY` | empty | path of the dev policy JSON; empty = nothing auto-allowed, no deploy targets |
+| `WORKBOT_RESTORE_BRANCH` / `WORKBOT_RESTORE_TIMEOUT` | `main` / `1200` | branch redeployed after a slot is released (empty disables) |
+| `WORKBOT_SLACK_BOT_TOKEN` / `WORKBOT_SLACK_APP_TOKEN` | empty | Slack bot (`xoxb-`) and app-level Socket Mode (`xapp-`) tokens |
+| `WORKBOT_SLACK_OWNER` / `WORKBOT_SLACK_OWNER_NAME` | empty | your Slack user id, or your Slack name to look it up (no match = nobody is owner) |
+| `WORKBOT_SLACK_REVIEWER` / `WORKBOT_SLACK_REVIEWER_NAME` | empty | hand-off reviewer id or name |
+| `WORKBOT_SLACK_BOT_NAME` | `<owner> (bot)` | display name of the bot's hand-off posts |
+| `WORKBOT_SLACK_CHANNEL`, `WORKBOT_SLACK_TARGET`, `WORKBOT_SLACK_PR_POST` | empty, `channel`, `0` | hand-off ping |
+| `WORKBOT_MENTION_POLL` | `300` | Slack mention scan interval (`0` = off) |
+| `WORKBOT_LEARN` | `1` | write lessons to `state/notes` after tasks |
+| `WORKBOT_LID_AWAKE` | `1` | keep the Mac awake with the lid closed (`power.py`) |
+| `WORKBOT_ENV_FILE` | `<checkout>/.env` | env file to load (set in the real environment) |
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) section 8 for the complete list.
+
+### Dev policy file
+
+Dev deploys go through a `deploy-scripts` directory with `deploy.sh <env> <component> [branch] [build|up|pull|logs|clogs]`,
+`list.sh <env>`, `login.sh <profile>` and `config/hosts.json` (`{env: {ssh_alias}}`), `config/components.json`
+(`{env: {component: {compose_services, container_names, repo_path}}}`) and `config/api-testing.json` (`{profile: {base_url}}`).
+The policy file says which of those envs are dev and what may be touched there; anything else is never pre-approved:
+
+```json
+{
+  "dev_envs": ["dev1", "dev2"],
+  "never_components": ["backend"],
+  "env_component_only": {"dev2": ["api-alex"]},
+  "owner_component": "api-alex",
+  "ssh_deny": ["billing|payments"],
+  "login_profiles": ["user", "org"],
+  "frontend_repo": "web-app",
+  "frontends": {
+    "frontend-a": {"port": 3000, "edition": "a", "api_host": "api-alex.dev.example.com", "env": {"NEXT_PUBLIC_EDITION": "a"}},
+    "frontend-b": {"port": 3001, "edition": "b", "aliases": ["frontend-pro"], "api_host": "api-b.dev.example.com"}
+  },
+  "frontend_base_url_env": "NEXT_PUBLIC_BASE_URL",
+  "pr_base_hint": "web-app PRs target `develop`"
+}
+```
+
+`never_components` are shared services that are never deployed or restarted; `owner_component` is your own service (ssh
+`docker compose restart|up|build` must name it); `ssh_deny` adds regexes refused in remote commands (`prod` always is);
+`frontends` are the local `next dev` servers (fixed port, the API host they must point at, pinned env values). Deploy targets are
+`<env>:<component>` or a frontend name; one task holds a target at a time (the **deploy lock**).
 
 ## Commands
 
-You do not need them: just talk to the bot (commands are shortcuts). `/task <desc>` new ad-hoc task · `/tasks` open tasks with buttons · `/focus ID` · `/resume ID [extra]` · `/done ID` ·
-`/log ID` · `/attach ID <session-uuid>` (bind an existing Claude Code session; repos pre-approved from its cwds) · `/status` (slots, queue, locks, usage limit) · `/digest` ·
-`/overnight` (keep working past sign-off until the queue drains) · `/triage` · `/work KEY [context]` · `/skip KEY` ·
-`/queue` · `/release TARGET` (free a deploy slot) · `/stop [ID]` ·
-`/pause`, `/resume` · `/new` (start the teammate chat over; tasks are untouched) · `/quit`.
+You do not need them: just talk to the bot. `/task <desc>` new ad-hoc task · `/tasks` · `/focus ID` · `/resume ID [extra]` ·
+`/done ID` · `/log ID` · `/trace ID [n]` · `/progress [ID]` · `/live on|off` · `/attach ID <session-uuid>` (bind an existing
+Claude Code session) · `/status` · `/digest` · `/overnight` · `/triage` · `/work KEY [context]` · `/skip KEY` · `/queue` ·
+`/release TARGET` (free a deploy slot) · `/stop [ID]` · `/pause`, `/resume` · `/notes`, `/learn ID` · `/mentions` · `/new` (start
+the teammate chat over) · `/quit`.
 
-## Portal (local web page)
+## Portal
 
-Started inside the bot process: open **http://127.0.0.1:47821/** (override with `WORKBOT_PORTAL_PORT`; loopback only, a busy port
-only logs a warning). One self-contained page (no CDN, light/dark), refreshed every 3 s. It shows: a status strip (running / paused /
-usage limit until HH:MM / network down, a short Claude account label, spend today, slots), what **needs you** (open questions and
-approval cards; answer them on Telegram), **running now** (turn kind, since, last activity), every open task with a progress bar,
-time spent, an ETA and PR links (click a row for done / left lists, the latest summary and the last events), the queue and deploy
-locks, recent cost per task, and triaged-not-started Jira tickets with the triage reason.
-
-Progress comes from the agent: the `report_progress(percent, done, left, note?)` workbot tool (no approval, silent, logged as a
-`progress` task event, stored in kv `progress:<task>`), called at the end of every turn. Time spent is each turn's CLI duration
-minus time blocked on your answers/cards (kv `active_ms:<task>`; the turn in flight is added live), shown next to wall time since
-the task started. ETA = `active * (100 - p) / p` for `p` in (0, 100), e.g. "~3h left (at 40% after 2h)"; "—" until progress is reported.
-
-API (JSON). GETs are open on localhost (the Host header must be loopback); POSTs need `Authorization: Bearer $(cat state/portal.token)`
-(token created on first start, mode 0600, git-ignored):
-
-| Endpoint | Meaning |
-|---|---|
-| `GET /api/state` | everything the page shows |
-| `GET /api/running?id=X` | `{id, running}`: is the task running or queued (not chat turns) |
-| `POST /api/say {task, text}` | post about a task through the bot so your Telegram replies route to that task; returns `{ref}` |
-| `POST /api/text {text, task?}` | send text as you: with `task` to that task's session, a leading `/` runs the command, otherwise to the teammate |
-
-`task` accepts an id or a unique number (`1557` for `PROJ-1557`).
+Started inside the bot process: **http://127.0.0.1:47821/** (`WORKBOT_PORTAL_PORT`; loopback only, a busy port only logs a
+warning). GETs need a loopback `Host` header; POSTs need `Authorization: Bearer $(cat state/portal.token)` (created on first start,
+mode 0600, git-ignored). Main endpoints: `GET /api/state`, `GET /api/running?id=X`, `POST /api/say {task, text}`,
+`POST /api/text {text, task?}`, `GET /api/jira`, `GET /api/trace?id=X`, `POST /api/act`. `task` accepts an id or a unique
+number (`123` for `ABC-123`). Details: docs/ARCHITECTURE.md section 7.
 
 ## Safety model
 
-- **Chat allowlist**: only `TELEGRAM_CHAT_ID`, both for messages and button taps. The bot token is never logged
-  (httpx loggers are silenced; exception text from httpx is never logged).
-- **Narrow approval gate** (`gate.py`, a PreToolUse hook; the owner runs in bypass mode and does not want to be asked about routine things):
-  a 🔐 card appears only for `gh pr create` outside a ship turn, `gh pr merge` / `gh pr close`, and anything that posts as you
-  (`gh pr comment|review`, `gh issue create|comment|close|edit`, `twg` Jira writes, Slack/Atlassian/GitHub/Linear/Notion MCP write tools).
-  `git push` (including force), `git merge`, `gh api` and the rest are not gated. Merging is never automatic.
-- **Bypass mode**: task sessions run with `permission_mode="bypassPermissions"`; the PreToolUse hook still runs and its deny is honoured (proved
-  in `--selftest` with `gh pr merge`). 
-- **Dev auto-allow list** (`devpolicy.py`): dev deploys, `login.sh`, ssh to the dev hosts, curl to the dev APIs, `next dev` on 3000/3001, headless
-  screenshots are explicitly allowed (built from the deploy config). There is no prod-like catch: there is no prod access.
-- **Multi-repo plans**: approved at once with a notice (no Go tap since 2026-11-12); there is no mid-task repo check.
-- **Deploy lock**: one task per deploy target (`host:service`, or `frontend-<edition>:<port>`) until you tap 🚀 Ship / 🧪 Tested / ✅ Done
-  or `/release`; the project Stop hook honours it via `WORKBOT_DEPLOY_GUARD`. Waiting tasks are re-queued on release.
-- **The teammate is read-only**: tools are Read/Grep/Glob and Bash, and a PreToolUse hook (`teammate.team_decision`) allows only read-only git, `gh pr view|diff|checks|list`, curl to the dev APIs, ssh to the dev hosts for logs and plain readers (cat/ls/grep/jq...);
-  no redirections or substitutions, no Edit/Write, no secret-like files, no other MCP tools. Anything else (push, merge, comment, deploy) is denied; the narrow approval gate still runs after it. Code changes only happen in task sessions, through `create_task` / `message_task`.
-- **Single writer per session**: before any turn in a task's existing session (work, chat, ship, fix, resume) the bot checks (`ps` for `--resume/-r/--session-id <sid>` excluding its own `_bundled/claude` children, plus `lsof` on the transcript) whether an interactive `claude` has it open. If so the turn is HELD (kv `blocked_by_terminal:<task>`, shown in the teammate snapshot, and `/status`), you get one message, it re-checks every 30 s and runs the held turns by itself once the terminal is closed; "send it anyway" (teammate `send_anyway` tool or the button) overrides for 15 minutes and may fork the session. Two writers on one transcript fork the conversation; resumes start at the last transcript entry written by anyone (`sessions.py`, logged as a task event).
-- **Background jobs are never killed silently**: the bot tracks the CLI's task messages per session. A session with background AGENTS (or workflows) keeps its slot and its connection open after the turn ends; when they finish the CLI runs a follow-up turn, which is reported like any turn (cost booked, status from its trailer). Shell tasks are tracked but never block the close (a dev server may never end). Ceiling: 6 h, then it says so and closes. `/stop`, the ceiling and shutdown record what was cut off in the task events; after a restart such tasks are resumed with a prompt listing the jobs that died and telling the agent to re-run them in the foreground. A turn that comes back empty is retried once, then reported plainly ("I did NOT get to work on ...") with a Retry button; results of turns the CLI injects itself (task notifications) are never mistaken for the answer to your message.
-- WFH gate (home router MAC), single-instance flock, `/overnight` pauses when you leave the home network.
+Be clear about what this does and does not protect against:
 
-## Files
+- **Task sessions run with `permission_mode="bypassPermissions"`.** Any tool call that is not explicitly gated runs without
+  asking: file edits, builds, `git push` (including force), `git merge`, `gh api`, arbitrary shell. Run it only on a machine and
+  with credentials you are comfortable handing to an autonomous agent.
+- **Narrow approval gate** (`gate.py`, a PreToolUse hook whose deny is honoured even in bypass mode): a 🔐 card appears only for a
+  non-draft `gh pr create` outside a ship turn, `gh pr merge` / `gh pr close`, and anything that posts as you
+  (`gh pr comment|review`, `gh issue create|comment|close|edit`, `twg` Jira writes, Slack/Atlassian/GitHub/Linear/Notion MCP write
+  tools). Merging is never automatic. Cards time out (deny) after 2 h.
+- **The dev allow-list cannot deny.** `devpolicy.py` only decides what is pre-approved as a dev command so it never pages you;
+  under bypass mode, commands not on the list still run. "No prod access" is an instruction to the agent plus the absence of prod
+  from the allow-list, not a sandbox. Keep prod credentials off the machine.
+- **Chat goes through third parties.** Messages, ticket titles, summaries, screenshots and files you ask for travel through
+  Telegram or Slack. Agents are told never to send code, diffs, secrets or customer data, and `send_file` refuses secret-like
+  paths, but there is no outbound content scanner.
+- **Chat allowlist**: only `TELEGRAM_CHAT_ID` (messages and button taps), or in Slack only the resolved owner; others get
+  `status` / `help` at most. Tokens are never logged.
+- **The teammate is read-only**: Read/Grep/Glob and a Bash guard allowing only read-only git/gh, curl to dev APIs, ssh to dev
+  hosts for logs and plain readers. Code changes only happen in task sessions.
+- **Deploy lock**: one task per deploy target until you tap 🚀 Ship / 🧪 Tested / ✅ Done or `/release`; a workspace Stop hook can
+  honour it through `WORKBOT_DEPLOY_GUARD` (`deploy_guard.sh`).
+- **Single writer per session**: a turn on a session you have open in an interactive `claude` is held until you close it.
+- **Background jobs are never killed silently**, and a turn that comes back empty is retried once, then reported plainly.
+- WFH gate (home router MAC), single-instance lock, `/overnight` pauses when you leave the home network.
 
-`bot.py` bot + scheduler · `portal.py` local web portal + API · `teammate.py` conversational teammate · `config.py` · `db.py` · `gate.py` · `devpolicy.py` · `repoguard.py` · `targets.py` ·
-`prs.py` · `morning.py` · `digest.py` · `prompts.py` · `termguard.py` · `sessions.py` · `attach.py` · `netcheck.py` · `tgformat.py` ·
-`trailer.py` · `jira.py` · `tgapi.py` · `deploy_guard.{sh,py}` · `wakeup.{sh,py}` · `selftest.py` · `run.sh` ·
-`com.workbot.plist`, `com.workbot.wakeup.plist` · `tests/test_offline.py` · `.env.example` · `state/` (DB, lock, token; git-ignored) · `logs/`.
+Security reports: see [SECURITY.md](SECURITY.md).
 
 ## Tests
 
-- `uv run python tests/test_offline.py` : offline (no network, no agent sessions): DB, routing, gate and dev-allow tables, PR fingerprints,
-  parallel scheduler, rate limits, plan/repo enforcement, housekeeping, docs.
-- `uv run python bot.py --selftest-resume` : REAL CLI (about $0.2-0.5, temp dir): a background agent outliving its turn (slot stays open, follow-up reported), then an orphaned background shell and a resume at the latest leaf that must still answer its own prompt.
-- `uv run python bot.py --selftest-team` : a REAL teammate session (about $0.1, temp DB, `setting_sources=[]`, fake Telegram, no task agents) with two fake tasks and one pending question; five natural messages (including Hinglish) and assertions on the tool calls (`answer_question`, `start_task`, `pause`, `message_task`, no state change for a status question).
-- `uv run python bot.py --selftest` : live end-to-end with REAL agent turns (about $0.5), a fake Telegram that auto-answers, and throwaway git
-  repos under the temp dir (`setting_sources=[]`, own DB). Covers plan, edit, trailer, the push gate (denied), the second-repo card, two
-  parallel tasks.
+- `uv run --frozen python tests/test_offline.py`: offline (no network, no agent sessions, a temp workspace and config; it never
+  reads your `.env`): DB, routing, gate and dev allow-list tables, PR fingerprints, scheduler, rate limits, plan/repo rules,
+  housekeeping, Slack, portal, docs. Passes at any time of day; CI runs it on Linux and macOS.
+- `uv run python bot.py --selftest`: live end-to-end with REAL agent turns (about $0.5), a fake chat that auto-answers, and
+  throwaway git repos in a temp dir. Covers plan, edit, trailer, the gate, parallel tasks.
+- `uv run python bot.py --selftest-team`: a REAL teammate session (about $0.1) with fake tasks and natural messages.
+- `uv run python bot.py --selftest-resume`: REAL CLI (about $0.2-0.5): background agents, orphaned shells, resume at the latest
+  transcript leaf.
+
+## Contributing, support, license
+
+[CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SUPPORT.md](SUPPORT.md) ·
+[SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · planned integrations: [docs/INTEGRATION.md](docs/INTEGRATION.md).
+Released under the [MIT License](LICENSE).
