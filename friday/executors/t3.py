@@ -1,15 +1,17 @@
 """`T3Executor`: run a task session as one thread on a T3 Code server, over its WebSocket orchestration API.
 
 Optional and off by default (`providers.executor = "t3"` in friday.toml turns it on). Nothing here is imported unless it is
-selected, so F.R.I.D.A.Y. works with no T3 installed. Read docs/T3.md before using it: the wire shapes below come from T3's
-source at v0.1.13, not from a live run, and the live-verification checklist there has to pass first.
+selected, so F.R.I.D.A.Y. works with no T3 installed. Read docs/T3.md before using it: the wire shapes below were recorded
+from a live T3 Code 0.1.13 server (tests/fixtures/t3_recorded.json); T3's API is unversioned, so pin the version and re-run the
+checklist there on every upgrade.
 
 How a task maps onto T3:
 
 * One task session = one T3 thread, pinned at launch to `providers.t3.instance` and `providers.model`, with
   `runtimeMode = "approval-required"`. After the launch the thread is read back; a different runtime mode, instance or
   model aborts the session before any prompt is sent (T3's own default is `full-access`).
-* Events come from a thread subscription with replay (`afterSequence`). The last handled sequence is stored in the bot's
+* Events come from a thread subscription (`orchestration.subscribeThread`) with replay (`afterSequence`; its items are
+  `{kind: "snapshot" | "event", sequence, event: {type, payload}}`). The last handled sequence is stored in the bot's
   `kv` table, so a restart resumes from it. A request still waiting for an answer holds the stored sequence back so its
   replay is never lost, and an answered one is remembered so it is never asked twice.
 * Approval requests go through the bot's own gate (`Bot.gate_hook`, the PreToolUse policy), so outward-facing actions get the
@@ -71,7 +73,7 @@ def parse_reset(v: Any) -> float | None:
 
 
 class T3Parser(StatusEventParser):
-    """T3 limit signals: a `providerFailure {class: "usage_limit", resetAt}` or the 429 result this executor turns it into."""
+    """T3 limit signals: the `failure {class: "usage_limit", resetAt}` of an `error` turn item, or the 429 result this executor turns it into."""
 
     def __init__(self) -> None:
         super().__init__("t3")
@@ -213,11 +215,16 @@ class T3Run:
         self.seen = 0                       # highest sequence handled in this process (dedupe floor)
         self.head = 0                       # sequence of the thread when this run attached: at or below it = replay
         self.pending: dict[str, int] = {}   # request id -> sequence, while the owner has not been answered
+        self.items: dict[str, dict] = {}    # turn items by id (the command or path an approval asks about lives here)
+        self.run_id: str | None = None      # the run in flight (needed to interrupt)
         self._tasks: dict[str, asyncio.Task] = {}
         self._pump: asyncio.Task | None = None
+        self._emitted: set[str] = set()     # turn items already shown to the bot (text and tool uses)
+        self._done_runs: set[str] = set()   # runs whose result was already queued (a run's terminal status repeats)
+        self._turn_usage: dict[str, dict] = {}   # provider turn id -> its latest turnTokenUsage (updated many times)
+        self._counted: set[str] = set()
+        self._failure: dict | None = None   # the latest error turn item's `failure`
         self._last_text = ""
-        self._usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
-        self._cost = 0.0
         self._turn_t0 = time.monotonic()
 
     # ── lifecycle ──
@@ -252,15 +259,16 @@ class T3Run:
     # ── launch / attach ──
     async def _launch(self) -> None:
         opts = self.ex.session_options(self.bot, self.sess)
+        # Launching again with the same commandId returns the same thread (`resumed: true`), so it is the idempotency key.
+        # `reuseExistingThread` is NOT sent: at 0.1.13 it means "reuse the thread named by `threadId`" and fails without one.
         res = await self.wire.call(LAUNCH_TAG, {
-            "commandId": self.session_id,                  # the idempotency key
+            "commandId": self.session_id,
             "projectId": self.ex.cfg.project_id,
             "title": opts.title,
-            "modelSelection": {"instanceId": opts.instance, "model": opts.model, "options": {}},
+            "modelSelection": {"instanceId": opts.instance, "model": opts.model},
             "runtimeMode": opts.runtime_mode,
             "interactionMode": "default",
             "workspaceStrategy": {"type": "existing_worktree", "worktreePath": opts.cwd},
-            "reuseExistingThread": True,
         })
         tid = (res or {}).get("threadId") if isinstance(res, dict) else None
         if not tid:
@@ -274,31 +282,53 @@ class T3Run:
         proj = await self.wire.call(PROJECTION_TAG, {"threadId": self.thread_id})
         proj = proj if isinstance(proj, dict) else {}
         thr = proj.get("thread", proj)
+        sel = thr.get("modelSelection") if isinstance(thr.get("modelSelection"), dict) else {}
+        got = {"runtimeMode": thr.get("runtimeMode"), "providerInstanceId": thr.get("providerInstanceId"), "model": sel.get("model")}
         want = {"runtimeMode": RUNTIME_MODE, "providerInstanceId": self.ex.cfg.instance, "model": self.ex.cfg.model}
-        bad = {k: thr.get(k) for k, v in want.items() if thr.get(k) != v}
+        bad = {k: got[k] for k, v in want.items() if got[k] != v}
         if bad:
             await self._abort_unsafe(f"T3 thread is not as pinned: {', '.join(f'{k}={v!r}' for k, v in bad.items())}")
-        self.head = int(proj.get("sequence") or 0)
+        self._ingest_projection(proj)
+        self.head = await self._read_head()
         self.seen = self.stored_seq()
         self._pump = asyncio.get_running_loop().create_task(self._pump_events())
+
+    def _ingest_projection(self, proj: dict) -> None:
+        for key in ("turnItems", "visibleTurnItems"):
+            for it in proj.get(key) or []:
+                if isinstance(it, dict) and isinstance(it.get("id"), str):
+                    self.items[it["id"]] = it
+
+    async def _read_head(self) -> int:
+        """The thread's sequence now (sequences are global to the server): the first item of a subscription is a snapshot."""
+        gen = self.wire.stream(SHELL_TAG, {"threadId": self.thread_id})
+        try:
+            async for item in gen:
+                if isinstance(item, dict) and item.get("kind") == "snapshot":
+                    if isinstance(item.get("projection"), dict):
+                        self._ingest_projection(item["projection"])
+                    return int(item.get("snapshotSequence") or 0)
+        finally:
+            await gen.aclose()
+        return 0
 
     async def _abort_unsafe(self, why: str) -> None:
         log.error("T3 session %s aborted: %s (thread %s left in place; delete it in T3)", self.sess.tid, why, self.thread_id)
         if self.sess.tid != "chat":
             self._store().add_event(self.sess.tid, "note", f"T3 session aborted before any prompt: {why}")
-        try:
-            await self._command({"type": "thread.turn.interrupt"})
-        except T3Error:
-            pass
-        if self._pump is not None:                  # raised inside the event pump: tell the bot's turn, then close
+        if self._pump is not None:                  # raised inside the event pump: stop the run, tell the bot's turn, then close
+            try:
+                await self.interrupt()
+            except T3Error:
+                pass
             self._emit_error(why)
         await self.close()
         raise T3SafetyError(why)
 
     # ── sending ──
     async def _command(self, cmd: dict) -> Any:
-        body = {"commandId": str(uuid.uuid4()), "threadId": self.thread_id, **cmd}
-        return await self.wire.call(DISPATCH_TAG, {"command": body})
+        """`orchestration.dispatchCommand` takes the command itself as its payload (no wrapper)."""
+        return await self.wire.call(DISPATCH_TAG, {"commandId": str(uuid.uuid4()), "threadId": self.thread_id, **cmd})
 
     async def send(self, prompt: str) -> None:
         self._turn_t0 = time.monotonic()
@@ -307,11 +337,13 @@ class T3Run:
             note = ("Note: this session runs through T3 Code. The workbot MCP tools (ask_human, ...) are not available here: "
                     "if you need an answer from the owner, say so in your final message and stop.\n\n")
             prompt = f"{self.bot.rules}\n\n{note}{prompt}"
-        await self._command({"type": "thread.turn.start", "message": {"text": prompt}})
+        await self._command({"type": "message.dispatch", "messageId": f"friday-{uuid.uuid4().hex}", "text": prompt,
+                             "createdBy": "user", "creationSource": "mcp", "attachments": [],
+                             "dispatchMode": {"type": "queue_after_active" if self.run_id else "start_immediately"}})
 
     async def interrupt(self) -> None:
-        if self.thread_id:
-            await self._command({"type": "thread.turn.interrupt"})
+        if self.thread_id and self.run_id:
+            await self._command({"type": "run.interrupt", "runId": self.run_id})
 
     async def messages(self) -> AsyncIterator[Any]:
         while True:
@@ -326,9 +358,9 @@ class T3Run:
         delays = iter(self.ex.reconnect_delays)
         while not self.closed:
             try:
-                async for ev in self.wire.stream(SHELL_TAG, {"threadId": self.thread_id, "afterSequence": self.seen}):
+                async for item in self.wire.stream(SHELL_TAG, {"threadId": self.thread_id, "afterSequence": self.seen}):
                     delays = iter(self.ex.reconnect_delays)
-                    await self._handle(ev)
+                    await self._handle(item)
             except asyncio.CancelledError:
                 raise
             except T3Error as e:
@@ -351,11 +383,19 @@ class T3Run:
         self.queue.put_nowait(ResultMessage(subtype="error_during_execution", duration_ms=0, duration_api_ms=0, is_error=True,
                                             num_turns=0, session_id=self.session_id, result=text, errors=[text]))
 
-    async def _handle(self, ev: dict) -> None:
-        if not isinstance(ev, dict):                     # malformed event: ignore, never crash the pump
+    async def _handle(self, item: dict) -> None:
+        """One subscription item: `{kind: "event", sequence, event: {type, payload}}` (or a `snapshot`, which only refreshes items)."""
+        if not isinstance(item, dict):                   # malformed item: ignore, never crash the pump
+            return
+        if item.get("kind") == "snapshot":
+            if isinstance(item.get("projection"), dict):
+                self._ingest_projection(item["projection"])
+            return
+        ev = item.get("event")
+        if item.get("kind") != "event" or not isinstance(ev, dict):
             return
         try:
-            seq = int(ev.get("sequence") or 0)
+            seq = int(item.get("sequence") or 0)
         except (TypeError, ValueError):
             return
         if seq <= self.seen:
@@ -365,59 +405,101 @@ class T3Run:
         kind, p = str(ev.get("type", "")), (p if isinstance(p, dict) else {})
         replay = seq <= self.head
         try:
-            if kind == "message.assistant":
-                self._last_text = p.get("text", "")
-                self.queue.put_nowait(AssistantMessage([TextBlock(self._last_text)], self.ex.cfg.model))
-            elif kind == "tool.use":
-                self.queue.put_nowait(AssistantMessage([ToolUseBlock(str(p.get("id", "")), str(p.get("name", "")),
-                                                                     dict(p.get("input") or {}))], self.ex.cfg.model))
-            elif kind == "turn.usage":
-                self._record_usage(p)
-            elif kind == "runtime-request.opened":
-                self._on_request(seq, p)
-            elif kind in ("runtime-request.closed", "runtime-request.expired", "runtime-request.cancelled"):
-                rid = str(p.get("requestId", ""))
-                t = self._tasks.pop(rid, None)
-                if t is not None and not t.done():
-                    t.cancel()
-                self.pending.pop(rid, None)
-            elif kind == "thread.updated":
-                bad = {k: p[k] for k, v in (("runtimeMode", RUNTIME_MODE),) if k in p and p[k] != v}
-                if bad:
-                    await self._abort_unsafe(f"T3 thread changed after launch: runtimeMode={bad['runtimeMode']!r}")
-            elif kind == "run.status" and p.get("status") in TERMINAL:
-                self._on_terminal(p, replay)
+            if kind == "turn-item.updated":
+                self._on_item(p, replay)
+            elif kind == "provider-turn.updated":
+                if isinstance(p.get("turnTokenUsage"), dict) and p.get("id"):
+                    self._turn_usage[str(p["id"])] = p["turnTokenUsage"]
+            elif kind == "runtime-request.updated":
+                if p.get("status") == "pending":
+                    self._on_request(seq, p)
+                else:                                    # resolved | expired | cancelled
+                    rid = str(p.get("id", ""))
+                    t = self._tasks.pop(rid, None)
+                    if t is not None and not t.done():
+                        t.cancel()
+                    self.pending.pop(rid, None)
+            elif kind in ("run.created", "run.updated"):
+                if p.get("status") in TERMINAL:
+                    if self.run_id == p.get("id"):
+                        self.run_id = None
+                    self._on_terminal(p, replay)
+                elif p.get("id") and not replay:
+                    self.run_id = str(p["id"])
+            elif kind == "thread.metadata-updated":
+                if "runtimeMode" in p and p["runtimeMode"] != RUNTIME_MODE:
+                    await self._abort_unsafe(f"T3 thread changed after launch: runtimeMode={p['runtimeMode']!r}")
         except (AttributeError, TypeError, ValueError, KeyError):
             # wrong shapes inside a known event: ignore it rather than kill the event pump
             log.debug("ignored a malformed T3 event (type %r, seq %s)", kind, seq)
         finally:
             self._persist()
 
+    def _on_item(self, p: dict, replay: bool) -> None:
+        iid, typ = str(p.get("id", "")), p.get("type")
+        if not iid:
+            return
+        self.items[iid] = p
+        if typ == "error" and isinstance(p.get("failure"), dict):
+            self._failure = p["failure"]
+        if replay or iid in self._emitted:
+            return
+        if typ == "assistant_message" and p.get("status") == "completed" and not p.get("streaming"):
+            self._emitted.add(iid)
+            self._last_text = str(p.get("text") or "")
+            self.queue.put_nowait(AssistantMessage([TextBlock(self._last_text)], self.ex.cfg.model))
+        elif typ in ("command_execution", "file_change", "dynamic_tool"):
+            self._emitted.add(iid)
+            name, tin = self._tool_use(p)
+            ref = p.get("nativeItemRef") if isinstance(p.get("nativeItemRef"), dict) else {}
+            self.queue.put_nowait(AssistantMessage([ToolUseBlock(str(ref.get("nativeId") or iid), name, tin)], self.ex.cfg.model))
+
+    @staticmethod
+    def _tool_use(p: dict) -> tuple[str, dict]:
+        """The tool name and input the bot's gate understands, from a tool turn item (recorded shapes)."""
+        typ = p.get("type")
+        if typ == "command_execution":
+            return "Bash", {"command": str(p.get("input") or "")}
+        if typ == "file_change":
+            return "Edit", {"file_path": str(p.get("fileName") or "")}
+        raw = p.get("input")
+        return str(p.get("toolName") or "tool"), (dict(raw) if isinstance(raw, dict) else {"input": str(raw or "")})
+
     # ── usage and results ──
-    def _record_usage(self, p: dict) -> None:
-        tu = p.get("turnTokenUsage") or p
-        got = {"input_tokens": int(tu.get("inputTokens") or 0), "output_tokens": int(tu.get("outputTokens") or 0),
-               "cache_read_input_tokens": int(tu.get("cachedInputTokens") or 0),
-               "cache_creation_input_tokens": int(tu.get("cacheCreationTokens") or 0)}
-        for k, v in got.items():
-            self._usage[k] += v
-        self._cost += float(tu.get("cost") or 0)
-        tid = self.sess.tid
-        if tid != "chat":
-            self._store().add_event(tid, "usage", json.dumps({**got, "status": tu.get("usageStatus"), "model": (tu.get("models") or [None])[0]}))
-            total = self._store().kv_json(f"t3usage:{tid}", {}) or {}
+    def _take_usage(self) -> tuple[dict, float]:
+        """Sum the provider turns not yet counted (each turn's usage is updated many times: only its latest counts)."""
+        usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        cost, tid = 0.0, self.sess.tid
+        for turn_id in [t for t in self._turn_usage if t not in self._counted]:
+            tu = self._turn_usage[turn_id]
+            got = {"input_tokens": _n(tu.get("inputTokens")), "output_tokens": _n(tu.get("outputTokens")),
+                   "cache_read_input_tokens": _n(tu.get("cachedInputTokens")),
+                   "cache_creation_input_tokens": _n(tu.get("cacheCreationTokens"))}
             for k, v in got.items():
-                total[k] = int(total.get(k, 0)) + v
-            self._store().kv_set_json(f"t3usage:{tid}", total)
+                usage[k] += v
+            c = tu.get("cost")
+            c = c.get("usd", c.get("totalUsd")) if isinstance(c, dict) else c
+            cost += float(c) if isinstance(c, (int, float)) and not isinstance(c, bool) else 0.0
+            self._counted.add(turn_id)
+            if tid != "chat":
+                self._store().add_event(tid, "usage", json.dumps({**got, "status": tu.get("usageStatus"), "model": (tu.get("models") or [None])[0]}))
+                total = self._store().kv_json(f"t3usage:{tid}", {}) or {}
+                for k, v in got.items():
+                    total[k] = int(total.get(k, 0)) + v
+                self._store().kv_set_json(f"t3usage:{tid}", total)
+        return usage, cost
 
     def _on_terminal(self, p: dict, replay: bool) -> None:
-        status, failure = p["status"], p.get("providerFailure") or {}
-        usage, cost = dict(self._usage), self._cost
-        self._usage = dict.fromkeys(usage, 0)
-        self._cost = 0.0
+        rid = str(p.get("id", ""))
+        if rid in self._done_runs:                       # T3 repeats a run's terminal status (checkpoint fields arrive later)
+            return
+        self._done_runs.add(rid)
+        status, failure = p["status"], self._failure or {}
+        self._failure = None
+        usage, cost = self._take_usage()
         ms = int((time.monotonic() - self._turn_t0) * 1000)
         origin = {"kind": "t3-replay"} if replay else None      # the bot skips results it did not ask for (injected_result)
-        text = p.get("reply") or self._last_text
+        text = self._last_text
         common = dict(duration_ms=ms, duration_api_ms=ms, num_turns=1, session_id=self.session_id, usage=usage,
                       total_cost_usd=cost, origin=origin)
         if status == "completed":
@@ -440,25 +522,45 @@ class T3Run:
 
     # ── approvals ──
     def _on_request(self, seq: int, p: dict) -> None:
-        rid = str(p.get("requestId", ""))
+        rid = str(p.get("id", ""))
         if not rid or rid in self._tasks or self._store().kv_get(f"t3answered:{rid}"):
             return                                              # already handled (a replay): never ask twice
         self.pending[rid] = seq
         self._tasks[rid] = asyncio.get_running_loop().create_task(self._answer(rid, p))
 
-    @staticmethod
-    def _tool_view(p: dict) -> tuple[str, dict]:
+    def _request_detail(self, p: dict) -> tuple[str, str] | None:
+        """(kind, text) of what a request asks about: a tool item with the request's native id (it arrives just before the
+        request) or the `approval_request` item with its id (just after). The request itself only carries its kind."""
+        native = (p.get("nativeRequestRef") or {}).get("nativeId") if isinstance(p.get("nativeRequestRef"), dict) else None
+        for it in list(self.items.values()):
+            ref = it.get("nativeItemRef") if isinstance(it.get("nativeItemRef"), dict) else {}
+            if native and ref.get("nativeId") == native:
+                if it.get("type") == "command_execution" and it.get("input"):
+                    return "command", str(it["input"])
+                if it.get("type") == "file_change" and it.get("fileName"):
+                    return "file-change", str(it["fileName"])
+        for it in list(self.items.values()):
+            if it.get("type") == "approval_request" and it.get("requestId") == p.get("id") and it.get("prompt"):
+                return str(it.get("requestKind") or p.get("kind") or ""), str(it["prompt"])
+        return None
+
+    async def _tool_view(self, p: dict) -> tuple[str, dict]:
         """The tool name and input the bot's gate understands, from a T3 runtime request."""
         kind = str(p.get("kind", ""))
-        if p.get("toolName"):
-            return str(p["toolName"]), dict(p.get("input") or {})
+        detail = self._request_detail(p)
+        for _ in range(30):                                     # the detail can trail the request by one event
+            if detail is not None or kind not in ("command", "file-change", "file-read"):
+                break
+            await asyncio.sleep(0.1)
+            detail = self._request_detail(p)
+        text = detail[1] if detail else ""
         if kind == "command":
-            return "Bash", {"command": p.get("command", "")}
+            return "Bash", {"command": text}
         if kind == "file-change":
-            return "Edit", {"file_path": p.get("path", "")}
+            return "Edit", {"file_path": text}
         if kind == "file-read":
-            return "Read", {"file_path": p.get("path", "")}
-        return kind or "request", dict(p.get("input") or {})
+            return "Read", {"file_path": text}
+        return kind or "request", {}
 
     async def _decide(self, rid: str, p: dict) -> tuple[str, str]:
         """(decision, feedback). The bot's gate decides; every failure is a decline."""
@@ -469,7 +571,7 @@ class T3Run:
             return "accept", answer
         if kind not in ("command", "file-read", "file-change", "permission", "dynamic_tool_call", "mcp-elicitation"):
             return "cancel", f"F.R.I.D.A.Y. does not answer {kind or 'this kind of'} requests"
-        name, tin = self._tool_view(p)
+        name, tin = await self._tool_view(p)
         out = await self.bot.gate_hook(self.sess, {"tool_name": name, "tool_input": tin}, rid, None)
         hso = (out or {}).get("hookSpecificOutput") or {}
         verdict = hso.get("permissionDecision")
@@ -497,7 +599,7 @@ class T3Run:
         for attempt in range(3):
             try:
                 await self._command({"type": "runtime-request.respond", "requestId": rid, "decision": decision,
-                                     "feedback": feedback or None})
+                                     **({"feedback": feedback} if feedback else {})})
                 self._store().kv_set(f"t3answered:{rid}", decision)
                 break
             except T3Error as e:
@@ -506,3 +608,7 @@ class T3Run:
         self.pending.pop(rid, None)
         self._tasks.pop(rid, None)
         self._persist()
+
+
+def _n(v: Any) -> int:
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 0
