@@ -53,6 +53,8 @@ RESTORE_TIMEOUT = int(_env("WORKBOT_RESTORE_TIMEOUT", "1200"))
 RL_PAUSE_UTIL = 0.95                                              # pause new turns at/above this utilisation
 MODEL = "claude-sonnet-5-5"
 EFFORT = "high"
+# Which Executor runs a task session. Only local_claude exists today (the Claude Agent SDK on this machine).
+EXECUTOR = _env("WORKBOT_EXECUTOR", "local_claude")
 JQL = _env(                                                       # which Jira tickets the 09:00 triage looks at
     "WORKBOT_JQL",
     "assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC",

@@ -143,6 +143,8 @@ def task_view(bot: Any, row: Any, now: dt.datetime, events: int = 15) -> dict:
         "wall": fmt_ms(wall) if started else "—", "eta": eta_text(pct_shown, active),
         "eta_ms": eta_ms(pct_shown, active), "prs": urls, "updated": row["updated_at"], "cost": round(row["cost_usd"] or 0, 2),
         "summary": (row["summary"] or "")[:3000], "why_waiting": bot.wait_reason(tid),
+        "provider": row["provider"] if "provider" in row.keys() else None,
+        "model": row["model"] if "model" in row.keys() else None,
         "steps": steps_of(st, row, sess is not None and sess.turn is not None),
         "handed_off": ((st.kv_json(f"handoff:{tid}", None) or {}).get("steps", {}).get("slack", {}).get("status") in ("done", "already done")),
         "events": [{"ts": e["ts"], "kind": e["kind"], "text": short(e["text"], 300)} for e in st.recent_events(tid, events)][::-1],

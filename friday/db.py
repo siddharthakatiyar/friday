@@ -36,9 +36,19 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     started_at TEXT,
-    done_at TEXT
+    done_at TEXT,
+    provider TEXT,
+    model TEXT
 );
 CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_task ON sessions(task_id);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id TEXT NOT NULL,
@@ -67,7 +77,11 @@ CREATE TABLE IF NOT EXISTS msg_map (
 _FIELDS = {
     "source", "title", "details_json", "status", "priority", "session_id", "repo", "branch",
     "worktree", "pr_url", "pr_state_json", "summary", "cost_usd", "started_at", "done_at",
+    "provider", "model",
 }
+# Migration default when an older DB has no model column. The bot passes config.MODEL explicitly;
+# this matches that constant so a Store opened elsewhere (the deploy guard) stamps the same value.
+_DEFAULT_MODEL = "claude-sonnet-5-5"
 
 
 def now_str(now: dt.datetime | None = None) -> str:
@@ -75,8 +89,9 @@ def now_str(now: dt.datetime | None = None) -> str:
 
 
 class Store:
-    def __init__(self, path: Path | str, readonly: bool = False):
+    def __init__(self, path: Path | str, readonly: bool = False, model: str | None = None):
         self.path = str(path)
+        self._model = model or _DEFAULT_MODEL
         if readonly:   # the CLI's view: never writes, no schema work, works while the bot runs or is down
             self.db = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, check_same_thread=False, isolation_level=None)
             self.db.row_factory = sqlite3.Row
@@ -86,6 +101,39 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Add provider/model pinning to a database created before it existed. Idempotent; no row is rewritten
+        once the columns are there, and a second open does not change session rows (INSERT OR IGNORE)."""
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(tasks)")}
+        added = False
+        if "provider" not in cols:
+            self.db.execute("ALTER TABLE tasks ADD COLUMN provider TEXT")
+            added = True
+        if "model" not in cols:
+            self.db.execute("ALTER TABLE tasks ADD COLUMN model TEXT")
+            added = True
+        if added:
+            # Only tasks that already started. A triaged ticket keeps NULL until its first turn.
+            self.db.execute(
+                "UPDATE tasks SET provider = COALESCE(provider, 'claude'), model = COALESCE(model, ?) "
+                "WHERE provider IS NULL AND (session_id IS NOT NULL OR started_at IS NOT NULL)",
+                (self._model,),
+            )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS sessions ("
+            "session_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, provider TEXT NOT NULL, "
+            "model TEXT NOT NULL, created_at TEXT NOT NULL)"
+        )
+        self.db.execute("CREATE INDEX IF NOT EXISTS sessions_task ON sessions(task_id)")
+        self.db.execute(
+            "INSERT OR IGNORE INTO sessions(session_id, task_id, provider, model, created_at) "
+            "SELECT session_id, id, COALESCE(provider, 'claude'), COALESCE(model, ?), "
+            "COALESCE(started_at, created_at) FROM tasks "
+            "WHERE session_id IS NOT NULL AND session_id != ''",
+            (self._model,),
+        )
 
     def close(self) -> None:
         self.db.close()
@@ -173,9 +221,42 @@ class Store:
             assert fields["status"] in STATUSES, fields["status"]
         if "details_json" in fields and not isinstance(fields["details_json"], str):
             fields["details_json"] = json.dumps(fields["details_json"])
+        row = self.get(id)
+        # provider and model are pinned the first time they are set and never change for that task
+        if row is not None and row["provider"]:
+            fields.pop("provider", None)
+            fields.pop("model", None)
         fields["updated_at"] = now_str()
         cols = ", ".join(f"{k}=?" for k in fields)
         self.db.execute(f"UPDATE tasks SET {cols} WHERE id=?", (*fields.values(), id))
+
+    def pin_provider(self, id: str, provider: str, model: str) -> None:
+        """Record provider and model the first time a task starts. A later call does not change them."""
+        row = self.get(id)
+        if row is None or row["provider"]:
+            return
+        self.db.execute(
+            "UPDATE tasks SET provider=?, model=?, updated_at=? WHERE id=? AND (provider IS NULL OR provider='')",
+            (provider, model, now_str(), id),
+        )
+
+    def record_session(self, session_id: str | None, task_id: str, provider: str, model: str) -> None:
+        """Insert one session row. An existing session id is left as it was written (INSERT OR IGNORE)."""
+        if not session_id or task_id in ("chat", "TEAM"):
+            return
+        row = self.get(task_id)
+        if row is not None and not row["provider"]:
+            self.pin_provider(task_id, provider, model)
+            row = self.get(task_id)
+        prov = row["provider"] if row is not None and row["provider"] else provider
+        mod = row["model"] if row is not None and row["model"] else model
+        self.db.execute(
+            "INSERT OR IGNORE INTO sessions(session_id, task_id, provider, model, created_at) VALUES(?,?,?,?,?)",
+            (session_id, task_id, prov, mod, now_str()),
+        )
+
+    def session_row(self, session_id: str) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
 
     def set_status(self, id: str, status: str, **extra: Any) -> None:
         r = self.get(id)

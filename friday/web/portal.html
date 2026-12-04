@@ -239,7 +239,7 @@ function task(t,d){
   return `<details class="task${r?" running":""}" data-id="${esc(t.id)}"${open.has(t.id)||openAll?" open":""}><summary>
     ${pct}
     <div>
-      <div class="t-head"><span class="t-id">${esc(t.id)}</span><span class="chip ${st[1]}">${esc(st[0])}</span>${t.source==="jira"?"":'<span class="chip">from chat</span>'}<span class="calm" style="font-size:13px">updated ${ago(t.updated)}</span></div>
+      <div class="t-head"><span class="t-id">${esc(t.id)}</span><span class="chip ${st[1]}">${esc(st[0])}</span>${t.source==="jira"?"":'<span class="chip">from chat</span>'}${t.provider?`<span class="chip">${esc(t.provider)}${t.model?` · ${esc(t.model)}`:""}</span>`:""}<span class="calm" style="font-size:13px">updated ${ago(t.updated)}</span></div>
       <div class="t-title">${esc(t.title)}</div>
       ${(()=>{const a=t.steps||[],c=a[a.length-1];return c&&a.length>1&&c.state==="running"?`<div class="stepnow"><b>Step ${a.length}</b> ${inline(c.title)} <a class="tracelink" href="${traceHref(t.id,c.ts)}" target="_blank" rel="noopener">🔍 live trace</a></div>`:""})()}
       ${segs(stale?null:t.percent)}
