@@ -1,0 +1,749 @@
+"""`OrchidExecutor`: hand a task to Orchid through its Execution API v1 (roadmap 3.2 A and C).
+
+Optional and off by default (`[orchid] enabled = true` in friday.toml turns it on, and only repositories listed under
+`[orchid.repos.<name>]` are ever routed). Nothing here is imported unless it is enabled. Read docs/ORCHID.md first.
+
+The contract is Orchid's (`contracts/execution-api.v1.json` in the Orchid repo, pinned in tests/fixtures/orchid/), reached over
+the loopback HTTP server `orchidctl serve` with a bearer token read from a file:
+
+* **Submit.** `POST /v1/tasks` with a `task_submission`. The idempotency key is `(correlation_id, revision)`: the correlation id is
+  the F.R.I.D.A.Y. task id, the revision starts at 1 and grows only when the previous Orchid task is over (cancelled, failed,
+  done). Submitting again with the same pair returns the same Orchid task, so a retry or a restart never creates a second one.
+* **Follow.** `GET /v1/events?since=<cursor>`. The cursor (`next_cursor` of the last page) and the last handled sequence are kept in
+  the bot's `kv` table, so a restart resumes where it stopped and never repeats a Slack message. Events Orchid does not emit yet
+  (`approval_required`, `question`, `artifact`, `pr_*`, `cost` at the pinned Orchid commit), and event types this code does not know,
+  are handled when they arrive and ignored (with one note) when they do not fit; a malformed event is skipped and never stops the stream.
+* **Cancel.** The existing `/stop` and Skip reach Orchid as the `cancel` action. Other actions Orchid answers with 501 are reported, not faked.
+* **Never silent.** A routed task is never run locally because Orchid failed. An unreachable server, a rejected token or a 5xx leaves
+  the task `queued` with the reason in its thread and in `wait_reason`; a contract rejection (4xx) is an `error` with Orchid's message.
+
+The token is read from `orchid.token_file` on every request (so rotating it needs no restart) and is never logged, repr'd or sent
+anywhere except in the `Authorization` header of a loopback (or https) request.
+"""
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import logging
+import os
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, AsyncIterator, Mapping
+from urllib.parse import urlparse
+
+import httpx
+from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
+
+from friday import config
+from friday.settings import Orchid, OrchidRepo
+
+log = logging.getLogger("workbot")
+
+SCHEMA_VERSION = "orchid.execution-api/v1"
+TEAMMATE_SESSION_IDS = frozenset({"TEAM"})
+TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")      # the contract's task_id (Orchid uses it as a branch name)
+TERMINAL_STATES = frozenset({"DONE", "CANCELLED"})                   # no further events are expected for the task
+ACTIVE_CLOSE = frozenset({"done", "skipped"})                        # F.R.I.D.A.Y. statuses an event must never reopen
+EVENT_TYPES = frozenset({"accepted", "state_changed", "gate_result", "approval_required", "question", "artifact", "pr_opened",
+                         "pr_updated", "cost", "done", "blocked", "failed"})
+MAX_PAGES_PER_POLL = 20
+
+
+# ───────────────────────────── errors ─────────────────────────────
+
+class OrchidError(Exception):
+    """Base class. Messages never contain the token."""
+
+
+class OrchidUnreachable(OrchidError):
+    """Orchid did not answer (connection refused, timeout) or answered with a 5xx: transient, the task stays queued."""
+
+
+class OrchidAuthError(OrchidError):
+    """The token file is missing or unusable, or Orchid refused the token (401/403): the task stays queued until it is fixed."""
+
+
+class OrchidProtocolError(OrchidError):
+    """Orchid answered with something that is not the contract (not JSON, wrong kind or schema_version). Treated like unreachable."""
+
+
+class OrchidAPIError(OrchidError):
+    """Orchid understood and refused (4xx/501): permanent for this request."""
+
+    def __init__(self, status: int, code: str, message: str, details: list[str] | None = None) -> None:
+        super().__init__(f"{code}: {message}")
+        self.status, self.code, self.message, self.details = status, code, message, list(details or [])
+
+
+class OrchidNotImplemented(OrchidAPIError):
+    """501: the action is in the contract but Orchid cannot perform it yet."""
+
+
+class OrchidRefused(OrchidError):
+    """This session must not run on Orchid (the teammate)."""
+
+
+# ───────────────────────────── configuration and token ─────────────────────────────
+
+@dataclass(frozen=True)
+class OrchidConfig:
+    """What the client needs. `token_file` is a path; the token itself is read per request and never stored here."""
+    url: str
+    token_file: str
+    poll_seconds: int = 5
+    retry_seconds: int = 120
+    attempts: int = 3
+    wall_clock_seconds: int = 7200
+    usd: float = 0.0
+    repos: tuple[OrchidRepo, ...] = ()
+
+    @classmethod
+    def load(cls, settings: Orchid | None = None) -> "OrchidConfig":
+        o = settings if settings is not None else config.ORCHID
+        if not o.enabled:
+            raise ValueError("orchid.enabled is false (see docs/ORCHID.md)")
+        if not o.token_file:
+            raise ValueError("orchid.enabled = true needs orchid.token_file")
+        cfg = cls(o.url.rstrip("/"), o.token_file, o.poll_seconds, o.retry_seconds, o.attempts, o.wall_clock_seconds, o.usd, o.repos)
+        _check_base_url(cfg.url)
+        return cfg
+
+    def repo(self, name: str) -> OrchidRepo | None:
+        return next((r for r in self.repos if r.name == name), None)
+
+
+def _check_base_url(url: str) -> None:
+    """The bearer token goes in clear over http, so http is accepted for a loopback host only (Orchid refuses to bind anywhere else)."""
+    u = urlparse(url)
+    if u.scheme == "https" and u.hostname:
+        return
+    host = u.hostname or ""
+    try:
+        loop = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loop = False
+    if u.scheme != "http" or not loop:
+        raise ValueError("orchid.url must be https://, or http:// on a loopback address (the token is sent with every request)")
+
+
+def read_token(path: str) -> str:
+    """The token in `path`. Orchid needs 16+ printable characters without whitespace; anything else is refused before it is sent."""
+    try:
+        raw = Path(path).expanduser().read_text(encoding="utf-8")
+    except OSError as e:
+        raise OrchidAuthError(f"orchid.token_file cannot be read ({e.strerror or type(e).__name__})") from None
+    tok = raw.strip()
+    if len(tok) < 16 or not tok.isprintable() or any(c.isspace() for c in tok):
+        raise OrchidAuthError("orchid.token_file does not hold a usable token (16+ printable characters, no whitespace)")
+    return tok
+
+
+# ───────────────────────────── HTTP client ─────────────────────────────
+
+class OrchidClient:
+    """The five Execution API calls F.R.I.D.A.Y. uses. Every response is checked against `schema_version` and `kind`."""
+
+    def __init__(self, cfg: OrchidConfig, *, timeout: float = 15.0, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self.cfg, self.timeout, self._transport = cfg, timeout, transport
+
+    def __repr__(self) -> str:
+        return f"OrchidClient({self.cfg.url!r})"
+
+    async def _request(self, method: str, path: str, *, body: dict | None = None, params: dict | None = None,
+                       expect: str, ok: tuple[int, ...] = (200,)) -> tuple[dict, int]:
+        headers = {"Authorization": f"Bearer {read_token(self.cfg.token_file)}", "Accept": "application/json"}
+        try:
+            async with httpx.AsyncClient(base_url=self.cfg.url, timeout=self.timeout, transport=self._transport,
+                                         follow_redirects=False) as c:
+                r = await c.request(method, path, json=body, params=params, headers=headers)
+        except httpx.HTTPError as e:                                  # connect, timeout, protocol: all "no answer"
+            raise OrchidUnreachable(f"Orchid did not answer ({type(e).__name__})") from None
+        try:
+            doc = r.json()
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict):
+            doc = None
+        if r.status_code in ok:
+            if doc is None or doc.get("schema_version") != SCHEMA_VERSION or doc.get("kind") != expect:
+                raise OrchidProtocolError(f"Orchid answered {r.status_code} with something that is not a {expect} document")
+            return doc, r.status_code
+        code = str((doc or {}).get("code") or "error")
+        msg = str((doc or {}).get("message") or f"HTTP {r.status_code}")
+        details = [str(d) for d in ((doc or {}).get("details") or []) if isinstance(d, (str, int))][:8]
+        if r.status_code == 401 or r.status_code == 403:
+            raise OrchidAuthError(f"Orchid refused the token ({r.status_code} {code}); check orchid.token_file")
+        if r.status_code >= 500 and r.status_code != 501:
+            raise OrchidUnreachable(f"Orchid failed ({r.status_code} {code})")
+        if r.status_code == 501:
+            raise OrchidNotImplemented(501, code, msg, details)
+        raise OrchidAPIError(r.status_code, code, msg, details)
+
+    async def submit(self, submission: dict) -> tuple[dict, bool]:
+        """POST /v1/tasks. Returns (task document, created): `created` is False for the replay of an identical submission (200)."""
+        doc, status = await self._request("POST", "/v1/tasks", body=submission, expect="task", ok=(200, 201))
+        return doc, status == 201
+
+    async def task(self, task_id: str) -> dict:
+        return (await self._request("GET", f"/v1/tasks/{task_id}", expect="task"))[0]
+
+    async def action(self, task_id: str, action: str, key: str, **fields: Any) -> dict:
+        """POST /v1/tasks/{id}/actions. 409 with an action_result body (the transition table refused) comes back as a result, not an error."""
+        body = {"schema_version": SCHEMA_VERSION, "kind": "action_request", "idempotency_key": key, "action": action, **fields}
+        doc, _ = await self._request("POST", f"/v1/tasks/{task_id}/actions", body=body, expect="action_result", ok=(200, 409))
+        return doc
+
+    async def events(self, since: str | None, limit: int | None = None) -> dict:
+        params: dict[str, Any] = {}
+        if since:
+            params["since"] = since
+        if limit:
+            params["limit"] = limit
+        return (await self._request("GET", "/v1/events", params=params, expect="event_page"))[0]
+
+    async def capacity(self) -> dict:
+        return (await self._request("GET", "/v1/capacity", expect="capacity"))[0]
+
+
+# ───────────────────────────── contract building ─────────────────────────────
+
+def orchid_task_id(correlation_id: str, revision: int) -> str:
+    """Orchid's own rule (docs/EXECUTION_API.md): the task id is `<correlation_id>-r<revision>`."""
+    return f"{correlation_id}-r{revision}"
+
+
+def build_submission(tid: str, title: str, description: str, repo: OrchidRepo, cfg: OrchidConfig, revision: int = 1,
+                     extra: str = "") -> dict:
+    """The `task_submission` document for one F.R.I.D.A.Y. task. Everything about the repository comes from `[orchid.repos.<name>]`;
+    nothing is guessed. Orchid validates it (JSON Schema, then server-side checks) and a refusal is reported with its details."""
+    if not TASK_ID_RE.match(tid):
+        raise OrchidAPIError(400, "invalid_task_id", f"task id {tid!r} cannot be an Orchid correlation id")
+    title = " ".join((title or tid).split())
+    body = (description or "").strip()
+    objective = (title + ("\n\n" + body if body else "") + (f"\n\nFurther instructions from the owner:\n{extra.strip()}" if extra.strip() else ""))[:20000]
+    frozen = [dict(f) for f in repo.frozen_interfaces] or [
+        {"interface_id": "outside-owned-files", "rule": "Files outside the owned set must not change.",
+         "locations": [repo.prohibited_files[0]]}]
+    budget: dict[str, Any] = {"attempts": cfg.attempts, "wall_clock_seconds": cfg.wall_clock_seconds}
+    if cfg.usd > 0:
+        budget["usd"] = cfg.usd
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "kind": "task_submission",
+        "correlation_id": tid,
+        "revision": revision,
+        "repo": {"url": repo.url, "base_ref": repo.base_ref},
+        "task": {
+            "contract_version": "1",
+            "risk": repo.risk,
+            "objective": objective,
+            "requirements": [title[:500] or tid],
+            "owned_files": list(repo.owned_files),
+            "prohibited_files": list(repo.prohibited_files),
+            "frozen_interfaces": frozen,
+            "non_goals": ["Change nothing outside the owned files."],
+            "acceptance_criteria": ["Every required test passes."],
+            "required_tests": [dict(t) for t in repo.required_tests],
+            "required_commit": {"minimum_count": 1, "message_subject": title[:72], "trailers": {"Task-Id": tid}},
+            "required_report": {"schema": "worker_output/v1", "relative_path": f"var/reports/{tid}.json"},
+        },
+        "provider": {"constraints": {"allow_switch": False}},
+        "budget": budget,
+        "requested_by": "friday",
+    }
+
+
+# ───────────────────────────── events -> F.R.I.D.A.Y. ─────────────────────────────
+
+@dataclass
+class Update:
+    """What one Orchid event means for F.R.I.D.A.Y.: an optional task status, an optional Slack message, PRs and cost."""
+    status: str | None = None
+    text: str | None = None
+    prs: list[str] = field(default_factory=list)
+    cost_usd: float | None = None          # running total for the task (see docs/ORCHID.md)
+    state: str | None = None               # Orchid's state after the event, when the event tells
+    ended: bool = False                    # Orchid will emit nothing more for this task revision
+    note: str | None = None                # an unhandled or odd event: goes to the task's event log, not Slack
+    needs_human: bool = False
+
+
+def _s(v: Any, n: int = 300) -> str:
+    return " ".join(str(v).split())[:n]
+
+
+def _https(v: Any) -> str | None:
+    return v if isinstance(v, str) and re.match(r"^https://\S+$", v) else None
+
+
+def validate_event(ev: Any) -> dict | None:
+    """The event if it has the contract's envelope (sequence >= 1, string id/type/task_id, object payload), else None."""
+    if not isinstance(ev, dict):
+        return None
+    seq = ev.get("sequence")
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+        return None
+    if not all(isinstance(ev.get(k), str) and ev[k] for k in ("type", "task_id")) or not isinstance(ev.get("payload"), dict):
+        return None
+    return ev
+
+
+def map_event(ev: Mapping[str, Any]) -> Update:
+    """Map one validated event to an Update. A payload that does not fit its type is a note, never an exception."""
+    typ, p = ev["type"], ev["payload"]
+    try:
+        if typ == "accepted":
+            return Update(status="working", text=f"📨 Orchid accepted {ev['task_id']} (revision {int(p['revision'])}).", state="READY")
+        if typ == "state_changed":
+            to, why = str(p["to"]), p.get("reason")
+            tail = f": {_s(why)}" if why else ""
+            if to in ("RUNNING", "SELF_TEST", "INTEGRATION", "RETRYABLE", "READY"):
+                label = {"RUNNING": "a worker is on it", "SELF_TEST": "running its own tests", "INTEGRATION": "integrating",
+                         "RETRYABLE": "that attempt failed, retrying", "READY": "queued in Orchid"}[to]
+                return Update(status="working", text=f"⚙️ Orchid: {label}{tail}", state=to)
+            if to == "REVIEW":
+                return Update(status="working", text=f"🔎 Orchid: independent review{tail}", state=to)
+            if to == "PROVIDER_WAIT":
+                return Update(status="working", text=f"⏳ Orchid is waiting for provider capacity{tail}", state=to)
+            if to in ("BLOCKED", "ESCALATED"):
+                return Update(status="waiting", text=f"⛔ Orchid: {to.lower()}{tail}", state=to, needs_human=True)
+            if to == "CANCELLED":
+                return Update(status="interrupted", text=f"🛑 Orchid cancelled the task{tail}", state=to, ended=True)
+            if to == "DONE":
+                return Update(text=None, state=to)          # the `done` event carries the summary; this one only records the state
+            return Update(note=f"orchid state {to!r}: not mapped", state=to)
+        if typ == "gate_result":
+            st = str(p["status"])
+            icon = {"passed": "✅", "failed": "❌", "blocked": "⛔", "not_run": "▫️"}.get(st, "•")
+            return Update(text=f"{icon} Orchid gate {_s(p['gate'], 60)}: {st.replace('_', ' ')}")
+        if typ == "approval_required":
+            decisions = "/".join(str(d) for d in p.get("decisions", []))
+            return Update(status="waiting", needs_human=True, text=(
+                f"✋ Orchid needs a decision on gate {_s(p['gate'], 60)} ({decisions}): {_s(p['summary'], 600)}\n"
+                "Answering from here is not wired yet; decide it in Orchid."))
+        if typ == "question":
+            opts = p.get("options")
+            return Update(status="waiting", needs_human=True, text=(
+                f"❓ Orchid asks: {_s(p['text'], 600)}" + (f"\nOptions: {', '.join(_s(o, 80) for o in opts)}" if isinstance(opts, list) and opts else "")
+                + "\nAnswering from here is not wired yet; answer it in Orchid."))
+        if typ == "artifact":
+            url = _https(p.get("url"))
+            return Update(text=f"📎 Orchid artifact ({_s(p['kind'], 30)}, {int(p['bytes'])} bytes)" + (f": {url}" if url else ""))
+        if typ in ("pr_opened", "pr_updated"):
+            url = _https(p["url"])
+            if url is None:
+                return Update(note=f"orchid {typ} without an https url")
+            word = "opened" if typ == "pr_opened" else "updated"
+            return Update(status="pr_open", prs=[url], text=f"🔀 Orchid {word} a {'draft ' if p.get('draft') else ''}PR: {url}")
+        if typ == "cost":
+            usd = float(p["usd"])
+            return Update(cost_usd=usd if usd >= 0 else None)
+        if typ == "done":
+            return Update(status="review", ended=True, state="DONE", text=f"✅ Orchid finished: {_s(p['summary'], 600)}")
+        if typ == "blocked":
+            until = f" (retry at {_s(p['retry_at'], 40)})" if p.get("retry_at") else ""
+            return Update(status="waiting", needs_human=True, state="BLOCKED", text=f"⛔ Orchid is blocked: {_s(p['reason'], 600)}{until}")
+        if typ == "failed":
+            again = "Tap Resume to submit it again as a new revision." if p.get("retryable") else "Orchid will not retry it."
+            return Update(status="error", state="FAILED", ended=True,       # a retry is a new revision, so this one is over
+                          text=f"❌ Orchid failed: {_s(p['reason'], 600)}. {again}")
+    except (KeyError, TypeError, ValueError):
+        return Update(note=f"orchid {typ} event with a malformed payload was ignored")
+    return Update(note=f"orchid event type {typ!r} is not handled")
+
+
+# ───────────────────────────── the executor (seam) ─────────────────────────────
+
+class OrchidSessionOptions:
+    def __init__(self, tid: str, repo: OrchidRepo | None) -> None:
+        self.tid, self.repo = tid, repo
+
+
+class OrchidRun:
+    """The handle on `sess.client`: one Orchid task. `events()` polls the log for it and yields harness messages."""
+
+    def __init__(self, ex: "OrchidExecutor", sess: Any, tid: str, revision: int) -> None:
+        self.ex, self.sess, self.tid, self.revision = ex, sess, tid, revision
+        self.task_id = orchid_task_id(tid, revision)
+        self.cursor: str | None = None
+        self.last_seq = 0
+        self.closed = False
+        self.sent = False
+        self.result: ResultMessage | None = None
+
+
+class OrchidExecutor:
+    """Orchid behind the `Executor` protocol, for a session-shaped caller. The bot's routing (`OrchidBridge`) uses the same primitives."""
+
+    name = "orchid"
+    provider = "orchid"
+    model = "orchid"
+
+    def __init__(self, cfg: OrchidConfig, *, client: OrchidClient | None = None) -> None:
+        self.cfg = cfg
+        self.client = client or OrchidClient(cfg)
+
+    def account(self, bot: Any) -> str:
+        return "default"
+
+    @staticmethod
+    def refuse_teammate(sess: Any) -> None:
+        if getattr(sess, "tid", None) in TEAMMATE_SESSION_IDS or getattr(sess, "is_teammate", False):
+            raise OrchidRefused("the teammate never runs on Orchid")
+
+    def session_options(self, bot: Any, sess: Any, *, resume: str | None = None, session_id: str | None = None,
+                        resume_at: str | None = None, fork: bool = False) -> OrchidSessionOptions:
+        self.refuse_teammate(sess)
+        return OrchidSessionOptions(sess.tid, self.cfg.repo(repo_name(bot.store.get(sess.tid))))
+
+    async def connect(self, bot: Any, sess: Any, **kw: Any) -> Any:
+        if kw.get("resume"):
+            return await self.resume(bot, sess, session_id=kw["resume"], resume_at=kw.get("resume_at"), fork=bool(kw.get("fork")))
+        return await self.start(bot, sess, session_id=kw.get("session_id"))
+
+    async def submit_task(self, bot: Any, tid: str, extra: str = "") -> tuple[OrchidRun, bool]:
+        """Submit (or idempotently resubmit) the task. Records the binding in kv. Raises the OrchidError family."""
+        task = bot.store.get(tid)
+        repo = self.cfg.repo(repo_name(task)) if task is not None else None
+        if task is None or repo is None:
+            raise OrchidAPIError(400, "not_routed", f"{tid} is not in the Orchid allowlist")
+        bound = load_binding(bot.store, tid)
+        revision = bound["revision"] + 1 if bound and bound.get("ended") else (bound["revision"] if bound else 1)
+        details = bot.store.details(tid)
+        sub = build_submission(tid, task["title"], str(details.get("description") or ""), repo, self.cfg, revision, extra)
+        doc, created = await self.client.submit(sub)
+        got = str(doc.get("task_id") or orchid_task_id(tid, revision))
+        if not TASK_ID_RE.match(got):
+            raise OrchidProtocolError("Orchid returned an invalid task id")
+        save_binding(bot.store, tid, {"task_id": got, "revision": revision, "ended": False, "state": doc.get("state")})
+        bot.store.kv_set(f"orchid:tid:{got}", tid)
+        run = OrchidRun(self, None, tid, revision)
+        run.task_id = got
+        return run, created
+
+    async def start(self, bot: Any, sess: Any, *, session_id: str | None = None) -> OrchidRun:
+        self.refuse_teammate(sess)
+        run, _ = await self.submit_task(bot, sess.tid)
+        run.sess = sess
+        run.sent = True                                   # the task contract is the first prompt
+        sess.cost_fresh, sess.epoch, sess.client = True, bot.account_epoch, run
+        return run
+
+    async def resume(self, bot: Any, sess: Any, *, session_id: str, resume_at: str | None = None, fork: bool = False) -> OrchidRun:
+        self.refuse_teammate(sess)
+        b = load_binding(bot.store, sess.tid)
+        if not b:
+            raise OrchidAPIError(404, "not_found", "no Orchid task is recorded for this session")
+        run = OrchidRun(self, sess, sess.tid, int(b["revision"]))
+        run.task_id, run.sent = b["task_id"], True
+        run.cursor = bot.store.kv_get("orchid:cursor")
+        sess.cost_fresh, sess.epoch, sess.client = False, bot.account_epoch, run
+        return run
+
+    async def send(self, run: OrchidRun, prompt: str) -> None:
+        """The first prompt is the task contract itself (already submitted by start). A later one is a `revise` request."""
+        if not run.sent:
+            run.sent = True
+            return
+        await self.client.action(run.task_id, "revise", f"friday-revise-{run.task_id}-{uuid.uuid4().hex[:8]}", feedback=prompt[:4000])
+
+    async def events(self, run: OrchidRun) -> AsyncIterator[Any]:
+        """Poll the log until the task ends; yield one text message per mapped update and a final `ResultMessage`."""
+        while not run.closed:
+            page = await self.client.events(run.cursor)
+            for ev in page.get("events") or []:
+                ev = validate_event(ev)
+                if ev is None or ev["task_id"] != run.task_id or ev["sequence"] <= run.last_seq:
+                    continue
+                run.last_seq = ev["sequence"]
+                up = map_event(ev)
+                if up.text:
+                    yield AssistantMessage([TextBlock(up.text)], self.model)
+                if up.ended or up.status in ("error", "waiting"):
+                    ok = up.status not in ("error", "interrupted")
+                    run.closed = True
+                    yield ResultMessage(subtype="success" if ok else "error_during_execution", duration_ms=0, duration_api_ms=0,
+                                        is_error=not ok, num_turns=1, session_id=run.tid, result=up.text or "", total_cost_usd=0.0)
+                    return
+            if page.get("next_cursor"):
+                run.cursor = str(page["next_cursor"])
+            await asyncio.sleep(self.cfg.poll_seconds)
+
+    async def interrupt(self, run: OrchidRun) -> None:
+        await self.client.action(run.task_id, "cancel", f"friday-cancel-{run.task_id}")
+
+    async def stop(self, run: OrchidRun) -> None:
+        run.closed = True                                   # the Orchid task keeps running: only the local follower stops
+
+    def usage(self, message: Any) -> ResultMessage | None:
+        return message if isinstance(message, ResultMessage) else None
+
+    def limit_info(self, message: Any) -> Any | None:
+        return None
+
+
+# ───────────────────────────── per-task state in the bot's kv table ─────────────────────────────
+
+def repo_name(task: Any) -> str:
+    """The repository directory name a task works in (`tasks.repo`), or ''. A task with no repo yet is never routed."""
+    try:
+        r = task["repo"] if task is not None else ""
+    except (KeyError, IndexError):
+        r = ""
+    return Path(str(r)).name if r else ""
+
+
+def load_binding(store: Any, tid: str) -> dict | None:
+    b = store.kv_json(f"orchid:task:{tid}", None)
+    return b if isinstance(b, dict) and TASK_ID_RE.match(str(b.get("task_id", ""))) and isinstance(b.get("revision"), int) else None
+
+
+def save_binding(store: Any, tid: str, b: dict) -> None:
+    store.kv_set_json(f"orchid:task:{tid}", b)
+    active = [t for t in (store.kv_json("orchid:active", []) or []) if t != tid]
+    if not b.get("ended"):
+        active.append(tid)
+    store.kv_set_json("orchid:active", active)
+
+
+# ───────────────────────────── the bridge: routing, hand-off, event follower, cancel ─────────────────────────────
+
+class OrchidBridge:
+    """Everything the bot does for Orchid: decide the route, hand a task over, follow the event log into task status and the task's
+    thread, and cancel. It holds no state of its own beyond the executor: cursor, last sequence and bindings live in kv."""
+
+    def __init__(self, bot: Any, executor: OrchidExecutor) -> None:
+        self.bot, self.ex = bot, executor
+        self.cfg = executor.cfg
+        self.down = ""                                       # why the last poll failed, "" while Orchid answers
+        self._unknown_noted: set[str] = set()
+
+    # ── routing ──
+    def repo_for(self, task: Any) -> OrchidRepo | None:
+        """The routing rule: a task goes to Orchid only when it has a repo and that repo is under `[orchid.repos]`. Everything else stays local."""
+        return self.cfg.repo(repo_name(task)) if task is not None else None
+
+    def held_reason(self, tid: str) -> str | None:
+        return self.bot.store.kv_get(f"orchid:held:{tid}") or None
+
+    async def route(self, sess: Any, turn: Any, task: Any) -> bool:
+        """True when this turn was handled here (handed over, held, forwarded or refused): the caller must not run it locally."""
+        tid, store = turn.task_id, self.bot.store
+        bound = load_binding(store, tid)
+        routed = self.repo_for(task) is not None
+        if turn.kind in ("fix", "ship") and bound is None:
+            return False                                     # only a task Orchid owns is kept out of the local fix/ship path
+        if bound is None and not routed:
+            return False
+        if turn.kind == "ship":
+            store.set_status(tid, "review", priority=0)
+            await self.bot.say(tid, "Orchid owns this task's branch and draft PR, so I'm not shipping it from here.", kind="status")
+            return True
+        if bound is not None and not bound.get("ended") and turn.kind in ("chat", "fix"):
+            await self.revise(tid, bound, turn.prompt or "")
+            return True
+        await self.handoff(turn, task)
+        return True
+
+    async def handoff(self, turn: Any, task: Any) -> None:
+        tid, store = turn.task_id, self.bot.store
+        extra = turn.prompt if turn.kind == "chat" and turn.prompt else ""
+        try:
+            await self.bot.ensure_details(task)
+            run, created = await self.ex.submit_task(self.bot, tid, extra)
+        except (OrchidUnreachable, OrchidAuthError, OrchidProtocolError) as e:
+            await self.hold(turn, str(e))
+            return
+        except OrchidAPIError as e:
+            self.bot.store.set_status(tid, "error", priority=0)
+            store.kv_set(f"orchid:held:{tid}", None)
+            detail = ("\n" + "\n".join(f"• {d}" for d in e.details)) if e.details else ""
+            store.add_event(tid, "error", f"orchid refused the task: {e}")
+            await self.bot.say(tid, f"⚠️ Orchid refused this task ({e.code}): {_s(e.message, 300)}{detail}\n"
+                                    "It was not run anywhere. Fix the cause, then tap Resume.", self.bot.task_buttons(tid, "error"), kind="status")
+            return
+        for k in ("pending", "interrupted_from", "not_before", "parked"):
+            store.kv_set(f"{k}:{tid}", None)
+        store.kv_set(f"orchid:held:{tid}", None)
+        store.pin_provider(tid, self.ex.provider, self.ex.model)
+        store.set_status(tid, "working", priority=0)
+        store.add_event(tid, "note", f"handed to Orchid as {run.task_id}" + ("" if created else " (already there: idempotent resubmit)"))
+        await self.bot.say(tid, f"🚀 Handed to Orchid as {run.task_id}" + ("" if created else " (it was already there)")
+                           + ". I'll post its progress here; /stop or Skip cancels it.", kind="status")
+        self.bot.wake.set()
+
+    async def hold(self, turn: Any, why: str) -> None:
+        """Orchid cannot take the task right now: keep it queued, say why once, retry later. Never falls back to local execution."""
+        tid, store = turn.task_id, self.bot.store
+        why = _s(why, 200)
+        again = time.time() + self.cfg.retry_seconds
+        self.bot.enqueue_turn(tid, turn.kind if turn.kind in ("work", "fix") else "work", turn.prompt, turn.priority, not_before=again)
+        store.add_event(tid, "note", f"orchid hand-off held: {why}")
+        if store.kv_get(f"orchid:held:{tid}") != why:
+            store.kv_set(f"orchid:held:{tid}", why)
+            await self.bot.say(tid, f"⏸ This task is routed to Orchid, but {why}. It stays queued and does NOT run locally. "
+                                    f"I'll try again in {self.cfg.retry_seconds // 60 or 1} min.", kind="status")
+        else:
+            log.info("orchid hand-off for %s still held: %s", tid, why)
+
+    async def revise(self, tid: str, bound: dict, feedback: str) -> None:
+        if not feedback.strip():
+            return
+        try:
+            res = await self.ex.client.action(bound["task_id"], "revise", f"friday-revise-{bound['task_id']}-{uuid.uuid4().hex[:8]}",
+                                              feedback=feedback[:4000])
+            msg = "📝 Sent your feedback to Orchid." if res.get("accepted") else f"Orchid did not take the feedback: {_s(res.get('reason') or 'refused', 200)}"
+        except OrchidNotImplemented:
+            msg = ("Orchid cannot take a revise request yet (it answers 501), so I did not send your message anywhere. "
+                   "Cancel with /stop and re-submit the task, or wait for Orchid's revise loop.")
+        except OrchidError as e:
+            msg = f"Could not reach Orchid with your message ({_s(e, 160)}). Nothing was sent; try again."
+        await self.bot.say(tid, msg, kind="status")
+
+    # ── cancel (the existing /stop and Skip land here) ──
+    def active(self, want: str | None = None) -> list[str]:
+        out = [t for t in (self.bot.store.kv_json("orchid:active", []) or []) if isinstance(t, str)]
+        return [t for t in out if want is None or t == want]
+
+    async def cancel(self, tid: str) -> bool:
+        b = load_binding(self.bot.store, tid)
+        if not b or b.get("ended"):
+            return False
+        try:
+            res = await self.ex.client.action(b["task_id"], "cancel", f"friday-cancel-{b['task_id']}")
+        except OrchidError as e:
+            await self.bot.say(tid, f"⚠️ I could not cancel {b['task_id']} in Orchid ({_s(e, 160)}). It may still be running; try /stop again.", kind="status")
+            return False
+        if res.get("accepted"):
+            await self.bot.say(tid, f"🛑 Cancel sent to Orchid for {b['task_id']}.", kind="status")
+            return True
+        await self.bot.say(tid, f"Orchid did not cancel {b['task_id']}: {_s(res.get('reason') or res.get('state') or 'refused', 200)}", kind="status")
+        return False
+
+    async def cancel_active(self, want: str | None = None) -> list[str]:
+        return [t for t in self.active(want) if await self.cancel(t)]
+
+    # ── the event follower ──
+    async def watch(self) -> None:
+        """Poll while any Orchid task is active. State is in kv, so a restart resumes from the stored cursor."""
+        while not self.bot.stop_event.is_set():
+            try:
+                if self.active():
+                    await self.poll_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("orchid watch failed")
+            try:
+                await asyncio.wait_for(self.bot.stop_event.wait(), self.cfg.poll_seconds)
+            except TimeoutError:
+                pass
+
+    async def poll_once(self) -> int:
+        """Fetch and handle new events (up to a few pages). Returns how many were handled. A failure keeps the cursor where it was."""
+        store, handled = self.bot.store, 0
+        for _ in range(MAX_PAGES_PER_POLL):
+            cursor = store.kv_get("orchid:cursor")
+            try:
+                page = await self.ex.client.events(cursor)
+            except (OrchidUnreachable, OrchidAuthError, OrchidProtocolError) as e:
+                await self.outage(str(e))
+                return handled
+            except OrchidAPIError as e:
+                await self.outage(f"Orchid rejected the event request ({e.code})")
+                return handled
+            events = page.get("events")
+            if not isinstance(events, list):
+                await self.outage("Orchid sent an event page without an events list")
+                return handled
+            await self.recovered()
+            last = int(store.kv_get("orchid:seq", "0") or 0)
+            for raw in events:
+                ev = validate_event(raw)
+                if ev is None:
+                    log.warning("orchid: skipped a malformed event")
+                    self.note_once("malformed", "Orchid sent an event that does not match the contract; it was skipped.")
+                    continue
+                if ev["sequence"] <= last:
+                    continue                                 # replay after a restart or a repeated page
+                await self.apply(ev)
+                last = ev["sequence"]
+                store.kv_set("orchid:seq", str(last))
+                handled += 1
+            nxt = page.get("next_cursor")
+            if isinstance(nxt, str) and nxt:
+                store.kv_set("orchid:cursor", nxt)
+            if not events or not nxt or nxt == cursor:
+                break
+        return handled
+
+    def note_once(self, key: str, text: str) -> None:
+        if key not in self._unknown_noted:
+            self._unknown_noted.add(key)
+            log.warning("orchid: %s", text)
+
+    async def outage(self, why: str) -> None:
+        why = _s(why, 200)
+        if self.down == why:
+            return
+        first = not self.down
+        self.down = why
+        log.warning("orchid poll failed: %s", why)
+        if first or "token" in why:
+            for tid in self.active():
+                await self.bot.say(tid, f"⚠️ I've lost contact with Orchid ({why}). Its task state is unchanged; I keep trying.", kind="status")
+
+    async def recovered(self) -> None:
+        if not self.down:
+            return
+        self.down = ""
+        for tid in self.active():
+            await self.bot.say(tid, "✅ Orchid is reachable again; catching up on its events.", kind="status")
+
+    def tid_for(self, orchid_task: str) -> str | None:
+        """The F.R.I.D.A.Y. task an Orchid task id belongs to, or None (a task submitted by someone else is not ours to report)."""
+        store = self.bot.store
+        tid = store.kv_get(f"orchid:tid:{orchid_task}")
+        if tid and (b := load_binding(store, tid)) and b["task_id"] == orchid_task:
+            return tid
+        return None
+
+    async def apply(self, ev: dict) -> None:
+        store = self.bot.store
+        tid = self.tid_for(ev["task_id"])
+        if tid is None:
+            return
+        row = store.get(tid)
+        b = load_binding(store, tid)
+        if row is None or b is None:
+            return
+        if ev["type"] not in EVENT_TYPES:
+            up = Update(note=f"orchid event type {ev['type']!r} is not handled")
+        else:
+            up = map_event(ev)
+        if up.note and ev["type"] not in self._unknown_noted:        # one note per unhandled type, not one per event
+            self._unknown_noted.add(ev["type"])
+            store.add_event(tid, "note", up.note)
+        store.add_event(tid, "orchid", json.dumps({"seq": ev["sequence"], "type": ev["type"]}))
+        closed = row["status"] in ACTIVE_CLOSE
+        if up.prs:
+            self.bot.add_prs(tid, up.prs)
+        if up.cost_usd is not None:
+            seen = float(store.kv_get(f"orchid:cost:{tid}", "0") or 0)
+            if up.cost_usd > seen:
+                self.bot.add_cost(tid, up.cost_usd - seen)
+                store.kv_set(f"orchid:cost:{tid}", repr(up.cost_usd))
+        if up.state or up.ended:
+            over = bool(up.ended) or up.state in TERMINAL_STATES or bool(b.get("ended"))
+            save_binding(store, tid, {**b, "state": up.state or b.get("state"), "ended": over})
+        if closed:
+            return                                           # the owner already closed it here: never reopen it
+        if up.status:
+            store.set_status(tid, up.status, priority=0)
+        if up.text:
+            buttons = self.bot.task_buttons(tid, up.status) if up.status and (up.needs_human or up.ended or up.status in ("pr_open", "error")) else None
+            await self.bot.say(tid, up.text, buttons, kind="status")

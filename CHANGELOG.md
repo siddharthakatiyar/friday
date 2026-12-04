@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Optional `OrchidExecutor` (`friday/executors/orchid.py`, docs/ORCHID.md, roadmap 3.2 A and C): hands a task to Orchid through its Execution API v1
+  (`orchidctl serve`, bearer token from a file). Off by default: `[orchid] enabled = true` in friday.toml, and only repositories under
+  `[orchid.repos.<name>]` are routed (the default is none). It submits the task contract (`POST /v1/tasks`, idempotency key = task id +
+  revision), follows `GET /v1/events?since=` with a cursor kept in the db so a restart resumes without repeating anything, maps events to task
+  status, PRs, cost and messages in the task's thread, and sends `/stop` and Skip as Orchid's `cancel`. Events Orchid does not emit yet are handled
+  when they arrive; malformed or unknown ones are skipped. If Orchid is unreachable, rejects the token or fails, a routed task stays `queued` with the
+  reason shown and is never run locally. Tests use a fake Orchid server built from Orchid's contract examples (`tests/fixtures/orchid/`).
+  Deferred: answering approvals and questions from chat, `revise`, ticket compiler (see docs/ORCHID.md).
+
 ### Fixed
 
 - When the owner tags the bot in a Slack channel, the bot now sees what led up to the mention. In a thread it fetches the thread

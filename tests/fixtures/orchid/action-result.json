@@ -1,0 +1,10 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "action_result",
+  "action": "cancel",
+  "task_id": "FRIDAY-1421-r1",
+  "accepted": false,
+  "state": "DONE",
+  "event_sequence": 9041,
+  "reason": "task is already terminal"
+}

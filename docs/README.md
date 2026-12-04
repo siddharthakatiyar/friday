@@ -5,6 +5,7 @@
 | [../README.md](../README.md) | Overview, features, setup, configuration, safety model, tests. Start here. |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Code-level reference: every module, database tables, task lifecycle, safety rules, chat layer, portal API, every setting. Section 11 lists known gotchas. |
 | [INTEGRATION.md](INTEGRATION.md) | Planned (not implemented) roles: F.R.I.D.A.Y. as coordinator, Orchid as execution engine, ContextOS as knowledge layer. |
+| [ORCHID.md](ORCHID.md) | The optional Orchid executor: Execution API v1 hand-off, routing allowlist, event bridge, outage behaviour, deferred items. |
 | [T3.md](T3.md) | The optional T3 Code executor: behaviour, setup with a scoped session, cautions, live-verification checklist. |
 | [slack-app-manifest.yml](slack-app-manifest.yml) | The Slack app as code: paste into App Manifest, Save, Reinstall. |
 

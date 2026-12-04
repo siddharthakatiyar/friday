@@ -5,7 +5,7 @@ from friday.executors.base import Executor
 
 KNOWN_EXECUTORS = ("local_claude", "t3")
 
-__all__ = ["Executor", "KNOWN_EXECUTORS", "build_executor"]
+__all__ = ["Executor", "KNOWN_EXECUTORS", "build_executor", "build_orchid_executor"]
 
 
 def build_executor(name: str | None = None, *, purpose: str = "task") -> Executor:
@@ -26,3 +26,10 @@ def build_executor(name: str | None = None, *, purpose: str = "task") -> Executo
         from friday.executors.t3 import T3Config, T3Executor
         return T3Executor(T3Config.load())
     raise ValueError(f"unknown executor {chosen!r} (known: {', '.join(KNOWN_EXECUTORS)})")
+
+
+def build_orchid_executor():
+    """The optional Orchid executor, built only when `[orchid] enabled = true`. It is not a `providers.executor` choice: Orchid takes the
+    tasks the routing rule (`[orchid.repos]`) names, one by one, and the rest stay on the configured executor (docs/ORCHID.md)."""
+    from friday.executors.orchid import OrchidConfig, OrchidExecutor
+    return OrchidExecutor(OrchidConfig.load())

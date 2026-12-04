@@ -1,0 +1,11 @@
+# Orchid contract fixtures
+
+Copied verbatim from https://github.com/siddharthakatiyar/orchid at commit 6152d8e (`contracts/`):
+
+- `execution-api.v1.json`: the Execution API v1 JSON Schema (draft 2020-12).
+- `task-submission.json`, `task-running.json`, `event-page.json`, `action-result.json`, `error-not-implemented.json`:
+  `contracts/examples/valid/`.
+- `submission-missing-objective.json`, `event-sequence-zero.json`: `contracts/examples/invalid/`.
+
+`tests/fake_orchid.py` builds its responses from these and validates every document it sends or receives against the schema.
+To move to a newer Orchid contract, copy the files again and run `tests/test_offline.py`.

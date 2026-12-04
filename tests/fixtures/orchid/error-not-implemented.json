@@ -1,0 +1,8 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "error",
+  "code": "not_implemented",
+  "message": "action 'revise' is defined by execution-api v1 but the engine cannot perform it yet",
+  "details": [],
+  "status": 501
+}

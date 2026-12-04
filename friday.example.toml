@@ -52,6 +52,23 @@ api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x
 # project_id = ""             # T3 project that holds the workspace
 # routine_approvals = "ask"   # ask | accept: what a request the approval gate has no opinion on gets
 
+# Optional: hand tasks to Orchid's Execution API v1 (docs/ORCHID.md). Off by default; with nothing allowlisted nothing is routed.
+# [orchid]
+# enabled = true
+# url = "http://127.0.0.1:8765"          # http only on a loopback address
+# token_file = "~/.orchid-api-token"     # a PATH to a file holding the token; never put the token itself here
+# poll_seconds = 5
+# retry_seconds = 120                    # wait before a task Orchid could not take is tried again (it stays queued, never runs locally)
+# attempts = 3
+# wall_clock_seconds = 7200
+# usd = 0                                # 0 = no dollar budget
+# [orchid.repos.acme-api]                # the routing allowlist: repo directory name -> what Orchid needs
+# url = "https://github.com/acme/api.git"
+# base_ref = "main"
+# owned_files = ["src/**", "tests/**"]
+# prohibited_files = [".github/**"]
+# required_tests = [{ test_id = "unit", command = ["npm", "test"], timeout_seconds = 600 }]
+
 [chat]
 adapter = "telegram"          # telegram | slack (friday/chat/registry.py)
 
