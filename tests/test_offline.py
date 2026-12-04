@@ -136,6 +136,12 @@ def new_bot(tmp: Path):
     return b
 
 
+def work_any_hour(b):
+    """Let queued `work` turns start whatever the local time is (overnight on), so a test that drives the scheduler
+    through work turns does not depend on the clock. Tests of the 09:00 gate pass an explicit `now` instead."""
+    b.set_overnight(True)
+
+
 async def fin(b, turn, task, prev, out, stop=False):
     s = b.make_session(turn.task_id)
     s.stop_requested = stop
@@ -2583,6 +2589,7 @@ async def test_terminal_guard_holds_notifies_once_releases_and_override():
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = new_bot(dd)
+        work_any_hour(b)
         seed_state(b)
         b.store.update("T-1", session_id="sess-1", started_at="2026-11-04 09:00:00")
         holders = ["pid 4242: claude --resume sess-1"]
@@ -2910,6 +2917,7 @@ TRAILER = "WORKBOT: repo=calc-app branch=feature/avg worktree=/w/avg state=revie
 
 async def bg_bot(d: Path):
     b = new_bot(d)
+    work_any_hour(b)
     b.self_review = False
     b.store.create_task("T-1", "adhoc", "Port to tools", {"description": "port"}, status="queued")
     real = botmod.ClaudeSDKClient
