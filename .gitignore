@@ -8,3 +8,5 @@ FORCE_OFF
 .env*
 *.swp
 .DS_Store
+
+friday.toml

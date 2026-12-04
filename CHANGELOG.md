@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `friday.toml`: a typed, strict schema for policy (owner, workspace with allowed repos and paths, dev policy inline or as a
+  file, provider pinning defaults, chat adapter and its settings, Jira, GitHub), with `friday.example.toml`. `.env` is for
+  secrets only. Without a `friday.toml` the `WORKBOT_*` variables work exactly as before and each one that is set logs a
+  deprecation note once. An invalid file stops the bot at startup.
+- Chat adapters: a `ChatAdapter` interface and a registry (`friday/chat/base.py`, `friday/chat/registry.py`); Telegram and Slack
+  are selected by `chat.adapter` and another surface can be registered.
+
 - Configuration for everything that used to be hard-coded to one person or company: owner name, role and company
   (`WORKBOT_OWNER_NAME`, `WORKBOT_OWNER_ROLE`, `WORKBOT_COMPANY`), Jira project, board query, site and column
   (`WORKBOT_JIRA_PROJECT`, `WORKBOT_JIRA_BOARD_JQL`, `WORKBOT_JIRA_SITE`, `WORKBOT_JIRA_BOARD_COLUMN`), Slack names

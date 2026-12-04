@@ -243,3 +243,8 @@ class SlackChat:
             out.append(self.q.get_nowait())
         self.last_ok = time.monotonic()
         return out
+
+
+def make_adapter(bot: Any) -> SlackChat:
+    """Registry factory (friday.chat.registry)."""
+    return SlackChat(bot)

@@ -1,5 +1,6 @@
-"""Paths, env, constants shared by all workbot modules. Importing this has no side effects
-beyond reading .env and creating state/ + logs/ (no logging handlers, no network)."""
+"""Paths, settings and constants shared by all workbot modules. Settings come from friday.toml (friday/settings.py), with the
+legacy WORKBOT_* variables as a fallback; .env is for secrets. Importing this has no side effects beyond reading .env and
+friday.toml and creating state/ + logs/ (no logging handlers, no network)."""
 from __future__ import annotations
 
 import json
@@ -7,6 +8,8 @@ import logging
 import os
 import re
 from pathlib import Path
+
+from friday import settings as _settings
 
 HOME = Path(__file__).resolve().parent.parent
 STATE_DIR = HOME / "state"
@@ -28,6 +31,13 @@ def load_env() -> None:
 
 load_env()
 
+# Policy (who, where, what is allowed) comes from friday.toml, falling back to the legacy WORKBOT_* variables; .env keeps secrets.
+try:
+    SETTINGS = _settings.load_settings(os.environ, HOME)
+except _settings.SettingsError as _e:      # fail closed like a broken dev policy: never fall back to a looser default
+    raise SystemExit(f"friday: refusing to start: {_e}") from None
+_S = SETTINGS
+
 
 def _env(name: str, default: str) -> str:
     """The setting's value, stripped; unset or empty (`KEY=` in .env) = the default."""
@@ -35,42 +45,41 @@ def _env(name: str, default: str) -> str:
 
 
 
-CHAT = _env("WORKBOT_CHAT", "telegram").lower()      # where the owner talks to the bot: "telegram" | "slack" (a private DM)
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-CHAT_ID = int(os.environ.get("TELEGRAM_CHAT_ID", "0") or 0)
-WORK_DIR = Path(_env("WORKBOT_CWD", "~/code")).expanduser()      # workspace root: every repo the agents work in
-ALWAYS_ON = os.environ.get("WORKBOT_ALWAYS_ON", "1").strip() != "0"   # 24x7: never signs off, any turn at any hour (0 = old hours)
-QUIT_HOUR = int(_env("WORKBOT_QUIT_HOUR", "17"))
-START_HOUR = int(_env("WORKBOT_START_HOUR", "9"))      # no queued ticket work before this (unless /overnight)
-# concurrent task sessions: 0 / unset = no limit; a positive number caps it
-_par = int(os.environ.get("WORKBOT_PARALLEL", "0") or 0)
+CHAT = _S.chat.adapter                               # where the owner talks to the bot: a name in friday.chat.registry ("telegram" | "slack")
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")      # a secret: stays in .env
+CHAT_ID = _S.chat.telegram.chat_id
+WORK_DIR = Path(_S.workspace.dir).expanduser()        # workspace root: every repo the agents work in
+ALLOWED_REPOS = frozenset(_S.workspace.allowed_repos)  # repo dir names a plan may touch; empty = any repo under WORK_DIR
+ALLOWED_PATHS = tuple(Path(p).expanduser() for p in _S.workspace.allowed_paths)   # extra roots files may be sent from
+ALWAYS_ON = _S.runtime.always_on                      # 24x7: never signs off, any turn at any hour (False = old hours)
+QUIT_HOUR = _S.runtime.quit_hour
+START_HOUR = _S.runtime.start_hour                    # no queued ticket work before this (unless /overnight)
+# concurrent task sessions: 0 = no limit; a positive number caps it
+_par = _S.runtime.parallel
 UNLIMITED = 1_000_000
 PARALLEL = _par if _par > 0 else UNLIMITED
 # After the owner tests (or a task is done/skipped/shipped/merged) its dev deploy slot is released; with no task waiting for it, the
 # bot redeploys this branch of the component so dev goes back to a known state. "" disables it.
-RESTORE_BRANCH = os.environ.get("WORKBOT_RESTORE_BRANCH", "main").strip()
-RESTORE_TIMEOUT = int(_env("WORKBOT_RESTORE_TIMEOUT", "1200"))
+RESTORE_BRANCH = _S.dev.restore_branch
+RESTORE_TIMEOUT = _S.dev.restore_timeout
 RL_PAUSE_UTIL = 0.95                                              # pause new turns at/above this utilisation
-MODEL = "claude-sonnet-5-5"
-EFFORT = "high"
-# Which Executor runs a task session. Only local_claude exists today (the Claude Agent SDK on this machine).
-EXECUTOR = _env("WORKBOT_EXECUTOR", "local_claude")
-JQL = _env(                                                       # which Jira tickets the 09:00 triage looks at
-    "WORKBOT_JQL",
-    "assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC",
-)
+# Provider pinning defaults ([providers]): a task pins the executor's provider and model when it starts. Only local_claude exists today.
+MODEL = _S.providers.model
+EFFORT = _S.providers.effort
+EXECUTOR = _S.providers.executor                      # which Executor runs a task session
+JQL = _S.jira.jql                                     # which Jira tickets the 09:00 triage looks at
 ASK_TIMEOUT = 4 * 3600
 PERM_TIMEOUT = 2 * 3600
 PR_POLL_SECONDS = 120
 DB_PATH = STATE_DIR / "workbot.db"
-PORTAL_PORT = int(os.environ.get("WORKBOT_PORTAL_PORT", "47821") or 47821)   # local web portal (127.0.0.1 only)
-SLACK_BOT_TOKEN = os.environ.get("WORKBOT_SLACK_BOT_TOKEN", "")                 # the Slack app's bot token; never logged
-SLACK_HANDOFF_CHANNEL = os.environ.get("WORKBOT_SLACK_CHANNEL", "")            # channel ID (C0123) or name (#dev-prs)
-SLACK_REVIEWER = os.environ.get("WORKBOT_SLACK_REVIEWER", "")                  # Slack user ID; unset = look up SLACK_REVIEWER_NAME
-SLACK_APP_TOKEN = os.environ.get("WORKBOT_SLACK_APP_TOKEN", "")                # xapp- token (connections:write) for Socket Mode; never logged
-SLACK_OWNER = os.environ.get("WORKBOT_SLACK_OWNER", "")                        # the owner's Slack user ID; unset = look up SLACK_OWNER_NAME
-SLACK_TARGET = _env("WORKBOT_SLACK_TARGET", "channel").lower()   # "channel" (default) | "dm" (DM the reviewer)
-SLACK_CUSTOM_NAME = os.environ.get("WORKBOT_SLACK_CUSTOM_NAME", "1").strip().lower() not in ("0", "false", "no", "off")
+PORTAL_PORT = _S.runtime.portal_port                                           # local web portal (127.0.0.1 only)
+SLACK_BOT_TOKEN = os.environ.get("WORKBOT_SLACK_BOT_TOKEN", "")                 # the Slack app's bot token; a secret, never logged
+SLACK_HANDOFF_CHANNEL = _S.chat.slack.handoff_channel                          # channel ID (C0123) or name (#dev-prs)
+SLACK_REVIEWER = _S.chat.slack.reviewer_id                                     # Slack user ID; unset = look up SLACK_REVIEWER_NAME
+SLACK_APP_TOKEN = os.environ.get("WORKBOT_SLACK_APP_TOKEN", "")                # xapp- token (connections:write) for Socket Mode; a secret, never logged
+SLACK_OWNER = _S.chat.slack.owner_id                                           # the owner's Slack user ID; unset = look up SLACK_OWNER_NAME
+SLACK_TARGET = _S.chat.slack.handoff_target                                    # "channel" (default) | "dm" (DM the reviewer)
+SLACK_CUSTOM_NAME = _S.chat.slack.custom_name
 PORTAL_TOKEN_PATH = STATE_DIR / "portal.token"                                # bearer token for the portal's write endpoints
 
 # priorities (higher runs first)
@@ -99,6 +108,10 @@ def setup_logging() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     _logging_ready = True
+    log = logging.getLogger("workbot")
+    log.info("settings: %s", SETTINGS.source)
+    for note in SETTINGS.notes:        # one deprecation note per legacy variable in use
+        log.warning("config: %s", note)
 
 
 # Silence these even if something imports us without calling setup_logging().
@@ -110,49 +123,49 @@ def short(text: object, n: int = 80) -> str:
     text = " ".join(str(text).split())
     return text if len(text) <= n else text[: n - 1] + "…"
 
-MENTION_POLL_SECONDS = int(os.environ.get("WORKBOT_MENTION_POLL", "300") or 300)   # Slack mentions of the owner, every 5 min (0 = off)
-MENTION_BACKFILL_HOURS = float(os.environ.get("WORKBOT_MENTION_BACKFILL_HOURS", "2") or 2)   # first look at a channel goes this far back
-SLACK_PR_POST = os.environ.get("WORKBOT_SLACK_PR_POST", "0").strip().lower() in ("1", "true", "yes", "on")   # hand-off pings the reviewer in Slack (off since 2026-12-02: PRs are on Jira only)
-JIRA_REVIEW_MOVE = os.environ.get("WORKBOT_JIRA_REVIEW_MOVE", "0").strip().lower() in ("1", "true", "yes", "on")   # hand-off moves the ticket (off since 2026-12-02: no board moves until tested in prod)
-JIRA_REVIEW_STATUS = _env("WORKBOT_JIRA_REVIEW_STATUS", "PR Reviewing")          # the status a ticket moves to on hand-off
-JIRA_REVIEWER_ID = os.environ.get("WORKBOT_JIRA_REVIEWER_ID", "")   # Atlassian account id the hand-off assigns (only with JIRA_REVIEW_MOVE)
-JIRA_POLL_SECONDS = int(os.environ.get("WORKBOT_JIRA_POLL", "300") or 300)   # board check every 5 min
+MENTION_POLL_SECONDS = _S.chat.slack.mention_poll_seconds     # Slack mentions of the owner, every 5 min (0 = off)
+MENTION_BACKFILL_HOURS = _S.chat.slack.mention_backfill_hours   # first look at a channel goes this far back
+SLACK_PR_POST = _S.chat.slack.pr_post                          # hand-off pings the reviewer in Slack (off since 2026-12-02: PRs are on Jira only)
+JIRA_REVIEW_MOVE = _S.jira.review_move                         # hand-off moves the ticket (off since 2026-12-02: no board moves until tested in prod)
+JIRA_REVIEW_STATUS = _S.jira.review_status                     # the status a ticket moves to on hand-off
+JIRA_REVIEWER_ID = _S.jira.reviewer_id                         # Atlassian account id the hand-off assigns (only with JIRA_REVIEW_MOVE)
+JIRA_POLL_SECONDS = _S.jira.poll_seconds                       # board check every 5 min
 LID_AWAKE = os.environ.get("WORKBOT_LID_AWAKE", "1") != "0"                      # keep awake with the lid closed (power.py)
 LID_AWAKE_MIN_BATTERY = int(os.environ.get("WORKBOT_LID_AWAKE_MIN_BATTERY", "25") or 25)  # on battery at/below this %, allow sleep
 LID_OFFLINE_GRACE_S = int(os.environ.get("WORKBOT_LID_OFFLINE_GRACE_S", "600") or 600)    # no Telegram answer this long = offline
-SLACK_TEST_NOTES = os.environ.get("WORKBOT_SLACK_TEST_NOTES", "0") == "1"            # attach <TID>-testing.md in the hand-off thread
-LEARN = os.environ.get("WORKBOT_LEARN", "1").strip().lower() not in ("0", "false", "no", "off")   # write lessons to state/notes after tasks
+SLACK_TEST_NOTES = _S.chat.slack.test_notes                                          # attach <TID>-testing.md in the hand-off thread
+LEARN = _S.runtime.learn                                                             # write lessons to state/notes after tasks
 
 
 # ───────────── who and where (identity, company, accounts) ─────────────
 # Everything that names a person, a company, an account or a host is configuration, never code. The defaults keep the bot
-# runnable for anyone; the owner's real values live in their .env.
+# runnable for anyone; the owner's real values live in their friday.toml (or, deprecated, .env).
 
-OWNER_NAME = os.environ.get("WORKBOT_OWNER_NAME", "").strip() or "the owner"     # how prompts and messages name the owner
-OWNER_ROLE = os.environ.get("WORKBOT_OWNER_ROLE", "").strip() or "software engineer"
-COMPANY = os.environ.get("WORKBOT_COMPANY", "").strip()                            # team/company name used in prompts ("" = none)
+OWNER_NAME = _S.owner.name or "the owner"                                          # how prompts and messages name the owner
+OWNER_ROLE = _S.owner.role or "software engineer"
+COMPANY = _S.owner.company                                                         # team/company name used in prompts ("" = none)
 # Slack: names used to find the owner / reviewer in users.list when their user IDs are not set (case-insensitive; "" = no lookup)
-SLACK_OWNER_NAME = os.environ.get("WORKBOT_SLACK_OWNER_NAME", "").strip().lower()
-SLACK_REVIEWER_NAME = os.environ.get("WORKBOT_SLACK_REVIEWER_NAME", "").strip().lower()
+SLACK_OWNER_NAME = _S.chat.slack.owner_name
+SLACK_REVIEWER_NAME = _S.chat.slack.reviewer_name
 # display name of the bot's Slack posts (needs chat:write.customize)
-SLACK_BOT_NAME = (os.environ.get("WORKBOT_SLACK_BOT_NAME", "").strip()
-                  or (f"{OWNER_NAME} (bot)" if os.environ.get("WORKBOT_OWNER_NAME", "").strip() else "workbot"))
+SLACK_BOT_NAME = _S.chat.slack.bot_name or (f"{OWNER_NAME} (bot)" if _S.owner.name else "workbot")
 # Jira
-JIRA_PROJECT = os.environ.get("WORKBOT_JIRA_PROJECT", "").strip()                  # project key, e.g. ABC (examples, board view)
-JIRA_BOARD_JQL = os.environ.get("WORKBOT_JIRA_BOARD_JQL", "").strip() or (
+JIRA_PROJECT = _S.jira.project                                                      # project key, e.g. ABC (examples, board view)
+JIRA_BOARD_JQL = _S.jira.board_jql or (
     f"project = {JIRA_PROJECT} OR assignee = currentUser() ORDER BY updated DESC" if JIRA_PROJECT
     else "assignee = currentUser() ORDER BY updated DESC")                          # the portal's /jira page
-JIRA_SITE = os.environ.get("WORKBOT_JIRA_SITE", "").strip().rstrip("/")            # https://<site>.atlassian.net (portal links)
-JIRA_BOARD_COLUMN = os.environ.get("WORKBOT_JIRA_BOARD_COLUMN", "").strip()        # substring of your own board column's status
+JIRA_SITE = _S.jira.site.rstrip("/")                                               # https://<site>.atlassian.net (portal links)
+JIRA_BOARD_COLUMN = _S.jira.board_column                                           # substring of your own board column's status
 # GitHub: the owner's own gh accounts (comma-separated; reviews by them are not "feedback"), and the account to retry with
 # when a repo is not visible to the active one. Empty = only the active account.
-GH_ACCOUNTS = tuple(a.strip() for a in os.environ.get("WORKBOT_GH_ACCOUNTS", "").split(",") if a.strip())
-GH_ALT_USER = os.environ.get("WORKBOT_GH_ALT_USER", "").strip() or (GH_ACCOUNTS[0] if GH_ACCOUNTS else "")
-GH_ORG = os.environ.get("WORKBOT_GH_ORG", "").strip()                              # the GitHub org of the work repos (prompts only)
+GH_ACCOUNTS = _S.github.accounts
+GH_ALT_USER = _S.github.alt_user or (GH_ACCOUNTS[0] if GH_ACCOUNTS else "")
+GH_ORG = _S.github.org                                                             # the GitHub org of the work repos (prompts only)
 
 # Dev environments: the deploy-scripts checkout and the optional JSON policy (see docs/ARCHITECTURE.md, "Dev policy file").
-DEPLOY_DIR = Path(os.environ.get("WORKBOT_DEPLOY_DIR", "").strip() or WORK_DIR / "deploy-scripts").expanduser()
-DEV_POLICY_PATH = os.environ.get("WORKBOT_DEV_POLICY", "").strip()
+DEPLOY_DIR = Path(_S.dev.deploy_dir or WORK_DIR / "deploy-scripts").expanduser()
+DEV_POLICY_PATH = _S.dev.policy_file
+DEV_POLICY_INLINE = _S.dev.policy                      # the [dev.policy] table, or None
 
 
 OWNER_LABEL = OWNER_NAME if OWNER_NAME == "the owner" else f"{OWNER_NAME} (the owner)"
@@ -256,20 +269,32 @@ def validate_dev_policy(d: object) -> dict:
     return d
 
 
+def _policy_label(path: str) -> str:
+    """Where the dev policy path came from, for error messages."""
+    return "WORKBOT_DEV_POLICY" if os.environ.get("WORKBOT_DEV_POLICY", "").strip() == path else "friday.toml dev.policy_file"
+
+
 def load_dev_policy(path: str | None = None) -> dict:
-    """The dev policy JSON (WORKBOT_DEV_POLICY). Missing/empty path = {} (no env is dev: nothing is auto-allowed).
-    A path that is set but missing, unreadable, not JSON or not matching the schema raises DevPolicyError (fail closed)."""
+    """The dev policy: the JSON file (`dev.policy_file`, legacy WORKBOT_DEV_POLICY) or the inline `[dev.policy]` table.
+    Neither set = {} (no env is dev: nothing is auto-allowed). A path that is set but missing, unreadable, not JSON, or a
+    policy that does not match the schema raises DevPolicyError (fail closed)."""
+    if path is None and DEV_POLICY_INLINE is not None and not DEV_POLICY_PATH:
+        try:
+            return validate_dev_policy(DEV_POLICY_INLINE)
+        except DevPolicyError as e:
+            raise DevPolicyError(f"friday.toml [dev.policy]: {e}") from None
     path = DEV_POLICY_PATH if path is None else path
     if not path:
         return {}
+    label = _policy_label(path)
     p = Path(path).expanduser()
     try:
         d = json.loads(p.read_text())
     except OSError as e:
-        raise DevPolicyError(f"WORKBOT_DEV_POLICY={path}: cannot read: {e.strerror or e}") from None
+        raise DevPolicyError(f"{label}={path}: cannot read: {e.strerror or e}") from None
     except ValueError as e:
-        raise DevPolicyError(f"WORKBOT_DEV_POLICY={path}: not valid JSON: {e}") from None
+        raise DevPolicyError(f"{label}={path}: not valid JSON: {e}") from None
     try:
         return validate_dev_policy(d)
     except DevPolicyError as e:
-        raise DevPolicyError(f"WORKBOT_DEV_POLICY={path}: {e}") from None
+        raise DevPolicyError(f"{label}={path}: {e}") from None

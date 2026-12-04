@@ -47,7 +47,7 @@ def dev_rules() -> str:
     envs, fronts = targets.DEV_ENVS, targets.FRONTEND_SPECS
     if not envs and not fronts:
         return f"""# Dev deploys
-No dev environments are configured for this bot (WORKBOT_DEV_POLICY is not set), so no deploy is pre-approved and claim_deploy
+No dev environments are configured for this bot (no dev policy is configured: friday.toml dev.policy_file / [dev.policy]), so no deploy is pre-approved and claim_deploy
 refuses every target. Do not deploy anywhere. Build and run the repo's own tests locally, say in your summary what you ran and
 that nothing was deployed. For a UI change you may still run it locally and take a screenshot ({screenshot_hint()})."""
     ds = config.tilde(targets.DEPLOY_DIR)

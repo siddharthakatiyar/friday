@@ -33,8 +33,9 @@ money (roughly $0.1 to $0.5 each). Run them when you change how sessions are dri
 - Keep the code free of personal and company specifics: names, hostnames, account ids, ticket keys and paths belong in
   configuration (`WORKBOT_*` settings or the dev policy file), with neutral defaults. Use placeholders such as `ABC-123`,
   `dev1`, `example.com` in tests and docs.
-- New settings: read them in `friday/config.py`, document them in `.env.example`, the README table and `docs/ARCHITECTURE.md`
-  section 8.
+- New settings: add a typed field to `friday/settings.py` (`_FIELDS` and the dataclass), expose it from `friday/config.py`, and document it in
+  `friday.example.toml`, the README `friday.toml` table and `docs/ARCHITECTURE.md` section 8. Only a secret goes in `.env`.
+  Add a legacy `WORKBOT_*` variable only when an existing install already reads one.
 - Changes to the safety surface (`friday/safety/gate.py`, `friday/safety/devpolicy.py`, `friday/safety/targets.py`, the teammate guard in `friday/teammate.py`, chat access
   control in `friday/chat/tgapi.py` / `friday/chat/slackio.py`, `check_send_path`) need a test for both the allowed and the refused case, and a note in
   the PR description.

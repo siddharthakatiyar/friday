@@ -50,14 +50,15 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
 Telegram (long poll) or Slack (Socket Mode) -> friday/bot.py (`python -m friday`)
    |-- friday/db.py              SQLite (WAL): tasks, events, kv, msg_map, deploy_locks
    |-- friday/teammate.py        the conversational teammate: snapshot + `team` MCP tools + read-only guard
-   |-- friday/executors/        Executor protocol; LocalClaudeExecutor (chosen once, WORKBOT_EXECUTOR)
+   |-- friday/executors/        Executor protocol; LocalClaudeExecutor (chosen once, `providers.executor`)
    |-- scheduler                 slots; each running task = one Session = one asyncio task owning its executor run
    |-- friday/safety/            gate.py, devpolicy.py, repoguard.py, targets.py, termguard.py, deploy_guard.py
    |-- friday/prs.py             gh reads (the only write is `gh pr ready` during a hand-off you tapped)
    |-- friday/jira.py            twg reads (writes only the hand-off comment / optional move)
    |-- friday/handoff.py         hand-off flow + Slack Web API transport
    |-- friday/web/               portal.py + portal.html + jira.html (local web portal + JSON API, 127.0.0.1)
-   |-- friday/chat/              tgapi.py, tgformat.py, slackio.py, slackchat.py, mentions.py
+   |-- friday/settings.py        friday.toml: typed schema, loader, legacy-env fallback (config.py reads it)
+   |-- friday/chat/              base.py (ChatAdapter), registry.py, tgapi.py, tgformat.py, slackio.py, slackchat.py, mentions.py
    |-- friday/                   morning.py, digest.py, learn.py, prompts.py, trailer.py, config.py, ...
 ```
 
@@ -77,7 +78,8 @@ task's session; everything else goes to the teammate. Each agent turn ends with 
 3. **Telegram bot** (default chat): talk to **@BotFather**, `/newbot`, copy the token. Send your bot any message, then find your
    numeric user id (e.g. via @userinfobot). Only that chat id is ever served. For Slack instead, create the app from
    [docs/slack-app-manifest.yml](docs/slack-app-manifest.yml) and set the Slack keys below.
-4. **`.env`**: `cp .env.example .env && chmod 600 .env` and fill it in (table below). At minimum `TELEGRAM_BOT_TOKEN`,
+4. **`.env` and `friday.toml`**: `cp .env.example .env && chmod 600 .env` for the secrets, and `cp friday.example.toml friday.toml` for
+   your policy (see [`friday.toml`](#fridaytoml); the `WORKBOT_*` table below is the deprecated way). At minimum `TELEGRAM_BOT_TOKEN`,
    `TELEGRAM_CHAT_ID` and `HOME_GATEWAY_MACS` (or create an empty `FORCE_ON` file in the checkout to skip the home-network gate).
 5. **Workspace**: put the repos the agents may work on under one directory and set `WORKBOT_CWD` (default `~/code`). The agents
    follow that workspace's `CLAUDE.md`, skills and memory like an interactive Claude Code session would.
@@ -111,8 +113,44 @@ To keep the Mac awake with the lid closed (`WORKBOT_LID_AWAKE=1`, default) add a
 
 ## Configuration
 
-All settings are environment variables, read from `.env` in the checkout (or the file named by `WORKBOT_ENV_FILE`); values
-already in the environment win. Nothing that names a person, company, account or host is hard-coded.
+### `friday.toml`
+
+Policy (who you are, which repos and paths are allowed, the dev policy, provider defaults, chat adapters) lives in
+`friday.toml`; `.env` is for secrets only (`TELEGRAM_BOT_TOKEN`, `WORKBOT_SLACK_BOT_TOKEN`, `WORKBOT_SLACK_APP_TOKEN`).
+`cp friday.example.toml friday.toml` and edit it (it is git-ignored; the example holds placeholders only). The file is read from
+the checkout, or from `FRIDAY_CONFIG=<path>`; `FRIDAY_CONFIG=off` never reads a file. Every key is optional and the example shows
+its default. The schema is typed and strict (`friday/settings.py`): an unknown key, a wrong type or an out-of-range value stops
+the bot at startup with the key named, and it never falls back to something looser.
+
+| Section | Keys | Replaces |
+|---|---|---|
+| `[owner]` | `name`, `role`, `company` | `WORKBOT_OWNER_NAME`, `_OWNER_ROLE`, `WORKBOT_COMPANY` |
+| `[workspace]` | `dir`, `allowed_repos`, `allowed_paths` | `WORKBOT_CWD`; the two lists are new (empty = no extra limit) |
+| `[dev]` | `deploy_dir`, `policy_file` or inline `[dev.policy]`, `restore_branch`, `restore_timeout` | `WORKBOT_DEPLOY_DIR`, `WORKBOT_DEV_POLICY`, `WORKBOT_RESTORE_BRANCH`, `_RESTORE_TIMEOUT` |
+| `[runtime]` | `always_on`, `quit_hour`, `start_hour`, `parallel`, `portal_port`, `learn` | `WORKBOT_ALWAYS_ON`, `_QUIT_HOUR`, `_START_HOUR`, `_PARALLEL`, `_PORTAL_PORT`, `_LEARN` |
+| `[providers]` | `executor`, `model`, `effort` | `WORKBOT_EXECUTOR`; model and effort were constants. Pinned on a task when it starts |
+| `[chat]` | `adapter` (`telegram` or `slack`) | `WORKBOT_CHAT` |
+| `[chat.telegram]` | `chat_id` | `TELEGRAM_CHAT_ID` |
+| `[chat.slack]` | `owner_id`, `owner_name`, `reviewer_id`, `reviewer_name`, `bot_name`, `custom_name`, `handoff_channel`, `handoff_target`, `pr_post`, `test_notes`, `mention_poll_seconds`, `mention_backfill_hours` | `WORKBOT_SLACK_*`, `WORKBOT_MENTION_*` |
+| `[jira]` | `project`, `jql`, `board_jql`, `site`, `board_column`, `poll_seconds`, `review_move`, `review_status`, `reviewer_id` | `WORKBOT_JQL`, `WORKBOT_JIRA_*` |
+| `[github]` | `accounts`, `alt_user`, `org` | `WORKBOT_GH_*` |
+
+`workspace.allowed_repos` (repo directory names) limits what `propose_plan` will approve, and `workspace.allowed_paths` adds
+directories files may be sent from; both default to empty, which keeps today's behaviour.
+
+**Migrating.** With no `friday.toml` everything works as before from the `WORKBOT_*` variables below, and the bot logs one
+deprecation note per variable that is set. With a `friday.toml`, a key it sets wins (the matching variable is reported as
+ignored), and a key it leaves out still falls back to its variable, so you can move over one key at a time.
+
+**Chat adapters.** The owner chat is an adapter behind the small `ChatAdapter` interface (`friday/chat/base.py`), chosen by
+`chat.adapter` through `friday/chat/registry.py`. Telegram and Slack ship; another surface is a class with the same methods plus
+`registry.register("name", "package.module:factory")`.
+
+#### Legacy environment variables
+
+These are the same settings as environment variables, read from `.env` in the checkout (or the file named by `WORKBOT_ENV_FILE`);
+values already in the environment win. They still work and are the fallback described above, but are **deprecated** for the policy
+settings (everything except the tokens and `HOME_GATEWAY_MACS`). Nothing that names a person, company, account or host is hard-coded.
 
 | Key | Default | Meaning |
 |---|---|---|

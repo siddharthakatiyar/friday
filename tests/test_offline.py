@@ -46,7 +46,7 @@ _FIX_DEPLOY = _FIX_WORK / "deploy-scripts"
         "frontend-org": {"port": 3001, "edition": "org", "aliases": ["frontend-enterprise"],
                          "api_host": "dev2-alice.dev.example.com", "env": {"NEXT_PUBLIC_ENTERPRISE": "true"}}}}))
 os.environ.update({
-    "WORKBOT_ENV_FILE": os.devnull, "WORKBOT_CWD": str(_FIX_WORK), "WORKBOT_DEPLOY_DIR": str(_FIX_DEPLOY),
+    "WORKBOT_ENV_FILE": os.devnull, "FRIDAY_CONFIG": "off", "WORKBOT_CWD": str(_FIX_WORK), "WORKBOT_DEPLOY_DIR": str(_FIX_DEPLOY),
     "WORKBOT_DEV_POLICY": str(_FIX / "dev-policy.json"), "WORKBOT_OWNER_NAME": "Alex", "WORKBOT_COMPANY": "acme", "WORKBOT_JIRA_PROJECT": "ABC",
     "WORKBOT_SLACK_OWNER_NAME": "Alex Doe", "WORKBOT_SLACK_REVIEWER_NAME": "Robin Roe",
     "WORKBOT_JIRA_REVIEWER_ID": "000000:test-reviewer", "WORKBOT_GH_ACCOUNTS": "alex-work,alex-personal",
@@ -5643,6 +5643,367 @@ async def test_fake_executor_runs_a_task_and_pins_provider_and_model():
             raise AssertionError("unknown executor must not be constructed")
         except ValueError as e:
             assert "orchid" in str(e)
+
+
+
+# ───────────────────────── friday.toml: schema, env fallback, errors, adapters ─────────────────────────
+
+from friday import settings as fsettings  # noqa: E402
+from friday.chat import registry as chat_registry  # noqa: E402
+from friday.chat.base import ChatAdapter  # noqa: E402
+
+
+def _toml(text: str) -> Path:
+    d = Path(tempfile.mkdtemp(dir=_FIX))
+    (d / "friday.toml").write_text(text)
+    return d / "friday.toml"
+
+
+def _load(text: str | None = None, env: dict | None = None) -> "fsettings.Settings":
+    """Settings from a toml text (None = no file) and an explicit environment; never the real one."""
+    e = dict(env or {})
+    if text is None:
+        e["FRIDAY_CONFIG"] = "off"
+    else:
+        e["FRIDAY_CONFIG"] = str(_toml(text))
+    return fsettings.load_settings(e, Path(_FIX))
+
+
+def _bad(text: str | None, needle: str, env: dict | None = None) -> None:
+    try:
+        _load(text, env)
+    except fsettings.SettingsError as e:
+        assert needle in str(e), (needle, str(e))
+    else:
+        raise AssertionError(f"expected SettingsError containing {needle!r}")
+
+
+_FULL_TOML = """
+[owner]
+name = "Sam"
+role = "platform engineer"
+company = "Initech"
+[workspace]
+dir = "~/work"
+allowed_repos = ["alpha", "beta"]
+allowed_paths = ["~/outbox"]
+[dev]
+deploy_dir = "~/work/deploys"
+policy_file = "dev-policy.json"
+restore_branch = ""
+restore_timeout = 600
+[runtime]
+always_on = false
+quit_hour = 18
+start_hour = 8
+parallel = 3
+portal_port = 50000
+learn = false
+[providers]
+executor = "local_claude"
+model = "claude-haiku-5-5"
+effort = "low"
+[chat]
+adapter = "Slack"
+[chat.telegram]
+chat_id = 42
+[chat.slack]
+owner_id = "UOWNER"
+reviewer_name = "Robin ROE"
+custom_name = false
+handoff_target = "dm"
+pr_post = true
+mention_poll_seconds = 0
+mention_backfill_hours = 1.5
+[jira]
+project = "XYZ"
+jql = "project = XYZ"
+review_move = true
+poll_seconds = 60
+[github]
+accounts = ["sam-work", "sam-home"]
+org = "initech"
+"""
+
+
+@test
+def test_friday_toml_example_file_loads_and_has_documented_defaults():
+    ex = fsettings.load_settings({"FRIDAY_CONFIG": str(Path(botmod.HOME) / "friday.example.toml")}, Path(_FIX))
+    assert ex.source.startswith("friday.toml: ") and ex.notes == ()
+    assert ex.owner.name == "Alex" and ex.chat.adapter == "telegram" and ex.chat.telegram.chat_id == 123456789
+    d = _load(None)                                    # no file, no legacy variables: the documented defaults
+    assert d.source == "environment" and d.notes == ()
+    assert (d.owner, d.workspace.dir, d.workspace.allowed_repos, d.dev.restore_branch, d.dev.restore_timeout) == (
+        fsettings.Owner(), "~/code", (), "main", 1200)
+    assert (d.runtime.always_on, d.runtime.quit_hour, d.runtime.start_hour, d.runtime.parallel, d.runtime.portal_port, d.runtime.learn) == (
+        True, 17, 9, 0, 47821, True)
+    assert (d.providers.executor, d.providers.model, d.providers.effort) == ("local_claude", "claude-sonnet-5-5", "high")
+    assert d.chat.adapter == "telegram" and d.chat.slack.handoff_target == "channel" and d.chat.slack.mention_poll_seconds == 300
+    assert d.jira.review_move is False and d.jira.review_status == "PR Reviewing" and "currentUser()" in d.jira.jql
+
+
+@test
+def test_friday_toml_typed_schema_loads_every_section():
+    s = _load(_FULL_TOML)
+    assert s.owner == fsettings.Owner("Sam", "platform engineer", "Initech")
+    assert s.workspace == fsettings.Workspace("~/work", ("alpha", "beta"), ("~/outbox",))
+    assert s.dev.restore_branch == "" and s.dev.restore_timeout == 600 and s.dev.deploy_dir == "~/work/deploys"
+    assert Path(s.dev.policy_file).is_absolute() and s.dev.policy_file.endswith("dev-policy.json")   # relative to friday.toml
+    assert Path(s.dev.policy_file).parent == s.config_dir
+    assert (s.runtime.always_on, s.runtime.quit_hour, s.runtime.parallel, s.runtime.portal_port, s.runtime.learn) == (False, 18, 3, 50000, False)
+    assert (s.providers.model, s.providers.effort) == ("claude-haiku-5-5", "low")
+    assert s.chat.adapter == "slack" and s.chat.telegram.chat_id == 42        # adapter name is lowercased
+    assert s.chat.slack.reviewer_name == "robin roe" and s.chat.slack.custom_name is False and s.chat.slack.handoff_target == "dm"
+    assert s.chat.slack.pr_post is True and s.chat.slack.mention_poll_seconds == 0 and s.chat.slack.mention_backfill_hours == 1.5
+    assert s.jira.project == "XYZ" and s.jira.review_move is True and s.jira.poll_seconds == 60 and s.github.accounts == ("sam-work", "sam-home")
+    assert s.notes == ()                                                       # no legacy variable used, no note
+
+
+@test
+def test_friday_toml_inline_dev_policy_and_config_constants():
+    pol = '[dev.policy]\ndev_envs = ["dev1"]\nowner_component = "alice"\n'
+    s = _load(pol)
+    assert s.dev.policy == {"dev_envs": ["dev1"], "owner_component": "alice"} and s.dev.policy_file == ""
+    toml = _toml(pol + '[owner]\nname = "Zed"\n[providers]\nmodel = "m-test"\neffort = "max"\n[workspace]\ndir = "/tmp/zed-code"\n'
+                 '[chat.slack]\nowner_id = "U1"\n')
+    code = ("from friday import config as c, safety; from friday.safety import targets as t; from friday.executors import build_executor as b; "
+            "print('|'.join(map(str, (c.OWNER_NAME, c.MODEL, c.EFFORT, c.WORK_DIR, c.SLACK_BOT_NAME, t.DEV_ENVS, b().model, b().provider))))")
+    out = _py(code, {"FRIDAY_CONFIG": str(toml), "WORKBOT_DEV_POLICY": ""})
+    assert out.stdout.strip() == "Zed|m-test|max|/tmp/zed-code|Zed (bot)|('dev1',)|m-test|claude", (out.stdout, out.stderr)
+
+
+@test
+def test_friday_toml_dev_policy_errors_name_their_source():
+    out = _py("from friday import config; config.load_dev_policy()",
+              {"FRIDAY_CONFIG": str(_toml('[dev.policy]\ndev_envs = "dev1"\n')), "WORKBOT_DEV_POLICY": ""})
+    assert out.returncode != 0 and "friday.toml [dev.policy]" in out.stderr and "dev_envs must be a list" in out.stderr, out.stderr
+    out = _py("from friday import config; config.load_dev_policy()",
+              {"FRIDAY_CONFIG": str(_toml('[dev]\npolicy_file = "missing.json"\n')), "WORKBOT_DEV_POLICY": ""})
+    assert "friday.toml dev.policy_file=" in out.stderr and "cannot read" in out.stderr, out.stderr
+    _bad('[dev]\npolicy_file = "p.json"\n[dev.policy]\ndev_envs = []\n', "either dev.policy_file or [dev.policy]")
+
+
+@test
+def test_env_fallback_matches_legacy_parsing_and_notes_each_variable_once():
+    env = {"WORKBOT_OWNER_NAME": "Alex", "WORKBOT_QUIT_HOUR": "18", "WORKBOT_PARALLEL": "2", "WORKBOT_ALWAYS_ON": "0",
+           "WORKBOT_RESTORE_BRANCH": "", "WORKBOT_SLACK_PR_POST": "YES", "WORKBOT_SLACK_CUSTOM_NAME": "off", "WORKBOT_LEARN": "no",
+           "WORKBOT_SLACK_TEST_NOTES": "1", "WORKBOT_GH_ACCOUNTS": " a , b ,", "WORKBOT_SLACK_OWNER_NAME": "Alex DOE",
+           "WORKBOT_MENTION_POLL": "0", "WORKBOT_PORTAL_PORT": "", "WORKBOT_JIRA_REVIEW_MOVE": "maybe", "TELEGRAM_CHAT_ID": "77",
+           "WORKBOT_CHAT": "SLACK", "WORKBOT_SLACK_TARGET": "DM", "WORKBOT_EXECUTOR": "local_claude"}
+    s = _load(None, env)
+    assert s.owner.name == "Alex" and s.runtime.quit_hour == 18 and s.runtime.parallel == 2 and s.runtime.always_on is False
+    assert s.dev.restore_branch == "" and s.runtime.portal_port == 47821           # set-but-empty: disables vs. default
+    assert s.chat.slack.pr_post is True and s.chat.slack.custom_name is False and s.runtime.learn is False
+    assert s.chat.slack.test_notes is True and s.jira.review_move is False         # "maybe" is not on
+    assert s.github.accounts == ("a", "b") and s.chat.slack.owner_name == "alex doe" and s.chat.slack.mention_poll_seconds == 0
+    assert s.chat.telegram.chat_id == 77 and s.chat.adapter == "slack" and s.chat.slack.handoff_target == "dm"
+    notes = list(s.notes)
+    used = [k for k, v in env.items() if v.strip() or k == "WORKBOT_RESTORE_BRANCH"]
+    for k in used:
+        assert len([n for n in notes if n.startswith(k + " ")]) == 1, (k, notes)
+    assert not [n for n in notes if n.startswith("WORKBOT_PORTAL_PORT ")]          # empty = unset: nothing to deprecate
+    assert len(notes) == len(set(notes)) == len(used)
+    assert all("friday.toml" in n and "deprecated" in n for n in notes)
+    # secrets and process wiring never produce a note
+    quiet = _load(None, {"TELEGRAM_BOT_TOKEN": "x", "WORKBOT_SLACK_BOT_TOKEN": "y", "WORKBOT_SLACK_APP_TOKEN": "z", "WORKBOT_ENV_FILE": "/dev/null"})
+    assert quiet.notes == ()
+
+
+@test
+def test_toml_wins_over_legacy_but_missing_keys_still_fall_back():
+    s = _load('[owner]\nname = "FromToml"\n', {"WORKBOT_OWNER_NAME": "FromEnv", "WORKBOT_OWNER_ROLE": "dev-from-env"})
+    assert s.owner.name == "FromToml" and s.owner.role == "dev-from-env"
+    by_var = {n.split(" ")[0]: n for n in s.notes}
+    assert "ignored" in by_var["WORKBOT_OWNER_NAME"] and "deprecated; set `owner.role`" in by_var["WORKBOT_OWNER_ROLE"]
+    assert len(s.notes) == 2
+
+
+@test
+def test_no_toml_behaviour_is_identical_to_the_same_values_in_toml():
+    """The same policy through legacy variables and through friday.toml must give the same config module."""
+    code = ("from friday import config as c; "
+            "print([getattr(c, n) for n in ('CHAT','CHAT_ID','WORK_DIR','ALWAYS_ON','QUIT_HOUR','START_HOUR','PARALLEL','RESTORE_BRANCH','RESTORE_TIMEOUT',"
+            "'EXECUTOR','MODEL','EFFORT','JQL','PORTAL_PORT','SLACK_HANDOFF_CHANNEL','SLACK_REVIEWER','SLACK_OWNER','SLACK_TARGET','SLACK_CUSTOM_NAME',"
+            "'MENTION_POLL_SECONDS','MENTION_BACKFILL_HOURS','SLACK_PR_POST','JIRA_REVIEW_MOVE','JIRA_REVIEW_STATUS','JIRA_REVIEWER_ID',"
+            "'JIRA_POLL_SECONDS','SLACK_TEST_NOTES','LEARN','OWNER_NAME','OWNER_ROLE','COMPANY','SLACK_OWNER_NAME','SLACK_REVIEWER_NAME',"
+            "'SLACK_BOT_NAME','JIRA_PROJECT','JIRA_BOARD_JQL','JIRA_SITE','JIRA_BOARD_COLUMN','GH_ACCOUNTS','GH_ALT_USER','GH_ORG','DEPLOY_DIR')])")
+    legacy = {"WORKBOT_CHAT": "slack", "TELEGRAM_CHAT_ID": "5", "WORKBOT_CWD": "/tmp/eq-code", "WORKBOT_ALWAYS_ON": "0", "WORKBOT_QUIT_HOUR": "16",
+              "WORKBOT_START_HOUR": "8", "WORKBOT_PARALLEL": "4", "WORKBOT_RESTORE_BRANCH": "develop", "WORKBOT_RESTORE_TIMEOUT": "900",
+              "WORKBOT_JQL": "project = EQ", "WORKBOT_PORTAL_PORT": "40000", "WORKBOT_SLACK_CHANNEL": "#eq", "WORKBOT_SLACK_REVIEWER": "UR",
+              "WORKBOT_SLACK_OWNER": "UO", "WORKBOT_SLACK_TARGET": "dm", "WORKBOT_SLACK_CUSTOM_NAME": "0", "WORKBOT_MENTION_POLL": "60",
+              "WORKBOT_MENTION_BACKFILL_HOURS": "3", "WORKBOT_SLACK_PR_POST": "1", "WORKBOT_JIRA_REVIEW_MOVE": "1",
+              "WORKBOT_JIRA_REVIEW_STATUS": "In Review", "WORKBOT_JIRA_REVIEWER_ID": "acct", "WORKBOT_JIRA_POLL": "120",
+              "WORKBOT_SLACK_TEST_NOTES": "1", "WORKBOT_LEARN": "0", "WORKBOT_OWNER_NAME": "Eq", "WORKBOT_OWNER_ROLE": "sre",
+              "WORKBOT_COMPANY": "EqCo", "WORKBOT_SLACK_OWNER_NAME": "Eq Q", "WORKBOT_SLACK_REVIEWER_NAME": "Rev R", "WORKBOT_JIRA_PROJECT": "EQ",
+              "WORKBOT_JIRA_SITE": "https://eq.atlassian.net/", "WORKBOT_JIRA_BOARD_COLUMN": "DOING", "WORKBOT_GH_ACCOUNTS": "eq1,eq2",
+              "WORKBOT_GH_ORG": "eqorg", "WORKBOT_DEPLOY_DIR": "/tmp/eq-deploy", "WORKBOT_EXECUTOR": "local_claude"}
+    toml = """
+[owner]
+name = "Eq"
+role = "sre"
+company = "EqCo"
+[workspace]
+dir = "/tmp/eq-code"
+[dev]
+deploy_dir = "/tmp/eq-deploy"
+restore_branch = "develop"
+restore_timeout = 900
+[runtime]
+always_on = false
+quit_hour = 16
+start_hour = 8
+parallel = 4
+portal_port = 40000
+learn = false
+[chat]
+adapter = "slack"
+[chat.telegram]
+chat_id = 5
+[chat.slack]
+owner_id = "UO"
+owner_name = "Eq Q"
+reviewer_id = "UR"
+reviewer_name = "Rev R"
+custom_name = false
+handoff_channel = "#eq"
+handoff_target = "dm"
+pr_post = true
+test_notes = true
+mention_poll_seconds = 60
+mention_backfill_hours = 3
+[jira]
+project = "EQ"
+jql = "project = EQ"
+site = "https://eq.atlassian.net/"
+board_column = "DOING"
+poll_seconds = 120
+review_move = true
+review_status = "In Review"
+reviewer_id = "acct"
+[github]
+accounts = ["eq1", "eq2"]
+org = "eqorg"
+"""
+    blank = {k: "" for k in legacy}
+    a = _py(code, {**legacy, "FRIDAY_CONFIG": "off"})
+    b = _py(code, {**blank, "FRIDAY_CONFIG": str(_toml(toml))})
+    assert a.returncode == 0 and b.returncode == 0, (a.stderr, b.stderr)
+    assert a.stdout == b.stdout and "Eq" in a.stdout, (a.stdout, b.stdout)
+
+
+@test
+def test_friday_toml_rejects_invalid_config():
+    _bad("[owner]\nnam = 'x'\n", "unknown key 'nam' at [owner]")
+    _bad("[nope]\nx = 1\n", "unknown key 'nope'")
+    _bad("[chat.slack]\nbot_token = 'xoxb-1'\nowner_id = 'U1'\n", "belong in .env")
+    _bad("[runtime]\nquit_hour = '17'\n", "runtime.quit_hour must be an integer")
+    _bad("[runtime]\nparallel = true\n", "runtime.parallel must be an integer")
+    _bad("[runtime]\nquit_hour = 24\n", "between 0 and 23")
+    _bad("[runtime]\nportal_port = 0\n", "runtime.portal_port must be between 1 and 65535")
+    _bad("[runtime]\nalways_on = 1\n", "runtime.always_on must be true or false")
+    _bad("[workspace]\nallowed_repos = 'alpha'\n", "workspace.allowed_repos must be a list of strings")
+    _bad("[workspace]\nallowed_repos = ['a/b']\n", "repo directory names, not paths")
+    _bad("[providers]\nexecutor = 'orchid'\n", "providers.executor must be one of ['local_claude']")
+    _bad("[providers]\neffort = 'turbo'\n", "providers.effort must be one of")
+    _bad("[chat]\nadapter = 'irc'\n", "chat.adapter must be one of")
+    _bad("[chat]\nadapter = 'slack'\n", 'needs chat.slack.owner_id or chat.slack.owner_name')
+    _bad("[chat.slack]\nhandoff_target = 'room'\n", "chat.slack.handoff_target must be one of ['channel', 'dm']")
+    _bad("[chat]\nslack = 3\n", "chat.slack must be a table")
+    _bad("owner = 'x'\n", "owner must be a table")
+    _bad("[owner\nname = 'x'", "not valid TOML")
+    _bad("[dev]\npolicy = 'x'\n", "dev.policy must be a table")
+    _bad("[jira]\npoll_seconds = 0\n", "jira.poll_seconds must be >= 1")
+    # an explicit FRIDAY_CONFIG that does not exist is an error, never "no file"
+    try:
+        fsettings.load_settings({"FRIDAY_CONFIG": str(_FIX / "absent.toml")}, Path(_FIX))
+        raise AssertionError("missing explicit file must fail")
+    except fsettings.SettingsError as e:
+        assert "no such file" in str(e)
+    # a legacy variable with garbage fails with its own name, not a bare ValueError
+    for var, val in (("WORKBOT_QUIT_HOUR", "late"), ("WORKBOT_QUIT_HOUR", "30"), ("WORKBOT_PORTAL_PORT", "http"), ("WORKBOT_EXECUTOR", "orchid")):
+        _bad(None, var, {var: val})
+    # a broken file stops the process (fail closed), including deploy_guard which imports config
+    bad = _toml("[runtime]\nquit_hour = 99\n")
+    out = _py("import friday.config", {"FRIDAY_CONFIG": str(bad)})
+    assert out.returncode != 0 and "refusing to start" in out.stderr and "runtime.quit_hour" in out.stderr, out.stderr
+    out = _guard({"FRIDAY_CONFIG": str(bad)}, str(_FIX / "g.db"))
+    assert out.returncode != 0, out.stderr
+
+
+@test
+def test_unknown_legacy_chat_value_still_means_telegram_with_a_note():
+    s = _load(None, {"WORKBOT_CHAT": "carrier-pigeon"})
+    assert s.chat.adapter == "telegram" and any("not a known chat adapter" in n for n in s.notes)
+
+
+_FAKECHAT = object()
+
+
+@test
+async def test_chat_adapter_selection_through_the_registry():
+    assert chat_registry.names()[:2] == ("telegram", "slack")
+    holder = types.SimpleNamespace(store=None, slackio=None)
+    tg = chat_registry.build("telegram", holder)
+    sl = chat_registry.build("slack", holder)
+    assert type(tg).__name__ == "Telegram" and type(sl).__name__ == "SlackChat"
+    assert isinstance(tg, ChatAdapter) and isinstance(sl, ChatAdapter)
+    assert tg.chat_id == config.CHAT_ID
+    try:
+        chat_registry.build("irc", holder)
+        raise AssertionError("unknown adapter must not be constructed")
+    except ValueError as e:
+        assert "irc" in str(e) and "telegram" in str(e)
+    # pluggable: a registered adapter is selectable by name and by friday.toml
+    plugin = types.ModuleType("fake_chat_plugin")           # not tests.test_offline: importing that would rerun the whole suite
+    plugin.make = lambda bot: _FAKECHAT
+    sys.modules["fake_chat_plugin"] = plugin
+    chat_registry.register("fakechat", "fake_chat_plugin:make")
+    try:
+        assert chat_registry.build("fakechat", holder) is _FAKECHAT
+        assert _load('[chat]\nadapter = "fakechat"\n').chat.adapter == "fakechat"
+    finally:
+        chat_registry._ADAPTERS.pop("fakechat")
+        sys.modules.pop("fake_chat_plugin", None)
+    for bad in ("Bad Name", "UPPER", "", "x-y"):
+        try:
+            chat_registry.register(bad, "a:b")
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    # the Bot picks the configured adapter
+    seen = []
+    orig_build, orig_chat = chat_registry.build, config.CHAT
+    chat_registry.build = lambda name, bot: seen.append(name) or FakeTG()
+    config.CHAT = "slack"
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            botmod.Bot(store=Store(Path(d) / "t.db"), force=True)
+    finally:
+        chat_registry.build, config.CHAT = orig_build, orig_chat
+    assert seen == ["slack"]
+
+
+@test
+async def test_allowed_repos_and_paths_from_policy():
+    orig_repos, orig_paths = config.ALLOWED_REPOS, config.ALLOWED_PATHS
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        try:
+            config.ALLOWED_REPOS = frozenset({"alpha"})
+            res = await b.propose_plan(b.make_session("T-A1"), ["alpha", "gamma"], "x")
+            assert res.startswith("error") and "gamma" in res and "workspace.allowed_repos" in res and not b.approved_repos("T-A1")
+            assert "approved" in await b.propose_plan(b.make_session("T-A2"), ["alpha"], "x")
+            config.ALLOWED_REPOS = frozenset()                            # empty = today's behaviour: any repo
+            assert "approved" in await b.propose_plan(b.make_session("T-A3"), ["gamma"], "x")
+            try:
+                botmod.check_send_path("/etc/hosts")                      # outside every default root
+                raise AssertionError("/etc/hosts must be refused by default")
+            except ValueError as e:
+                assert "path must be under" in str(e)
+            config.ALLOWED_PATHS = (Path("/etc"),)                        # workspace.allowed_paths adds a root
+            assert botmod.check_send_path("/etc/hosts") == Path("/etc/hosts").resolve()
+        finally:
+            config.ALLOWED_REPOS, config.ALLOWED_PATHS = orig_repos, orig_paths
 
 
 if __name__ == "__main__":

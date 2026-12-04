@@ -77,8 +77,7 @@ from friday import sessions
 from friday import teammate
 from friday.chat import mentions
 from friday.chat import slackio
-from friday.chat.slackchat import SlackChat
-from friday.chat.tgapi import Telegram
+from friday.chat import registry as chat_registry
 from friday.config import (
     ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, JIRA_POLL_SECONDS, LID_AWAKE, LID_AWAKE_MIN_BATTERY, LID_OFFLINE_GRACE_S, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
     PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, TOKEN, WORK_DIR,
@@ -109,7 +108,7 @@ REPORT_LEAD = {
 TITLE_PHRASE = {"outward-facing action": "it acts as you outside this laptop (a post, a merge or a PR)"}
 SEND_ROOTS_EXTRA = ("/tmp",)
 OWNER = config.OWNER_NAME                                   # WORKBOT_OWNER_NAME ("the owner" when unset)
-SEND_ROOTS_TEXT = f"{config.tilde(config.WORK_DIR)}, {config.tilde(config.HOME)} or the temp dir"
+SEND_ROOTS_TEXT = ", ".join([config.tilde(config.WORK_DIR), config.tilde(config.HOME), *map(config.tilde, config.ALLOWED_PATHS)]) + " or the temp dir"
 EX_TARGETS = ", ".join(targets.example_targets()) or "<env>:<component>"
 FRONT_PORTS = "/".join(str(p) for p in targets.FRONTENDS.values()) or "a configured frontend port"
 MAX_SEND_BYTES = 10 * 1024 * 1024
@@ -200,7 +199,7 @@ def describe_tool(name: str, inp: dict) -> str:
 def check_send_path(path_str: str, roots: list[Path] | None = None) -> Path:
     """Validate a file the agent wants to send to Telegram. Raises ValueError with a reason."""
     if roots is None:
-        roots = [WORK_DIR, HOME, Path(tempfile.gettempdir()), *map(Path, SEND_ROOTS_EXTRA)]
+        roots = [WORK_DIR, HOME, Path(tempfile.gettempdir()), *map(Path, SEND_ROOTS_EXTRA), *config.ALLOWED_PATHS]
     p = Path(path_str).expanduser()
     if not p.is_absolute():
         raise ValueError("path must be absolute")
@@ -316,7 +315,7 @@ class Bot:
     def __init__(self, tg: Any = None, store: Store | None = None, force: bool = False,
                  work_dir: Path | str | None = None, setting_sources: list[str] | None = None,
                  effort: str | None = None, executor: Any = None) -> None:
-        self.tg = tg or (SlackChat(self) if config.CHAT == "slack" else Telegram(TOKEN, CHAT_ID))
+        self.tg = tg or chat_registry.build(config.CHAT, self)
         self.executor = executor if executor is not None else build_executor()
         self.store = store or Store(DB_PATH, model=MODEL)
         self.force = force
@@ -757,6 +756,9 @@ class Bot:
         names = sorted({Path(str(r).strip().rstrip("/")).name for r in repos if str(r).strip()})
         if not names:
             return f"error: list at least one repo (directory name under {config.tilde(config.WORK_DIR)})"
+        if config.ALLOWED_REPOS and (denied := [n for n in names if n not in config.ALLOWED_REPOS]):
+            return (f"error: not allowed to change {', '.join(denied)} (friday.toml workspace.allowed_repos: "
+                    f"{', '.join(sorted(config.ALLOWED_REPOS))}). Change nothing there; use ask_human if the owner should widen it.")
         if self.approved_repos(tid):          # /attach'ed or otherwise pre-approved: never asks
             self.add_approved(tid, names)
             return f"approved: you may change {', '.join(sorted(self.approved_repos(tid)))}. Go ahead."
