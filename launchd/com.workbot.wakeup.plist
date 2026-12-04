@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.workbot.wakeup</string>
-  <key>ProgramArguments</key><array><string>__FRIDAY_DIR__/wakeup.sh</string></array>
+  <key>ProgramArguments</key><array><string>__FRIDAY_DIR__/scripts/wakeup.sh</string></array>
   <key>StartCalendarInterval</key>
   <array>
     <dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>7</integer><key>Minute</key><integer>0</integer></dict>
