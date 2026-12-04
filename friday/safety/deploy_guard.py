@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deploy-lock guard for the project Stop hook (stop-build-deploy.sh) when it runs under workbot.
 
-Usage: deploy_guard.py <env> <component>      exit 0 = hook may deploy, 1 = target locked by another task
+Usage: python -m friday.safety.deploy_guard <env> <component>      exit 0 = hook may deploy, 1 = target locked by another task
 Reads WORKBOT_TASK (task id) and WORKBOT_DB (sqlite path) from the environment, both set by the bot via
 ClaudeAgentOptions.env. If the target is free it CLAIMS it for the task (the hook's deploy is then a deploy
 like any other). stdlib only; fails closed (exit 1) on unexpected errors.
@@ -9,11 +9,13 @@ like any other). stdlib only; fails closed (exit 1) on unexpected errors.
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 try:
-    import targets
-    from db import Store
+    from friday.db import Store
+    from friday.safety import targets
 
     env, comp = sys.argv[1], sys.argv[2]
     target = targets.canonical_target(env, comp)

@@ -20,10 +20,8 @@ import re
 import time
 from typing import Any, Awaitable, Callable
 
-import config
-import handoff
-import jira
-from config import short
+from friday import config, handoff, jira
+from friday.config import short
 
 log = logging.getLogger("workbot")
 

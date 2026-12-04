@@ -11,12 +11,12 @@ from pathlib import Path
 
 from claude_agent_sdk import ClaudeAgentOptions, RateLimitEvent, ResultMessage, query
 
-import netcheck
+from friday import netcheck
 
 MODEL = "claude-haiku-5-5"
 FALLBACK_MODEL = "claude-sonnet-5-5"   # if a Haiku ping doesn't open the 5-hour window (seen 2026-11-11), try the bot's model
 RETRY_EVERY, RETRY_FOR = 300, 3600     # network-class failure: retry every 5 min for up to 1 hour
-STATE_DIR = Path(__file__).resolve().parent / "state"
+STATE_DIR = Path(__file__).resolve().parent.parent / "state"
 
 
 def five_hour_reset(m: RateLimitEvent) -> float | None:

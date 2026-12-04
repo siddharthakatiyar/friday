@@ -2,11 +2,11 @@
 """workbot — picks up Jira tickets / ad-hoc tasks, works them with the Claude Agent SDK on this
 laptop, and talks to you over Telegram (long polling: no inbound ports).
 
-Run:  uv run bot.py            normal (gate-checked, morning routine at 09:00 weekdays)
-      uv run bot.py --selftest live end-to-end check: real agent turns, fake Telegram, temp repos
-      uv run bot.py --selftest-team  live check of the conversational teammate (5 natural messages, temp DB)
-      uv run bot.py --gate     print whether the WFH gate passes, exit 0/1
-      uv run bot.py --force    skip the WFH gate for this run
+Run:  uv run python -m friday            normal (gate-checked, morning routine at 09:00 weekdays)
+      uv run python -m friday --selftest live end-to-end check: real agent turns, fake Telegram, temp repos
+      uv run python -m friday --selftest-team  live check of the conversational teammate (5 natural messages, temp DB)
+      uv run python -m friday --gate     print whether the WFH gate passes, exit 0/1
+      uv run python -m friday --force    skip the WFH gate for this run
 
 Modules: config (paths/env), db (SQLite task store), tgapi (Telegram), jira (twg, read-only),
 gate (approval gate policy), trailer (WORKBOT trailer), prs (PR watcher helpers),
@@ -57,46 +57,46 @@ from claude_agent_sdk import (
     tool,
 )
 
-import config
+from friday import config
 
 try:   # a set-but-broken WORKBOT_DEV_POLICY must stop the bot with a clear message, never degrade to a permissive default
     config.load_dev_policy()
 except config.DevPolicyError as _e:
     sys.exit(f"workbot: refusing to start: {_e}")
 
-import attach
-import devpolicy
-import handoff
-import learn
-import mentions
-import claudetrace as trace
-import morning
-import netcheck
-import portal
-import prs
-import repoguard
-import slackio
-import power
-import sessions
-import targets
-import teammate
-import termguard
-from config import (
+from friday import attach
+from friday import claudetrace as trace
+from friday import handoff
+from friday import learn
+from friday import morning
+from friday import netcheck
+from friday import power
+from friday import prs
+from friday import sessions
+from friday import teammate
+from friday.chat import mentions
+from friday.chat import slackio
+from friday.chat.slackchat import SlackChat
+from friday.chat.tgapi import Telegram
+from friday.config import (
     ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, JIRA_POLL_SECONDS, LID_AWAKE, LID_AWAKE_MIN_BATTERY, LID_OFFLINE_GRACE_S, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
     PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, TOKEN, WORK_DIR,
     setup_logging, short,
 )
-from db import CLOSED, NO_RETRIAGE, Store
-from digest import ICON, render_digest, task_lines
-from gate import GATED_BASH, GATED_TOOL, needs_gate  # noqa: F401  (re-exported for --gate users/tests)
-from jira import list_open_tickets, ticket_details
-from prompts import (
+from friday.db import CLOSED, NO_RETRIAGE, Store
+from friday.digest import ICON, render_digest, task_lines
+from friday.jira import list_open_tickets, ticket_details
+from friday.prompts import (
     CONFLICT_HEAD, conflict_prompt, dead_jobs_prompt, TRIAGE_PROMPT, TRIAGE_SCHEMA, continue_prompt, fix_prompt, initial_prompt, seed_context,
     ship_prompt, side_prompt, work_rules,
 )
-from slackchat import SlackChat
-from tgapi import Telegram
-from trailer import find_pr_url, parse_trailer
+from friday.safety import devpolicy
+from friday.safety import repoguard
+from friday.safety import targets
+from friday.safety import termguard
+from friday.safety.gate import GATED_BASH, GATED_TOOL, needs_gate  # noqa: F401  (re-exported for --gate users/tests)
+from friday.trailer import find_pr_url, parse_trailer
+from friday.web import portal
 
 log = logging.getLogger("workbot")
 
@@ -927,7 +927,7 @@ class Bot:
         bypass = self.permission_mode == "bypassPermissions"
         return ClaudeAgentOptions(
             env={"WORKBOT_TASK": sess.tid, "WORKBOT_DB": str(self.store.path),
-                 "WORKBOT_DEPLOY_GUARD": str(HOME / "deploy_guard.sh")},  # honoured by stop-build-deploy.sh
+                 "WORKBOT_DEPLOY_GUARD": str(HOME / "scripts" / "deploy_guard.sh")},  # honoured by stop-build-deploy.sh
             cwd=str(self.work_dir),
             setting_sources=list(self.setting_sources),  # CLAUDE.md, memory, skills, deploy hooks
             permission_mode=self.permission_mode,
@@ -3639,15 +3639,15 @@ class Bot:
 
 def main() -> None:
     if "--selftest" in sys.argv:   # live end-to-end test with a fake Telegram and throwaway repos
-        import selftest
+        from friday import selftest
         selftest.main()
         return
     if "--selftest-resume" in sys.argv:   # live check of background-job handling and resume-at-leaf (real CLI, temp dir)
-        import selftest
+        from friday import selftest
         selftest.main(resume=True)
         return
     if "--selftest-team" in sys.argv:   # live check of the conversational teammate (real agent turns, temp DB, fake Telegram)
-        import selftest
+        from friday import selftest
         selftest.main(team=True)
         return
     setup_logging()

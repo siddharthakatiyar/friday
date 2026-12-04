@@ -29,7 +29,7 @@ import json
 import re
 from pathlib import Path
 
-import config
+from friday import config
 
 DEPLOY_DIR = config.DEPLOY_DIR
 HOSTS_JSON = DEPLOY_DIR / "config" / "hosts.json"

@@ -1,4 +1,4 @@
-"""`uv run python bot.py --selftest`: a LIVE end-to-end check with real agent turns against throwaway git repos.
+"""`uv run python -m friday --selftest`: a LIVE end-to-end check with real agent turns against throwaway git repos.
 
 A fake Telegram auto-answers (first choice / "yes" for ask_human, Allow for approvals, Go for plans), except that a
 `git push` approval is answered Deny. Everything runs in a temp dir with setting_sources=[] (no workspace hooks),
@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from db import Store
+from friday.db import Store
 
 COST_CAP = 1.2
 TIMEOUT = 900
@@ -109,7 +109,7 @@ async def run() -> int:
     import logging
 
     logging.basicConfig(level=logging.WARNING)
-    from bot import Bot  # late: bot imports this module lazily
+    from friday.bot import Bot  # late: bot imports this module lazily
 
     tmp = Path(tempfile.mkdtemp(prefix="workbot-selftest-")).resolve()
     repo_a = make_repo(tmp, "calc-app", {"calc.py": "def add(a, b):\n    return a + b\n"})
@@ -277,7 +277,7 @@ async def run_team() -> int:
     import logging
 
     logging.basicConfig(level=logging.WARNING)
-    from bot import Bot
+    from friday.bot import Bot
 
     tmp = Path(tempfile.mkdtemp(prefix="workbot-teamtest-")).resolve()
     store = Store(tmp / "selftest.db")
@@ -382,8 +382,8 @@ async def run_resume() -> int:
     import logging
 
     logging.basicConfig(level=logging.WARNING)
-    import bot as botmod
-    from bot import Bot
+    from friday import bot as botmod
+    from friday.bot import Bot
 
     tmp = Path(tempfile.mkdtemp(prefix="workbot-resumetest-")).resolve()
     store = Store(tmp / "selftest.db")

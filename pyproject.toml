@@ -1,3 +1,7 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "friday"
 version = "0.1.0"
@@ -7,3 +11,9 @@ dependencies = [
     "httpx>=0.28.1",
     "websockets>=17.4",
 ]
+
+[project.scripts]
+friday = "friday.bot:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["friday"]

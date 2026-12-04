@@ -12,10 +12,8 @@ from typing import Any
 
 import httpx
 
-import config
-import jira
-import prs
-from config import short
+from friday import config, jira, prs
+from friday.config import short
 
 log = logging.getLogger("workbot")
 

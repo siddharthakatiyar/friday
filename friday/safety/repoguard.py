@@ -9,7 +9,7 @@ import shlex
 import subprocess
 from pathlib import Path
 
-from gate import split_segments
+from friday.safety.gate import split_segments
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 

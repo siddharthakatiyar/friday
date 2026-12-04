@@ -6,8 +6,8 @@ import asyncio
 import json
 from typing import Any
 
-import config
-from config import JQL
+from friday import config
+from friday.config import JQL
 
 
 async def twg_json(*args: str) -> dict:

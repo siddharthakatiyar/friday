@@ -22,19 +22,18 @@ import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-import attach as attach_mod
-
 from claude_agent_sdk import (
     ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, create_sdk_mcp_server, tool,
 )
 
-import devpolicy
-import gate
-import config
-import prs
-import targets
-from config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
-from prompts import team_rules
+from friday import attach as attach_mod
+from friday import config
+from friday import prs
+from friday.config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
+from friday.prompts import team_rules
+from friday.safety import devpolicy
+from friday.safety import gate
+from friday.safety import targets
 
 log = logging.getLogger("workbot")
 
@@ -518,7 +517,7 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         return "triage started; a card per ticket arrives shortly."
 
     async def digest(a: dict) -> str:
-        from digest import render_digest
+        from friday.digest import render_digest
         text = render_digest(st, open_questions=bot.open_questions())
         if a.get("send"):
             await bot.send_digest()
@@ -778,7 +777,7 @@ class Teammate:
             return await bot.gate_hook(sess, inp, tool_use_id, ctx)
 
         return ClaudeAgentOptions(
-            env={"WORKBOT_TASK": TEAM_ID, "WORKBOT_DB": str(bot.store.path), "WORKBOT_DEPLOY_GUARD": str(HOME / "deploy_guard.sh")},
+            env={"WORKBOT_TASK": TEAM_ID, "WORKBOT_DB": str(bot.store.path), "WORKBOT_DEPLOY_GUARD": str(HOME / "scripts" / "deploy_guard.sh")},
             cwd=str(bot.work_dir),
             setting_sources=list(bot.setting_sources),
             permission_mode=bot.permission_mode,
