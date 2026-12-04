@@ -7192,6 +7192,181 @@ def test_t3_is_disabled_by_default_and_optional():
     assert r.returncode == 0, r.stderr
 
 
+# ───────────── prompt layering and prefix stability (roadmap 7.5) ─────────────
+
+def _blocks(req: dict) -> list[dict]:
+    """The request's content blocks in the order the provider reads them: tools, system, then every message's blocks."""
+    out = [dict(t) for t in req.get("tools", [])] + [dict(b) for b in req.get("system", [])]
+    for m in req.get("messages", []):
+        out += [dict(b, _role=m["role"]) for b in m["content"]]
+    return out
+
+
+def _bytes_to(req: dict, i: int) -> bytes:
+    """The bytes of every block up to and including block `i`, without the cache markers (a marker is a hint, not content)."""
+    from friday import layers
+    return layers.canonical_json([{k: v for k, v in b.items() if k != "cache_control"} for b in _blocks(req)[:i + 1]]).encode()
+
+
+def _scripted_turn(n: int, tools: list[dict]):
+    """Turn n of a scripted session: the same L0/L1/L2, an append-only conversation, and a volatile tail that changes every turn."""
+    from friday import layers
+    conv = []
+    for i in range(1, n):
+        conv += [layers.Message("user", f"question {i}"), layers.Message("assistant", f"answer {i}")]
+    conv.append(layers.Message("user", f"question {n}"))
+    return layers.Layers(
+        l0="You are the harness. Rules: be brief.", l1="Repo conventions: pnpm, tabs.\nLessons: [general] run the tests.",
+        l2="Ticket ABC-1: add average().", l3=conv, l4=f"Now: 14:{30 + n}. Budget left: ${10 - n}. Status: {n} running.", tools=tools).render()
+
+
+@test
+def test_prefix_is_byte_identical_up_to_every_breakpoint_across_turns():
+    from friday import layers
+    tools_a = [{"name": "write", "input_schema": {"type": "object", "properties": {"b": {}, "a": {}}}}, {"name": "read", "input_schema": {"type": "object"}}]
+    tools_b = [{"input_schema": {"type": "object"}, "name": "read"}, {"input_schema": {"properties": {"a": {}, "b": {}}, "type": "object"}, "name": "write"}]
+    t1, t2, t3 = (_scripted_turn(1, tools_a), _scripted_turn(2, tools_b), _scripted_turn(3, tools_a))   # tool order and key order differ
+    assert [t["name"] for t in t1.tools] == ["read", "write"] and t1.tools == t2.tools                       # sorted, canonical
+    assert layers.canonical_json({"b": 1, "a": [2, {"d": 1, "c": 2}]}) == '{"a":[2,{"c":2,"d":1}],"b":1}'
+    cache = {"type": "ephemeral"}
+    for a, b in ((t1, t2), (t2, t3)):
+        for layer in (layers.L0, layers.L1, layers.L2):
+            assert a.prefix(layer) == b.prefix(layer)                                                          # the renderer's own view
+        assert a.prefix(layers.L4) != b.prefix(layers.L4)                                                      # the tail did change
+        ra, rb = a.anthropic(cache), b.anthropic(cache)
+        marked = [i for i, blk in enumerate(_blocks(ra)) if "cache_control" in blk]
+        assert len(marked) == 4 == len(a.breakpoints())                                                        # L0, L1, L2 and the rolling L3
+        # every breakpoint except the rolling one is on a stable layer: the bytes up to it are identical in the next turn
+        for i in marked[:-1]:
+            assert _bytes_to(ra, i) == _bytes_to(rb, i)
+        # the rolling one sits on turn N's last user message: the next turn only ever appends after it
+        assert _bytes_to(ra, marked[-1]) == _bytes_to(rb, marked[-1])
+        # L4 is never marked, and nothing after the last breakpoint of turn N+1 shares bytes it should not
+        assert "cache_control" not in _blocks(rb)[-1] and _blocks(rb)[-1]["text"].startswith("Now:")
+    # a volatile value placed in a stable layer is caught by the same assertion
+    from friday.layers import Layers
+    bad1 = Layers(l0="S", l1="repo as of 14:31", l2="T", l4="q").render()
+    bad2 = Layers(l0="S", l1="repo as of 14:32", l2="T", l4="q").render()
+    assert bad1.prefix(layers.L1) != bad2.prefix(layers.L1) and bad1.prefix(layers.L0) == bad2.prefix(layers.L0)
+    # layer order is fixed whatever the order the caller built it in; the text form is stable-first
+    txt = t2.text()
+    assert txt.index("Repo conventions") < txt.index("Ticket ABC-1") < txt.index("question 1") < txt.index("question 2") < txt.index("Now: 14:32")
+    # DeepSeek-style messages: system, then L1+L2 joined with the first user turn, the tail last
+    chat = t2.chat()
+    assert chat[0] == {"role": "system", "content": "You are the harness. Rules: be brief."}
+    assert chat[1]["content"].startswith("Repo conventions") and chat[-1]["content"].endswith("Status: 2 running.")
+    try:
+        Layers(l3=[layers.Message("assistant", "x")]).render().anthropic(cache)
+        raise AssertionError("an assistant-first conversation was accepted")
+    except ValueError:
+        pass
+
+
+@test
+async def test_small_calls_use_the_layer_renderer_and_keep_the_prefix_across_calls():
+    from friday import llmapi
+    with tempfile.TemporaryDirectory() as d:
+        seen = []
+        sc, store, avail = small_calls(Path(d), mock(body=ANTHROPIC_OK, seen=seen))
+        tools = [{"name": "b_tool", "input_schema": {"type": "object"}}, {"name": "a_tool", "input_schema": {"type": "object"}}]
+        await sc.complete("t", "first at 14:31", system="SYS", repo="REPO", context="CTX", tools=tools)
+        await sc.complete("t", "second at 14:32", system="SYS", repo="REPO", context="CTX", tools=list(reversed(tools)))
+        a, b = (json.loads(r.content) for r in seen)
+        assert [t["name"] for t in a["tools"]] == ["a_tool", "b_tool"] and a["tools"] == b["tools"]
+        assert a["system"] == b["system"] and a["messages"][0]["content"][:2] == b["messages"][0]["content"][:2]
+        assert [x["text"] for x in a["messages"][0]["content"]] == ["REPO", "CTX", "first at 14:31"]
+        assert json.dumps(a).count("cache_control") == 3                                                      # system, repo, context
+        assert "cache_control" not in a["messages"][0]["content"][-1]
+        # per-provider cache-hit ratio for the dashboard, from the per-call accounting
+        rows = store.cache_by_provider()
+        assert len(rows) == 1 and rows[0]["provider"] == "anthropic" and rows[0]["calls"] == 2
+        assert rows[0]["cache_read"] == 6000 and abs(rows[0]["hit"] - 6000 / 10240) < 1e-9
+        from friday.web import portal
+        view = portal.cache_view(store, dt.datetime.now())
+        assert view[0]["provider"] == "anthropic" and abs(view[0]["hit"] - 6000 / 10240) < 1e-9
+        assert portal.cache_view(store, dt.datetime.now() + dt.timedelta(days=30)) == []                      # outside the window
+    assert "cache" in botmod.portal.page_html().lower() and 'id="cache"' in botmod.portal.page_html()
+
+
+@test
+async def test_teammate_sends_the_full_snapshot_first_then_a_diff_and_full_again_after_a_reset():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        seed_state(b)
+        T = b.team
+        msg = lambda t: {"text": t, "via": "text", "quote": None, "path": None, "at": dt.datetime(2026, 11, 4, 14, 32), "origin": None}
+        async def run_turn(text, mode="reuse", ok=True):
+            async def ens(): return mode
+            async def q(prompt):
+                return types.SimpleNamespace(result=types.SimpleNamespace(session_id="S", is_error=not ok, result="hi", subtype="x", errors=None),
+                                             saw_output=True, text="hi")
+            T.ensure_client, T._query = ens, q
+            await T.attempt([msg(text)])
+            return T.last_prompt
+        p1 = await run_turn("what is going on?", mode="fresh")
+        assert p1.startswith("<workbot_state as_of=") and "Open tasks (" in p1 and "what is going on?" in p1       # full on the first turn
+        p2 = await run_turn("and now?")
+        assert p2.startswith("<workbot_state_diff") and "Open tasks (" not in p2 and len(p2) < len(p1)          # a diff afterwards
+        b.store.update("T-1", summary="Now the tests pass.\nWORKBOT: repo=calc-app")
+        b.store.create_task("ABC-20", "jira", "A brand new ticket", {"ready": True}, status="triaged")
+        p3 = await run_turn("anything new?")
+        assert p3.startswith("<workbot_state_diff") and "+ " in p3 and "ABC-20" in p3 and "Now the tests pass." in p3
+        assert "ABC-9" not in p3                                                                                  # unchanged lines are not repeated
+        T.reset()                                                                                                 # /new
+        assert (await run_turn("fresh start", mode="fresh")).startswith("<workbot_state as_of=")
+        assert (await run_turn("again")).startswith("<workbot_state_diff")
+        assert (await run_turn("resumed after a restart", mode="resumed")).startswith("<workbot_state as_of=")   # new process: full
+        await run_turn("next", ok=False)                                                                          # the turn failed: the model saw nothing
+        assert (await run_turn("retry")).startswith("<workbot_state as_of=")
+        # the diff applies to the last snapshot: removed lines carry "-", added lines "+", and a no-change diff says so
+        from friday import teammate
+        same = "\n".join(f"line {i} with some padding text" for i in range(30))
+        assert "(no change)" in teammate.snapshot_delta(same, same)
+        edited = same.replace("line 7 with", "line 7 changed")
+        dd = teammate.snapshot_delta(same, edited)
+        assert "- line 7 with some padding text" in dd and "+ line 7 changed some padding text" in dd and "line 8" not in dd
+        assert teammate.snapshot_delta("a", "bbbbbbbbbbbbbbbb") == "bbbbbbbbbbbbbbbb"                          # not shorter: send it whole
+        assert "workbot_state_diff" in __import__("friday.prompts", fromlist=["x"]).team_rules()
+
+
+@test
+async def test_task_notes_are_l1_ordered_stably_and_frozen_at_task_start():
+    from friday import learn
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d)); L = b.learner; L.root = Path(d) / "notes"
+        b.store.create_task("T-7", "adhoc", "x", {"description": "do x"})
+        b.store.update("T-7", repo="zeta")
+        b.store.kv_set_json("approved_repos:T-7", ["beta", "alpha"])
+        for sc, n in (("general", "Always run the linter before pushing."), ("beta", "Beta needs the VPN for the registry."),
+                      ("alpha", "Alpha tests need the docker daemon running.")):
+            assert learn.add_note(sc, n, "T-1", L.root)
+        blk1 = learn.notes_block(["zeta", "beta", "alpha"], L.root)
+        assert blk1 == learn.notes_block(["alpha", "zeta", "beta", "alpha"], L.root)                          # argument order does not matter
+        order = [blk1.index(x) for x in ("[general]", "[alpha]", "[beta]")]
+        assert order == sorted(order)                                                                          # general first, then by name
+        assert learn.add_note("alpha", "Alpha also wants node 22 for the build step.", "T-2", L.root)
+        blk2 = learn.notes_block(["alpha", "beta"], L.root)
+        assert blk2.startswith(blk1.split("[beta]")[0].rstrip("\n").rsplit("\n", 0)[0][:60])                  # same head, the new lesson lands in its scope
+        assert blk2.index("node 22") > blk2.index("docker daemon")                                             # appended after the older lesson
+        # over the budget: the newest lessons are kept, still printed oldest to newest
+        for i in range(30):
+            learn.add_note("general", f"filler lesson{i:02d} " + " ".join(f"w{i}x{j}" for j in range(30)), "T-3", L.root)
+        big = learn.notes_block([], L.root)
+        assert len(big) <= learn.MAX_PROMPT_CHARS + len(learn.NOTES_HEAD) + 2 and "lesson29" in big and "lesson00" not in big
+        assert big.index("lesson27") < big.index("lesson29")
+        # at task start the block is taken once and frozen: a lesson written later does not change the next prompt
+        L.root = Path(d) / "notes2"
+        learn.add_note("general", "Frozen lesson: check the lockfile first.", "T-1", L.root)
+        turn = botmod.Turn("T-7", "work", None, 0, 1, 0.0)
+        p1 = b.default_prompt(b.store.get("T-7"), turn, fresh=True)
+        learn.add_note("general", "A newer lesson written while the task runs.", "T-9", L.root)
+        p2 = b.default_prompt(b.store.get("T-7"), turn, fresh=True)
+        assert p1 == p2 and "Frozen lesson" in p1 and "newer lesson" not in p1
+        assert p1.index("Lessons your earlier tasks") < p1.index("Ad-hoc task T-7")                              # L1 above the task (L2)
+        b.store.create_task("T-8", "adhoc", "y", {"description": "do y"})
+        assert "newer lesson" in b.default_prompt(b.store.get("T-8"), turn, fresh=True)                          # a new task picks it up
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

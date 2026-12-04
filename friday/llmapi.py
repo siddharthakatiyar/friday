@@ -13,9 +13,10 @@ sends them straight to the Anthropic Messages API or the DeepSeek API over httpx
 
 Prompt caching (docs/ARCHITECTURE.md, "Direct API calls"):
 
-* Anthropic caches only where a `cache_control` breakpoint says so, over the prefix tools -> system -> messages. A request is
-  laid out most-stable-first: the system text (breakpoint 1), then an optional `context` block that repeats across calls
-  (breakpoint 2), then the volatile `prompt` with no breakpoint. Two breakpoints of the four allowed. The TTL is 5 minutes by
+* Requests are laid out by `friday/layers.py` (L0 system and sorted tools -> L1 repo -> L2 context -> L4 volatile prompt).
+* Anthropic caches only where a `cache_control` breakpoint says so, over the prefix tools -> system -> messages: the system
+  text (breakpoint 1), an optional `repo` block, an optional `context` block that repeats across calls, then the volatile
+  `prompt` with no breakpoint. At most three of the four allowed. The TTL is 5 minutes by
   default (writes cost 1.25x input, reads 0.1x); `choose_ttl` picks 1 hour (writes 2x) only when enough calls will reuse it.
 * DeepSeek caches the prefix automatically; there is nothing to place. The same stable-first order keeps the prefix identical,
   and the response's `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` are what we record.
@@ -30,11 +31,11 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 import httpx
 
-from friday import availability
+from friday import availability, layers
 
 log = logging.getLogger("workbot.llmapi")
 
@@ -148,22 +149,16 @@ class AnthropicClient:
     def headers(self, key: str) -> dict[str, str]:
         return {"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION, "content-type": "application/json"}
 
-    def build_request(self, model: str, prompt: str, *, system: str = "", context: str = "", max_tokens: int = 1024,
-                      ttl: str | None = "5m", temperature: float | None = None) -> dict:
-        """Stable first: system (breakpoint) -> context (breakpoint) -> prompt (never cached). `ttl=None` places no breakpoint."""
+    def build_request(self, model: str, prompt: str, *, system: str = "", context: str = "", repo: str = "",
+                      tools: Sequence[dict] = (), max_tokens: int = 1024, ttl: str | None = "5m",
+                      temperature: float | None = None) -> dict:
+        """Laid out by `layers.Layers`: system (L0, breakpoint) -> repo (L1) -> context (L2, breakpoint) -> prompt (L4, never
+        cached). Tool definitions are L0, sorted and canonical. `ttl=None` places no breakpoint."""
         cc: dict[str, str] | None = None
         if ttl:
             cc = {"type": "ephemeral"} if ttl == "5m" else {"type": "ephemeral", "ttl": ttl}
-        def block(text: str, cache: bool) -> dict:
-            b: dict[str, Any] = {"type": "text", "text": text}
-            if cache and cc:
-                b["cache_control"] = dict(cc)
-            return b
         body: dict[str, Any] = {"model": model, "max_tokens": max_tokens}
-        if system:
-            body["system"] = [block(system, True)]
-        content = ([block(context, True)] if context else []) + [block(prompt, False)]
-        body["messages"] = [{"role": "user", "content": content}]
+        body.update(layers.Layers(l0=system, l1=repo, l2=context, l4=prompt, tools=tools).render().anthropic(cc))
         if temperature is not None:
             body["temperature"] = temperature
         return body
@@ -185,11 +180,12 @@ class DeepSeekClient:
     def headers(self, key: str) -> dict[str, str]:
         return {"authorization": f"Bearer {key}", "content-type": "application/json"}
 
-    def build_request(self, model: str, prompt: str, *, system: str = "", context: str = "", max_tokens: int = 1024,
-                      ttl: str | None = None, temperature: float | None = None) -> dict:
-        """Automatic prefix caching: no markers. Same stable-first order (system, then context, then the volatile prompt)."""
-        msgs = ([{"role": "system", "content": system}] if system else [])
-        msgs.append({"role": "user", "content": f"{context}\n\n{prompt}" if context else prompt})
+    def build_request(self, model: str, prompt: str, *, system: str = "", context: str = "", repo: str = "",
+                      tools: Sequence[dict] = (), max_tokens: int = 1024, ttl: str | None = None,
+                      temperature: float | None = None) -> dict:
+        """Automatic prefix caching: no markers. The same layer order (system, repo, context, then the volatile prompt). Tool
+        definitions are not sent on this path."""
+        msgs = layers.Layers(l0=system, l1=repo, l2=context, l4=prompt).render().chat()
         body: dict[str, Any] = {"model": model, "messages": msgs, "max_tokens": max_tokens, "stream": False}
         if temperature is not None:
             body["temperature"] = temperature
@@ -258,8 +254,10 @@ class SmallCalls:
 
     async def complete(self, purpose: str, prompt: str, *, system: str = "", context: str = "", task_id: str | None = None,
                        provider: str | None = None, model: str | None = None, max_tokens: int = 1024,
-                       ttl: str | None | object = ..., temperature: float | None = None) -> ApiResult:
-        """One call. `system` and `context` are the stable parts (cache them); `prompt` is the volatile tail. `ttl=...` uses the
+                       ttl: str | None | object = ..., temperature: float | None = None, repo: str = "",
+                       tools: Sequence[dict] = ()) -> ApiResult:
+        """One call, laid out by friday/layers.py: `system` (L0), `repo` (L1) and `context` (L2) are the stable parts (cache them);
+        `prompt` is the volatile tail (L4). `ttl=...` uses the
         configured TTL, None turns Anthropic breakpoints off. Raises ApiUnavailable (nothing sent) or ApiError."""
         p = provider or self.cfg.provider
         if not self.enabled:
@@ -273,8 +271,8 @@ class SmallCalls:
             raise ApiUnavailable(p, "provider is waiting on a limit or credits", until)
         client = CLIENTS[p]
         mdl = model or self.cfg.model_for(p)
-        req = client.build_request(mdl, prompt, system=system, context=context, max_tokens=max_tokens,
-                                   ttl=self.cfg.cache_ttl if ttl is ... else ttl, temperature=temperature)
+        req = client.build_request(mdl, prompt, system=system, context=context, repo=repo, tools=tools,
+                                   max_tokens=max_tokens, ttl=self.cfg.cache_ttl if ttl is ... else ttl, temperature=temperature)
         t0 = time.monotonic()
         try:
             async with httpx.AsyncClient(transport=self.transport, timeout=self.timeout) as http:

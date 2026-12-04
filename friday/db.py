@@ -434,6 +434,23 @@ class Store:
             out.append(d)
         return out
 
+    def cache_by_provider(self, since: str | None = None, until: str | None = None) -> list[dict]:
+        """Per provider totals of the direct-call token accounting, for the dashboard: calls, uncached / cache-write / cache-read
+        input tokens, cost, and `hit` = cache reads over all input (None when there was no input). Failed calls count no tokens."""
+        out: dict[str, dict] = {}
+        for r in self.api_usage(since, until):
+            d = out.setdefault(r["provider"], {"provider": r["provider"], "calls": 0, "input": 0, "cache_write": 0, "cache_read": 0, "cost": 0.0})
+            d["calls"] += int(r["calls"])
+            d["input"] += int(r["input_tokens"])
+            d["cache_write"] += int(r["cache_write_tokens"])
+            d["cache_read"] += int(r["cache_read_tokens"])
+            d["cost"] += float(r["cost_usd"])
+        for d in out.values():
+            total = d["input"] + d["cache_write"] + d["cache_read"]
+            d["hit"] = d["cache_read"] / total if total else None
+            d["cost"] = round(d["cost"], 4)
+        return sorted(out.values(), key=lambda d: d["provider"])
+
     def api_usage_today(self, day: dt.date | None = None) -> list[dict]:
         d = day or dt.date.today()
         return self.api_usage(d.isoformat(), (d + dt.timedelta(days=1)).isoformat())

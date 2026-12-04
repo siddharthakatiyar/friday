@@ -19,11 +19,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- One prompt-layer renderer (`friday/layers.py`, roadmap 7.5): L0 static, L1 repo, L2 task, L3 conversation, L4 volatile tail, always in
+  that order, with tool definitions sorted and canonical JSON. The direct API calls build their requests through it (new optional
+  `repo` and `tools` arguments; the request for existing calls is unchanged), and so do the teammate's turn text and a task's first prompt.
+- The teammate's per-turn `<workbot_state>` is sent in full on the first turn of a conversation and after `/new`, a reconnect, a resume or
+  a failed turn; every other turn carries a `<workbot_state_diff>` against the last snapshot the model saw, so old snapshots stop piling
+  up in the history.
+- The lessons block moves into L1, above the ticket, in a stable order (general first, then the repos by name, oldest to newest within a
+  scope), and is taken once at task start (kept in kv `notes:<task>`): a lesson written while the task runs no longer changes its prompt.
 - Usage-limit waits now follow the availability polling policy: a reset time gets 1 to 3 minutes of jitter before work resumes, and a
   limit with no reset hint waits 30 s, doubling to 15 min, instead of a fixed 15 min.
 
 ### Added
 
+- The dashboard shows the prompt-cache hit ratio per provider (cache reads over all input tokens, last 7 days) from the per-call
+  accounting; `/api/state` gains `cache[]`. A prefix-stability test renders consecutive turns of a scripted session and asserts the bytes
+  up to every cache breakpoint are identical.
 - Small direct API calls with per-call cache-token accounting (`friday/llmapi.py`): a thin client each for the Anthropic Messages
   API (explicit `cache_control` breakpoints on the system text and a repeated context block, 5 minute TTL by default, 1 hour
   optional) and the DeepSeek API (automatic context caching; cache hit and miss tokens recorded). Every call stores an

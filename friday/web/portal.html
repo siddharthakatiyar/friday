@@ -135,6 +135,7 @@ section{display:flex;flex-direction:column;gap:12px;min-width:0}
     <aside class="rail">
       <section><h2>Up next</h2><div id="next"></div></section>
       <section><h2>Spend</h2><div id="spend"></div></section>
+      <section id="cachebox" hidden><h2>Prompt cache</h2><div id="cache"></div></section>
       <section id="lockbox" hidden><h2>Dev servers in use</h2><div id="locks"></div></section>
     </aside>
   </div>
@@ -264,6 +265,8 @@ function rail(d){
   const tr=d.triaged.map(x=>`<div class="item"><b>${esc(x.id)} <span class="chip ${x.ready?"mint":""}">${x.ready?"ready to start":"needs your input"}</span></b><span>${esc(x.title)}</span>${x.question?`<span>Question: ${esc(x.question)}</span>`:""}<div class="acts"><button class="act" data-act="start" data-task="${esc(x.id)}">▶ Start</button><button class="act" data-act="skip" data-task="${esc(x.id)}" data-confirm="Skip ${esc(x.id)}?">⏭ Skip</button></div></div>`).join("");
   $("next").innerHTML=(q||tr)?q+tr:`<div class="calm">Nothing queued.</div>`;
   const max=Math.max(1,...d.costs.map(c=>c.cost));
+  const ca=d.cache||[];$("cachebox").hidden=!ca.length;
+  $("cache").innerHTML=ca.length?`<div class="spend">${ca.map(c=>`<span>${esc(c.provider)}</span><div class="bar" style="width:${c.hit==null?0:Math.max(3,c.hit*100)}%"></div><span class="v">${c.hit==null?"–":Math.round(c.hit*100)+"%"}</span>`).join("")}</div><div class="calm" style="margin-top:8px">Cache reads over all input tokens, direct API calls, last 7 days. ${ca.map(c=>`${esc(c.provider)}: ${c.calls} calls, read ${c.cache_read}, written ${c.cache_write}, uncached ${c.input}`).join(" · ")}</div>`:"";
   $("spend").innerHTML=d.costs.length?`<div class="spend">${d.costs.map(c=>`<span>${esc(c.task)}</span><div class="bar" style="width:${Math.max(3,c.cost/max*100)}%"></div><span class="v">$${c.cost.toFixed(0)}</span>`).join("")}</div><div class="calm" style="margin-top:8px">Per task, all time. Today: $${d.bot.spend_today.toFixed(2)}</div>`:`<div class="calm">No spend yet.</div>`;
   $("lockbox").hidden=!d.locks.length;
   $("locks").innerHTML=d.locks.map(l=>`<div class="item"><b>${esc(l.target)}</b><span>held by ${esc(l.task)} since ${ago(l.since)}${l.waiting.length?", waiting: "+l.waiting.map(esc).join(", "):""}</span></div>`).join("");

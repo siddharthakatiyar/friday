@@ -68,7 +68,7 @@ except config.DevPolicyError as _e:
 from friday import attach
 from friday import claudetrace as trace
 from friday import availability
-from friday import llmapi
+from friday import layers, llmapi
 from friday import handoff
 from friday import learn
 from friday import morning
@@ -1529,8 +1529,21 @@ class Bot:
             fresh = not (task["session_id"] or task["started_at"])
         if not fresh:
             return continue_prompt(task["id"])
-        return (initial_prompt(task["id"], task["source"], task["title"], self.store.details(task["id"]))
-                + (learn.notes_block(self.learner.repos_of(task), self.learner.root) if self.learner.enabled() else ""))
+        # the lessons are L1 (repo) and the ticket is L2 (task): stable first (friday/layers.py, roadmap 7.5)
+        return layers.Layers(l1=self.task_notes(task),
+                             l2=initial_prompt(task["id"], task["source"], task["title"], self.store.details(task["id"]))).render().text()
+
+    def task_notes(self, task) -> str:
+        """The lessons block for this task, taken once at task start and kept (kv `notes:<id>`), so a lesson another task writes
+        later cannot change the bytes of this task's prompt prefix. "" when learning is off."""
+        if not self.learner.enabled():
+            return ""
+        key = f"notes:{task['id']}"
+        got = self.store.kv_get(key)
+        if got is None:
+            got = learn.notes_block(self.learner.repos_of(task), self.learner.root)
+            self.store.kv_set(key, got)
+        return got
 
     async def execute(self, sess: "Session", turn: Turn) -> None:
         sess.run_since = time.time()

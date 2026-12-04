@@ -3,7 +3,9 @@ not a threaded reply to a task. It runs OUTSIDE the parallel task slots (always 
 messages arriving meanwhile are queued and batched into the next turn).
 
   * snapshot   render_snapshot(): compact, fresh state block injected into each turn's user message (not the
-               system prompt, so the prompt cache stays stable)
+               system prompt, so the prompt cache stays stable). Only the first turn of a conversation (and the first after
+               /new, a reconnect or a failed turn) carries the full block; later turns carry snapshot_delta() against the
+               last block the model saw, so old snapshots do not pile up in the history (roadmap 7.5)
   * tools      an in-process MCP server `team` whose tools only wrap EXISTING Bot methods
   * guard      team_hook(): read-only Bash allow-list + secret-file denies, then the normal approval gate
   * Teammate   the loop task that owns the ClaudeSDKClient (connect/query/disconnect all happen in that one
@@ -27,7 +29,7 @@ from claude_agent_sdk import (
 )
 
 from friday import attach as attach_mod
-from friday import config
+from friday import config, layers
 from friday import prs
 from friday.config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
 from friday.prompts import team_rules
@@ -297,6 +299,21 @@ def render_snapshot(bot: Any, now: dt.datetime | None = None) -> str:
     L.append("</workbot_state>")
     text = "\n".join(L)
     return text if len(text) <= SNAPSHOT_MAX else text[:SNAPSHOT_MAX - 20] + "\n…(truncated)\n</workbot_state>"
+
+
+def snapshot_delta(prev: str, cur: str, now: dt.datetime | None = None) -> str:
+    """`cur` as a diff against `prev` (the last snapshot the model saw in this conversation): removed lines with "-", added
+    lines with "+", in order. Falls back to the full `cur` when the diff would not be shorter. Pure text."""
+    import difflib
+    a, b = prev.splitlines(), cur.splitlines()
+    out: list[str] = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        out += [f"- {ln}" for ln in a[i1:i2]] + [f"+ {ln}" for ln in b[j1:j2]]
+    when = f' as_of="{now:%a %d %b %Y %H:%M}"' if now else ""
+    text = "\n".join([f"<workbot_state_diff{when}>", *(out or ["(no change)"]), "</workbot_state_diff>"])
+    return text if len(text) < len(cur) else cur
 
 
 # ───────────────────────────── tools ─────────────────────────────
@@ -725,6 +742,8 @@ class Teammate:
         self.rl_told = 0.0
         self.typing_pings = 0
         self.last_prompt = ""
+        self.last_snap: str | None = None       # the snapshot the model last saw in this conversation (None: send the full one)
+        self.cur_snap = ""
 
     @property
     def active(self) -> bool:
@@ -744,6 +763,7 @@ class Teammate:
     def reset(self) -> None:
         """/new: forget the conversation (next turn starts a fresh session)."""
         self.reset_requested = True
+        self.last_snap = None
         self.wake.set()
 
     # ── output ──
@@ -816,8 +836,13 @@ class Teammate:
         bot.store.kv_set(SESSION_KV, new_id)
         return "lost" if failed else "fresh"
 
-    def build_prompt(self, batch: list[dict], note: str = "") -> str:
-        parts = [render_snapshot(self.bot)]
+    def build_prompt(self, batch: list[dict], note: str = "", full: bool = False) -> str:
+        """The turn's user text: all of it is L4, the volatile tail (the conversation before it is the CLI session's own
+        history, L3; the rules are the system prompt, L0). The state block is the full snapshot on the first turn of a
+        conversation and after a reset; otherwise a diff against the last one sent."""
+        now = dt.datetime.now()
+        self.cur_snap = cur = render_snapshot(self.bot, now)
+        parts = [cur if full or self.last_snap is None else snapshot_delta(self.last_snap, cur, now)]
         if note:
             parts.append(note)
         for m in batch:
@@ -827,9 +852,10 @@ class Teammate:
             if m.get("path"):
                 body += f'<attachment kind="image" path="{m["path"]}"/>\n'
             parts.append(f'<message via="{m["via"]}" at="{m["at"]:%H:%M}">\n{body}{m["text"]}\n</message>')
-        return "\n\n".join(parts)
+        return layers.Layers(l4="\n\n".join(parts)).render().text()
 
     async def _drop(self) -> None:
+        self.last_snap = None                     # the next conversation starts with the full snapshot
         await self.bot.close_session(self.sess)
 
     async def _wait_rate_limit(self) -> None:
@@ -848,7 +874,7 @@ class Teammate:
         mode = await self.ensure_client()
         note = ("(Your earlier conversation could not be restored, so you start fresh: rely on the state block and your memory.)"
                 if mode == "lost" else "")
-        self.last_prompt = prompt = self.build_prompt(batch, note)
+        self.last_prompt = prompt = self.build_prompt(batch, note, full=mode != "reuse")
         out = await self._query(prompt)
         if mode == "resumed" and bot.resume_failed(out):
             log.warning("resumed teammate session unusable; retrying fresh")
@@ -857,7 +883,8 @@ class Teammate:
             await self._connect(session_id=new_id)
             bot.store.kv_set(SESSION_KV, new_id)
             self.last_prompt = prompt = self.build_prompt(
-                batch, "(Your earlier conversation could not be restored, so you start fresh: rely on the state block and your memory.)")
+                batch, "(Your earlier conversation could not be restored, so you start fresh: rely on the state block and your memory.)",
+                full=True)
             out = await self._query(prompt)
         if bot.is_empty(out):                         # the CLI answered with nothing: try once more before giving up
             log.warning("empty teammate turn (%s); retrying once", bot.diag(out))
@@ -865,6 +892,8 @@ class Teammate:
             out = await self._query(prompt)
         if out.result and out.result.session_id:
             bot.store.kv_set(SESSION_KV, out.result.session_id)
+        # the model has seen this snapshot only if the turn really ran; otherwise the next turn sends the full one again
+        self.last_snap = self.cur_snap if out.result is not None and not out.result.is_error and not bot.is_empty(out) else None
         if out.result is None and not out.saw_output:
             await self._drop()                    # the CLI died: reconnect on the next message
         return out

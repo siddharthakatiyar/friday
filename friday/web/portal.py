@@ -196,6 +196,13 @@ def done_open_view(bot: Any, now: dt.datetime, days: int = 30, limit: int = 20) 
     return sorted(out, key=lambda x: x["done_at"], reverse=True)[:limit]
 
 
+def cache_view(st: Any, now: dt.datetime, days: int = 7) -> list[dict]:
+    """Prompt-cache hit ratio per provider over the last `days` days, from the per-call accounting of the direct API calls
+    (cache reads over all input tokens). A sudden drop for a provider means something volatile slipped into the prefix."""
+    since = (now - dt.timedelta(days=days)).isoformat(sep=" ", timespec="seconds")
+    return st.cache_by_provider(since, None)
+
+
 def snapshot(bot: Any) -> dict:
     now = dt.datetime.now()
     st = bot.store
@@ -233,6 +240,7 @@ def snapshot(bot: Any) -> dict:
         "needs_you": {"questions": needs_q, "cards": needs_c},
         "running": running, "tasks": tasks, "queue": queue, "locks": locks, "costs": costs, "triaged": triaged,
         "done_open": done_open_view(bot, now),
+        "cache": cache_view(st, now),
     }
 
 
