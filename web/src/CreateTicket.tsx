@@ -115,7 +115,7 @@ export function CreateTicketView(p: ViewProps) {
 
   if (phase === "done" && created) {
     return (
-      <div className="modal brk done" role="dialog" aria-modal="true" aria-label="Ticket created">
+      <div className="modal brk done" role="dialog" aria-modal="true" aria-label="Ticket created" ref={(el) => { (modalRef as { current: HTMLDivElement | null }).current = el; if (el && !el.contains(document.activeElement)) el.querySelector<HTMLElement>(FOCUSABLE)?.focus(); }} onKeyDown={trap}>
         <div className="mh"><h2>Filed. <em>{created.key}</em></h2><button type="button" className="ibtn" onClick={p.onClose} title="Close (esc)" aria-label="Close"><Icon name="close" size={16} /></button></div>
         <div className="result">
           <p className="voice big">{created.key} is in Jira.</p>
@@ -224,10 +224,10 @@ export function CreateTicketView(p: ViewProps) {
       <div className="mf">
         <span className="note2">{phase === "confirm" || phase === "creating" ? "Nothing has been sent yet — you can still back out." : `${n ? `${n} field${n === 1 ? "" : "s"} still as I drafted them. ` : ""}Nothing reaches Jira until you press a button.`}</span>
         <span className="sp" />
-        <button type="button" className="btn" onClick={p.onClose}>Cancel</button>
-        {phase !== "confirm" && phase !== "creating" && (
-          <button type="button" className="btn pri" onClick={p.onCreate} disabled={!ok || busy} title={ok ? "Create the ticket (asks once more)" : Object.values(errs)[0]}>Create ticket<kbd>⌘↵</kbd></button>
-        )}
+        <button type="button" className="btn" onClick={(e) => { if (e.detail <= 1) p.onClose(); }}>Cancel</button>
+        {/* Always rendered (disabled while confirming) so the footer never reflows: a double-click's second click lands on this
+            disabled button, never on Cancel sliding into its place. */}
+        <button type="button" className="btn pri" onClick={(e) => { if (e.detail <= 1) p.onCreate(); }} disabled={!ok || busy || phase === "confirm"} title={ok ? "Create the ticket (asks once more)" : Object.values(errs)[0]}>Create ticket<kbd>⌘↵</kbd></button>
       </div>
     </div>
   );
