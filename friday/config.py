@@ -140,6 +140,7 @@ def short(text: object, n: int = 80) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 MENTION_POLL_SECONDS = _S.chat.slack.mention_poll_seconds     # Slack mentions of the owner, every 5 min (0 = off)
+SLACK_ENGAGE_MINUTES = _S.chat.slack.engage_minutes             # followed channel threads go quiet after this long (0 = off: tags only)
 MENTION_BACKFILL_HOURS = _S.chat.slack.mention_backfill_hours   # first look at a channel goes this far back
 SLACK_PR_POST = _S.chat.slack.pr_post                          # hand-off pings the reviewer in Slack (off since 2026-12-02: PRs are on Jira only)
 JIRA_REVIEW_MOVE = _S.jira.review_move                         # hand-off moves the ticket (off since 2026-12-02: no board moves until tested in prod)

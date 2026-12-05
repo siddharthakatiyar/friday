@@ -18,6 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Slack conversation experience. "Working on it" signals: `assistant.threads.setStatus` ("is thinking…", `assistant:write`) in the owner's DM / assistant
+  thread, cleared when the reply posts or the turn ends, and a 👀 reaction (`reactions:write`) on the triggering message in channel threads, removed
+  after the reply or on failure (all failures silent and logged, never blocking a reply). Never leave anyone hanging: a turn that errors, times out,
+  stalls, returns empty or ends without text now posts a short honest reply in the same place; addressed messages are kept in a durable pending list
+  (`team:pending`) so a restart mid-turn re-runs a recent one once or says "please send it again"; an explicit `NO_REPLY` answer is the only way to
+  stay silent (FYIs and thank-yous). Tag once, then follow: a channel thread the owner tags is followed (`[chat.slack] engage_minutes`, default 120 idle
+  minutes, `0` = off) and each new message is judged by cheap rules (names the bot, or nobody else spoke and no other @-mention; side talk and unsure
+  stay quiet; "thanks" / "stop" end it; non-owners only get the read-only answers, and only when clearly addressed). Needs the `message.channels`
+  and `message.groups` events (added to docs/slack-app-manifest.yml; reinstall the app); without them it degrades to tags only.
+
 - Orchid event bridge (roadmap Phase 2, off by default, `[orchid.bridge]`, docs/ORCHID.md): Orchid's events update the task thread, Jira and the portal on their
   own. Thread messages are concise, deduplicated and rate-limited (milestones always get through) and carry the ticket key; Jira gets one idempotent comment
   (and an optional move to a configured status) for started, PR opened, blocked or needs the owner, failed and done, through a persisted outbox with bounded,
@@ -65,6 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unread-mentions digest also paginates its thread fetch and keeps the parent. Non-owner mentions are unchanged.
 
 ### Changed
+
+- A teammate reply to a Slack thread or channel message is posted in that thread only, no longer also in the owner's DM. If Slack refuses the post,
+  the bot retries the reply in the thread and alerts the owner privately.
 
 - One prompt-layer renderer (`friday/layers.py`, roadmap 7.5): L0 static, L1 repo, L2 task, L3 conversation, L4 volatile tail, always in
   that order, with tool definitions sorted and canonical JSON. The direct API calls build their requests through it (new optional

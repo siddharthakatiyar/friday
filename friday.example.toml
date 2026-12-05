@@ -125,6 +125,7 @@ pr_post = false               # hand-off posts a link-free ping
 test_notes = false            # upload <TID>-testing.md in the hand-off thread
 mention_poll_seconds = 300    # 0 = off
 mention_backfill_hours = 2.0
+engage_minutes = 120          # a channel thread you tagged me in stays followed this long after its last message (0 = tag every time)
 
 [jira]
 project = "ABC"               # examples and the default board query

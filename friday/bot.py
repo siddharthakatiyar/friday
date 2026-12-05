@@ -2885,7 +2885,7 @@ class Bot:
         elif kind == "task":
             await self.queue_chat(target, shown)
         else:
-            self.team.submit(text, via=via, quote=self.quote_of(msg), path=path)
+            self.team.submit(text, via=via, quote=self.quote_of(msg), path=path, origin=msg.get("_slack_origin"))
 
     async def queue_chat(self, tid: str, text: str, parallel: bool | None = None) -> str:
         """Queue his message as the task's next step. While the task is busy, parallel=True (or None plus words like

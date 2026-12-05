@@ -63,6 +63,8 @@ settings:
       - app_mention
       - assistant_thread_started
       - message.im
+      - message.channels      # tag once, then follow the thread (public channels)
+      - message.groups        # the same in private channels
   interactivity:
     is_enabled: true
   org_deploy_enabled: false

@@ -9,7 +9,8 @@ import collections
 import json
 import logging
 import re
-from typing import Any
+import time
+from typing import Any, Callable
 
 import httpx
 
@@ -24,7 +25,7 @@ NOT_OWNER = f"I only take instructions from {config.OWNER_NAME}."
 HELP = (f"I'm {config.OWNER_NAME}'s work bot. Anyone can ask `status {config.example_ticket()}` (title, state and PR links) or `help`. "
         f"Everything else only {config.OWNER_NAME} can ask.")
 _TICKET = re.compile(r"\b([A-Za-z][A-Za-z0-9]{1,9}-\d+)\b")
-_MENTION = re.compile(r"<@[A-Z0-9]+(\|[^>]*)?>")
+_MENTION = re.compile(r"<@([A-Z0-9]+)(?:\|[^>]*)?>")
 HOOKS = "https://hooks.slack.com/"
 
 
@@ -51,6 +52,25 @@ def public_status(store: Any, arg: str) -> str:
     return f"{tid}: {short(row['title'] or '(untitled)', 120)} · {row['status']}" + ("\n" + "\n".join(links) if links else "")
 
 
+# ── engaged threads: tag once, then follow ──
+ENGAGED_KV = "slack:engaged"
+EYES_KV = "slack:working_eyes"
+_BOT_NAME = re.compile(r"^\W*(?:(?:hey|hi|hello|ok|okay)\W+)?(?:f\.r\.i\.d\.a\.y|friday|workbot)\s*(?:[,:!?]|$|\s+(?:can|could|please|pls|what|how|why|is|are|do|does|will|would|status|help|check|run|start|stop|pause)\b)"
+                       r"|\bf\.r\.i\.d\.a\.y\b|\b(?:hey|hi|ok|okay|thanks?|thank you),?\s+(?:friday|workbot)\b|\b(?:friday|workbot)\s*[,:]", re.I)
+_THANKS = re.compile(r"^\W*(?:(?:ok(?:ay)?|great|perfect|cool|awesome|got it|nice)\W+)?(?:thanks?(?: you)?(?: so much| a lot)?|thx|ty|cheers|(?:that'?s all|that is all|all good|all done)(?:\W+(?:thanks?(?: you)?|thx|ty))?|"
+                     r"never ?mind|nvm)(?:\W+(?:friday|workbot|f\.r\.i\.d\.a\.y))?\W*$", re.I)
+_STOP = re.compile(r"\bstop (?:following|listening|replying|responding|answering|watching)\b|^\W*(?:please )?stop\W*$|\bleave (?:this|the) thread\b|\bno more replies\b", re.I)
+
+
+def names_bot(text: str) -> bool:
+    """The text addresses the bot by name ('friday, ...', 'hey F.R.I.D.A.Y.'); a bare 'friday' (the weekday) does not count."""
+    return bool(_BOT_NAME.search(text or ""))
+
+
+def mentions_other(text: str, bot_user: str) -> bool:
+    return any(u != bot_user for u in _MENTION.findall(text or ""))
+
+
 def event_of(ev: dict, bot_user: str) -> dict | None:
     """The actionable part of an events_api event, or None (bots, subtypes, own messages, other channel types)."""
     if ev.get("type") not in ("app_mention", "message") or ev.get("bot_id") or ev.get("subtype"):
@@ -70,6 +90,9 @@ class SlackIO:
         self.stop = False
         self.names: dict[str, str] = {}
         self.warned: set[str] = set()      # error codes already logged for context fetches (once each)
+        self.reacting: set[tuple[str, str]] = set()
+        self.reaction_removals: set[tuple[str, str]] = set()
+        self.reaction_retry: asyncio.Task | None = None
 
     # ── identity ──
     async def owner_id(self) -> str | None:
@@ -108,17 +131,22 @@ class SlackIO:
         return bool(o) and uid == o
 
     # ── output ──
-    async def post(self, channel: str, text: str, thread_ts: str | None = None) -> None:
+    async def post(self, channel: str, text: str, thread_ts: str | None = None, *, sent_parts: int = 0,
+                   on_post: Callable[[int, bool], None] | None = None) -> bool:
         """Channel and thread posts. The bot writes light markdown (**bold**, [x](url), # headings), which Slack does not
         render: convert it to mrkdwn as the DM path does, and split long text into several posts instead of truncating it."""
         from friday.chat.slackchat import chunks, to_mrkdwn
-        for part in chunks(to_mrkdwn(text)):
+        parts = chunks(to_mrkdwn(text))
+        for count, part in enumerate(parts[sent_parts:], sent_parts + 1):
             try:
                 await handoff.slack_call("chat.postMessage", {"channel": channel, "text": part, "unfurl_links": False,
                                                                **({"thread_ts": thread_ts} if thread_ts else {})}, post=True)
             except Exception as e:  # noqa: BLE001
                 log.warning("slack post: %s", type(e).__name__)
-                return
+                return False
+            if on_post:
+                on_post(count, count == len(parts))
+        return True
 
     async def respond(self, url: str, text: str) -> None:
         if not url.startswith(HOOKS):
@@ -129,10 +157,101 @@ class SlackIO:
         except Exception as e:  # noqa: BLE001
             log.warning("slack respond: %s", type(e).__name__)
 
-    async def mirror(self, origin: dict, text: str) -> None:
-        """The teammate's reply to a Slack-origin message, posted back where it came from."""
+    async def mirror(self, origin: dict, text: str, *, sent_parts: int = 0,
+                     on_post: Callable[[int, bool], None] | None = None) -> bool:
+        """Post back to the triggering thread or DM and report whether every part was delivered."""
         if origin.get("channel"):
-            await self.post(origin["channel"], text, origin.get("thread_ts"))
+            return await self.post(origin["channel"], text, origin.get("thread_ts"), sent_parts=sent_parts, on_post=on_post)
+        return False
+
+    # ── "working on it": a 👀 on the triggering message while a turn runs (bots cannot show typing in channels) ──
+    REACTION_RETRY_SECONDS = 30
+
+    async def _reaction(self, method: str, key: tuple[str, str]) -> bool:
+        try:
+            await asyncio.wait_for(handoff.slack_call(method, {"channel": key[0], "timestamp": key[1], "name": "eyes"},
+                                                      post=True), 8)
+            return True
+        except Exception as e:  # noqa: BLE001
+            code = mentions.error_code(e) if isinstance(e, RuntimeError) else type(e).__name__
+            if code in ({"already_reacted"} if method == "reactions.add" else {"no_reaction", "message_not_found"}):
+                return True
+            if code not in self.warned:
+                self.warned.add(code)
+                log.warning("slack %s: %s", method, code)
+            return False
+
+    def _save_eyes(self, key: tuple[str, str], *, active: bool) -> None:
+        stored = {tuple(item) for item in self.bot.store.kv_json(EYES_KV, [])}
+        if active:
+            stored.add(key)
+        else:
+            stored.discard(key)
+        self.bot.store.kv_set_json(EYES_KV, sorted(stored))
+
+    async def restore_reactions(self) -> None:
+        """Clear eyes left by a process that stopped after replying or mid-turn."""
+        for channel, ts in self.bot.store.kv_json(EYES_KV, []):
+            await self.done({"channel": channel, "ts": ts}, recover=True)
+
+    async def working(self, origin: dict) -> None:
+        if not origin.get("channel") or not origin.get("ts") or origin.get("dm"):
+            return
+        key = (origin["channel"], origin["ts"])
+        if key in self.reacting:
+            return
+        self.reacting.add(key)
+        self._save_eyes(key, active=True)
+        if not await self._reaction("reactions.add", key):
+            self.reacting.discard(key)
+            self._save_eyes(key, active=False)
+
+    async def _remove_eyes(self, key: tuple[str, str]) -> None:
+        if await self._reaction("reactions.remove", key):
+            self._save_eyes(key, active=False)
+            self.reacting.discard(key)
+            self.reaction_removals.discard(key)
+
+    async def _retry_reactions(self) -> None:
+        while self.reaction_removals and not self.stop:
+            await asyncio.sleep(self.REACTION_RETRY_SECONDS)
+            for key in tuple(self.reaction_removals):
+                await self._remove_eyes(key)
+
+    async def done(self, origin: dict, *, recover: bool = False) -> None:
+        if not origin.get("channel") or not origin.get("ts") or origin.get("dm"):
+            return
+        key = (origin["channel"], origin["ts"])
+        if key in self.reaction_removals or (not recover and key not in self.reacting):
+            return
+        self.reaction_removals.add(key)
+        if recover and key not in self.reacting:
+            self._save_eyes(key, active=True)
+        await self._remove_eyes(key)
+        if self.reaction_removals and (self.reaction_retry is None or self.reaction_retry.done()):
+            self.reaction_retry = self.bot.spawn(self._retry_reactions())
+
+    # ── engaged threads (durable): the owner tags once, later messages in that thread are weighed without a tag ──
+    def engaged(self) -> dict:
+        """{'channel:thread_ts': {at, others}} minus the idle-expired ones (expiry is written back)."""
+        recs = self.bot.store.kv_json(ENGAGED_KV, {}) or {}
+        ttl = config.SLACK_ENGAGE_MINUTES * 60
+        live = {k: v for k, v in recs.items() if ttl and time.time() - v.get("at", 0) < ttl}
+        if len(live) != len(recs):
+            self.bot.store.kv_set_json(ENGAGED_KV, live)
+        return live
+
+    def engage(self, channel: str, thread_ts: str | None, others: int = 0) -> None:
+        if not (config.SLACK_ENGAGE_MINUTES and channel and thread_ts):
+            return
+        recs = self.engaged()
+        recs[f"{channel}:{thread_ts}"] = {"at": time.time(), "others": others}
+        self.bot.store.kv_set_json(ENGAGED_KV, dict(sorted(recs.items(), key=lambda kv: -kv[1]["at"])[:200]))
+
+    def disengage(self, channel: str, thread_ts: str) -> None:
+        recs = self.engaged()
+        if recs.pop(f"{channel}:{thread_ts}", None) is not None:
+            self.bot.store.kv_set_json(ENGAGED_KV, recs)
 
     async def owner_dm(self, owner: str) -> str | None:
         try:
@@ -142,8 +261,8 @@ class SlackIO:
             return None
 
     # ── routing ──
-    def to_teammate(self, text: str, origin: dict) -> None:
-        self.bot.team.submit(clean_text(text), via="slack", origin=origin)
+    def to_teammate(self, text: str, origin: dict, *, context: str | None = None) -> None:
+        self.bot.team.submit(clean_text(text), via="slack", origin=origin, context=context)
 
     async def context_for(self, m: dict, ts: str | None, budget: int = mentions.CTX_BUDGET_CHARS) -> str:
         """The owner's mention in a channel or DM thread, with what led up to it: the thread (parent always kept), or for a
@@ -173,14 +292,22 @@ class SlackIO:
     async def on_message(self, m: dict) -> str:
         """Event from events_api. Returns what happened (for tests): ignored|owner|status|help|refused."""
         owner = await self.is_owner(m["user"])
-        where = {"channel": m["channel"], "thread_ts": m["thread_ts"]}
+        where = {"channel": m["channel"], "thread_ts": m["thread_ts"], "ts": m.get("ts")}
+        if m.get("dm"):
+            where["dm"] = True
         cmd, rest = parse(m["text"])
+        if not m.get("dm") and mentions_other(m["text"], await self.bot_user()):
+            if rec := self.engaged().get(f"{m['channel']}:{m['thread_ts']}"):
+                self.engage(m["channel"], m["thread_ts"], rec["others"] + 1)
+            return "side-talk"
+        if owner and not m.get("dm"):
+            self.engage(m["channel"], m["thread_ts"])             # tagged once: this thread is now followed
         if owner and cmd in ("", "help"):
             await self.post(m["channel"], HELP if cmd else "Yes?", m["thread_ts"])
             return "help"
         if owner:
             ctx = await self.context_for(m, m.get("ts"))
-            self.to_teammate(f"{ctx}\n\nThe owner's request:\n{clean_text(m['text'])}" if ctx else m["text"], where)
+            self.to_teammate(m["text"], where, context=ctx)
             return "owner"
         if cmd == "status":
             await self.post(m["channel"], public_status(self.bot.store, rest), m["thread_ts"])
@@ -190,6 +317,55 @@ class SlackIO:
             return "help"
         await self.post(m["channel"], NOT_OWNER, m["thread_ts"])
         return "refused"
+
+    async def on_thread_message(self, ev: dict) -> str:
+        """A plain message (no tag) in a channel thread the bot is following. Returns: ignored|side-talk|followup|stopped|ended|
+        status|help|refused. Only the owner instructs. Cheap rules decide whether it is for the bot, and when unsure it stays quiet:
+        it never barges into human-to-human talk. Nothing happens unless the app is subscribed to message.channels / message.groups."""
+        ch, th, ts = ev.get("channel"), ev.get("thread_ts"), ev.get("ts")
+        if not (config.SLACK_ENGAGE_MINUTES and ch and th and ts) or th == ts:
+            return "ignored"
+        rec = self.engaged().get(f"{ch}:{th}")
+        if rec is None:
+            return "ignored"
+        bot = await self.bot_user()
+        if ev.get("user") == bot or ev.get("bot_id") or ev.get("subtype") or not ev.get("user") or not ev.get("text"):
+            return "ignored"
+        text = ev["text"]
+        if bot and bot in _MENTION.findall(text):
+            return "ignored"                                       # a tag: the app_mention event carries it
+        owner = await self.is_owner(ev["user"])
+        others = int(self.engaged().get(f"{ch}:{th}", {}).get("others", 0))
+        named = names_bot(text)
+        if mentions_other(text, bot):
+            self.engage(ch, th, others + 1)
+            return "side-talk"
+        if not owner:
+            self.engage(ch, th, others + 1)
+            cmd, rest = parse(text)
+            if named or (cmd in ("status", "help") and others == 0):
+                if cmd == "status":
+                    await self.post(ch, public_status(self.bot.store, rest), th)
+                    return "status"
+                await self.post(ch, HELP if cmd == "help" else NOT_OWNER, th)
+                return "help" if cmd == "help" else "refused"
+            return "side-talk"
+        if others and not named:
+            return "side-talk"
+        plain = clean_text(text)
+        if _STOP.search(plain):
+            self.disengage(ch, th)
+            await self.post(ch, "Okay, I'll stop following this thread. Tag me if you want me back.", th)
+            return "stopped"
+        if _THANKS.match(plain):
+            self.disengage(ch, th)
+            return "ended"
+        self.engage(ch, th, 0)
+        where = {"channel": ch, "thread_ts": th, "ts": ts}
+        ctx = await self.context_for({"channel": ch, "thread_ts": th, "dm": False}, ts)
+        note = "(A follow-up in a thread you were tagged in; this message had no tag.)"
+        self.to_teammate(plain, where, context=f"{ctx}\n\n{note}" if ctx else note)
+        return "followup"
 
     async def on_slash(self, p: dict) -> str:
         """`/workbot ...`. Replies go back ephemerally (response_url); the owner's free text goes to the teammate and its answer to his DM."""
@@ -251,6 +427,8 @@ class SlackIO:
                             ev = {**ev, "_quote": q}                  # the earlier thread messages ride along as the quoted context
                     self.bot.tg.feed_message(ev)                  # the owner's private DM is the chat
                     return "chat"
+                if ev.get("type") == "message" and ev.get("channel_type") in ("channel", "group"):
+                    return await self.on_thread_message(ev)
                 m = event_of(p.get("event") or {}, await self.bot_user())
                 return await self.on_message(m) if m else "ignored"
         except Exception as e:  # noqa: BLE001

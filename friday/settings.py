@@ -114,6 +114,7 @@ class Slack:
     test_notes: bool = False
     mention_poll_seconds: int = 300
     mention_backfill_hours: float = 2.0
+    engage_minutes: int = 120                             # a channel thread you tagged stays followed this long after its last message (0 = tag every time)
 
 
 @dataclass(frozen=True)
@@ -303,6 +304,7 @@ _FIELDS: tuple[_F, ...] = (
     _F(("chat", "slack", "test_notes"), "bool", "WORKBOT_SLACK_TEST_NOTES", parse=lambda v: v == "1"),
     _F(("chat", "slack", "mention_poll_seconds"), "int", "WORKBOT_MENTION_POLL", lo=0),
     _F(("chat", "slack", "mention_backfill_hours"), "float", "WORKBOT_MENTION_BACKFILL_HOURS", lo=0),
+    _F(("chat", "slack", "engage_minutes"), "int", "WORKBOT_SLACK_ENGAGE_MIN", lo=0),
     _F(("jira", "project"), "str", "WORKBOT_JIRA_PROJECT"),
     _F(("jira", "jql"), "str", "WORKBOT_JQL"),
     _F(("jira", "board_jql"), "str", "WORKBOT_JIRA_BOARD_JQL"),

@@ -88,6 +88,8 @@ class SlackChat:
         self.uid = 0
         self.last_ok = time.monotonic()
         self._dm = ""
+        self._status_at: dict[tuple[str, str], float] = {}
+        self.status_on: set[tuple[str, str]] = set()
 
     # ── where: the owner's DM, nothing else ──
     async def dm(self) -> str:
@@ -167,8 +169,30 @@ class SlackChat:
             await self._call("assistant.threads.setSuggestedPrompts", {"channel_id": channel, "thread_ts": thread_ts,
                              "prompts": [{"title": t, "message": m} for t, m in self.PROMPTS]})
 
-    async def typing(self) -> None:
-        return None                                        # bots cannot show "typing" in Slack
+    STATUS = "is thinking…"
+    STATUS_EVERY = 60.0                                    # Slack keeps a status until the app replies; no need to refresh it every ping
+
+    async def typing(self, origin: dict | None = None) -> None:
+        """Show status on the assistant thread for the message being handled."""
+        if not origin or not origin.get("dm"):
+            return
+        thread = (origin["channel"], origin.get("thread_ts") or origin["ts"])
+        now = time.monotonic()
+        if now - self._status_at.get(thread, float("-inf")) < self.STATUS_EVERY:
+            return
+        self._status_at[thread] = now
+        self.status_on.add(thread)                         # cleanup also covers cancellation during the API call
+        await self._call("assistant.threads.setStatus", {"channel_id": thread[0], "thread_ts": thread[1], "status": self.STATUS})
+
+    async def typing_done(self, origin: dict | None = None) -> None:
+        if not origin or not origin.get("dm"):
+            return
+        thread = (origin["channel"], origin.get("thread_ts") or origin["ts"])
+        if thread not in self.status_on:
+            return
+        self._status_at.pop(thread, None)
+        self.status_on.discard(thread)
+        await self._call("assistant.threads.setStatus", {"channel_id": thread[0], "thread_ts": thread[1], "status": ""})
 
     async def answer_callback(self, cb_id: str, text: str = "") -> None:
         return None                                        # the button press is acked on the socket; the bot edits the message to show the result
@@ -209,6 +233,8 @@ class SlackChat:
         """A DM event from the owner (type message, no bot_id)."""
         text = from_slack(ev.get("text") or "")
         m: dict[str, Any] = {"message_id": ts_to_id(ev.get("ts") or ""), "chat": {"id": self.chat_id}, "from": {"id": self.chat_id}, "text": text}
+        if ev.get("channel") and ev.get("ts"):
+            m["_slack_origin"] = {"channel": ev["channel"], "thread_ts": ev.get("thread_ts"), "ts": ev["ts"], "dm": True}
         if ev.get("thread_ts") and ev["thread_ts"] != ev.get("ts"):
             m["reply_to_message"] = {"message_id": ts_to_id(ev["thread_ts"]), **({"text": ev["_quote"]} if ev.get("_quote") else {})}
         extra: list[dict[str, Any]] = []
@@ -234,7 +260,7 @@ class SlackChat:
         self.q.put_nowait({"update_id": self._next(), "message": m})
         for doc in extra:
             if doc["file_id"]:
-                more = {k: m[k] for k in ("message_id", "chat", "from", "reply_to_message") if k in m}
+                more = {k: m[k] for k in ("message_id", "chat", "from", "reply_to_message", "_slack_origin") if k in m}
                 self.q.put_nowait({"update_id": self._next(), "message": {**more, "text": "", "document": doc}})
 
     def feed_text(self, text: str) -> None:

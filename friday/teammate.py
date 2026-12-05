@@ -45,6 +45,18 @@ IDLE_SECONDS = 1800          # disconnect the CLI process after this long withou
 TURN_TIMEOUT = 900
 RL_POLL = 5.0                # how often a held message re-checks whether the usage limit has lifted
 TYPING_EVERY = 4.0           # Telegram's typing action lasts ~5s
+PENDING_KV = "team:pending"  # messages addressed to the teammate that have no reply yet (survives a restart)
+RETRY_MAX_AGE = 3600         # after a restart, a message younger than this is re-run once; older ones get an honest "please resend"
+PENDING_MAX = 100
+PENDING_MAX_AGE = 24 * 3600   # keep retrying delivery for at most a day
+DELIVERY_RETRY = 30
+NO_REPLY = "NO_REPLY"
+_ACK = re.compile(r"(?:thanks?(?: you)?|thank you|got it|okay|ok|that'?s all|all good|noted|fyi)[.!]*", re.I)
+_FYI = re.compile(
+    r"fyi:\s*(?:the )?(?:deploy(?:ment)?|build|test run|release|migration|incident|rollout|job|task|work|review|fix)"
+    r" (?:is|was) (?:done|complete|finished|resolved)(?:[.,] nothing needed)?[.!]*", re.I,
+)
+UNANSWERED = "😕 I read that but didn't come up with an answer. Please send it again or rephrase it."
 SNAPSHOT_MAX = 7000
 TEAM_TOOLS = (
     "list_tasks", "task_detail", "start_task", "create_task", "message_task", "answer_question", "decide_card",
@@ -724,6 +736,14 @@ def recent_activity(session_id: str | None, n: int = 12) -> list[str]:
     return out[-n:]
 
 
+def destination(message: dict) -> tuple[str, str | None, bool] | None:
+    origin = message.get("origin")
+    if not origin:
+        return None
+    channel = origin["channel"]
+    return channel, origin.get("thread_ts"), bool(origin.get("dm") or channel.startswith("D"))
+
+
 class Teammate:
     def __init__(self, bot: Any) -> None:
         import sys
@@ -744,6 +764,10 @@ class Teammate:
         self.last_prompt = ""
         self.last_snap: str | None = None       # the snapshot the model last saw in this conversation (None: send the full one)
         self.cur_snap = ""
+        self.origins: list[dict] = []           # triggering Slack messages, including distinct reactions in the same thread
+        self.batch: list[dict] = []
+        self.session_destination: tuple[str, str | None, bool] | None = None
+        self.replied = self.no_reply = self.requeued = False
 
     @property
     def active(self) -> bool:
@@ -751,10 +775,84 @@ class Teammate:
 
     # ── input ──
     def submit(self, text: str, via: str = "text", quote: str | None = None, path: str | None = None,
-               origin: dict | None = None) -> None:
-        """origin = {channel, thread_ts} for a message that came from Slack: the reply is mirrored back there."""
-        self.pending.append({"text": text, "via": via, "quote": quote, "path": path, "at": dt.datetime.now(), "origin": origin})
+               origin: dict | None = None, *, context: str | None = None) -> None:
+        """Persist the request separately from the bounded Slack context and keep its reply destination."""
+        known = self._pend_load()
+        if len(known) >= PENDING_MAX:
+            self.bot.spawn(self._deliver("😕 My queue is full. Please send this again later.", [{"origin": origin}]))
+            return
+        entry = {"pid": uuid.uuid4().hex, "via": via, "origin": origin, "text": text, "at": time.time(), "tries": 0,
+                 "quote": quote, "path": path, "context": context}
+        self._pend_save([*known, entry])
+        self._queue_entry(entry)
+
+    def _queue_entry(self, entry: dict, *, recovered: bool = False) -> None:
+        self.pending.append({**entry, "at": dt.datetime.fromtimestamp(entry["at"]), "recovered": recovered})
         self.wake.set()
+
+    def _take_batch(self) -> list[dict]:
+        """Take consecutive requests for one destination, preserving their arrival order."""
+        where = destination(self.pending[0])
+        end = 1
+        while end < len(self.pending) and destination(self.pending[end]) == where:
+            end += 1
+        batch, self.pending = self.pending[:end], self.pending[end:]
+        return batch
+
+    # ── durable "owed a reply" list ──
+    def _pend_load(self) -> list[dict]:
+        items = self.bot.store.kv_json(PENDING_KV, [])
+        return items if isinstance(items, list) else []
+
+    def _pend_save(self, items: list[dict]) -> None:
+        self.bot.store.kv_set_json(PENDING_KV, items)
+
+    def _pend_update(self, batch: list[dict], **fields: Any) -> None:
+        pids = {e["pid"] for e in batch}
+        self._pend_save([{**e, **fields} if e["pid"] in pids else e for e in self._pend_load()])
+
+    def _pend_drop(self, batch: list[dict]) -> None:
+        if pids := {e["pid"] for e in batch if "pid" in e}:
+            self._pend_save([e for e in self._pend_load() if e["pid"] not in pids])
+
+    def _save_reply(self, batch: list[dict], text: str) -> None:
+        self._pend_update(batch, reply=text, reply_id=batch[0]["pid"])
+
+    async def _flush_replies(self, *, recover: bool = False) -> None:
+        """Retry prepared replies without running the model or its tools again."""
+        groups: dict[str, list[dict]] = {}
+        for entry in self._pend_load():
+            if "reply" in entry:
+                groups.setdefault(entry["reply_id"], []).append(entry)
+        for batch in groups.values():
+            if time.time() - max(e["at"] for e in batch) >= PENDING_MAX_AGE:
+                log.warning("pending reply expired before delivery")
+                self._pend_drop(batch)
+            else:
+                await self._deliver(batch[0]["reply"], batch)
+            if recover:
+                await self._clear_reactions(batch, recover=True)
+
+    async def recover(self) -> None:
+        """Resume recent unanswered work once and handle old requests one entry at a time."""
+        await self._flush_replies(recover=True)
+        now = time.time()
+        queued = {e["pid"] for e in self.pending}
+        for entry in self._pend_load():
+            age = now - entry["at"]
+            if "reply" in entry or entry["pid"] in queued:
+                continue
+            if entry.get("tries", 0) == 0 and age < RETRY_MAX_AGE:
+                self._pend_update([entry], tries=1)
+                self._queue_entry(entry, recovered=True)
+                continue
+            text = ("😕 I restarted before I could answer this: “" + short(entry["text"], 120) +
+                    "”. I couldn't pick it back up, so please send it again.")
+            self._save_reply([entry], text)
+            await self._deliver(text, [entry])
+            await self._clear_reactions([entry], recover=True)
+        if sio := getattr(self.bot, "slackio", None):
+            await sio.restore_reactions()
 
     def start(self) -> asyncio.Task:
         self.task = asyncio.create_task(self.run())
@@ -767,22 +865,69 @@ class Teammate:
         self.wake.set()
 
     # ── output ──
-    async def send(self, text: str) -> None:
-        ids = await self.bot.tg.send_ids(text)
+    async def send(self, text: str, *, final: bool = True) -> None:
+        if final:
+            self._save_reply(self.batch, text)
+        delivered = await self._deliver(text, self.batch, settle=final)
+        if not final:
+            return
+        self.replied = delivered
+        where = destination(self.batch[0])
+        if not delivered and where and not where[2]:
+            # The channel still has a reply owed. Tell the owner privately without copying the answer.
+            await self._send_chat("😕 I couldn't post my reply in the Slack thread. I'll retry there.")
+
+    async def _send_chat(self, text: str) -> list[int]:
+        try:
+            return await self.bot.tg.send_ids(text)
+        except Exception as e:  # noqa: BLE001
+            log.warning("teammate chat post failed: %s", type(e).__name__)
+            return []
+
+    async def _deliver(self, text: str, batch: list[dict], *, settle: bool = True) -> bool:
+        """Post to one destination and settle its entries before any further asynchronous work."""
+        origin = batch[0].get("origin")
+        sio = getattr(self.bot, "slackio", None)
+        if origin:
+            def posted(count: int, complete: bool) -> None:
+                if complete:
+                    self._pend_drop(batch)
+                else:
+                    self._pend_update(batch, sent_parts=count)
+
+            return bool(sio) and await sio.mirror(
+                origin, text, sent_parts=batch[0].get("sent_parts", 0), on_post=posted if settle else None,
+            )
+        ids = await self._send_chat(text)
+        if settle and ids:
+            self._pend_drop(batch)
         for mid in ids:
             self.bot.store.map_msg(mid, TEAM_ID, "team")
-        sio, origin = getattr(self.bot, "slackio", None), getattr(self, "origin", None)
-        if sio and origin:                      # the turn answers a Slack message: answer there too
-            await sio.mirror(origin, text)
+        return bool(ids)
+
+    async def _clear_reactions(self, batch: list[dict], *, recover: bool = False) -> None:
+        if sio := getattr(self.bot, "slackio", None):
+            for message in batch:
+                if origin := message.get("origin"):
+                    await sio.done(origin, recover=recover)
 
     async def _typing_loop(self) -> None:
+        """Show typing in the owner chat, or eyes on the triggering channel messages."""
         ping = getattr(self.bot.tg, "typing", None)
-        while ping is not None:
-            try:
-                await ping()
-                self.typing_pings += 1
-            except Exception as e:
-                log.debug("typing indicator failed: %s", type(e).__name__)
+        sio = getattr(self.bot, "slackio", None)
+        while ping is not None or (sio and self.origins):
+            if ping is not None:
+                try:
+                    if hasattr(self.bot.tg, "feed_message"):
+                        if self.origins:
+                            await ping(self.origins[0])
+                    elif not self.origins:
+                        await ping()
+                        self.typing_pings += 1
+                except Exception as e:
+                    log.debug("typing indicator failed: %s", type(e).__name__)
+            for o in self.origins if sio else ():
+                await sio.working(o)
             await asyncio.sleep(TYPING_EVERY)
 
     # ── session ──
@@ -816,12 +961,16 @@ class Teammate:
         self.sess.epoch = self.bot.account_epoch
         await self.sess.client.connect()
 
+    @property
+    def private_session(self) -> bool:
+        return self.session_destination is None or self.session_destination[2]
+
     async def ensure_client(self) -> str:
         """reuse | resumed | fresh | lost (a stored session could not be resumed)."""
         bot, sess = self.bot, self.sess
         if sess.client:
             return "reuse"
-        sid = bot.store.kv_get(SESSION_KV)
+        sid = bot.store.kv_get(SESSION_KV) if self.private_session else None
         failed = False
         if sid:
             try:
@@ -833,7 +982,8 @@ class Teammate:
                 failed = True
         new_id = str(uuid.uuid4())
         await self._connect(session_id=new_id)
-        bot.store.kv_set(SESSION_KV, new_id)
+        if self.private_session:
+            bot.store.kv_set(SESSION_KV, new_id)
         return "lost" if failed else "fresh"
 
     def build_prompt(self, batch: list[dict], note: str = "", full: bool = False) -> str:
@@ -847,6 +997,10 @@ class Teammate:
             parts.append(note)
         for m in batch:
             body = ""
+            if m.get("recovered"):
+                body += "(I restarted while handling this message. Check what is already done before acting again.)\n"
+            if m.get("context"):
+                body += f"{m['context']}\n\nThe owner's request follows.\n"
             if m.get("quote"):
                 body += f"<replying_to>{m['quote']}</replying_to>\n"
             if m.get("path"):
@@ -865,7 +1019,7 @@ class Teammate:
             if self.rl_told != bot.rl_until:
                 self.rl_told = bot.rl_until
                 await self.send(f"⏳ I'm at my usage limit until {dt.datetime.fromtimestamp(bot.rl_until):%a %H:%M}. "
-                                "I've got your message and will answer then.")
+                                "I've got your message and will answer then.", final=False)
             await asyncio.sleep(max(0.01, min(RL_POLL, bot.rl_until - time.time())))
 
     async def attempt(self, batch: list[dict]):
@@ -891,7 +1045,7 @@ class Teammate:
             log.warning("empty teammate turn (%s); retrying once", bot.diag(out))
             self.last_prompt = prompt = "(Your previous attempt at this produced no output. Please answer now.)\n\n" + prompt
             out = await self._query(prompt)
-        if out.result and out.result.session_id:
+        if self.private_session and out.result and out.result.session_id:
             bot.store.kv_set(SESSION_KV, out.result.session_id)
         # the model has seen this snapshot only if the turn really ran; otherwise the next turn sends the full one again
         self.last_snap = self.cur_snap if out.result is not None and not out.result.is_error and not bot.is_empty(out) else None
@@ -909,8 +1063,17 @@ class Teammate:
 
     async def run_turn(self, batch: list[dict]) -> None:
         bot = self.bot
+        where = destination(batch[0])
+        if any(destination(m) != where for m in batch):
+            raise ValueError("teammate turn spans reply destinations")
+        if where != self.session_destination:
+            await self._drop()                     # never reuse conversation history across Slack destinations
+            self.session_destination = where
         self.turn_active = True
-        self.origin = next((m["origin"] for m in reversed(batch) if m.get("origin")), None)
+        self.batch = batch
+        self.origins = [m["origin"] for m in batch if m.get("origin")]
+        self.replied = self.no_reply = self.requeued = False
+        calls_before = len(self.sess.calls)
         typing: asyncio.Task | None = None
         try:
             await self._wait_rate_limit()
@@ -924,10 +1087,11 @@ class Teammate:
                 out = await self.attempt(batch)
                 if bot.is_auth_failed(out):
                     self.pending[:0] = batch
+                    self.requeued = True
                     if not getattr(self, "auth_told", False):
                         self.auth_told = True
                         await self.send("🔑 My Claude login isn't working right now (check the account switcher). I'll answer "
-                                    "this as soon as it's back.")
+                                    "this as soon as it's back.", final=False)
                     await asyncio.sleep(120)
                     return
             self.auth_told = False
@@ -935,8 +1099,9 @@ class Teammate:
                 until = bot.park_for_limit()
                 self.rl_told = bot.rl_until
                 self.pending[:0] = batch              # answer these first once the limit lifts
+                self.requeued = True
                 await self.send(f"⏳ I've hit my usage limit, so I'll pick your message up after "
-                                f"{dt.datetime.fromtimestamp(until):%a %H:%M}.")
+                                f"{dt.datetime.fromtimestamp(until):%a %H:%M}.", final=False)
                 return
             if bot.is_empty(out):
                 log.warning("teammate turn empty twice: %s", bot.diag(out))
@@ -944,43 +1109,66 @@ class Teammate:
                 return
             r = out.result
             if r is None or r.is_error:
-                why = (r.subtype if r else "crash") + (f" {r.errors}" if r and r.errors else "")
+                why = (r.subtype if r else (out.text if out.text and not out.saw_output else "crash")) + (f" {r.errors}" if r and r.errors else "")
                 log.warning("teammate turn failed: %s", short(why, 200))
                 await self.send(f"😕 I hit a problem and couldn't finish that ({short(why, 120)}). Can you send it again?")
                 return
             bot.avail_ok()
             text = out.text.strip()
-            if text and text != "(no summary)":
+            if text == NO_REPLY and all(
+                not m.get("path") and (_ACK.fullmatch(m["text"].strip()) or _FYI.fullmatch(m["text"].strip())) for m in batch
+            ):
+                self.no_reply = True
+                self._pend_drop(batch)
+                log.info("teammate: NO_REPLY honoured")
+            elif re.fullmatch(r"NO_REPLY[^\w]*", text):
+                await self.send(UNANSWERED)
+            elif text and text != "(no summary)":
                 await self.send(text)
-        except asyncio.CancelledError:
-            raise
+            elif len(self.sess.calls) > calls_before:
+                await self.send("✅ I did what you asked but didn't write a summary. Check the task cards and status above, and ask me if you want details.")
+            else:
+                await self.send(UNANSWERED)
         except Exception as e:
             log.exception("teammate turn crashed")
-            await self.send(f"😕 Something broke on my side ({type(e).__name__}). Can you send that again?")
+            if not self.replied and not self.no_reply and not self.requeued:
+                await self.send(f"😕 Something broke on my side ({type(e).__name__}). Can you send that again?")
         finally:
             if typing:
                 typing.cancel()
                 await asyncio.gather(typing, return_exceptions=True)
+            await self._clear_reactions(batch)
+            end = getattr(bot.tg, "typing_done", None)
+            if end and self.origins:
+                await end(self.origins[0])
             self.turn_active = False
-            self.origin = None
+            self.batch = []
+            self.origins = []
 
     async def run(self) -> None:
         bot = self.bot
         try:
+            await self.recover()
+            next_delivery = time.monotonic() + DELIVERY_RETRY
             while not bot.stop_event.is_set():
                 if self.reset_requested:
                     self.reset_requested = False
                     await self._drop()
                     bot.store.kv_set(SESSION_KV, None)
+                if time.monotonic() >= next_delivery:
+                    await self._flush_replies()
+                    next_delivery = time.monotonic() + DELIVERY_RETRY
                 if not self.pending:
                     self.wake.clear()
                     try:
-                        await asyncio.wait_for(self.wake.wait(), IDLE_SECONDS)
+                        timeout = max(0, next_delivery - time.monotonic()) if any(
+                            "reply" in e for e in self._pend_load()
+                        ) else IDLE_SECONDS
+                        await asyncio.wait_for(self.wake.wait(), timeout)
                     except asyncio.TimeoutError:
-                        if self.sess.client:
+                        if timeout == IDLE_SECONDS and self.sess.client:
                             await self._drop()       # idle: free the CLI process (resumed on the next message)
                     continue
-                batch, self.pending = self.pending, []
-                await self.run_turn(batch)
+                await self.run_turn(self._take_batch())
         finally:
             await bot.close_session(self.sess)
