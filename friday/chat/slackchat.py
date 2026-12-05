@@ -43,8 +43,10 @@ def to_mrkdwn(text: str) -> str:
     def stash(m: re.Match) -> str:
         keep.append(m.group(0))
         return f"\x00{len(keep) - 1}\x00"
-    t = _INLINE.sub(stash, _FENCE.sub(stash, text or ""))
-    t = t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    # Slack needs &, < and > escaped everywhere, code included (it shows &lt; as < inside code). Escaping before the code is
+    # set aside also keeps `<!channel>`, `<@U…>` or `<url|x>` inside backticks from being parsed as a broadcast, mention or link.
+    t = (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    t = _INLINE.sub(stash, _FENCE.sub(stash, t))
     t = re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r"<\2|\1>", t)
     t = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"*\1*", t)
     t = re.sub(r"\*\*(.+?)\*\*", r"*\1*", t)
@@ -61,15 +63,116 @@ def from_slack(text: str) -> str:
     return "/" + t[1:] if re.match(r"^!\w", t) else t
 
 
+EMPTY = "(empty)"                                       # normal-message fallback; clip() sends "" instead
+
+
+def safe_cut(text: str, cut: int) -> int:
+    """`cut`, moved back so it never splits an &amp;/&lt;/&gt; entity (an entity is at most 5 chars)."""
+    amp = text.rfind("&", max(0, cut - 4), cut)
+    return amp if amp > 0 and ";" not in text[amp:cut] else cut
+
+
+def _open_code(s: str) -> tuple[str | None, int]:
+    """Whether `s` ends inside a ```fence``` or an inline `span` (spans never cross lines), and where that one opened."""
+    state, at, i = None, -1, 0
+    while i < len(s):
+        if state != "inline" and s.startswith("```", i):
+            state, at = (None, at) if state == "fence" else ("fence", i)
+            i += 3
+            continue
+        c = s[i]
+        if c == "`" and state != "fence":
+            state, at = (None, at) if state == "inline" else ("inline", i)
+        elif c == "\n" and state == "inline":
+            state = None
+        i += 1
+    return state, at
+
+
+def _fence_atomic_cut(text: str, cut: int, limit: int) -> int:
+    """Move `cut` so it never splits a ``` run: past a closing delimiter that fits whole, before an opening one, so a
+    fence delimiter is never cut in two."""
+    if cut <= 0 or cut >= len(text) or text[cut - 1] != "`" or text[cut] != "`":
+        return cut
+    a = cut
+    while a > 0 and text[a - 1] == "`":
+        a -= 1
+    b = cut
+    while b < len(text) and text[b] == "`":
+        b += 1
+    if b - a == 3 and _open_code(text[:a])[0] == "fence" and b <= limit:
+        return b                                        # a closing fence: keep it whole in this part
+    return a if a > 0 else min(b, limit)
+
+
+def _has_content(s: str) -> bool:
+    """A part is worth sending only if it holds more than whitespace and the ``` / ` delimiters the code adds itself.
+    A backtick inside a ``` fence is real content and counts; Unicode whitespace (NBSP, …) does not."""
+    state, i = None, 0
+    while i < len(s):
+        if state != "inline" and s.startswith("```", i):
+            state, i = (None if state == "fence" else "fence"), i + 3
+            continue
+        c = s[i]
+        if c == "`" and state != "fence":
+            state = None if state == "inline" else "inline"
+        elif c == "\n":
+            state = None if state == "inline" else state
+        elif not c.isspace():
+            return True
+        i += 1
+    return False
+
+
+def _empty(n: int) -> str:
+    return EMPTY if len(EMPTY) <= n else EMPTY[:max(n, 1)]
+
+
 def chunks(text: str, n: int = CHUNK) -> list[str]:
-    text = (text or "(empty)").rstrip()
+    """Split mrkdwn into messages of at most `n` chars: on a line break when one is near, never inside an entity or a
+    ``` delimiter, and never leaving a code span or fence open: one that must be split is closed at the cut and
+    reopened in the next part. An entity (&amp;/&lt;/&gt;, at most 5 chars) is never split only while n >= 5; below
+    that a part can end mid-entity because the entity is longer than the limit."""
+    text = (text or "").rstrip()
+    room = n - 4 if n >= 16 else n                       # leave space to close a fence; below that just hard-cut
     out: list[str] = []
     while len(text) > n:
-        cut = text.rfind("\n", 0, n)
-        cut = cut if cut > n // 2 else n
-        out.append(text[:cut].rstrip())
-        text = text[cut:].lstrip("\n")
-    return [*out, text] if text else out or ["(empty)"]
+        cut = text.rfind("\n", 0, room)
+        if cut <= room // 2:
+            cut = safe_cut(text, room)
+        cut = max(cut, 1)
+        cut = _fence_atomic_cut(text, cut, n)
+        head, rest = text[:cut], text[cut:]
+        state, at = _open_code(head) if room < n else (None, -1)
+        if state == "inline":                             # a stray backtick, not a span, unless it closes on this line
+            nl, tick = text.find("\n", cut), text.find("`", cut)
+            state = state if tick != -1 and (nl == -1 or tick < nl) else None
+        if state == "inline" and at > room // 4:          # the span fits in the next part: cut before it
+            head, rest = text[:at], text[at:]
+        elif state == "inline":                           # too long to move: close it here, reopen it there
+            head = head + "`"                             # close the span in this part
+            if rest.startswith("`"):                      # the span's closer sits right at the cut: it already closes the
+                rest = rest[1:]                           # span, so never prepend a backtick that would merge into a ```
+            else:
+                rest = "`" + rest.removeprefix("\n")      # otherwise reopen it in the next part
+        elif state == "fence":
+            head, rest = head + "\n```", "```\n" + rest.removeprefix("\n")
+        else:
+            rest = rest.removeprefix("\n")               # the line break we cut at
+        if len(rest) >= len(text):                       # no progress (tiny n): a plain, entity-safe hard cut
+            cut = max(safe_cut(text, n), 1)
+            head, rest = text[:cut], text[cut:]
+        if _has_content(head):
+            out.append(head)
+        text = rest
+    return [*out, text] if _has_content(text) else out or [_empty(n)]
+
+
+def clip(text: str, n: int) -> str:
+    """The first `n` chars of mrkdwn, cut the same safe way as `chunks`; an empty caption stays empty."""
+    if not _has_content((text or "").rstrip()):
+        return ""
+    return chunks(text, n)[0]
 
 
 def blocks_for(text: str, buttons: list[list[tuple[str, str]]] | None = None) -> list[dict]:
@@ -147,7 +250,7 @@ class SlackChat:
             d = await handoff.slack_call("files.getUploadURLExternal", {"filename": redact(path.name), "length": len(data)}, post=False)
             await handoff._upload_bytes(d["upload_url"], data)
             await handoff.slack_call("files.completeUploadExternal", {"files": [{"id": d["file_id"], "title": path.name}], "channel_id": ch,
-                                                                      "initial_comment": to_mrkdwn(caption)[:1000]}, post=True)
+                                                                      "initial_comment": clip(to_mrkdwn(caption), 1000)}, post=True)
             self.last_ok = time.monotonic()
             return int(time.time() * 1_000_000)           # Slack does not return the message ts for an upload
         except Exception as e:  # noqa: BLE001

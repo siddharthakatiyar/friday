@@ -144,6 +144,7 @@ def short(text: object, n: int = 80) -> str:
     text = " ".join(str(text).split())
     return text if len(text) <= n else text[: n - 1] + "…"
 
+WEB_ATTACHMENT_DAYS = _S.chat.web.attachment_retention_days   # web chat history: files older than this are deleted (0 = keep)
 MENTION_POLL_SECONDS = _S.chat.slack.mention_poll_seconds     # Slack mentions of the owner, every 5 min (0 = off)
 SLACK_ENGAGE_MINUTES = _S.chat.slack.engage_minutes             # followed channel threads go quiet after this long (0 = off: tags only)
 MENTION_BACKFILL_HOURS = _S.chat.slack.mention_backfill_hours   # first look at a channel goes this far back

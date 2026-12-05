@@ -112,7 +112,7 @@ api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x
 # timeout_seconds = 120
 
 [chat]
-adapter = "telegram"          # telegram | slack (friday/chat/registry.py)
+adapter = "telegram"          # telegram | slack | web (friday/chat/registry.py). web = the browser UI at http://127.0.0.1:<portal_port>/ui/ (run `friday ui`)
 
 [chat.telegram]
 chat_id = 123456789           # your numeric Telegram user id; the only chat served (0 = unset)
@@ -131,6 +131,9 @@ test_notes = false            # upload <TID>-testing.md in the hand-off thread
 mention_poll_seconds = 300    # 0 = off
 mention_backfill_hours = 2.0
 engage_minutes = 120          # a channel thread you tagged me in stays followed this long after its last message (0 = tag every time)
+
+[chat.web]
+attachment_retention_days = 90   # files in the web chat history are deleted this long after their message; the text stays (0 = keep forever)
 
 [jira]
 project = "ABC"               # examples and the default board query

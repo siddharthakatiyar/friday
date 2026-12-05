@@ -126,10 +126,16 @@ class Slack:
 
 
 @dataclass(frozen=True)
+class Web:
+    attachment_retention_days: int = 90                   # files in the web chat history are deleted this long after the message (0 = keep)
+
+
+@dataclass(frozen=True)
 class Chat:
     adapter: str = "telegram"                             # a name in friday.chat.registry
     telegram: Telegram = field(default_factory=Telegram)
     slack: Slack = field(default_factory=Slack)
+    web: Web = field(default_factory=Web)
 
 
 @dataclass(frozen=True)
@@ -317,6 +323,7 @@ _FIELDS: tuple[_F, ...] = (
     _F(("chat", "slack", "mention_poll_seconds"), "int", "WORKBOT_MENTION_POLL", lo=0),
     _F(("chat", "slack", "mention_backfill_hours"), "float", "WORKBOT_MENTION_BACKFILL_HOURS", lo=0),
     _F(("chat", "slack", "engage_minutes"), "int", "WORKBOT_SLACK_ENGAGE_MIN", lo=0),
+    _F(("chat", "web", "attachment_retention_days"), "int", "WORKBOT_WEB_ATTACHMENT_DAYS", lo=0),
     _F(("jira", "project"), "str", "WORKBOT_JIRA_PROJECT"),
     _F(("jira", "jql"), "str", "WORKBOT_JQL"),
     _F(("jira", "board_jql"), "str", "WORKBOT_JIRA_BOARD_JQL"),
@@ -556,15 +563,15 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
                 kw[fl.name] = orchid_repos
             elif sub == _ORCHID_ROUTING_KEY:
                 kw[fl.name] = orchid_routing
-            elif fl.type in ("Telegram", "Slack", "T3", "OrchidBridgeCfg"):
-                kw[fl.name] = build({"Telegram": Telegram, "Slack": Slack, "T3": T3, "OrchidBridgeCfg": OrchidBridgeCfg}[fl.type], sub)
+            elif fl.type in ("Telegram", "Slack", "Web", "T3", "OrchidBridgeCfg"):
+                kw[fl.name] = build({"Telegram": Telegram, "Slack": Slack, "Web": Web, "T3": T3, "OrchidBridgeCfg": OrchidBridgeCfg}[fl.type], sub)
         return cls(**kw)
 
     chat = build(Chat, ("chat",))
     if path is None and chat.adapter not in chat_registry.names():
         # Today any WORKBOT_CHAT other than "slack" runs Telegram; keep that, but say so.
         notes.append(f"WORKBOT_CHAT={chat.adapter!r} is not a known chat adapter {chat_registry.names()}; using 'telegram'")
-        chat = Chat(adapter="telegram", telegram=chat.telegram, slack=chat.slack)
+        chat = Chat(adapter="telegram", telegram=chat.telegram, slack=chat.slack, web=chat.web)
     elif chat.adapter not in chat_registry.names():
         raise SettingsError(f"{path}: chat.adapter must be one of {list(chat_registry.names())}, got {chat.adapter!r}")
     s = Settings(owner=build(Owner, ("owner",)), workspace=build(Workspace, ("workspace",)), dev=build(Dev, ("dev",)),
