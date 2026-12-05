@@ -161,6 +161,7 @@ the bot at startup with the key named, and it never falls back to something loos
 | `[chat]` | `adapter` (`telegram`, `slack` or `web`) | `WORKBOT_CHAT` |
 | `[chat.telegram]` | `chat_id` | `TELEGRAM_CHAT_ID` |
 | `[chat.slack]` | `owner_id`, `owner_name`, `reviewer_id`, `reviewer_name`, `bot_name`, `custom_name`, `handoff_channel`, `handoff_target`, `pr_post`, `test_notes`, `mention_poll_seconds`, `mention_backfill_hours`, `engage_minutes` | `WORKBOT_SLACK_*`, `WORKBOT_MENTION_*` |
+| `[chat.web]` | `attachment_retention_days` (default 90, 0 = keep) | `WORKBOT_WEB_ATTACHMENT_DAYS` |
 | `[jira]` | `project`, `jql`, `board_jql`, `site`, `board_column`, `poll_seconds`, `review_move`, `review_status`, `reviewer_id` | `WORKBOT_JQL`, `WORKBOT_JIRA_*` |
 | `[github]` | `accounts`, `alt_user`, `org` | `WORKBOT_GH_*` |
 
@@ -302,12 +303,25 @@ and controls tasks, the chat is simply not served.
 
 **Open it.** `uv run python -m friday ui --open` (or `friday ui` if the console script is installed) prints a one-time login link such as
 `http://127.0.0.1:47821/ui/#t=...` (`--open` also opens it). It is valid once, for five minutes, and signs that browser in for 30 days
-(HttpOnly, SameSite=Strict cookie). Signing out, or deleting `state/portal.token` and restarting, ends sessions.
+(a session token the page keeps in its own origin's `localStorage`, never a cookie). There is nothing else to do: open the link, and the UI is
+at `http://127.0.0.1:<port>/ui/` from then on (bookmark it; no new link until you sign out, 30 days pass, or sessions are revoked).
 
-**Security.** Loopback only, with the portal's `Host` check against DNS rebinding. Every `/api/web/*` call except login needs the session cookie;
-every POST also needs the session's CSRF token (and, when the browser sends one, a same-origin `Origin`). Uploads need the cookie before a byte
-is read, are capped by `FRIDAY_MAX_DOC_MB`, and are stored under generated names (`state/web/files`), checked by content for images, and served back
-only as inline images or as downloads under `CSP: sandbox`. The page itself runs under a strict CSP (no inline script, no CDN, nothing
+**Revoking sessions.** Sign out in the UI (ends that session and closes its open event streams at once). To end **every** session, rotate the
+signing key: delete `state/portal.token` and restart the bot (a new key is created on start). Sessions and login links are bound to the key
+generation (a fingerprint of the token), so after a rotation all of them stop working, open streams included, and the next `friday ui` link
+signs you in again. Login links are single use even across restarts (redemptions are stored in SQLite, `web_tickets`).
+
+**Security.** Loopback only, with the portal's `Host` check against DNS rebinding. **Why not a cookie:** browsers scope cookies by host and
+ignore the port (RFC 6265 §8.5), so a session cookie from `127.0.0.1:47821` would be sent to every other service on `127.0.0.1` (dev servers,
+other tools). The session token lives in `localStorage`, which is per origin including the port, and goes out only as `Authorization: Bearer` on
+this origin's own requests, so nothing else on the machine ever sees it (and there is no CSRF to defend against; a browser-sent `Origin` must
+still be this server). Attachments are fetched the same way and shown from blob URLs; the event stream is a `fetch` stream, not `EventSource`,
+for the same reason. Every `/api/web/*` call except login needs the token. An open event stream is tied to its session: it ends on sign-out,
+expiry or key rotation (checked every few seconds), and a client that stops reading is dropped after a timeout. Uploads are authenticated
+before a byte is read, are capped by `FRIDAY_MAX_DOC_MB`, and are stored under generated names (`state/web/files`), checked by content (images
+by their magic bytes, voice notes by webm/ogg/mp4/wav/mp3 headers; anything else is refused) and served back only as inline images or as
+downloads under `CSP: sandbox`. Staged files nobody used are swept hourly, and files in the chat history are deleted
+`[chat.web] attachment_retention_days` (default 90, `0` = keep) after their message; the text stays. The page itself runs under a strict CSP (no inline script, no CDN, nothing
 external). All sign-in decisions go through one function, `WebUI.authenticate`, so multi-user sign-in (OIDC) replaces that single function later.
 
 **Develop it.** The source is in `web/` (React, Vite, TypeScript, exact-pinned dependencies, `package-lock.json` committed). The build output in
@@ -316,7 +330,7 @@ external). All sign-in decisions go through one function, `WebUI.authenticate`, 
 ```bash
 cd web
 npm ci            # once
-npm test          # vitest: markdown escaping, task grouping
+npm test          # vitest: markdown escaping, task grouping, the history/live-event race, the SSE client
 npm run build     # type-checks, then rebuilds ../friday/web/static (commit the result)
 npm run dev       # Vite dev server on :5173, proxying /api to the bot on :47821
 uv run python scripts/web_demo.py   # a throwaway bot with seeded tasks and a toy responder; prints a login link

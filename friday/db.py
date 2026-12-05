@@ -99,6 +99,10 @@ CREATE TABLE IF NOT EXISTS chat_log (
     reply_to INTEGER,
     edited_at TEXT
 );
+CREATE TABLE IF NOT EXISTS web_tickets (
+    nonce TEXT PRIMARY KEY,
+    exp INTEGER NOT NULL
+);
 """
 
 # The web chat adapter's message ids are CHAT_ID_BASE + chat_log.id: far above Telegram's small ids and below Slack's ts-derived ones,
@@ -399,6 +403,35 @@ class Store:
             "SELECT c.* FROM chat_log c JOIN msg_map m ON m.message_id = c.id + ? WHERE m.task_id = ? ORDER BY c.id DESC LIMIT ?",
             (CHAT_ID_BASE, task_id, limit)).fetchall()
         return [self._chat_row(r) for r in reversed(rows)]
+
+    def chat_expire_attachments(self, older_than: str) -> list[str]:
+        """Strip the attachment from every message written before `older_than` (a `now_str` timestamp): the row keeps its text and gets
+        {"kind", "name", "size", "mime", "expired": true} with no file token. Returns the dropped file tokens, so the caller can delete the files."""
+        out: list[str] = []
+        rows = self.db.execute("SELECT id, attach FROM chat_log WHERE attach IS NOT NULL AND ts < ?", (older_than,)).fetchall()
+        for r in rows:
+            try:
+                a = json.loads(r["attach"])
+            except ValueError:
+                a = {}
+            if not isinstance(a, dict) or a.get("expired"):
+                continue
+            if a.get("file"):
+                out.append(str(a["file"]))
+            keep = {k: a[k] for k in ("kind", "name", "size", "mime") if k in a}
+            self.db.execute("UPDATE chat_log SET attach=? WHERE id=?", (json.dumps({**keep, "file": "", "expired": True}), r["id"]))
+        return out
+
+    # ── web login tickets: a redeemed ticket stays redeemed across restarts ──
+    def web_ticket_redeem(self, nonce: str, exp: int, now: float) -> bool:
+        """Mark a login ticket used. Atomic (the primary key), so the same ticket can never be redeemed twice, even by two requests at once or
+        after a restart. False: it was already used. Rows whose ticket has expired anyway are dropped (nobody can present them any more)."""
+        self.db.execute("DELETE FROM web_tickets WHERE exp < ?", (int(now),))
+        try:
+            self.db.execute("INSERT INTO web_tickets(nonce, exp) VALUES(?, ?)", (nonce, int(exp)))
+        except sqlite3.IntegrityError:
+            return False
+        return True
 
     # ── deploy locks ──
     def claim_lock(self, target: str, task_id: str) -> tuple[bool, str, str]:

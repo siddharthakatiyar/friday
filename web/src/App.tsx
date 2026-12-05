@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, setCsrf } from "./api";
+import { api, ApiError, setOnAuthLost } from "./api";
+import { ChatLog } from "./chatlog";
 import { ChatView } from "./ChatView";
 import { Login, ticketFrom } from "./Login";
+import { clearToken, getToken, setToken } from "./session";
+import { startStream } from "./sse";
 import { Sidebar } from "./Sidebar";
 import { TaskView } from "./TaskView";
 import type { ChatMessage, Me, Route, State } from "./types";
@@ -44,20 +47,20 @@ export function App() {
   useEffect(() => { document.documentElement.dataset.theme = effTheme; }, [effTheme]);
   const toggleTheme = () => { const n = effTheme === "dark" ? "light" : "dark"; setTheme(n); try { localStorage.setItem("friday.theme", n); } catch { /* private mode */ } };
 
-  // sign-in: a login link's fragment, or an existing session cookie
+  // sign-in: a login link's fragment, or the session token kept from an earlier visit
   const boot = useCallback(async () => {
     try {
       const t = ticketFrom(location.hash);
       if (t) {
-        try { setCsrf((await api.login(t)).csrf); } catch (e) { setAuthError(e instanceof ApiError ? e.message : errText(e)); }
+        try { setToken((await api.login(t)).token); } catch (e) { setAuthError(e instanceof ApiError ? e.message : errText(e)); }
         history.replaceState(null, "", "/ui/#/chat");
         setRoute({ kind: "chat" });
       }
-      const m = await api.me();
-      setCsrf(m.csrf);
-      setMe(m);
+      if (!getToken()) throw new ApiError(401, "signed out");
+      setMe(await api.me());
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 401)) setAuthError(errText(e));
+      else clearToken();
       setMe(null);
     } finally { setBooting(false); }
   }, []);
@@ -71,53 +74,73 @@ export function App() {
   const go = useCallback((r: Route) => { location.hash = hashOf(r); }, []);
   useEffect(() => { if (route.kind === "chat") setUnread(0); }, [route, messages.length]);
 
-  const loadHistory = useCallback(async () => {
-    const h = await api.history();
-    setMessages(h.messages);
-    setMore(h.more);
-  }, []);
+  const log = useRef(new ChatLog());
   const loadOlder = useCallback(async () => {
-    const first = messages[0];
+    const first = log.current.messages[0];
     if (!first) return;
     const h = await api.history(first.id);
-    setMessages((cur) => [...h.messages, ...cur]);
+    log.current.prepend(h.messages);
+    setMessages(log.current.messages);
     setMore(h.more);
-  }, [messages]);
+  }, []);
 
-  // one event stream: chat, edits, typing, task changes. The browser reconnects by itself and resumes from the last event id.
+  // The server refused the session (signed out elsewhere, expired, key rotated): back to the sign-in page.
+  const authLost = useCallback(() => {
+    clearToken();
+    setMe(null);
+    setState(null);
+    setMessages([]);
+    setLive(false);
+  }, []);
+  useEffect(() => { setOnAuthLost(authLost); }, [authLost]);
+
+  // History first (a snapshot with the event id it is current to), then ONE event stream that resumes from that id: chat, edits, typing, task
+  // changes. Live events are merged by message id and kept while a history load is in flight, so none is lost to the race (chatlog.ts).
   useEffect(() => {
     if (!me) return;
-    let es: EventSource | null = null;
-    let retry: number | undefined;
+    const chat = (log.current = new ChatLog());
+    let stream: { stop: () => void } | null = null;
     let dead = false;
-    void loadHistory().catch((e) => notify(errText(e), "error"));
-    const open = () => {
-      es = new EventSource("/api/web/events");
-      es.onopen = () => setLive(true);
-      es.onerror = () => {
-        setLive(false);
-        if (es && es.readyState === EventSource.CLOSED && !dead) {     // refused (signed out?) rather than dropped: look at why
-          es.close();
-          retry = window.setTimeout(async () => {
-            try { await api.me(); open(); } catch (e) { if (e instanceof ApiError && e.status === 401) setMe(null); else open(); }
-          }, 3000);
-        }
-      };
-      const on = <T,>(name: string, fn: (d: T) => void) => es!.addEventListener(name, (e) => fn(JSON.parse((e as MessageEvent).data) as T));
-      on<State>("tasks", setState);
-      on<ChatMessage>("message", (m) => {
-        setMessages((cur) => (cur.some((x) => x.id === m.id) ? cur : [...cur, m]));
-        setLastMsg(m.id);
-        if (m.role === "bot") { setTypingAt(0); if (routeRef.current.kind !== "chat") setUnread((n) => n + 1); }
-      });
-      on<{ id: number; text: string }>("edit", (e) => setMessages((cur) => cur.map((m) => (m.id === e.id ? { ...m, text: e.text, buttons: null, edited: true } : m))));
-      on<{ at: number }>("typing", (t) => setTypingAt(t.at ? Date.now() : 0));
-      on<{ text: string }>("toast", (t) => notify(t.text));
-      on<object>("resync", () => { void loadHistory(); void api.state().then(setState).catch(() => undefined); });
+    const publish = () => setMessages(chat.messages);
+    const load = async (): Promise<string | undefined> => {
+      chat.beginLoad();
+      try {
+        const h = await api.history();
+        chat.finishLoad(h);
+        setMore(h.more);
+        publish();
+        return h.last;
+      } catch (e) { chat.abortLoad(); throw e; }
     };
-    open();
-    return () => { dead = true; window.clearTimeout(retry); es?.close(); };
-  }, [me, loadHistory, notify]);
+    void (async () => {
+      let last: string | undefined;
+      try { last = await load(); } catch (e) { if (!dead) notify(errText(e), "error"); }
+      if (dead) return;
+      stream = startStream({
+        url: "/api/web/events", token: getToken, lastId: last, onAuthLost: authLost,
+        onOpen: () => setLive(true), onDrop: () => setLive(false),
+        onEvent: (ev) => {
+          const data = JSON.parse(ev.data) as unknown;
+          switch (ev.event) {
+            case "tasks": setState(data as State); break;
+            case "message": {
+              const m = data as ChatMessage;
+              chat.live({ id: ev.id, event: "message", data: m });
+              publish();
+              setLastMsg(m.id);
+              if (m.role === "bot") { setTypingAt(0); if (routeRef.current.kind !== "chat") setUnread((n) => n + 1); }
+              break;
+            }
+            case "edit": chat.live({ id: ev.id, event: "edit", data }); publish(); break;
+            case "typing": setTypingAt((data as { at: number }).at ? Date.now() : 0); break;
+            case "toast": notify((data as { text: string }).text); break;
+            case "resync": void load().catch(() => undefined); void api.state().then(setState).catch(() => undefined); break;
+          }
+        },
+      });
+    })();
+    return () => { dead = true; stream?.stop(); };
+  }, [me, notify, authLost]);
 
   useEffect(() => { const h = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(h); }, []);
   const thinking = (typingAt > 0 && now - typingAt < THINK_MS) || state?.bot.teammate === "thinking";
@@ -133,9 +156,7 @@ export function App() {
   }
   async function signOut() {
     try { await api.logout(); } catch { /* already gone */ }
-    setMe(null);
-    setState(null);
-    setMessages([]);
+    authLost();
   }
 
   if (booting) return <div className="boot">Loading…</div>;

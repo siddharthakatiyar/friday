@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react";
-import { api, fileUrl } from "./api";
+import { api, fetchFile } from "./api";
 import { Composer, type Quote } from "./Composer";
 import { dayLabel, hm, parseLocal, size } from "./format";
 import { Markdown } from "./markdown";
@@ -15,13 +15,55 @@ interface Props {
   maxUpload: number;
 }
 
+/** An attachment, fetched with the session's Authorization header (an <img src> or <a href> cannot send one) and shown from a blob: URL. */
+function useBlobUrl(id: number, enabled: boolean): { url: string; error: string } {
+  const [state, setState] = useState({ url: "", error: "" });
+  useEffect(() => {
+    if (!enabled) return;
+    let alive = true;
+    let made = "";
+    fetchFile(id).then((b) => { made = URL.createObjectURL(b); if (alive) setState({ url: made, error: "" }); else URL.revokeObjectURL(made); })
+      .catch((e) => { if (alive) setState({ url: "", error: errText(e) }); });
+    return () => { alive = false; if (made) URL.revokeObjectURL(made); };
+  }, [id, enabled]);
+  return state;
+}
+
+function ImageAttachment({ m, name }: { m: ChatMessage; name: string }) {
+  const { url, error } = useBlobUrl(m.id, true);
+  if (error) return <em className="att-gone">{name}: {error}</em>;
+  if (!url) return <div className="att-img att-loading" aria-label={`Loading ${name}`} />;
+  return <a href={url} target="_blank" rel="noreferrer"><img className="att-img" src={url} alt={name} /></a>;
+}
+
+function AudioAttachment({ m }: { m: ChatMessage }) {
+  const [want, setWant] = useState(false);
+  const { url, error } = useBlobUrl(m.id, want);
+  if (url) return <audio className="att-audio" controls autoPlay src={url} aria-label="Voice note" />;
+  return <button className="ghost att-file" onClick={() => setWant(true)} disabled={want && !error}>{error ? error : want ? "Loading…" : `▶ Voice note ${size(m.attach?.size ?? 0)}`}</button>;
+}
+
+function FileAttachment({ m, name, bytes }: { m: ChatMessage; name: string; bytes: number }) {
+  const notify = useNotify();
+  async function save() {
+    try {
+      const url = URL.createObjectURL(await fetchFile(m.id));
+      const a = document.createElement("a");
+      a.href = url; a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } catch (e) { notify(errText(e), "error"); }
+  }
+  return <button className="ghost att-file" onClick={() => void save()}>📎 {name} <em>{size(bytes)}</em></button>;
+}
+
 function Attachment({ m }: { m: ChatMessage }) {
   const a = m.attach;
   if (!a) return null;
-  const url = fileUrl(m.id);
-  if (a.kind === "image") return <a href={url} target="_blank" rel="noreferrer"><img className="att-img" src={url} alt={a.name} loading="lazy" /></a>;
-  if (a.kind === "audio") return <audio className="att-audio" controls src={url} preload="none" aria-label="Voice note" />;
-  return <a className="att-file" href={url} download={a.name}>📎 {a.name} <em>{size(a.size)}</em></a>;
+  if (a.expired || !a.file) return <em className="att-gone">📎 {a.name}: the file was removed after the retention period.</em>;
+  if (a.kind === "image") return <ImageAttachment m={m} name={a.name} />;
+  if (a.kind === "audio") return <AudioAttachment m={m} />;
+  return <FileAttachment m={m} name={a.name} bytes={a.size} />;
 }
 
 function Bubble({ m, byId, onReply, onClick }: { m: ChatMessage; byId: Map<number, ChatMessage>; onReply: (q: Quote) => void; onClick: (m: ChatMessage, data: string) => void }) {

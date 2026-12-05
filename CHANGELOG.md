@@ -26,8 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   view (header with repo, branch, PR, CI and review state; timeline of events, the bot's messages and the redacted agent transcript; the `/api/act`
   actions; a reply box that routes to the task), safe markdown, buttons, drag/drop/paste files, voice-note recording, light and dark themes. One
   Server-Sent Events stream (`/api/web/events`, resumable with `Last-Event-ID`) replaces polling. Auth: `friday ui [--open]` prints a one-time login
-  link that trades for an HttpOnly, SameSite=Strict session cookie; every `/api/web/*` call needs it, POSTs also a CSRF token and a same-origin
-  `Origin`, uploads are authenticated before the body is read and capped by `FRIDAY_MAX_DOC_MB`; the Host check stays; sign-in lives in one function
+  link that trades for a session token the page keeps in `localStorage` and sends as `Authorization: Bearer` (not a cookie: cookies are shared by every
+  port on 127.0.0.1), bound to the signing-key generation so rotating `state/portal.token` revokes every session; login-ticket redemptions are
+  persisted (`web_tickets`); open event streams end on sign-out, expiry or rotation and drop a client that stops reading; the history load merges
+  live events by id; voice uploads are checked by magic bytes; orphan uploads are swept hourly and history attachments expire after
+  `[chat.web] attachment_retention_days` (90); `WebUI.chat` sees through the SOC2 `Guarded` wrapper. A browser-sent `Origin` must be this server,
+  uploads are authenticated before the body is read and capped by `FRIDAY_MAX_DOC_MB`; the Host check stays; sign-in lives in one function
   (`WebUI.authenticate`) for a later OIDC swap. The old dashboard and the bearer-token API are unchanged; Telegram and Slack stay. Not included: voice notes
   are recorded and delivered as `voice` updates, but the bot has no transcription path yet. Run it: README "Web UI".
 - Slack conversation experience. "Working on it" signals: `assistant.threads.setStatus` ("is thinking…", `assistant:write`) in the owner's DM / assistant

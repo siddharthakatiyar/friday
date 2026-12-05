@@ -9,7 +9,7 @@
                          bearer token OR as a same-origin click from the dashboard page (see Portal.ui_authed)
   POST /api/say          {task, text}          post about a task through the bot (replies route to that task) -> {ref}
   POST /api/text         {text, task?}         send text as the owner: to a task (queue_chat), a "/command", or the teammate
-  GET  /ui/  and  /api/web/*   the browser app of the `web` chat adapter (friday/web/webui.py): cookie session, CSRF token, SSE stream
+  GET  /ui/  and  /api/web/*   the browser app of the `web` chat adapter (friday/web/webui.py): bearer session token (not a cookie: cookies ignore ports), SSE stream
 POST needs `Authorization: Bearer <state/portal.token>`. The token is created on first start (mode 0600).
 Plain asyncio streams with a tiny HTTP/1.1 handler: no dependencies, loopback only, Host header checked (DNS rebinding)."""
 from __future__ import annotations
@@ -269,6 +269,7 @@ class Portal:
             self.server = None
             return
         self.port = self.server.sockets[0].getsockname()[1]
+        self.webui.start()
         log.info("portal listening on http://%s:%d/", self.host, self.port)
 
     async def stop(self) -> None:

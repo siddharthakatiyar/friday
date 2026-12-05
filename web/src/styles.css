@@ -104,6 +104,8 @@ code, pre, .mono, .key { font-family: var(--mono); }
 .btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
 .choice { background: var(--panel2); border-color: var(--acc); color: var(--acc); font-weight: 600; }
 .att-img { max-width: min(420px, 100%); max-height: 320px; border-radius: 10px; display: block; margin-top: 6px; }
+.att-loading { width: 220px; height: 120px; background: var(--bg2, rgba(127,127,127,.15)); }
+.att-gone { color: var(--mut); font-size: 13px; display: inline-block; margin-top: 6px; }
 .att-audio { margin-top: 6px; max-width: 100%; }
 .att-file { display: inline-block; margin-top: 6px; }
 .att-file em, .chip em { color: var(--mut); font-style: normal; }

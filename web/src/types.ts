@@ -1,5 +1,5 @@
 export interface Button { 0: string; 1: string }          // [label, callback data]
-export interface Attach { kind: "image" | "file" | "audio"; name: string; file: string; size: number; mime: string }
+export interface Attach { kind: "image" | "file" | "audio"; name: string; file: string; size: number; mime: string; expired?: boolean }
 export interface ChatMessage {
   id: number; ts: string; role: "bot" | "user"; text: string;
   buttons: [string, string][][] | null; attach: Attach | null; reply_to: number | null; edited: boolean;
@@ -22,5 +22,5 @@ export interface TaskDetail {
 }
 export interface TraceEvent { n: number; ts: string; kind: "say" | "think" | "tool" | "result" | "you"; text: string; tool?: string; ok?: boolean }
 export interface Trace { id: string; status: string; running: boolean; session: boolean; events: TraceEvent[]; next: number; total: number; error?: string }
-export interface Me { user: string; csrf: string; chat: boolean; max_upload: number; owner: string; adapter: string }
+export interface Me { user: string; chat: boolean; max_upload: number; owner: string; adapter: string }
 export type Route = { kind: "chat" } | { kind: "task"; id: string };

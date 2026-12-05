@@ -127,6 +127,9 @@ mention_poll_seconds = 300    # 0 = off
 mention_backfill_hours = 2.0
 engage_minutes = 120          # a channel thread you tagged me in stays followed this long after its last message (0 = tag every time)
 
+[chat.web]
+attachment_retention_days = 90   # files in the web chat history are deleted this long after their message; the text stays (0 = keep forever)
+
 [jira]
 project = "ABC"               # examples and the default board query
 jql = "assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC"   # 09:00 triage

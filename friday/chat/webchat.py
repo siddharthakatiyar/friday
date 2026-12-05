@@ -9,6 +9,7 @@ copies them into the inbox, where on_photo / on_document take over exactly as fo
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import logging
 import mimetypes
@@ -39,6 +40,22 @@ def sniff_image(head: bytes) -> str | None:
             return mime
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "image/webp"
+    return None
+
+
+def sniff_audio(head: bytes) -> str | None:
+    """The audio container the bytes really are (webm, ogg, mp4/m4a, wav, mp3), whatever the browser claimed; None for anything else.
+    Browsers record voice notes as webm (Chrome, Firefox), ogg (Firefox) or mp4 (Safari)."""
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "audio/webm"
+    if head.startswith(b"OggS"):
+        return "audio/ogg"
+    if head[4:8] == b"ftyp":
+        return "audio/mp4"
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
+    if head.startswith(b"ID3") or (len(head) > 1 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0):
+        return "audio/mpeg"
     return None
 
 
@@ -80,6 +97,20 @@ class WebChat:
             return None
         p = self.files_dir / token
         return p if p.is_file() else None
+
+    def sweep(self, now: float | None = None) -> int:
+        """The periodic housekeeping (the portal runs it hourly): drop staged uploads nobody used, then files older than the history
+        retention (`chat.web.attachment_retention_days`, 0 = keep). Returns how many files were deleted."""
+        n = self.purge_files(now)
+        days = config.WEB_ATTACHMENT_DAYS
+        if days > 0:
+            cutoff = dt.datetime.fromtimestamp((now or time.time()) - days * 86400).isoformat(sep=" ", timespec="seconds")
+            for token in self.store.chat_expire_attachments(cutoff):
+                p = self.file_path(token)
+                if p is not None:
+                    p.unlink(missing_ok=True)
+                    n += 1
+        return n
 
     def purge_files(self, now: float | None = None) -> int:
         """Drop uploads that no chat message refers to and that are older than STAGE_KEEP_S (the bot fetches wanted ones at once)."""
@@ -220,9 +251,16 @@ class WebChat:
             return None
         size = p.stat().st_size
         with p.open("rb") as fh:
-            img = None if voice else sniff_image(fh.read(16))
+            head = fh.read(16)
+        img = None if voice else sniff_image(head)
+        audio: str | None = None
+        if voice:
+            audio = sniff_audio(head)
+            if audio is None:                              # a "voice note" that is not an audio container: refuse, keep nothing
+                p.unlink(missing_ok=True)
+                return None
         name = clean_name(name, "voice-note" if voice else "file")
-        mime = img or (mime if re.fullmatch(r"[\w.+-]+/[\w.+-]+", mime or "") else "application/octet-stream")
+        mime = img or (audio if voice else mime if re.fullmatch(r"[\w.+-]+/[\w.+-]+", mime or "") else "application/octet-stream")
         if not img and not voice and mime.startswith("image/"):
             mime = "application/octet-stream"          # it said image, the bytes say otherwise: a plain document, never an image
         reply_to = reply_to if reply_to and self.store.chat_get(reply_to) else None
@@ -269,4 +307,4 @@ def make_adapter(bot: Any) -> WebChat:
     return WebChat(bot)
 
 
-__all__ = ["WebChat", "make_adapter", "sniff_image", "clean_name", "CHAT_ID_BASE"]
+__all__ = ["WebChat", "make_adapter", "sniff_image", "sniff_audio", "clean_name", "CHAT_ID_BASE"]

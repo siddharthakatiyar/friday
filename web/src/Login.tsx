@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { api, setCsrf, ApiError } from "./api";
+import { api, ApiError } from "./api";
+import { setToken } from "./session";
 
 export const ticketFrom = (s: string): string => {
   const m = /[#&?]t=([\w.-]+)/.exec(s);
@@ -16,7 +17,7 @@ export function Login({ onDone, initialError }: { onDone: () => void; initialErr
     if (!ticket) { setError("That is not a login link. Paste the whole link that `friday ui` printed."); return; }
     setBusy(true);
     try {
-      setCsrf((await api.login(ticket)).csrf);
+      setToken((await api.login(ticket)).token);
       history.replaceState(null, "", "/ui/");
       onDone();
     } catch (e) {

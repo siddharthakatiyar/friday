@@ -10052,15 +10052,13 @@ def web_bot(tmp: Path):
     return b
 
 
-async def whttp(port, method, path, *, cookie=None, csrf=None, origin=None, body=None, host=None, headers=None, raw=None):
-    """One request with a cookie jar of one: returns (status, response headers (lowercase), body)."""
+async def whttp(port, method, path, *, token=None, origin=None, body=None, host=None, headers=None, raw=None):
+    """One request: returns (status, response headers (lowercase), body). `token` is the session token, sent as a bearer header."""
     r, w = await asyncio.open_connection("127.0.0.1", port)
     data = raw if raw is not None else (json.dumps(body).encode() if body is not None else b"")
     head = f"{method} {path} HTTP/1.1\r\nHost: {host or '127.0.0.1:%d' % port}\r\nContent-Length: {len(data)}\r\n"
-    if cookie:
-        head += f"Cookie: friday_session={cookie}\r\n"
-    if csrf:
-        head += f"X-CSRF-Token: {csrf}\r\n"
+    if token:
+        head += f"Authorization: Bearer {token}\r\n"
     if origin:
         head += f"Origin: {origin}\r\n"
     for k, v in (headers or {}).items():
@@ -10075,16 +10073,17 @@ async def whttp(port, method, path, *, cookie=None, csrf=None, origin=None, body
 
 
 async def web_signin(p):
-    """Redeem a fresh login ticket: (session cookie, csrf token)."""
+    """Redeem a fresh login ticket: the session token."""
     from friday.web import webui
     code, hd, body = await whttp(p.port, "POST", "/api/web/login", body={"ticket": webui.mint_ticket(p.token)})
     assert code == 200, body
-    return hd["set-cookie"].split(";")[0].split("=", 1)[1], json.loads(body)["csrf"]
+    assert "set-cookie" not in hd                      # never a cookie: cookies ignore ports
+    return json.loads(body)["token"]
 
 
-async def sse_open(port, cookie, last=None):
+async def sse_open(port, token, last=None):
     r, w = await asyncio.open_connection("127.0.0.1", port)
-    w.write((f"GET /api/web/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: friday_session={cookie}\r\n"
+    w.write((f"GET /api/web/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n"
              + (f"Last-Event-ID: {last}\r\n" if last else "") + "\r\n").encode())
     await w.drain()
     head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 3)
@@ -10252,7 +10251,7 @@ async def test_web_adapter_buttons_callbacks_and_attachments_flow_through_the_bo
 
 
 @test
-async def test_web_ui_requires_login_and_checks_host_csrf_and_origin():
+async def test_web_ui_requires_a_bearer_session_and_checks_host_and_origin():
     from friday.web import portal, webui
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
@@ -10269,40 +10268,44 @@ async def test_web_ui_requires_login_and_checks_host_csrf_and_origin():
                 assert (await whttp(port, "GET", path))[0] == 401, path
             for path in ("/api/web/send", "/api/web/act", "/api/web/reply", "/api/web/click", "/api/web/upload", "/api/web/audio"):
                 assert (await whttp(port, "POST", path, body={"text": "x"}))[0] == 401, path
-            assert (await whttp(port, "GET", "/api/web/me", cookie="forged"))[0] == 401
+            assert (await whttp(port, "GET", "/api/web/me", token="forged"))[0] == 401
             assert len(b.tg.q._queue) == 0                               # nothing reached the bot
             # login: a ticket works once; tampered, expired and foreign ones never
-            tok = p.token
-            good = webui.mint_ticket(tok)
+            ptok = p.token
+            good = webui.mint_ticket(ptok)
             assert (await whttp(port, "POST", "/api/web/login", body={"ticket": good[:-1] + ("0" if good[-1] != "0" else "1")}))[0] == 401
-            assert (await whttp(port, "POST", "/api/web/login", body={"ticket": webui.mint_ticket(tok, now=time.time() - 400)}))[0] == 401
+            assert (await whttp(port, "POST", "/api/web/login", body={"ticket": webui.mint_ticket(ptok, now=time.time() - 400)}))[0] == 401
             assert (await whttp(port, "POST", "/api/web/login", body={"ticket": webui.mint_ticket("other-token")}))[0] == 401
             assert (await whttp(port, "POST", "/api/web/login", body={"ticket": good}, origin="http://evil.example"))[0] == 403
             assert (await whttp(port, "POST", "/api/web/login", body={"ticket": good}, host="evil.example"))[0] == 403
             code, hd, body = await whttp(port, "POST", "/api/web/login", body={"ticket": good})
             assert code == 200 and (await whttp(port, "POST", "/api/web/login", body={"ticket": good}))[0] == 401          # single use
-            cookie_hdr = hd["set-cookie"]
-            assert cookie_hdr.startswith("friday_session=") and "HttpOnly" in cookie_hdr and "SameSite=Strict" in cookie_hdr and "Path=/" in cookie_hdr
-            cookie, csrf = cookie_hdr.split(";")[0].split("=", 1)[1], json.loads(body)["csrf"]
-            assert b.store.kv_get("web:sessions") and cookie not in b.store.kv_get("web:sessions")          # only a hash of the cookie is stored
-            code, _, body = await whttp(port, "GET", "/api/web/me", cookie=cookie)
+            assert "set-cookie" not in hd                      # the credential is never a cookie: cookies are shared by every port on 127.0.0.1
+            tok = json.loads(body)["token"]
+            assert b.store.kv_get("web:sessions") and tok not in b.store.kv_get("web:sessions")          # only a hash of the token is stored
+            # a cookie, even a "right" one, authenticates nothing; only the Authorization header does
+            assert (await whttp(port, "GET", "/api/web/me", headers={"Cookie": f"friday_session={tok}"}))[0] == 401
+            assert (await whttp(port, "GET", "/api/web/me", headers={"Authorization": f"Basic {tok}"}))[0] == 401
+            assert (await whttp(port, "GET", "/api/web/me", headers={"Authorization": f"Bearer {ptok}"}))[0] == 401         # the portal's own token is not a session
+            code, _, body = await whttp(port, "GET", "/api/web/me", token=tok)
             me = json.loads(body)
-            assert code == 200 and me["csrf"] == csrf and me["chat"] is True and me["max_upload"] == config.MAX_DOC_BYTES
-            # DNS rebinding: the right cookie on a wrong Host is refused; so are state-changing calls without the CSRF token or from another origin
-            assert (await whttp(port, "GET", "/api/web/me", cookie=cookie, host="evil.example"))[0] == 403
-            send = lambda **kw: whttp(port, "POST", "/api/web/send", cookie=cookie, body={"text": "hello"}, **kw)
-            assert (await send())[0] == 403 and (await send(csrf="wrong"))[0] == 403
-            assert (await send(csrf=csrf, origin="http://evil.example"))[0] == 403
-            assert (await send(csrf=csrf, origin=f"http://127.0.0.1:{port}", headers={"Sec-Fetch-Site": "cross-site"}))[0] == 403
+            assert code == 200 and "csrf" not in me and me["chat"] is True and me["max_upload"] == config.MAX_DOC_BYTES
+            # DNS rebinding: the right token on a wrong Host is refused; so are state-changing calls from another origin or site
+            assert (await whttp(port, "GET", "/api/web/me", token=tok, host="evil.example"))[0] == 403
+            send = lambda **kw: whttp(port, "POST", "/api/web/send", token=tok, body={"text": "hello"}, **kw)
+            assert (await send(origin="http://evil.example"))[0] == 403
+            assert (await send(origin=f"http://127.0.0.1:{port}", headers={"Sec-Fetch-Site": "cross-site"}))[0] == 403
+            assert (await whttp(port, "POST", "/api/web/send", body={"text": "hello"}, origin=f"http://127.0.0.1:{port}"))[0] == 401       # no token, no send
             assert len(b.tg.q._queue) == 0
-            code, _, body = await send(csrf=csrf, origin=f"http://127.0.0.1:{port}")
+            code, _, body = await send(origin=f"http://127.0.0.1:{port}")
             assert code == 200 and json.loads(body)["id"] > 0 and (await b.tg.updates(None, timeout=1))[0]["message"]["text"] == "hello"
-            assert (await whttp(port, "POST", "/api/web/send", cookie=cookie, csrf=csrf, body={"text": "  "}))[0] == 400
+            assert (await whttp(port, "POST", "/api/web/send", token=tok, body={"text": "  "}))[0] == 400
             # a restart keeps the session (stored in the DB); logout ends it
             p2 = portal.Portal(b, port=0, token_path=dd / "portal.token")
-            assert p2.webui.authenticate({"cookie": f"friday_session={cookie}"})["user"] == "owner"
-            assert (await whttp(port, "POST", "/api/web/logout", cookie=cookie, csrf=csrf))[0] == 200
-            assert (await whttp(port, "GET", "/api/web/me", cookie=cookie))[0] == 401
+            p2.token = ptok
+            assert p2.webui.authenticate({"authorization": f"Bearer {tok}"})["user"] == "owner"
+            assert (await whttp(port, "POST", "/api/web/logout", token=tok))[0] == 200
+            assert (await whttp(port, "GET", "/api/web/me", token=tok))[0] == 401
             # the old dashboard and its bearer-token API are untouched
             assert b"<title>workbot</title>" in (await whttp(port, "GET", "/"))[2] and (await whttp(port, "GET", "/api/state"))[0] == 200
             assert (await whttp(port, "POST", "/api/text", body={"text": "hi"}))[0] == 401
@@ -10319,11 +10322,11 @@ async def test_web_ui_chat_is_refused_when_another_adapter_is_configured():
         p = portal.Portal(b, port=0, token_path=dd / "portal.token")
         await p.start()
         try:
-            cookie, csrf = await web_signin(p)
-            assert json.loads((await whttp(p.port, "GET", "/api/web/me", cookie=cookie))[2])["chat"] is False
+            tok = await web_signin(p)
+            assert json.loads((await whttp(p.port, "GET", "/api/web/me", token=tok))[2])["chat"] is False
             for path, kw in (("/api/web/send", {"body": {"text": "x"}}), ("/api/web/upload", {"raw": b"x"})):
-                assert (await whttp(p.port, "POST", path, cookie=cookie, csrf=csrf, **kw))[0] == 409
-            assert (await whttp(p.port, "GET", "/api/web/state", cookie=cookie))[0] == 200            # tasks still work
+                assert (await whttp(p.port, "POST", path, token=tok, **kw))[0] == 409
+            assert (await whttp(p.port, "GET", "/api/web/state", token=tok))[0] == 200            # tasks still work
         finally:
             await p.stop()
 
@@ -10338,13 +10341,13 @@ async def test_web_ui_uploads_are_capped_authenticated_and_served_safely():
         await p.start()
         old = config.MAX_DOC_BYTES
         try:
-            cookie, csrf = await web_signin(p)
-            port, ok = p.port, {"cookie": cookie, "csrf": csrf, "origin": f"http://127.0.0.1:{p.port}"}
+            tok = await web_signin(p)
+            port, ok = p.port, {"token": tok, "origin": f"http://127.0.0.1:{p.port}"}
             config.MAX_DOC_BYTES = b.tg.max_upload = 1000
-            # no cookie / no csrf: refused before the body is read
+            # no token / cross-site: refused before the body is read
             assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", raw=b"x" * 10))[0] == 401
-            assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", cookie=cookie, raw=b"x" * 10))[0] == 403
-            assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", raw=b"x" * 10, host="evil.example", cookie=cookie, csrf=csrf))[0] == 403
+            assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", token=tok, raw=b"x" * 10, origin="http://evil.example"))[0] == 403
+            assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", raw=b"x" * 10, host="evil.example", token=tok))[0] == 403
             assert not list((dd / "web-files").glob("*")) if (dd / "web-files").exists() else True
             # the cap: at the limit is fine, one byte more is 413 and nothing is stored
             code, _, body = await whttp(port, "POST", "/api/web/upload?name=a.txt&mime=text/plain&caption=cap", raw=b"x" * 1000, **ok)
@@ -10359,18 +10362,18 @@ async def test_web_ui_uploads_are_capped_authenticated_and_served_safely():
             assert u["message"]["document"]["file_name"] == "a.txt" and u["message"]["caption"] == "cap"
             mid = u["message"]["message_id"]
             # served back: a document is a download, never rendered; an image is inline; HTML posing as an image is a download
-            code, hd, body = await whttp(port, "GET", f"/api/web/file?id={mid}", cookie=cookie)
+            code, hd, body = await whttp(port, "GET", f"/api/web/file?id={mid}", token=tok)
             assert code == 200 and body == b"x" * 1000 and hd["content-disposition"].startswith("attachment") and hd["content-type"].startswith("application/octet-stream")
             assert hd["x-content-type-options"] == "nosniff" and hd["content-security-policy"] == "sandbox"
             code, _, _ = await whttp(port, "POST", "/api/web/upload?name=p.png&mime=image/png", raw=PNG_1PX, **ok)
             (u,) = await b.tg.updates(None, timeout=1)
-            code, hd, body = await whttp(port, "GET", f"/api/web/file?id={u['message']['message_id']}", cookie=cookie)
+            code, hd, body = await whttp(port, "GET", f"/api/web/file?id={u['message']['message_id']}", token=tok)
             assert code == 200 and body == PNG_1PX and hd["content-type"] == "image/png" and hd["content-disposition"] == "inline"
             await whttp(port, "POST", "/api/web/upload?name=e.png&mime=image/png", raw=b"<script>1</script>", **ok)
             (u,) = await b.tg.updates(None, timeout=1)
-            hd = (await whttp(port, "GET", f"/api/web/file?id={u['message']['message_id']}", cookie=cookie))[1]
+            hd = (await whttp(port, "GET", f"/api/web/file?id={u['message']['message_id']}", token=tok))[1]
             assert hd["content-disposition"].startswith("attachment") and hd["content-type"].startswith("application/octet-stream")
-            assert (await whttp(port, "GET", "/api/web/file?id=999", cookie=cookie))[0] == 404
+            assert (await whttp(port, "GET", "/api/web/file?id=999", token=tok))[0] == 404
             # a voice note
             code, _, body = await whttp(port, "POST", "/api/web/audio?mime=audio/webm", raw=b"\x1aE\xdf\xa3 webm", **ok)
             (u,) = await b.tg.updates(None, timeout=1)
@@ -10419,8 +10422,8 @@ async def test_web_ui_event_stream_pushes_messages_state_and_resumes():
         old = webui.WATCH_EVERY
         webui.WATCH_EVERY = 0.05
         try:
-            cookie, csrf = await web_signin(p)
-            r, w, head = await sse_open(p.port, cookie)
+            tok = await web_signin(p)
+            r, w, head = await sse_open(p.port, tok)
             assert "200 OK" in head and "text/event-stream" in head and "no-store" in head
             (first,) = await sse_events(r, 1)
             assert first["event"] == "tasks" and "id" not in first and [t["id"] for t in first["data"]["tasks"]] == ["T-1"]
@@ -10437,7 +10440,7 @@ async def test_web_ui_event_stream_pushes_messages_state_and_resumes():
             w.close()
             # reconnect with Last-Event-ID: the tab gets what it missed (and the current state), not a replay of everything
             mid = await b.tg.send("while you were away")
-            r2, w2, _ = await sse_open(p.port, cookie, last=eid)
+            r2, w2, _ = await sse_open(p.port, tok, last=eid)
             evs = await sse_events(r2, 3)
             seen = [e["event"] for e in evs]
             assert seen[0] == "tasks" or "message" in seen
@@ -10445,7 +10448,7 @@ async def test_web_ui_event_stream_pushes_messages_state_and_resumes():
             assert not any(e["event"] == "message" and e["data"]["text"] == "hello **there**" for e in evs)
             w2.close()
             # an id from another process (a restart) or one that fell out of the ring: resync
-            r3, w3, _ = await sse_open(p.port, cookie, last="aaaaaa:1")
+            r3, w3, _ = await sse_open(p.port, tok, last="aaaaaa:1")
             assert (await sse_events(r3, 1))[0]["event"] == "resync"
             w3.close()
             await asyncio.sleep(0.2)
@@ -10479,24 +10482,24 @@ async def test_web_ui_task_detail_trace_actions_and_replies():
         p = portal.Portal(b, port=0, token_path=dd / "portal.token")
         await p.start()
         try:
-            cookie, csrf = await web_signin(p)
-            ok = {"cookie": cookie, "csrf": csrf, "origin": f"http://127.0.0.1:{p.port}"}
-            code, _, body = await whttp(p.port, "GET", "/api/web/task?id=abc-7", cookie=cookie)
+            tok = await web_signin(p)
+            ok = {"token": tok, "origin": f"http://127.0.0.1:{p.port}"}
+            code, _, body = await whttp(p.port, "GET", "/api/web/task?id=abc-7", token=tok)
             t = json.loads(body)
             assert code == 200 and t["id"] == "ABC-7" and t["repo"] == "acme-backend" and t["branch"] == "feat/seven" and t["status"] == "working"
             assert t["pr"] == {"url": "https://github.com/o/r/pull/7", "more": [], "state": "open", "ci": "failing", "failing": ["lint"], "review": "changes requested"}
             assert t["actions"] == ["start", "done", "skip", "handoff"] and "abcdef1234567890abcdef" not in json.dumps(t)
             assert [e["kind"] for e in t["events"]] == ["note", "answer"] and any("CI is red" in m["text"] for m in t["messages"]) and t["messages"][0]["id"] == ref
-            assert (await whttp(p.port, "GET", "/api/web/task?id=nope", cookie=cookie))[0] == 404
+            assert (await whttp(p.port, "GET", "/api/web/task?id=nope", token=tok))[0] == 404
             # the transcript is redacted; since= pages it
-            code, _, body = await whttp(p.port, "GET", "/api/web/trace?id=ABC-7", cookie=cookie)
+            code, _, body = await whttp(p.port, "GET", "/api/web/trace?id=ABC-7", token=tok)
             tr = json.loads(body)
             assert code == 200 and [e["kind"] for e in tr["events"]] == ["say", "tool", "result"] and secret not in body.decode() and "hunter2" not in body.decode()
-            assert json.loads((await whttp(p.port, "GET", f"/api/web/trace?id=ABC-7&since={tr['next']}", cookie=cookie))[2])["events"] == []
+            assert json.loads((await whttp(p.port, "GET", f"/api/web/trace?id=ABC-7&since={tr['next']}", token=tok))[2])["events"] == []
             # actions go through the same code as /api/act
             code, _, body = await whttp(p.port, "POST", "/api/web/act", body={"task": "ABC-7", "action": "skip"}, **ok)
             assert code == 200 and json.loads(body)["ok"] and b.store.get("ABC-7")["status"] == "skipped"
-            t = json.loads((await whttp(p.port, "GET", "/api/web/task?id=ABC-7", cookie=cookie))[2])
+            t = json.loads((await whttp(p.port, "GET", "/api/web/task?id=ABC-7", token=tok))[2])
             assert t["actions"] == ["reopen"]
             assert json.loads((await whttp(p.port, "POST", "/api/web/act", body={"task": "ABC-7", "action": "explode"}, **ok))[2])["ok"] is False
             assert json.loads((await whttp(p.port, "POST", "/api/web/act", body={"action": "pause"}, **ok))[2])["ok"] and b.paused
@@ -10507,10 +10510,10 @@ async def test_web_ui_task_detail_trace_actions_and_replies():
             assert (await whttp(p.port, "POST", "/api/web/reply", body={"task": "nope", "text": "x"}, **ok))[0] == 400
             assert (await whttp(p.port, "POST", "/api/web/reply", body={"text": "x"}, **ok))[0] == 400
             # state rows: the sidebar's inputs
-            st = json.loads((await whttp(p.port, "GET", "/api/web/state", cookie=cookie))[2])
+            st = json.loads((await whttp(p.port, "GET", "/api/web/state", token=tok))[2])
             row = next(x for x in st["tasks"] if x["id"] == "ABC-7")
             assert row["status"] == "skipped" and st["bot"]["paused"] is True and st["bot"]["slots_total"] == (b.parallel if b.parallel < 1000 else None)
-            h = json.loads((await whttp(p.port, "GET", "/api/web/history?limit=2", cookie=cookie))[2])
+            h = json.loads((await whttp(p.port, "GET", "/api/web/history?limit=2", token=tok))[2])
             assert len(h["messages"]) == 1 and h["more"] is False and h["last"].count(":") == 1
         finally:
             await p.stop()
@@ -10544,6 +10547,306 @@ def test_web_ui_login_ticket_and_friday_ui_command():
         assert webui.parse_ticket((Path(d) / "portal.token").read_text().strip(), url.split("#t=")[1]) is not None
         assert (Path(d) / "portal.token").stat().st_mode & 0o777 == 0o600
     assert portal.load_token  # the same token file the portal's bearer auth uses
+
+
+@test
+async def test_web_ui_tickets_stay_redeemed_across_restarts_and_a_rotated_key_revokes_sessions():
+    from friday.web import portal, webui
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        await p.start()
+        try:
+            ticket = webui.mint_ticket(p.token)
+            # two requests redeem the same ticket at once: the primary key lets exactly one win
+            codes = sorted(c for c, _, _ in await asyncio.gather(*[whttp(p.port, "POST", "/api/web/login", body={"ticket": ticket}) for _ in range(4)]))
+            assert codes == [200, 401, 401, 401], codes
+            nonce, exp = webui.parse_ticket(p.token, ticket)
+            assert b.store.db.execute("SELECT exp FROM web_tickets WHERE nonce=?", (nonce,)).fetchone()["exp"] == exp
+            # a restart (a new Store and Portal on the same files) still knows the ticket was used, though it has not expired
+            tok = webui.mint_ticket(p.token)
+            first = p.webui.login(tok)
+            assert first and p.webui.session_ok(webui.hashlib.sha256(first.encode()).hexdigest())
+            b.store.db.close()
+            b2 = web_bot(dd)
+            p2 = portal.Portal(b2, port=0, token_path=dd / "portal.token")
+            p2.token = p.token
+            assert p2.webui.login(tok) is None and p2.webui.login(ticket) is None
+            assert p2.webui.authenticate({"authorization": f"Bearer {first}"})["user"] == "owner"        # the session survived the restart too
+            # expired nonces are pruned once nobody could present them any more
+            assert b2.store.web_ticket_redeem("b" * 32, int(time.time()) - 10, time.time())
+            assert b2.store.web_ticket_redeem("c" * 32, int(time.time()) + 100, time.time())
+            assert b2.store.db.execute("SELECT COUNT(*) AS n FROM web_tickets WHERE nonce=?", ("b" * 32,)).fetchone()["n"] == 0
+            assert not b2.store.web_ticket_redeem("c" * 32, int(time.time()) + 100, time.time())
+            # rotating the signing key (state/portal.token) revokes every session: they are bound to the key generation
+            p3 = portal.Portal(b2, port=0, token_path=dd / "portal.token")
+            p3.token = "rotated-" + "k" * 56
+            assert p3.webui.authenticate({"authorization": f"Bearer {first}"}) is None
+            assert not b2.store.kv_json("web:sessions")                         # and the stored sessions are dropped, not just ignored
+            assert p3.webui.login(webui.mint_ticket(p.token)) is None            # old-key tickets are dead too
+            new = p3.webui.login(webui.mint_ticket(p3.token))
+            assert new and p3.webui.authenticate({"authorization": f"Bearer {new}"})
+            assert p2.webui.authenticate({"authorization": f"Bearer {new}"}) is None        # a session of the new key is not valid under the old one
+            assert webui.keygen_of(p.token) != webui.keygen_of(p3.token) and p.token not in json.dumps(b2.store.kv_json("web:sessions"))
+        finally:
+            await p.stop()
+
+
+@test
+async def test_web_ui_event_streams_end_on_logout_expiry_and_key_rotation():
+    from friday.web import portal, webui
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        await p.start()
+        old = webui.CHECK_EVERY
+        webui.CHECK_EVERY = 0.05
+        try:
+            async def ended(r):
+                """The tab's view of a stream the server closed: the `signout` event, then EOF."""
+                evs = await sse_events(r, 1)
+                assert evs[0]["event"] == "signout", evs
+                assert await asyncio.wait_for(r.read(), 2) == b""
+            # sign-out closes that session's streams at once, and only that session's
+            tok, other = await web_signin(p), await web_signin(p)
+            r1, w1, _ = await sse_open(p.port, tok)
+            r2, w2, _ = await sse_open(p.port, other)
+            await sse_events(r1, 1), await sse_events(r2, 1)
+            assert len(p.webui.streams) == 2 and (await whttp(p.port, "POST", "/api/web/logout", token=tok))[0] == 200
+            await ended(r1)
+            await b.tg.send("still here")
+            assert (await sse_events(r2, 1))[0]["event"] == "message"
+            # an expired session: the periodic check ends the stream
+            sid = webui.hashlib.sha256(other.encode()).hexdigest()
+            p.webui._load()[sid]["exp"] = time.time() - 1
+            await ended(r2)
+            await asyncio.sleep(0.1)
+            assert not p.webui.streams and b.tg.hub.watching == 0 and (await whttp(p.port, "GET", "/api/web/me", token=other))[0] == 401
+            # a rotated key (the sessions were issued under the old one)
+            third = await web_signin(p)
+            r3, w3, _ = await sse_open(p.port, third)
+            await sse_events(r3, 1)
+            p.token = "rotated-" + "k" * 56
+            await ended(r3)
+            assert (await whttp(p.port, "GET", "/api/web/events", token=third))[0] == 401          # and a new stream is refused
+            for w in (w1, w2, w3):
+                w.close()
+        finally:
+            webui.CHECK_EVERY = old
+            await p.stop()
+
+
+class _Sink:
+    """A StreamWriter stand-in: records writes per drain, and can refuse to ever finish a drain (a client that stopped reading)."""
+    def __init__(self, stall=False):
+        self.stall, self.pending, self.drains = stall, [], []
+
+    def write(self, data):
+        self.pending.append(data)
+
+    async def drain(self):
+        self.drains.append(b"".join(self.pending).count(b"\n\n"))
+        self.pending = []
+        if self.stall:
+            await asyncio.sleep(30)
+        await asyncio.sleep(0)
+
+
+@test
+async def test_web_ui_event_stream_replays_in_chunks_and_drops_a_client_that_stops_reading():
+    from friday.web import portal, webui
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p.token = "p" * 64
+        ui = p.webui
+        tok = ui.login(webui.mint_ticket(p.token))
+        sid = webui.hashlib.sha256(tok.encode()).hexdigest()
+        old = (webui.DRAIN_TIMEOUT, webui.REPLAY_CHUNK, webui.CHECK_EVERY)
+        webui.DRAIN_TIMEOUT, webui.REPLAY_CHUNK, webui.CHECK_EVERY = 0.1, 50, 0.05
+        try:
+            backlog = [{"id": f"{ui.hub.epoch}:{i}", "event": "message", "data": {"n": i}} for i in range(1, 121)]
+            # a long backlog goes out in chunks of REPLAY_CHUNK, each followed by a drain, never as one unsent pile
+            sub, _ = ui.hub.subscribe()
+            sink = _Sink()
+            st = webui.EventStream(ui, sub, backlog, {"event": "tasks", "data": {}}, sid)
+            task = asyncio.ensure_future(st.stream(asyncio.StreamReader(), sink))
+            for _ in range(100):
+                if len(sink.drains) >= 3:
+                    break
+                await asyncio.sleep(0.01)
+            assert sink.drains[:3] == [51, 50, 21], sink.drains                  # 121 frames (120 backlog + the first state) in chunks of 50; the first chunk also carries the `retry:` line
+            st.close()
+            await asyncio.wait_for(task, 2)
+            assert st not in ui.streams and sub not in ui.hub.subs
+            # a client that never drains is dropped after DRAIN_TIMEOUT: the task ends and the subscription goes with it
+            sub2, _ = ui.hub.subscribe()
+            st2 = webui.EventStream(ui, sub2, backlog, {"event": "tasks", "data": {}}, sid)
+            t0 = time.monotonic()
+            await asyncio.wait_for(st2.stream(asyncio.StreamReader(), _Sink(stall=True)), 3)
+            assert time.monotonic() - t0 < 1.5 and st2 not in ui.streams and sub2 not in ui.hub.subs
+            # the same during live delivery (not only during the replay)
+            sub3, _ = ui.hub.subscribe()
+            st3 = webui.EventStream(ui, sub3, [], {"event": "tasks", "data": {}}, sid)
+            sink3 = _Sink()
+            task3 = asyncio.ensure_future(st3.stream(asyncio.StreamReader(), sink3))
+            await asyncio.sleep(0.05)
+            sink3.stall = True
+            ui.hub.publish("message", {"n": 1})
+            await asyncio.wait_for(task3, 3)
+            assert sub3 not in ui.hub.subs
+        finally:
+            webui.DRAIN_TIMEOUT, webui.REPLAY_CHUNK, webui.CHECK_EVERY = old
+
+
+@test
+async def test_web_ui_finds_the_adapter_through_the_guarded_wrapper_of_the_soc2_branch():
+    from friday.chat.webchat import WebChat
+    from friday.web import portal
+
+    class Guarded:                       # the shape of friday/chat/guard.py (PR #20): wraps the adapter, forwards attributes, exposes `inner`
+        def __init__(self, inner):
+            object.__setattr__(self, "_inner", inner)
+
+        def __getattr__(self, item):
+            return getattr(self._inner, item)
+
+        @property
+        def inner(self):
+            return self._inner
+
+    class Opaque:                        # a wrapper with no `inner`: duck typing still finds the web adapter
+        def __init__(self, inner):
+            self._i = inner
+
+        def __getattr__(self, item):
+            return getattr(self._i, item)
+
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        raw = b.tg
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        await p.start()
+        try:
+            tok = await web_signin(p)
+            ok = {"token": tok, "origin": f"http://127.0.0.1:{p.port}"}
+            for wrap in (Guarded, lambda x: Guarded(Guarded(x)), Opaque):
+                b.tg = wrap(raw)
+                assert p.webui.chat in (raw, b.tg) and isinstance(raw, WebChat)          # unwrapped through `inner`, or the opaque wrapper itself
+                assert json.loads((await whttp(p.port, "GET", "/api/web/me", token=tok))[2])["chat"] is True
+                code, _, body = await whttp(p.port, "POST", "/api/web/send", body={"text": "through the wrapper"}, **ok)
+                assert code == 200, body
+                assert (await raw.updates(None, timeout=1))[0]["message"]["text"] == "through the wrapper"
+                assert (await whttp(p.port, "POST", "/api/web/upload?name=a.txt&mime=text/plain", raw=b"abc", **ok))[0] == 200
+                (u,) = await raw.updates(None, timeout=1)
+                assert (await whttp(p.port, "GET", f"/api/web/file?id={u['message']['message_id']}", token=tok))[2] == b"abc"
+            b.tg = Guarded(object())                              # a wrapped adapter that is not the web one
+            assert p.webui.chat is None and json.loads((await whttp(p.port, "GET", "/api/web/me", token=tok))[2])["chat"] is False
+            b.tg = None
+            assert p.webui.chat is None
+        finally:
+            b.tg = raw
+            await p.stop()
+
+
+@test
+async def test_web_voice_uploads_are_checked_by_magic_bytes():
+    from friday.chat.webchat import sniff_audio
+    from friday.web import portal
+    heads = {"audio/webm": b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01", "audio/ogg": b"OggS\x00\x02", "audio/mp4": b"\x00\x00\x00\x20ftypM4A ",
+             "audio/wav": b"RIFF\x24\x08\x00\x00WAVEfmt ", "audio/mpeg": b"ID3\x04\x00"}
+    for mime, head in heads.items():
+        assert sniff_audio(head + b"\x00" * 8) == mime, mime
+    assert sniff_audio(b"\xff\xfb\x90\x00") == "audio/mpeg" and sniff_audio(b"RIFF\x00\x00\x00\x00WEBPVP8 ") is None
+    for junk in (b"", b"<html><script>1</script>", b"%PDF-1.4", PNG_1PX, b"MZ\x90\x00", b"\x00" * 16):
+        assert sniff_audio(junk) is None
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        await p.start()
+        try:
+            tok = await web_signin(p)
+            ok = {"token": tok, "origin": f"http://127.0.0.1:{p.port}"}
+            for claimed, head in (("audio/mpeg", heads["audio/ogg"]), ("video/webm", heads["audio/webm"]), ("audio/wav", heads["audio/wav"])):
+                code, _, body = await whttp(p.port, "POST", f"/api/web/audio?mime={claimed}", raw=head + b"payload", **ok)
+                (u,) = await b.tg.updates(None, timeout=1)
+                assert code == 200 and u["message"]["voice"]["mime_type"] == sniff_audio(head)              # the container the bytes are, not what was claimed
+                assert b.store.chat_history(limit=1)[-1]["attach"]["mime"] == sniff_audio(head)
+            n = len(list(b.tg.files_dir.glob("*")))
+            for junk in (b"<html><script>alert(1)</script>", b"%PDF-1.4 not audio", PNG_1PX):
+                code, _, body = await whttp(p.port, "POST", "/api/web/audio?mime=audio/webm", raw=junk, **ok)
+                assert code == 400 and not json.loads(body)["ok"]
+                assert not b.tg.q._queue and len(list(b.tg.files_dir.glob("*"))) == n          # nothing reached the bot, nothing stays on disk
+            assert b.store.chat_history(limit=1)[-1]["attach"]["kind"] == "audio"
+        finally:
+            await p.stop()
+
+
+@test
+async def test_web_ui_sweeps_orphans_on_a_timer_and_expires_old_history_attachments():
+    from friday import settings
+    from friday.db import CHAT_ID_BASE
+    from friday.web import portal, webui
+    assert settings.load_settings({}, Path(tempfile.gettempdir())).chat.web.attachment_retention_days == 90
+    assert settings.load_settings({"WORKBOT_WEB_ATTACHMENT_DAYS": "30"}, Path(tempfile.gettempdir())).chat.web.attachment_retention_days == 30
+    try:
+        settings.load_settings({"WORKBOT_WEB_ATTACHMENT_DAYS": "-1"}, Path(tempfile.gettempdir()))
+        assert False, "a negative retention must be refused"
+    except settings.SettingsError:
+        pass
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        chat = b.tg
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        old_sweep, old_days = webui.SWEEP_EVERY, config.WEB_ATTACHMENT_DAYS
+        webui.SWEEP_EVERY = 0.05
+        try:
+            def attach(name, days_old):
+                tok = chat.stage_upload(name.encode())
+                mid = chat.feed_file(tok, name, "text/plain", f"cap {name}")
+                when = (dt.datetime.now() - dt.timedelta(days=days_old)).isoformat(sep=" ", timespec="seconds")
+                b.store.db.execute("UPDATE chat_log SET ts=? WHERE id=?", (when, mid - CHAT_ID_BASE))
+                return tok, mid
+
+            young, young_id = attach("young.txt", 10)
+            aged, aged_id = attach("aged.txt", 100)
+            orphan = chat.files_dir / ("e" * 32)
+            orphan.write_bytes(b"nobody refers to me")
+            os.utime(orphan, (time.time() - 7 * 3600, time.time() - 7 * 3600))
+            fresh_orphan = chat.files_dir / ("d" * 32)
+            fresh_orphan.write_bytes(b"just staged")
+            # the timer does it, with no upload and no tab involved
+            await p.start()
+            for _ in range(100):
+                if not orphan.exists():
+                    break
+                await asyncio.sleep(0.02)
+            assert not orphan.exists() and fresh_orphan.exists() and chat.file_path(young) and chat.file_path(aged) is None
+            row = b.store.chat_get(aged_id)
+            assert row["text"] == "cap aged.txt" and row["attach"] == {"kind": "file", "name": "aged.txt", "size": 8, "mime": "text/plain", "file": "", "expired": True}
+            assert b.store.chat_get(young_id)["attach"]["file"] == young
+            tok = await web_signin(p)
+            assert (await whttp(p.port, "GET", f"/api/web/file?id={aged_id}", token=tok))[0] == 404
+            assert (await whttp(p.port, "GET", f"/api/web/file?id={young_id}", token=tok))[0] == 200
+            assert p.webui.sweep_once() == 0                                  # idempotent
+            # retention 0 keeps everything
+            config.WEB_ATTACHMENT_DAYS = 0
+            keep, keep_id = attach("keep.txt", 500)
+            assert p.webui.sweep_once() == 0 and chat.file_path(keep) and b.store.chat_get(keep_id)["attach"]["file"] == keep
+            # expired sessions are forgotten by the same sweep
+            sid = next(iter(p.webui._load()))
+            p.webui._load()[sid]["exp"] = time.time() - 1
+            p.webui.sweep_once()
+            assert sid not in p.webui._load() and sid not in (b.store.kv_json("web:sessions") or {})
+        finally:
+            webui.SWEEP_EVERY, config.WEB_ATTACHMENT_DAYS = old_sweep, old_days
+            await p.stop()
 
 
 if __name__ == "__main__":

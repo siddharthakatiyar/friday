@@ -1,20 +1,27 @@
 """The browser UI of the `web` chat adapter, served by the portal on the same loopback port.
 
   GET  /ui/                     the app (React build in friday/web/static; no CDN, works offline)
-  POST /api/web/login           {ticket}    trade a one-time login link ticket for a session cookie (HttpOnly, SameSite=Strict)
+  POST /api/web/login           {ticket}    trade a one-time login link ticket for a session token (returned in the body, never a cookie)
   POST /api/web/logout
-  GET  /api/web/me              who am I + the CSRF token + limits
+  GET  /api/web/me              who am I + limits
   GET  /api/web/events          Server-Sent Events: chat messages, edits, typing, task changes (resume with Last-Event-ID)
   GET  /api/web/state           tasks (light rows) and what needs the owner
   GET  /api/web/task?id=X       one task: header, PR state, events, the bot's messages about it
   GET  /api/web/trace?id=X&since=N   the redacted transcript of what the agent is doing (claudetrace)
-  GET  /api/web/history?before=&limit=   the central chat's messages;  GET /api/web/file?id=M   an attachment
+  GET  /api/web/history?before=&limit=   the central chat's messages + `last`, the event id to resume the stream from;  GET /api/web/file?id=M   an attachment
   POST /api/web/send {text, reply_to?} | /reply {task, text} | /click {message_id, data} | /act {task, action}
   POST /api/web/upload?name=&mime=&caption=&reply_to=   raw body = the file;  /api/web/audio?mime=   raw body = a voice note
 
-Every /api/web/* call except login needs the session cookie; every POST also needs the session's CSRF token in `X-CSRF-Token` and, when the
-browser sends an Origin, that Origin to be this server. The Host check (DNS rebinding) is the portal's and runs first. Authentication
-lives in `WebUI.authenticate` and nowhere else, so a multi-user sign-in (OIDC) replaces that one function later."""
+Why a header token and not a cookie: browsers scope cookies by host, not by port (RFC 6265 §8.5), so a session cookie set by
+http://127.0.0.1:47821 would be sent to every other service on 127.0.0.1 (dev servers, other tools). The session token lives in the page's
+`localStorage` instead, which is per origin (scheme, host AND port), and goes out only as `Authorization: Bearer <token>` on this origin's own
+requests. Nothing is attached automatically, so there is also no CSRF to defend against; a browser-sent `Origin` must still be this server.
+The event stream is a `fetch` stream (EventSource cannot send headers), so it authenticates the same way.
+
+Every /api/web/* call except login needs the bearer token. The Host check (DNS rebinding) is the portal's and runs first. A session is
+bound to the portal signing key generation (a fingerprint of state/portal.token): rotate the key and every session, ticket and open event
+stream stops working. Open streams are tied to their session and end on sign-out, expiry or revocation. Authentication lives in
+`WebUI.authenticate` and nowhere else, so a multi-user sign-in (OIDC) replaces that one function later."""
 from __future__ import annotations
 
 import asyncio
@@ -39,17 +46,22 @@ from friday.web.hub import hub_of
 
 log = logging.getLogger("workbot")
 
-SESSION_COOKIE = "friday_session"
 SESSION_TTL = 30 * 86400
 TICKET_TTL = 300
 STATIC = Path(__file__).resolve().parent / "static"
 UPLOAD_PATHS = ("/api/web/upload", "/api/web/audio")
+DRAIN_TIMEOUT = 10.0                # a client that cannot take what we write within this long is dropped (it reconnects and resumes)
+REPLAY_CHUNK = 50                   # events written per drain while replaying a backlog
+CHECK_EVERY = 5.0                   # an open stream re-checks its session this often (and on the sign-out signal)
+PING_EVERY = 15.0
+SWEEP_EVERY = 3600.0                # orphan uploads, expired attachments, expired sessions
 WATCH_EVERY = 2.0                   # seconds between task-change checks while a tab is connected (server side; the tabs do not poll)
 SETTLED_DAYS = 30
 SETTLED_MAX = 80
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; "
        "media-src 'self' blob:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 HARDEN = f"Content-Security-Policy: {CSP}\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
+WEB_ADAPTER_API = ("feed_text", "feed_file", "feed_click", "stage_upload", "file_path", "sweep")     # what makes an adapter "the web one"
 INLINE_MIME = {"image/png", "image/jpeg", "image/gif", "image/webp", "audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav"}
 CTYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".json": "application/json",
           ".png": "image/png", ".ico": "image/x-icon", ".woff2": "font/woff2", ".txt": "text/plain"}
@@ -81,6 +93,12 @@ def parse_ticket(portal_token: str, ticket: str, now: float | None = None) -> tu
     return nonce, exp
 
 
+def keygen_of(portal_token: str) -> str:
+    """The signing-key generation: a fingerprint of the portal token. Sessions carry it, so replacing the key (delete state/portal.token, restart)
+    revokes every session. One-way, so the stored value reveals nothing about the key."""
+    return hashlib.sha256(b"workbot-web-keygen-v1:" + (portal_token or "").encode()).hexdigest()[:16]
+
+
 def cli(argv: list[str]) -> int:
     """`friday ui [--open]`: print (and optionally open) a one-time login link for the running bot's web UI."""
     import subprocess
@@ -88,7 +106,7 @@ def cli(argv: list[str]) -> int:
     tok = portal.load_token(config.PORTAL_TOKEN_PATH)
     url = f"http://127.0.0.1:{config.PORTAL_PORT}/ui/#t={mint_ticket(tok)}"
     print(url)
-    print(f"One-time link, valid {TICKET_TTL // 60} minutes, for this Mac only. Open it in your browser; it signs this browser in for 30 days.", file=sys.stderr)
+    print(f"One-time link, valid {TICKET_TTL // 60} minutes, for this Mac only. Open it in your browser; it signs this browser in for 30 days (until you sign out or rotate state/portal.token).", file=sys.stderr)
     if "--open" in argv:
         subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", url], check=False)
     return 0
@@ -195,10 +213,10 @@ def task_detail(bot: Any, row: Any) -> dict:
 # ───────────── the streaming response ─────────────
 
 class EventStream:
-    """An open Server-Sent Events response. Portal._client calls `stream` instead of writing a finished body."""
+    """An open Server-Sent Events response, bound to the session that opened it. Portal._client calls `stream` instead of writing a finished body."""
 
-    def __init__(self, ui: "WebUI", sub: Any, backlog: list[dict], first: dict) -> None:
-        self.ui, self.sub, self.backlog, self.first = ui, sub, backlog, first
+    def __init__(self, ui: "WebUI", sub: Any, backlog: list[dict], first: dict, sid: str = "") -> None:
+        self.ui, self.sub, self.backlog, self.first, self.sid = ui, sub, backlog, first, sid
 
     @staticmethod
     def frame(ev: dict) -> bytes:
@@ -206,38 +224,53 @@ class EventStream:
         return f"{head}event: {ev['event']}\ndata: {json.dumps(ev['data'], ensure_ascii=False)}\n\n".encode()
 
     def close(self) -> None:
-        """End the response (the portal is stopping): wake the loop with a marker."""
+        """End the response (sign-out, revocation, or the portal stopping): wake the loop with a marker."""
         self.sub.dead = True
         try:
             self.sub.q.put_nowait(None)
         except asyncio.QueueFull:
             pass
 
+    @staticmethod
+    async def _flush(writer: asyncio.StreamWriter) -> None:
+        """drain() with a deadline: a client that stops reading must not hold this task (and its queue) forever."""
+        await asyncio.wait_for(writer.drain(), DRAIN_TIMEOUT)
+
     async def stream(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.ui.streams.add(self)
-        writer.write((f"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\n"
-                      f"X-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: close\r\n{HARDEN}\r\nretry: 2000\n\n").encode())
-        for ev in self.backlog:
-            writer.write(self.frame(ev))
-        writer.write(self.frame(self.first))
-        await writer.drain()
-        gone = asyncio.ensure_future(reader.read(1))            # EOF: the tab went away
+        gone = asyncio.ensure_future(reader.read(1))            # EOF: the tab went away (watched from the start, also while the backlog is written)
         try:
-            while not gone.done() and not self.sub.dead:
+            writer.write((f"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\n"
+                          f"X-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: close\r\n{HARDEN}\r\nretry: 2000\n\n").encode())
+            frames = [*self.backlog, self.first]
+            for i in range(0, len(frames), REPLAY_CHUNK):       # chunked, so a long backlog never sits unsent in the write buffer
+                if gone.done() or self.sub.dead or not self.ui.session_ok(self.sid):
+                    break
+                for ev in frames[i:i + REPLAY_CHUNK]:
+                    writer.write(self.frame(ev))
+                await self._flush(writer)
+            last = time.monotonic()
+            while not gone.done() and not self.sub.dead and self.ui.session_ok(self.sid):
                 getter = asyncio.ensure_future(self.sub.q.get())
-                done, _ = await asyncio.wait({getter, gone}, timeout=15, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait({getter, gone}, timeout=CHECK_EVERY, return_when=asyncio.FIRST_COMPLETED)
                 if getter in done:
                     ev = getter.result()
                     if ev is None:
                         break
                     writer.write(self.frame(ev))
+                    last = time.monotonic()
                 else:
                     getter.cancel()
                     if gone.done():
                         break
-                    writer.write(b": ping\n\n")
-                await writer.drain()
-        except (ConnectionError, OSError):
+                    if time.monotonic() - last >= PING_EVERY:
+                        writer.write(b": ping\n\n")
+                        last = time.monotonic()
+                await self._flush(writer)
+            if not gone.done() and not self.ui.session_ok(self.sid):     # signed out, expired or revoked: tell the tab, then end
+                writer.write(self.frame({"event": "signout", "data": {}}))
+                await self._flush(writer)
+        except (ConnectionError, OSError, asyncio.TimeoutError):
             pass
         finally:
             gone.cancel()
@@ -252,83 +285,107 @@ class WebUI:
         self.portal, self.bot = p, p.bot
         self.hub = hub_of(p.bot)
         self._sessions: dict[str, dict] | None = None
-        self._used: dict[str, int] = {}             # login-ticket nonces already redeemed (until they would have expired anyway)
         self._watch: asyncio.Task | None = None
+        self._sweeper: asyncio.Task | None = None
         self._last = ""
         self.streams: set[EventStream] = set()
 
     # ── auth: the one place that decides who the caller is ──
+    @property
+    def keygen(self) -> str:
+        return keygen_of(self.portal.token)
+
     def _load(self) -> dict[str, dict]:
+        """Live sessions only: unexpired AND issued under the current signing key (a rotated key drops them all)."""
         if self._sessions is None:
             raw = self.bot.store.kv_json("web:sessions", {}) or {}
-            now = time.time()
-            self._sessions = {k: v for k, v in raw.items() if isinstance(v, dict) and v.get("exp", 0) > now}
+            self._sessions = self._live(raw)
+            if len(self._sessions) != len(raw):
+                self._save()
         return self._sessions
+
+    def _live(self, raw: dict) -> dict[str, dict]:
+        now, kg = time.time(), self.keygen
+        return {k: v for k, v in raw.items() if isinstance(v, dict) and v.get("exp", 0) > now and v.get("kg") == kg}
 
     def _save(self) -> None:
         self.bot.store.kv_set_json("web:sessions", self._load())
 
     @staticmethod
-    def _cookie(headers: dict[str, str]) -> str:
-        for part in (headers.get("cookie") or "").split(";"):
-            k, _, v = part.strip().partition("=")
-            if k == SESSION_COOKIE:
-                return v
-        return ""
+    def _bearer(headers: dict[str, str]) -> str:
+        scheme, _, tok = (headers.get("authorization") or "").partition(" ")
+        return tok.strip() if scheme.lower() == "bearer" else ""
+
+    def session_ok(self, sid: str) -> bool:
+        """Is session `sid` still valid right now (not signed out, not expired, still under the current key)? What open streams ask."""
+        s = self._load().get(sid)
+        return bool(s) and s["exp"] > time.time() and s.get("kg") == self.keygen
 
     def authenticate(self, headers: dict[str, str]) -> dict | None:
-        """The signed-in caller as {"user", "csrf", "sid"}, or None. Today: a session cookie issued by a one-time login link, and the only
-        user is the owner. Replace this function to sign in with OIDC or per-user accounts; everything else asks only this."""
-        tok = self._cookie(headers)
+        """The signed-in caller as {"user", "sid"}, or None. Today: a session token issued by a one-time login link and sent as
+        `Authorization: Bearer`, and the only user is the owner. Replace this function to sign in with OIDC or per-user accounts; everything
+        else asks only this."""
+        tok = self._bearer(headers)
         if not tok:
             return None
         sid = hashlib.sha256(tok.encode()).hexdigest()
-        s = self._load().get(sid)
-        if not s or s["exp"] < time.time():
-            return None
-        return {"user": "owner", "csrf": s["csrf"], "sid": sid}
+        return {"user": "owner", "sid": sid} if self.session_ok(sid) else None
 
-    def csrf_ok(self, headers: dict[str, str], sess: dict) -> bool:
+    @staticmethod
+    def origin_ok(headers: dict[str, str]) -> bool:
+        """Belt and braces for a state-changing call: a browser-sent Origin must be this server, and never a cross-site fetch."""
         origin = headers.get("origin")
         if origin and urlsplit(origin).netloc != headers.get("host", ""):
             return False
-        if headers.get("sec-fetch-site") not in (None, "same-origin", "none"):
-            return False
-        return hmac.compare_digest(headers.get("x-csrf-token", ""), sess["csrf"])
+        return headers.get("sec-fetch-site") in (None, "same-origin", "none")
 
-    def login(self, ticket: str) -> tuple[str, dict] | None:
-        """Redeem a login ticket (once): (session token, session)."""
+    def login(self, ticket: str) -> str | None:
+        """Redeem a login ticket (once, durably, atomically): the new session token, or None."""
         got = parse_ticket(self.portal.token, ticket)
         now = time.time()
-        self._used = {n: e for n, e in self._used.items() if e >= now}
-        if not got or got[0] in self._used:
+        if not got or not self.bot.store.web_ticket_redeem(got[0], got[1], now):
             return None
-        self._used[got[0]] = got[1]
         tok = secrets.token_urlsafe(32)
-        s = {"exp": now + SESSION_TTL, "csrf": secrets.token_urlsafe(24)}
         sessions = self._load()
         for k in [k for k, v in sessions.items() if v["exp"] < now]:
             del sessions[k]
-        sessions[hashlib.sha256(tok.encode()).hexdigest()] = s
+        sessions[hashlib.sha256(tok.encode()).hexdigest()] = {"exp": now + SESSION_TTL, "kg": self.keygen}
         self._save()
-        return tok, s
+        return tok
+
+    def revoke(self, sid: str) -> None:
+        """End one session: forget it and close its open event streams at once."""
+        if self._load().pop(sid, None) is not None:
+            self._save()
+        for st in [x for x in self.streams if x.sid == sid]:
+            st.close()
 
     def precheck(self, method: str, path: str, headers: dict[str, str]) -> bytes | None:
         """Called before a large upload body is read: refuse the unauthenticated or cross-site ones without buffering anything."""
         if not self.portal.host_ok(headers):
             return self.portal._json(403, {"error": "forbidden host"})
-        sess = self.authenticate(headers)
-        if sess is None:
+        if self.authenticate(headers) is None:
             return self.portal._json(401, {"error": "sign in first (run `friday ui`)"})
-        if not self.csrf_ok(headers, sess):
-            return self.portal._json(403, {"error": "csrf check failed"})
+        if not self.origin_ok(headers):
+            return self.portal._json(403, {"error": "cross-site request refused"})
         return None
 
     # ── plumbing ──
     @property
     def chat(self) -> Any | None:
+        """The web adapter, or None when another chat is configured. `registry.build` may wrap the adapter (friday/chat/guard.py `Guarded`),
+        so look through wrappers (`.inner`), and accept anything that has the web adapter's methods."""
         from friday.chat.webchat import WebChat
-        return self.bot.tg if isinstance(self.bot.tg, WebChat) else None
+        tg = self.bot.tg
+        for _ in range(4):
+            if isinstance(tg, WebChat):
+                return tg
+            inner = getattr(tg, "inner", None)
+            if inner is None or inner is tg:
+                break
+            tg = inner
+        tg = self.bot.tg
+        return tg if tg is not None and all(callable(getattr(tg, n, None)) for n in WEB_ADAPTER_API) else None
 
     def _json(self, status: int, obj: Any, extra: str = "") -> bytes:
         return self.portal._resp(status, json.dumps(obj, ensure_ascii=False).encode(), extra=extra)
@@ -368,20 +425,17 @@ class WebUI:
                 return self.portal._resp(302, b"", "text/plain", extra="Location: /ui/\r\n")
             return self._static(path)
         if path == "/api/web/login" and method == "POST":
-            origin = headers.get("origin")
-            if origin and urlsplit(origin).netloc != headers.get("host", ""):
-                return self._json(403, {"error": "csrf check failed"})
-            got = self.login(str((self._data(body) or {}).get("ticket") or ""))
-            if not got:
+            if not self.origin_ok(headers):
+                return self._json(403, {"error": "cross-site request refused"})
+            tok = self.login(str((self._data(body) or {}).get("ticket") or ""))
+            if not tok:
                 return self._json(401, {"error": "this login link is invalid, expired or already used: run `friday ui` again"})
-            tok, s = got
-            cookie = f"Set-Cookie: {SESSION_COOKIE}={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL}\r\n"
-            return self._json(200, {"ok": True, "csrf": s["csrf"]}, extra=cookie)
+            return self._json(200, {"ok": True, "token": tok})
         sess = self.authenticate(headers)
         if sess is None:
             return self._json(401, {"error": "sign in first (run `friday ui`)"})
-        if method == "POST" and not self.csrf_ok(headers, sess):
-            return self._json(403, {"error": "csrf check failed"})
+        if method == "POST" and not self.origin_ok(headers):
+            return self._json(403, {"error": "cross-site request refused"})
         if method == "GET":
             return await self._get(path, q, headers, sess)
         if method == "POST":
@@ -403,7 +457,7 @@ class WebUI:
         bot = self.bot
         if path == "/api/web/me":
             chat = self.chat
-            return self._json(200, {"user": sess["user"], "csrf": sess["csrf"], "chat": chat is not None, "max_upload": config.MAX_DOC_BYTES,
+            return self._json(200, {"user": sess["user"], "chat": chat is not None, "max_upload": config.MAX_DOC_BYTES,
                                     "owner": config.OWNER_NAME, "adapter": config.CHAT})
         if path == "/api/web/state":
             return self._json(200, web_state(bot))
@@ -422,7 +476,7 @@ class WebUI:
         if path == "/api/web/events":
             sub, backlog = self.hub.subscribe(headers.get("last-event-id") or arg("last") or None)
             self.ensure_watcher()
-            return EventStream(self, sub, backlog, {"event": "tasks", "data": web_state(bot)})
+            return EventStream(self, sub, backlog, {"event": "tasks", "data": web_state(bot)}, sess["sid"])
         return self._json(404, {"error": "not found"})
 
     # ── POST ──
@@ -431,9 +485,8 @@ class WebUI:
         if path in UPLOAD_PATHS:
             return await self._upload(path, q, body)
         if path == "/api/web/logout":
-            self._load().pop(sess["sid"], None)
-            self._save()
-            return self._json(200, {"ok": True}, extra=f"Set-Cookie: {SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0\r\n")
+            self.revoke(sess["sid"])
+            return self._json(200, {"ok": True})
         data = self._data(body)
         if data is None:
             return self._json(400, {"error": "bad json"})
@@ -493,9 +546,43 @@ class WebUI:
                 log.warning("web ui watcher: %s", type(e).__name__)
             await asyncio.sleep(WATCH_EVERY)
 
+    # ── housekeeping: runs while the portal runs, whether or not a tab is open ──
+    def start(self) -> None:
+        if self._sweeper is None or self._sweeper.done():
+            self._sweeper = asyncio.get_running_loop().create_task(self._sweep_loop())
+
+    def sweep_once(self, now: float | None = None) -> int:
+        """Delete uploads nobody used and attachments past their retention, forget expired sessions. Returns the number of files deleted."""
+        n = 0
+        chat = self.chat
+        if chat is not None:
+            n = chat.sweep(now)
+        sessions = self._load()
+        stale = [k for k, v in sessions.items() if v["exp"] <= (now or time.time())]
+        for k in stale:
+            del sessions[k]
+        if stale:
+            self._save()
+        return n
+
+    async def _sweep_loop(self) -> None:
+        await asyncio.sleep(min(30.0, SWEEP_EVERY))      # not while the bot is still starting
+        while True:
+            try:
+                n = self.sweep_once()
+                if n:
+                    log.info("web ui sweep: %d file(s) deleted", n)
+            except Exception as e:  # noqa: BLE001  (housekeeping must never take the portal down)
+                log.warning("web ui sweep: %s", type(e).__name__)
+            await asyncio.sleep(SWEEP_EVERY)
+
     async def stop(self) -> None:
         for s in list(self.streams):                      # open event streams would keep the server from closing
             s.close()
+        if self._sweeper is not None:
+            self._sweeper.cancel()
+            await asyncio.gather(self._sweeper, return_exceptions=True)
+            self._sweeper = None
         if self._watch is not None:
             self._watch.cancel()
             await asyncio.gather(self._watch, return_exceptions=True)
