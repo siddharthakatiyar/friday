@@ -10081,17 +10081,18 @@ async def web_signin(p):
     return json.loads(body)["token"]
 
 
-async def sse_open(port, token, last=None):
+async def sse_open(port, token, last=None, since=None):
     r, w = await asyncio.open_connection("127.0.0.1", port)
-    w.write((f"GET /api/web/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n"
+    q = f"?since_rev={since}" if since is not None else ""
+    w.write((f"GET /api/web/events{q} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n"
              + (f"Last-Event-ID: {last}\r\n" if last else "") + "\r\n").encode())
     await w.drain()
     head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 3)
     return r, w, head.decode()
 
 
-async def sse_events(r, n, timeout=3.0):
-    """The next `n` real events (comments and the retry line skipped)."""
+async def sse_events(r, n, timeout=3.0, hello=False):
+    """The next `n` real events (comments and the retry line skipped; the stream's opening `hello` too, unless `hello`)."""
     out, buf = [], b""
     end = time.monotonic() + timeout
     while len(out) < n:
@@ -10103,7 +10104,7 @@ async def sse_events(r, n, timeout=3.0):
             k, _, v = ln.partition(": ")
             if k in ("id", "event", "data"):
                 ev[k] = v
-        if "event" in ev:
+        if "event" in ev and (hello or ev["event"] != "hello"):
             ev["data"] = json.loads(ev["data"])
             out.append(ev)
     return out
@@ -10133,7 +10134,7 @@ async def test_web_adapter_send_edit_buttons_persist_and_publish():
         dd = Path(d)
         b = web_bot(dd)
         chat = b.tg
-        sub, _ = chat.hub.subscribe()
+        sub = chat.hub.subscribe()
         ids = await chat.send_ids("**hi** <b>there</b>", [[("Start", "t:J-1:go"), ("Skip", "t:J-1:skip")]])
         assert len(ids) == 1 and ids[0] > CHAT_ID_BASE and await chat.send("again") == ids[0] + 1
         row = b.store.chat_get(ids[0])
@@ -10146,7 +10147,9 @@ async def test_web_adapter_send_edit_buttons_persist_and_publish():
         await chat.answer_callback("cb1", "expired")
         got = [sub.q.get_nowait() for _ in range(sub.q.qsize())]
         assert [(e["event"]) for e in got] == ["message", "message", "edit", "typing", "toast"]
-        assert got[0]["data"]["buttons"] == [[["Start", "t:J-1:go"], ["Skip", "t:J-1:skip"]]] and got[2]["data"] == {"id": ids[0], "text": "done: Start", "buttons": None}
+        assert [e["rev"] for e in got] == [1, 2, 3, None, None] and [e["id"] for e in got] == ["1", "2", "3", None, None]     # chat changes: durable revs
+        assert got[0]["data"]["buttons"] == [[["Start", "t:J-1:go"], ["Skip", "t:J-1:skip"]]]
+        assert {k: got[2]["data"][k] for k in ("id", "seq", "rev", "text", "buttons", "edited")} == {"id": ids[0], "seq": ids[0], "rev": 3, "text": "done: Start", "buttons": None, "edited": True}
         assert got[4]["data"]["text"] == "expired"
         # persistence: a new Store on the same file (a restart) still has the history, newest last, and paging works
         for i in range(5):
@@ -10388,26 +10391,19 @@ async def test_web_ui_uploads_are_capped_authenticated_and_served_safely():
 
 
 @test
-def test_web_hub_resume_ring_and_slow_subscriber():
+def test_web_hub_fans_out_chat_changes_by_rev_and_drops_a_slow_subscriber():
     from friday.web.hub import Hub, QUEUE
-    h = Hub(ring=3)
-    a = h.publish("message", {"n": 1})
-    h.publish("message", {"n": 2})
-    sub, back = h.subscribe()
-    assert back == [] and h.watching == 1
+    h = Hub()
+    sub = h.subscribe()
+    assert h.watching == 1
+    h.publish("message", {"n": 1}, rev=7)
     h.publish("typing", {})
-    assert [sub.q.get_nowait()["event"]] == ["typing"]
-    _, back = h.subscribe(a)                                        # missed everything after the first event, which is all still in the ring
-    assert [e["data"] for e in back if e["event"] == "message"] == [{"n": 2}]
-    h.publish("message", {"n": 3})
-    h.publish("message", {"n": 4})                                  # the ring (3) no longer reaches back to `a`
-    assert [e["event"] for e in h.subscribe(a)[1]] == ["resync"]
-    assert [e["event"] for e in h.subscribe("zzzzzz:1")[1]] == ["resync"] and [e["event"] for e in h.subscribe(f"{h.epoch}:9999")[1]] == ["resync"]
-    assert h.subscribe(f"{h.epoch}:{h.seq}")[1] == []               # nothing missed
-    slow, _ = h.subscribe()
+    a, t = sub.q.get_nowait(), sub.q.get_nowait()
+    assert (a["id"], a["rev"], a["event"]) == ("7", 7, "message") and (t["id"], t["rev"], t["event"]) == (None, None, "typing")   # ephemeral: no id
+    slow = h.subscribe()
     for i in range(QUEUE + 5):
         h.publish("typing", {})
-    assert slow.dead and slow not in h.subs                         # a tab that falls too far behind is dropped; it reconnects and resumes
+    assert slow.dead and slow not in h.subs                         # a tab that falls too far behind is dropped; it reconnects and replays from the db
 
 
 @test
@@ -10431,7 +10427,8 @@ async def test_web_ui_event_stream_pushes_messages_state_and_resumes():
             await b.tg.typing()
             msg, typing = await sse_events(r, 2)
             assert msg["event"] == "message" and msg["data"]["text"] == "hello **there**" and msg["data"]["buttons"] == [[["Ok", "x:1"]]] and typing["event"] == "typing"
-            eid = typing["id"]
+            assert msg["id"] == str(msg["data"]["rev"]) and "id" not in typing          # chat changes carry their rev as the event id; typing is ephemeral
+            eid = msg["id"]
             # a task change is pushed by the server, nobody polls
             b.store.set_status("T-1", "done")
             (tasks,) = await sse_events(r, 1)
@@ -10441,11 +10438,9 @@ async def test_web_ui_event_stream_pushes_messages_state_and_resumes():
             # reconnect with Last-Event-ID: the tab gets what it missed (and the current state), not a replay of everything
             mid = await b.tg.send("while you were away")
             r2, w2, _ = await sse_open(p.port, tok, last=eid)
-            evs = await sse_events(r2, 3)
-            seen = [e["event"] for e in evs]
-            assert seen[0] == "tasks" or "message" in seen
-            assert any(e["event"] == "message" and e["data"]["id"] == mid for e in evs) and not any(e["event"] == "resync" for e in evs)
-            assert not any(e["event"] == "message" and e["data"]["text"] == "hello **there**" for e in evs)
+            hello, *evs = await sse_events(r2, 3, hello=True)
+            assert hello["event"] == "hello" and hello["data"]["since_rev"] == int(eid) and hello["data"]["head_rev"] == int(eid) + 1
+            assert [e["event"] for e in evs] == ["message", "tasks"] and evs[0]["data"]["id"] == mid and evs[0]["id"] == str(int(eid) + 1)
             w2.close()
             # an id from another process (a restart) or one that fell out of the ring: resync
             r3, w3, _ = await sse_open(p.port, tok, last="aaaaaa:1")
@@ -10455,6 +10450,162 @@ async def test_web_ui_event_stream_pushes_messages_state_and_resumes():
             assert b.tg.hub.watching == 0                    # closed tabs are dropped
         finally:
             webui.WATCH_EVERY = old
+            await p.stop()
+
+
+@test
+def test_web_chat_revs_are_gap_free_transactional_prunable_and_migrated():
+    """The store side of the sync design: every chat mutation gets the next rev in the same transaction (a failed one leaves neither the row
+    nor a hole), messages carry seq (their id) and the rev of their latest change, and a database from before revs is migrated."""
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        db = sqlite3.connect(dd / "old.db")
+        db.execute("CREATE TABLE chat_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', "
+                   "buttons TEXT, attach TEXT, reply_to INTEGER, edited_at TEXT)")
+        db.execute("INSERT INTO chat_log(ts, role, text) VALUES('2026-01-01 00:00:00', 'bot', 'old')")
+        db.commit()
+        db.close()
+        st = Store(dd / "old.db")
+        (old,) = st.chat_history()                                     # migrated: the existing row is backfilled as change 1
+        assert old["rev"] == 1 and old["seq"] == old["id"] and st.chat_head_rev() == 1
+        assert [(c["rev"], c["kind"], c["row"]["id"]) for c in st.chat_changes_since(0, 10)] == [(1, "message", old["id"])]
+        st.db.close()
+        st = Store(dd / "old.db")                                      # idempotent: a second open backfills nothing
+        assert st.chat_head_rev() == 1 and st.chat_history()[0]["rev"] == 1 and st.chat_changes_since(1, 10) == []
+        a = st.chat_add("bot", "new")
+        assert st.chat_get(a)["rev"] == 2 and [(c["rev"], c["kind"], c["row"]["id"]) for c in st.chat_changes_since(1, 10)] == [(2, "message", a)]
+        assert st.chat_edit(a, "new, edited") and st.chat_get(a)["rev"] == 3 and not st.chat_edit(a + 999, "nobody") and st.chat_head_rev() == 3
+        # a mutation that fails half-way leaves neither the row nor a hole in the revs
+        orig = st._chat_change
+
+        def boom(kind, row_id):
+            orig(kind, row_id)
+            raise RuntimeError("disk full")
+        st._chat_change = boom
+        try:
+            st.chat_add("bot", "lost")
+            raise AssertionError("expected the failure")
+        except RuntimeError:
+            pass
+        st._chat_change = orig
+        assert [m["text"] for m in st.chat_history()] == ["old", "new, edited"] and st.chat_head_rev() == 3
+        nxt = st.chat_add("bot", "next")
+        assert nxt > a and st.chat_get(nxt)["rev"] == 4 and [c["rev"] for c in st.chat_changes_since(1, 10)] == [2, 3, 4]
+        # a replayed change carries the message as it is now (its own rev may be newer than the change's)
+        st.chat_edit(nxt, "next, edited")
+        (c4, c5) = st.chat_changes_since(3, 10)
+        assert (c4["rev"], c4["kind"], c4["row"]["rev"], c4["row"]["text"]) == (4, "message", 5, "next, edited") and c5["rev"] == 5
+        # the change log is pruned to the newest N; a cursor older than that cannot be replayed, one ahead of the log is unknown
+        for i in range(6):
+            st.chat_add("user", f"u{i}")
+        assert st.chat_prune_changes(keep=3) == 8 and st.chat_head_rev() == 11
+        assert st.chat_changes_since(7, 100) is None and [c["rev"] for c in st.chat_changes_since(8, 100)] == [9, 10, 11]
+        assert st.chat_changes_since(12, 100) is None and st.chat_changes_since(-1, 100) is None and st.chat_changes_since(8, 2) is None
+        assert st.chat_changes_since(11, 100) == []
+        st.db.close()
+        st = Store(dd / "old.db")                                      # pruned and reopened: the counter survives, nothing is backfilled
+        assert st.chat_head_rev() == 11 and st.chat_add("bot", "after reopen") and st.chat_head_rev() == 12
+        st.db.close()
+
+
+@test
+async def test_web_chat_changes_replay_from_the_database_in_rev_order_across_a_restart():
+    """Durable rev replay: changes written while a tab was away, before AND after a restart (a new process: new hub, new epoch), are
+    replayed from the database in rev order when it reconnects with since_rev = the head_rev of its snapshot; then live ones follow with
+    no hole and no duplicate. The epoch is only a hint."""
+    from friday.web import portal
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        await p.start()
+        try:
+            tok = await web_signin(p)
+            first = [await b.tg.send(f"m{i}") for i in range(3)]
+            code, _, body = await whttp(p.port, "GET", "/api/web/history?limit=60", token=tok)
+            snap = json.loads(body)
+            assert code == 200 and snap["head_rev"] == 3 and snap["epoch"] == b.tg.hub.epoch
+            assert [m["seq"] for m in snap["messages"]] == first and [m["rev"] for m in snap["messages"]] == [1, 2, 3]
+            # the first connect already passes the snapshot's head_rev
+            r, w, _ = await sse_open(p.port, tok, since=snap["head_rev"])
+            hello, tasks = await sse_events(r, 2, hello=True)
+            assert hello["data"] == {"epoch": b.tg.hub.epoch, "head_rev": 3, "since_rev": 3} and tasks["event"] == "tasks"
+            w.close()
+            # the tab is away: a new message and an edit of an old one land, then the bot restarts
+            away = await b.tg.send("while away (before the restart)")
+            await b.tg.edit(first[0], "m0 edited before the restart")
+            epoch_a = b.tg.hub.epoch
+        finally:
+            await p.stop()
+        b.store.db.close()
+        b2 = web_bot(dd)                                       # a restart: the same database, everything else new
+        p2 = portal.Portal(b2, port=0, token_path=dd / "portal.token")
+        await p2.start()
+        try:
+            hub = b2.tg.hub
+            assert hub.epoch != epoch_a and hub.published_rev == 5
+            after = await b2.tg.send("after the restart")
+            await b2.tg.edit(first[0], "m0 edited after the restart")
+            r, w, _ = await sse_open(p2.port, tok, since=3)
+            hello, *evs = await sse_events(r, 6, hello=True)
+            assert hello["data"] == {"epoch": hub.epoch, "head_rev": 7, "since_rev": 3}
+            assert [(e.get("id"), e["event"]) for e in evs] == [("4", "message"), ("5", "edit"), ("6", "message"), ("7", "edit"), (None, "tasks")]
+            assert [e["data"]["id"] for e in evs[:4]] == [away, first[0], after, first[0]]
+            assert evs[1]["data"]["text"] == "m0 edited after the restart" and evs[1]["data"]["rev"] == 7      # the row as it is now (newest rev)
+            # live changes continue from the replay: a duplicate of a replayed rev is not sent again, the next one is
+            hub.publish("edit", {"id": first[0], "text": "stale duplicate", "rev": 5}, rev=5)
+            nxt = await b2.tg.send("live")
+            (live,) = await sse_events(r, 1)
+            assert live["id"] == "8" and live["data"]["id"] == nxt and live["data"]["rev"] == 8
+            w.close()
+            # the history agrees: newest rows, head_rev current, paging by before_seq
+            h = json.loads((await whttp(p2.port, "GET", "/api/web/history?limit=2", token=tok))[2])
+            assert h["head_rev"] == 8 and [m["id"] for m in h["messages"]] == [after, nxt] and h["more"] is True
+            older = json.loads((await whttp(p2.port, "GET", f"/api/web/history?limit=60&before_seq={after}", token=tok))[2])
+            assert [m["id"] for m in older["messages"]] == [*first, away] and older["messages"][0]["text"] == "m0 edited after the restart"
+        finally:
+            await p2.stop()
+
+
+@test
+async def test_web_ui_stream_says_resync_when_since_rev_is_unknown_too_old_or_too_far_behind():
+    from friday.web import portal, webui
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        await p.start()
+        old = webui.REPLAY_MAX
+        try:
+            tok = await web_signin(p)
+            for i in range(6):
+                await b.tg.send(f"m{i}")                       # revs 1..6
+
+            async def opening(n, since=None, last=None):
+                r, w, _ = await sse_open(p.port, tok, since=since, last=last)
+                evs = await sse_events(r, n, hello=True)
+                w.close()
+                return evs
+
+            hello, tasks = await opening(2, since=6)                                        # nothing missed
+            assert hello["data"]["since_rev"] == 6 and tasks["event"] == "tasks"
+            hello, rs, _ = await opening(3, since=99)                                       # ahead of the log: another database
+            assert hello["data"]["since_rev"] is None and rs["event"] == "resync" and "id" not in rs
+            assert rs["data"] == {"head_rev": 6, "epoch": b.tg.hub.epoch, "reason": "unknown"}
+            _, rs, _ = await opening(3, last="ab12cd:5")                                    # an id of the old per-process format
+            assert rs["event"] == "resync" and rs["data"]["reason"] == "unknown"
+            webui.REPLAY_MAX = 3                                                            # too far behind: a snapshot is cheaper
+            _, rs, _ = await opening(3, since=2)
+            assert rs["event"] == "resync" and rs["data"]["reason"] == "too old"
+            assert [e.get("id") for e in await opening(5, since=3)] == [None, "4", "5", "6", None]
+            webui.REPLAY_MAX = old
+            b.store.chat_prune_changes(keep=2)                                              # older than the change log keeps
+            _, rs, _ = await opening(3, since=3)
+            assert rs["event"] == "resync" and rs["data"]["reason"] == "too old"
+            assert [e.get("id") for e in await opening(4, since=4)] == [None, "5", "6", None]
+            assert [e.get("id") for e in await opening(3, last="5")] == [None, "6", None]  # Last-Event-ID works like ?since_rev
+        finally:
+            webui.REPLAY_MAX = old
             await p.stop()
 
 
@@ -10514,7 +10665,7 @@ async def test_web_ui_task_detail_trace_actions_and_replies():
             row = next(x for x in st["tasks"] if x["id"] == "ABC-7")
             assert row["status"] == "skipped" and st["bot"]["paused"] is True and st["bot"]["slots_total"] == (b.parallel if b.parallel < 1000 else None)
             h = json.loads((await whttp(p.port, "GET", "/api/web/history?limit=2", token=tok))[2])
-            assert len(h["messages"]) == 1 and h["more"] is False and h["last"].count(":") == 1
+            assert len(h["messages"]) == 1 and h["more"] is False and h["head_rev"] >= 1
         finally:
             await p.stop()
 
@@ -10670,7 +10821,7 @@ async def test_web_ui_event_stream_replays_in_chunks_and_drops_a_client_that_sto
         try:
             backlog = [{"id": f"{ui.hub.epoch}:{i}", "event": "message", "data": {"n": i}} for i in range(1, 121)]
             # a long backlog goes out in chunks of REPLAY_CHUNK, each followed by a drain, never as one unsent pile
-            sub, _ = ui.hub.subscribe()
+            sub = ui.hub.subscribe()
             sink = _Sink()
             st = webui.EventStream(ui, sub, backlog, {"event": "tasks", "data": {}}, sid)
             task = asyncio.ensure_future(st.stream(asyncio.StreamReader(), sink))
@@ -10683,13 +10834,13 @@ async def test_web_ui_event_stream_replays_in_chunks_and_drops_a_client_that_sto
             await asyncio.wait_for(task, 2)
             assert st not in ui.streams and sub not in ui.hub.subs
             # a client that never drains is dropped after DRAIN_TIMEOUT: the task ends and the subscription goes with it
-            sub2, _ = ui.hub.subscribe()
+            sub2 = ui.hub.subscribe()
             st2 = webui.EventStream(ui, sub2, backlog, {"event": "tasks", "data": {}}, sid)
             t0 = time.monotonic()
             await asyncio.wait_for(st2.stream(asyncio.StreamReader(), _Sink(stall=True)), 3)
             assert time.monotonic() - t0 < 1.5 and st2 not in ui.streams and sub2 not in ui.hub.subs
             # the same during live delivery (not only during the replay)
-            sub3, _ = ui.hub.subscribe()
+            sub3 = ui.hub.subscribe()
             st3 = webui.EventStream(ui, sub3, [], {"event": "tasks", "data": {}}, sid)
             sink3 = _Sink()
             task3 = asyncio.ensure_future(st3.stream(asyncio.StreamReader(), sink3))
@@ -10725,7 +10876,7 @@ async def test_web_ui_event_stream_never_delivers_after_the_session_ends_and_abo
         webui.DRAIN_TIMEOUT, webui.CHECK_EVERY, webui.STOP_GRACE = 0.1, 5.0, 0.2
         try:
             # the session expires while the stream waits on its queue; an event published right after must not be written (only `signout`)
-            sub, _ = ui.hub.subscribe()
+            sub = ui.hub.subscribe()
             sink = _TransportSink()
             written = []
             sink.write = lambda data: written.append(data)
@@ -10739,13 +10890,13 @@ async def test_web_ui_event_stream_never_delivers_after_the_session_ends_and_abo
             assert b"after-expiry" not in out and b"event: signout" in out, out
             # a stalled client: the transport is aborted at the write deadline
             ui._load()[sid]["exp"] = time.time() + 100
-            sub2, _ = ui.hub.subscribe()
+            sub2 = ui.hub.subscribe()
             stalled = _TransportSink(stall=True)
             st2 = webui.EventStream(ui, sub2, [], {"event": "tasks", "data": {}}, sid)
             await asyncio.wait_for(st2.stream(asyncio.StreamReader(), stalled), 3)
             assert stalled.aborted
             # shutdown never waits on a stalled client: stop() aborts it after the short grace
-            sub3, _ = ui.hub.subscribe()
+            sub3 = ui.hub.subscribe()
             stalled3 = _TransportSink()
             st3 = webui.EventStream(ui, sub3, [], {"event": "tasks", "data": {}}, sid)
             webui.DRAIN_TIMEOUT = 30.0
@@ -10781,7 +10932,7 @@ async def test_web_ui_stop_aborts_a_stream_whose_handler_finished_while_the_sock
             class Sink(_TransportSink):
                 async def wait_closed(self):
                     await asyncio.sleep(30)
-            sub, _ = ui.hub.subscribe()
+            sub = ui.hub.subscribe()
             sink = Sink()
             st = webui.EventStream(ui, sub, [], {"event": "tasks", "data": {}}, sid)
             task = asyncio.ensure_future(st.stream(asyncio.StreamReader(), sink))
@@ -10790,7 +10941,7 @@ async def test_web_ui_stop_aborts_a_stream_whose_handler_finished_while_the_sock
             await asyncio.wait_for(task, 2)
             assert st.done.is_set() and not sink.aborted
             # a stream that is open and a stream that is done but not closed: both are cut after the grace, neither is waited for
-            sub2, _ = ui.hub.subscribe()
+            sub2 = ui.hub.subscribe()
             sink2 = Sink()
             st2 = webui.EventStream(ui, sub2, [], {"event": "tasks", "data": {}}, sid)
             task2 = asyncio.ensure_future(st2.stream(asyncio.StreamReader(), sink2))
@@ -10803,6 +10954,76 @@ async def test_web_ui_stop_aborts_a_stream_whose_handler_finished_while_the_sock
             await asyncio.wait_for(task2, 2)
         finally:
             webui.STOP_GRACE = old
+
+
+@test
+async def test_web_portal_stop_closes_the_listener_first_and_ends_a_stream_opened_during_the_grace():
+    """Portal.stop with a stalled stream, plus a second stream whose request arrives during the grace (its connection was accepted before
+    stop): both are closed, a brand-new connection is refused, and stop returns within the bound."""
+    from friday.web import portal, webui
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        await p.start()
+        old_drain = webui.DRAIN_TIMEOUT
+        t1 = None
+        try:
+            tok = await web_signin(p)
+            ui = p.webui
+            sid = webui.hashlib.sha256(tok.encode()).hexdigest()
+            # stream 1: stalled (its drain never finishes)
+            webui.DRAIN_TIMEOUT = 30.0
+            stalled = _TransportSink()
+            st1 = webui.EventStream(ui, ui.hub.subscribe(), [], {"event": "tasks", "data": {}}, sid)
+            t1 = asyncio.ensure_future(st1.stream(asyncio.StreamReader(), stalled))
+            await asyncio.sleep(0.05)
+            stalled.stall = True
+            ui.hub.publish("typing", {})
+            await asyncio.sleep(0.05)
+            # stream 2: a real connection, accepted now, whose request is completed only once stop() has begun
+            r2, w2 = await asyncio.open_connection("127.0.0.1", p.port)
+            w2.write(f"GET /api/web/events?since_rev=0 HTTP/1.1\r\nHost: 127.0.0.1:{p.port}\r\n".encode())
+            await w2.drain()
+            await asyncio.sleep(0.05)
+            port = p.port
+            t0 = time.monotonic()
+            stopping = asyncio.ensure_future(p.stop())
+            await asyncio.sleep(0.1)                                       # inside the grace
+            w2.write(f"Authorization: Bearer {tok}\r\n\r\n".encode())
+            await w2.drain()
+            # a brand-new connection during the grace: refused (the listener is closed), or at most answered without a stream
+            try:
+                r3, w3 = await asyncio.open_connection("127.0.0.1", port)
+                w3.write(f"GET /api/web/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\n\r\n".encode())
+                await w3.drain()
+                got3 = await asyncio.wait_for(r3.read(), 3)
+                w3.close()
+            except (OSError, asyncio.IncompleteReadError):
+                got3 = b""
+            except asyncio.TimeoutError:
+                got3 = b"(still open: an event stream accepted during the grace)"
+            got2 = await asyncio.wait_for(r2.read(), 3)                  # stream 2 ends: never an open event stream
+            await asyncio.wait_for(stopping, 8)
+            elapsed = time.monotonic() - t0
+            w2.close()
+            assert b"text/event-stream" not in got2 and (got2 == b"" or got2.startswith(b"HTTP/1.1 503")), got2[:200]
+            assert b"text/event-stream" not in got3 and b"still open" not in got3, got3[:200]
+            assert stalled.aborted, "the stalled stream must be cut"
+            assert elapsed < 2.5, f"stop() took {elapsed:.2f}s"
+            assert ui.streams <= {st1} and ui.stopping                    # (st1's fake transport cannot fail its drain, so its handler stays)
+            # a stream handler that only starts now (its request was read before the stop) refuses at once
+            late = _Sink()
+            st4 = webui.EventStream(ui, ui.hub.subscribe(), [], {"event": "tasks", "data": {}}, sid)
+            await asyncio.wait_for(st4.stream(asyncio.StreamReader(), late), 1)
+            assert late.drains and b"503" in b"".join(late.pending or [b"503"]) and st4 not in ui.streams
+        finally:
+            webui.DRAIN_TIMEOUT = old_drain
+            if t1 is not None:
+                t1.cancel()
+                await asyncio.gather(t1, return_exceptions=True)
+            if p.server:
+                await p.stop()
 
 
 @test

@@ -1,9 +1,11 @@
 """SQLite task store (stdlib sqlite3, WAL). Single connection, used from the event-loop thread only."""
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import sqlite3
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -97,7 +99,13 @@ CREATE TABLE IF NOT EXISTS chat_log (
     buttons TEXT,
     attach TEXT,
     reply_to INTEGER,
-    edited_at TEXT
+    edited_at TEXT,
+    rev INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS chat_changes (
+    rev INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    msg_row INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS web_tickets (
     nonce TEXT PRIMARY KEY,
@@ -109,6 +117,9 @@ CREATE TABLE IF NOT EXISTS web_tickets (
 # so msg_map rows written under another adapter never collide with them.
 CHAT_ID_BASE = 10**12
 CHAT_TEXT_MAX = 20000
+# The web chat's durable change log (chat_changes) keeps at least this many of the newest changes; a tab whose cursor is older reloads its
+# history instead of replaying (friday/web/webui.py).
+CHAT_CHANGES_KEEP = 5000
 
 _FIELDS = {
     "source", "title", "details_json", "status", "priority", "session_id", "repo", "branch",
@@ -170,6 +181,16 @@ class Store:
             "WHERE session_id IS NOT NULL AND session_id != ''",
             (self._model,),
         )
+
+        # the web chat's change counter (friday/web/webui.py): every chat_log row carries the rev of its latest change
+        if "rev" not in {r["name"] for r in self.db.execute("PRAGMA table_info(chat_log)")}:
+            self.db.execute("ALTER TABLE chat_log ADD COLUMN rev INTEGER NOT NULL DEFAULT 0")
+        # Backfill: rows from before the counter (rev 0) get one "message" change each, in id (= seq) order, after whatever the log has. Every
+        # row written since carries a rev >= 1, so this only ever touches pre-counter rows: a second open changes nothing.
+        with self._tx():
+            old = [r[0] for r in self.db.execute("SELECT id FROM chat_log WHERE rev = 0 ORDER BY id")]
+            for row_id in old:
+                self._chat_change("message", row_id)
 
     def close(self) -> None:
         self.db.close()
@@ -362,27 +383,92 @@ class Store:
         return (r["task_id"], r["kind"]) if r else None
 
     # ── chat_log: the web chat's history (friday.chat.webchat) ──
+    #
+    # Two durable counters make the browser's sync exact instead of guessed (friday/web/webui.py, web/src/historysync.ts):
+    #   seq  the message id (CHAT_ID_BASE + the AUTOINCREMENT row id): strictly increasing, never reused, the history's page key.
+    #   rev  a global change counter: every mutation of a message (new, edit, attachment expiry) appends one row to chat_changes, in the same
+    #        transaction as the mutation, with rev = the previous rev + 1 (so revs have no holes), and stamps the message with it. The
+    #        event stream uses rev as its event id and replays changes from this table, so a restart loses nothing.
     @staticmethod
     def _chat_row(r: sqlite3.Row) -> dict:
-        return {"id": CHAT_ID_BASE + r["id"], "ts": r["ts"], "role": r["role"], "text": r["text"],
+        mid = CHAT_ID_BASE + r["id"]
+        return {"id": mid, "seq": mid, "rev": r["rev"], "ts": r["ts"], "role": r["role"], "text": r["text"],
                 "buttons": json.loads(r["buttons"]) if r["buttons"] else None,
                 "attach": json.loads(r["attach"]) if r["attach"] else None,
                 "reply_to": r["reply_to"], "edited": bool(r["edited_at"])}
 
+    @contextlib.contextmanager
+    def _tx(self) -> Iterator[None]:
+        """One write transaction (joins an outer one): a chat mutation and its change row commit together or not at all."""
+        if self.db.in_transaction:
+            yield
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        self.db.execute("COMMIT")
+
+    def _chat_change(self, kind: str, row_id: int) -> int:
+        """Record a change of chat_log row `row_id` (inside the caller's transaction): the next rev, stamped on the row. Returns the rev."""
+        rev = int(self.db.execute("SELECT COALESCE(MAX(rev), 0) + 1 FROM chat_changes").fetchone()[0])
+        self.db.execute("INSERT INTO chat_changes(rev, kind, msg_row) VALUES(?,?,?)", (rev, kind, row_id))
+        self.db.execute("UPDATE chat_log SET rev=? WHERE id=?", (rev, row_id))
+        return rev
+
+    def chat_head_rev(self) -> int:
+        """The newest change counter (0 before the first change)."""
+        return int(self.db.execute("SELECT COALESCE(MAX(rev), 0) FROM chat_changes").fetchone()[0])
+
+    def chat_changes_since(self, since: int, limit: int) -> list[dict] | None:
+        """Every change after rev `since`, oldest first, as {"rev", "kind", "row"}; `row` is the message as it is NOW (its own "rev" may be
+        newer than the change's). None when they cannot be replayed: `since` is ahead of the log (unknown: another database), older than what
+        the log keeps, or more than `limit` changes ago (a fresh snapshot is cheaper)."""
+        head = self.chat_head_rev()
+        if since < 0 or since > head:
+            return None
+        if since == head:
+            return []
+        if head - since > limit:
+            return None
+        floor = self.db.execute("SELECT MIN(rev) FROM chat_changes").fetchone()[0]
+        if floor is None or since < int(floor) - 1:
+            return None
+        rows = self.db.execute(
+            "SELECT c.rev AS change_rev, c.kind AS change_kind, l.* FROM chat_changes c LEFT JOIN chat_log l ON l.id = c.msg_row "
+            "WHERE c.rev > ? AND c.rev <= ? ORDER BY c.rev", (since, head)).fetchall()
+        if len(rows) != head - since or any(r["id"] is None for r in rows):
+            return None                                   # not contiguous (cannot happen: revs have no holes and rows are never deleted)
+        return [{"rev": r["change_rev"], "kind": r["change_kind"], "row": self._chat_row(r)} for r in rows]
+
+    def chat_prune_changes(self, keep: int = CHAT_CHANGES_KEEP) -> int:
+        """Forget all but the newest `keep` changes (never the newest one: it carries the counter). Returns how many were dropped."""
+        cur = self.db.execute("DELETE FROM chat_changes WHERE rev <= (SELECT MAX(rev) FROM chat_changes) - ?", (max(1, int(keep)),))
+        return cur.rowcount
+
     def chat_add(self, role: str, text: str, buttons: list | None = None, attach: dict | None = None,
                  reply_to: int | None = None) -> int:
         """Append one message; returns its adapter message id (CHAT_ID_BASE + row id)."""
-        cur = self.db.execute(
-            "INSERT INTO chat_log(ts,role,text,buttons,attach,reply_to) VALUES(?,?,?,?,?,?)",
-            (now_str(), role, (text or "")[:CHAT_TEXT_MAX], json.dumps(buttons) if buttons else None,
-             json.dumps(attach) if attach else None, reply_to))
-        return CHAT_ID_BASE + int(cur.lastrowid)
+        with self._tx():
+            cur = self.db.execute(
+                "INSERT INTO chat_log(ts,role,text,buttons,attach,reply_to) VALUES(?,?,?,?,?,?)",
+                (now_str(), role, (text or "")[:CHAT_TEXT_MAX], json.dumps(buttons) if buttons else None,
+                 json.dumps(attach) if attach else None, reply_to))
+            row_id = int(cur.lastrowid)
+            self._chat_change("message", row_id)
+        return CHAT_ID_BASE + row_id
 
     def chat_edit(self, message_id: int, text: str) -> bool:
         """Replace a message's text and drop its buttons (what an edit after a button tap means). False: no such message."""
-        cur = self.db.execute("UPDATE chat_log SET text=?, buttons=NULL, edited_at=? WHERE id=?",
-                              ((text or "")[:CHAT_TEXT_MAX], now_str(), message_id - CHAT_ID_BASE))
-        return cur.rowcount > 0
+        with self._tx():
+            cur = self.db.execute("UPDATE chat_log SET text=?, buttons=NULL, edited_at=? WHERE id=?",
+                                  ((text or "")[:CHAT_TEXT_MAX], now_str(), message_id - CHAT_ID_BASE))
+            if cur.rowcount <= 0:
+                return False
+            self._chat_change("edit", message_id - CHAT_ID_BASE)
+        return True
 
     def chat_get(self, message_id: int) -> dict | None:
         r = self.db.execute("SELECT * FROM chat_log WHERE id=?", (message_id - CHAT_ID_BASE,)).fetchone()
@@ -419,7 +505,9 @@ class Store:
             if a.get("file"):
                 out.append(str(a["file"]))
             keep = {k: a[k] for k in ("kind", "name", "size", "mime") if k in a}
-            self.db.execute("UPDATE chat_log SET attach=? WHERE id=?", (json.dumps({**keep, "file": "", "expired": True}), r["id"]))
+            with self._tx():                              # a mutation like any other: open tabs get it as an edit
+                self.db.execute("UPDATE chat_log SET attach=? WHERE id=?", (json.dumps({**keep, "file": "", "expired": True}), r["id"]))
+                self._chat_change("edit", r["id"])
         return out
 
     # ── web login tickets: a redeemed ticket stays redeemed across restarts ──

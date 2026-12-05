@@ -1,5 +1,10 @@
 // Server-Sent Events over fetch. EventSource cannot send an Authorization header, and the session token must never go in a URL, so the stream is
-// read with fetch(): same wire format, our own reconnect (resuming from the last event id) and an explicit "signed out" outcome.
+// read with fetch(): same wire format, our own reconnect and an explicit "signed out" outcome.
+//
+// Where to resume from is not this module's business: before every (re)connect it asks `since()` (historysync.ts knows the last change it
+// applied) and sends it as ?since_rev=. Reconnects back off (2s, 4s ... 30s) while they keep failing and start over after a good connection.
+
+import { tokenGen } from "./session";
 
 export interface SseEvent { id?: string; event: string; data: string }
 
@@ -37,14 +42,16 @@ export class SseParser {
 export interface StreamOpts {
   url: string;
   token: () => string;
-  /** the event id to resume from (the history response's `last`) */
-  lastId?: string;
+  /** the change counter to resume from, asked before every (re)connect and sent as ?since_rev= (undefined: none, live events only) */
+  since?: () => number | undefined;
   onEvent: (e: SseEvent) => void;
   onOpen?: () => void;
   onDrop?: () => void;
-  /** the server refused the token or said `signout`: stop and return to the sign-in page */
-  onAuthLost: () => void;
+  /** the server refused the token (401/403) or said `signout`: the stream has stopped. `gen` = the token generation it connected under. */
+  onAuthLost: (gen: number) => void;
+  /** first reconnect delay (doubles per failed attempt, capped at retryCapMs) */
   retryMs?: number;
+  retryCapMs?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -53,29 +60,34 @@ export interface Stream { stop: () => void }
 export function startStream(o: StreamOpts): Stream {
   const ctl = new AbortController();
   const f = o.fetchImpl ?? fetch.bind(globalThis);
-  let last = o.lastId;
   let stopped = false;
+  let fails = 0;
   const sleep = (ms: number) => new Promise<void>((res) => { const t = setTimeout(res, ms); ctl.signal.addEventListener("abort", () => { clearTimeout(t); res(); }, { once: true }); });
 
   void (async () => {
     while (!stopped) {
+      const gen = tokenGen();
       try {
-        const r = await f(o.url, {
+        const since = o.since?.();
+        const url = since === undefined ? o.url : `${o.url}${o.url.includes("?") ? "&" : "?"}since_rev=${since}`;
+        const r = await f(url, {
           cache: "no-store", credentials: "omit", signal: ctl.signal,
-          headers: { Accept: "text/event-stream", Authorization: `Bearer ${o.token()}`, ...(last ? { "Last-Event-ID": last } : {}) },
+          headers: { Accept: "text/event-stream", Authorization: `Bearer ${o.token()}` },
         });
-        if (r.status === 401) { stopped = true; o.onAuthLost(); return; }
+        if (stopped) return;
+        if (r.status === 401 || r.status === 403) { stopped = true; o.onAuthLost(gen); return; }
         if (r.ok && r.body) {
+          fails = 0;
           o.onOpen?.();
           const reader = r.body.getReader();
           const dec = new TextDecoder();
           const parser = new SseParser();
           for (;;) {
             const { done, value } = await reader.read();
-            if (done) break;
+            if (done || stopped) break;
             for (const ev of parser.push(dec.decode(value, { stream: true }))) {
-              if (ev.event === "signout") { stopped = true; o.onAuthLost(); return; }
-              if (ev.id) last = ev.id;
+              if (stopped) break;
+              if (ev.event === "signout") { stopped = true; o.onAuthLost(gen); return; }
               o.onEvent(ev);
             }
           }
@@ -83,7 +95,8 @@ export function startStream(o: StreamOpts): Stream {
       } catch { /* dropped, or aborted by stop(): handled below */ }
       if (stopped) return;
       o.onDrop?.();
-      await sleep(o.retryMs ?? 2000);
+      const base = o.retryMs ?? 2000;
+      await sleep(Math.min(o.retryCapMs ?? 30000, base * 2 ** Math.min(fails++, 8)));
     }
   })();
 

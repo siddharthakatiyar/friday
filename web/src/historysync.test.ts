@@ -1,337 +1,659 @@
-import { describe, expect, it } from "vitest";
-import { ChatLog, type LiveEvent } from "./chatlog";
-import { HistorySync, RETRY_CAP_MS, RETRY_FIRST_MS, retryDelay, type Fetched } from "./historysync";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { api, ApiError, setOnAuthLost } from "./api";
+import { ChatLog } from "./chatlog";
+import { BUFFER_MAX, HistorySync, RETRY_CAP_MS, RETRY_MIN_SPACING_MS, type Fetched, type StreamHooks } from "./historysync";
+import { clearToken, setToken } from "./session";
+import { signOut } from "./signout";
+import type { SseEvent } from "./sse";
 import type { ChatMessage } from "./types";
 
-const msg = (id: number, text = `m${id}`): ChatMessage => ({
-  id, ts: "2026-12-05 10:00:00", role: "bot", text, buttons: null, attach: null, reply_to: null, edited: false,
-});
-const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
-const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+// ── a model of the server (friday/db.py + friday/web/webui.py) ──
+// Durable: the rows (seq = id, never reused), every version of every row, and the change log (rev, gap-free, prunable). Per process: the epoch
+// and the open connections; restart() drops those and keeps the rest. A connection opened with since_rev = N gets `hello` + every change after
+// N from the change log (or `resync` when it cannot), then live changes, exactly like WebUI.subscribe.
 
-/** The server as the web UI sees it: rows with consecutive ids, one event sequence for messages and edits, a history endpoint over the rows. */
+type Kind = "message" | "edit";
+const row = (seq: number, rev: number, text: string, edited = false): ChatMessage =>
+  ({ id: seq, seq, rev, ts: "2026-12-05 10:00:00", role: "bot", text, buttons: null, attach: null, reply_to: null, edited });
+
+interface Conn { queue: SseEvent[] }
+
 class Server {
   rows = new Map<number, ChatMessage>();
-  seq = 0;
-  constructor(public window = 5) {}
-  get maxId(): number { return this.rows.size; }
-  post(): LiveEvent {
-    const id = this.rows.size + 1;
-    const m = msg(id);
-    this.rows.set(id, m);
-    return { id: `ab:${++this.seq}`, event: "message", data: { ...m } };
+  versions = new Map<number, Map<number, ChatMessage>>();
+  changes: { rev: number; kind: Kind; seq: number }[] = [];
+  head = 0;
+  floor = 1;                       // the oldest rev the change log still keeps
+  nextSeq = 1;
+  epoch = 1;
+  replayMax = 1000;
+  conns = new Set<Conn>();
+  down = false;
+
+  private stamp(m: ChatMessage, kind: Kind): void {
+    this.rows.set(m.seq, m);
+    if (!this.versions.has(m.seq)) this.versions.set(m.seq, new Map());
+    this.versions.get(m.seq)!.set(m.rev, m);
+    this.changes.push({ rev: m.rev, kind, seq: m.seq });
+    for (const c of this.conns) c.queue.push(this.event(m.rev, kind, m.seq));
   }
-  edit(id: number): LiveEvent {
-    const text = `e${id}.${this.seq + 1}`;
-    this.rows.set(id, { ...this.rows.get(id)!, text, buttons: null, edited: true });
-    return { id: `ab:${++this.seq}`, event: "edit", data: { id, text } };
+  post(text?: string): number {
+    const seq = this.nextSeq++;
+    const rev = ++this.head;
+    this.stamp(row(seq, rev, text ?? `m${seq}`), "message");
+    return seq;
   }
-  history(before?: number): Fetched {
-    const upTo = before ? before - 1 : this.rows.size;
-    const from = Math.max(1, upTo - this.window + 1);
-    return { messages: upTo >= from ? range(from, upTo).map((i) => ({ ...this.rows.get(i)! })) : [], more: from > 1, last: `ab:${this.seq}` };
+  edit(seq: number, text?: string): void {
+    const rev = ++this.head;
+    this.stamp({ ...this.rows.get(seq)!, rev, text: text ?? `e${seq}.${rev}`, edited: true }, "edit");
   }
+  /** a change event: its row as it is NOW (it may be newer than the change) */
+  event(rev: number, kind: Kind, seq: number): SseEvent { return { id: String(rev), event: kind, data: JSON.stringify(this.rows.get(seq)) }; }
+  snapshot(before: number | undefined, limit = 60): Fetched {
+    const head = this.head;                                            // read BEFORE the rows
+    const all = [...this.rows.values()].filter((m) => before === undefined || m.seq < before).sort((a, b) => a.seq - b.seq);
+    return { messages: all.slice(-limit), more: all.length > limit, head_rev: head };
+  }
+  open(since: number | undefined): Conn {
+    const hello = (s: number | null): SseEvent => ({ event: "hello", data: JSON.stringify({ epoch: this.epoch, head_rev: this.head, since_rev: s }) });
+    let queue: SseEvent[];
+    if (since === undefined) queue = [hello(null)];
+    else if (since > this.head || since < this.floor - 1 || this.head - since > this.replayMax) queue = [hello(null), { event: "resync", data: "{}" }];
+    else queue = [hello(since), ...this.changes.filter((c) => c.rev > since).map((c) => this.event(c.rev, c.kind, c.seq))];
+    const conn = { queue };
+    this.conns.add(conn);
+    return conn;
+  }
+  restart(): void { this.epoch++; this.conns.clear(); }
+  prune(keep: number): void { this.floor = Math.max(this.floor, this.head - keep + 1); this.changes = this.changes.filter((c) => c.rev >= this.floor); }
+  maxSeq(): number { return this.nextSeq - 1; }
 }
 
-interface Req { kind: "snap" | "page"; before?: number; result: Fetched; settled: boolean; resolve: (h: Fetched) => void; reject: (e: Error) => void }
+// ── the client's world: fake clock and timers, held history requests, a fake event stream; the production ChatLog + HistorySync ──
 
-/** A client wired like App.tsx: a ChatLog, a HistorySync whose requests and timers the test controls, a stream that can drop and resume. */
+interface Req {
+  n: number; before: number | undefined; signal: AbortSignal; settled: boolean;
+  served?: { ok: true; v: Fetched } | { ok: false; e: unknown };
+  resolve: (v: Fetched) => void; reject: (e: unknown) => void;
+}
+class FakeStream {
+  stopped = false;
+  conn: Conn | null = null;
+  constructor(public hooks: StreamHooks) {}
+}
+
+const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+const http = (status: number) => new ApiError(status, `${status}`, 0);
+const netErr = () => new TypeError("Failed to fetch");
+
 class Client {
+  t = 1_000_000;
+  timers: { at: number; fn: () => void; dead: boolean }[] = [];
+  reqs: Req[] = [];
+  streams: FakeStream[] = [];
   log = new ChatLog();
-  pending: Req[] = [];
-  timers: { fn: () => void; ms: number }[] = [];
-  errors: { attempt: number; ms: number }[] = [];
-  snapshots = 0;
-  lastSnap: Req | null = null;
+  updates = 0;
+  errors: unknown[] = [];
   sync: HistorySync;
-  constructor(public server: Server) {
+  /** false: an aborted request still delivers its answer later (a fetch that ignores the abort): HistorySync must ignore it */
+  honourAbort = true;
+
+  constructor(public s: Server) {
     this.sync = new HistorySync({
       log: this.log,
-      fetchHistory: (before) => new Promise<Fetched>((resolve, reject) => {
-        const req: Req = { kind: before === undefined ? "snap" : "page", before, result: server.history(before), settled: false, resolve, reject };
-        this.pending.push(req);
-        if (req.kind === "snap") this.lastSnap = req;
+      fetchHistory: (before, signal) => new Promise<Fetched>((resolve, reject) => {
+        const r: Req = { n: this.reqs.length, before, signal, settled: false, resolve, reject };
+        signal.addEventListener("abort", () => { if (this.honourAbort && !r.settled) { r.settled = true; reject(new DOMException("aborted", "AbortError")); } }, { once: true });
+        this.reqs.push(r);
       }),
-      after: (fn, ms) => { const t = { fn, ms }; this.timers.push(t); return () => { this.timers = this.timers.filter((x) => x !== t); }; },
-      onSnapshot: () => { this.snapshots++; },
-      onPage: () => undefined,
-      onError: (_e, attempt, ms) => { this.errors.push({ attempt, ms }); },
+      openStream: (hooks) => {
+        const st = new FakeStream(hooks);
+        this.streams.push(st);
+        return { stop: () => { st.stopped = true; if (st.conn) this.s.conns.delete(st.conn); st.conn = null; } };
+      },
+      after: (fn, ms) => { const t = { at: this.t + ms, fn, dead: false }; this.timers.push(t); return () => { t.dead = true; }; },
+      now: () => this.t,
+      onUpdate: () => { this.updates++; },
+      onError: (e) => { this.errors.push(e); },
     });
   }
-  get ids(): number[] { return this.log.messages.map((m) => m.id); }
-  /** answer one pending request: with its snapshot (taken when it was sent) or an HTTP 503 */
-  async answer(req: Req, ok: boolean): Promise<void> {
-    this.pending = this.pending.filter((r) => r !== req);
-    req.settled = true;
-    if (ok) req.resolve(req.result); else req.reject(new Error("503"));
+
+  get stream(): FakeStream | undefined { const st = this.streams[this.streams.length - 1]; return st && !st.stopped ? st : undefined; }
+  pending(): Req[] { return this.reqs.filter((r) => !r.settled); }
+  unserved(): Req[] { return this.pending().filter((r) => !r.served); }
+  liveTimers() { return this.timers.filter((t) => !t.dead); }
+  seqs(): number[] { return this.log.messages.map((m) => m.seq); }
+  text(seq: number): string | undefined { return this.log.messages.find((m) => m.seq === seq)?.text; }
+
+  /** the stream (re)connects: since() is asked now, exactly like sse.ts */
+  connect(): boolean {
+    const st = this.stream;
+    if (!st || st.conn || this.s.down) return false;
+    st.conn = this.s.open(st.hooks.since());
+    st.hooks.onOpen();
+    return true;
+  }
+  drop(): void {
+    const st = this.stream;
+    if (!st?.conn) return;
+    this.s.conns.delete(st.conn);
+    st.conn = null;
+    st.hooks.onDrop();
+  }
+  /** deliver up to n queued events of the current connection */
+  deliver(n = Infinity): number {
+    let k = 0;
+    while (k < n) {
+      const st = this.stream;
+      const ev = st?.conn?.queue.shift();
+      if (!st || !ev) break;
+      st.hooks.onEvent(ev);
+      k++;
+    }
+    return k;
+  }
+  /** the server answers a request now (its content is fixed from now on); it reaches the client only on settle() */
+  serve(r: Req, fail?: unknown): void {
+    if (r.served) return;
+    r.served = fail !== undefined ? { ok: false, e: fail } : this.s.down ? { ok: false, e: netErr() } : { ok: true, v: this.s.snapshot(r.before) };
+  }
+  async settle(r: Req): Promise<void> {
+    if (r.settled) return;
+    this.serve(r);
+    r.settled = true;
+    const a = r.served!;
+    if (a.ok) r.resolve(a.v); else r.reject(a.e);
     await flush();
   }
-  async fire(t: { fn: () => void }): Promise<void> {
-    this.timers = this.timers.filter((x) => x !== t);
-    t.fn();
-    await flush();
+  async answer(fail?: unknown): Promise<Req> {
+    const r = this.pending()[0];
+    expect(r, "a history request is pending").toBeDefined();
+    this.serve(r, fail);
+    await this.settle(r);
+    return r;
   }
-  live(ev: LiveEvent): void { this.log.live(ev); }
+  async advance(ms: number): Promise<void> {
+    const end = this.t + ms;
+    for (;;) {
+      const due = this.liveTimers().filter((t) => t.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!due) break;
+      this.t = Math.max(this.t, due.at);
+      due.dead = true;
+      due.fn();
+      await flush();
+    }
+    this.t = end;
+  }
 }
 
-describe("a failed resync can never make a superseded one eligible (Codex's repro, step by step)", () => {
-  it("delayed snapshot 101-160, a second resync that gets a 503, then live row 261: no 160 -> 261 jump, nothing unreachable", async () => {
-    const s = new Server(60);
-    for (let i = 0; i < 60; i++) s.post();
-    const c = new Client(s);
-    void c.sync.start();
-    await c.answer(c.pending[0], true);
-    expect(c.ids).toEqual(range(1, 60));
+/** a client that loaded its first snapshot and is live, its stream connected and caught up */
+async function liveClient(s: Server): Promise<Client> {
+  const c = new Client(s);
+  c.sync.start();
+  await c.answer();
+  c.connect();
+  c.deliver();
+  expect(c.sync.catchingUp).toBe(false);
+  return c;
+}
+const range = (a: number, b: number) => Array.from({ length: Math.max(0, b - a + 1) }, (_, i) => a + i);
 
-    for (let i = 0; i < 100; i++) s.post();                            // 61-160 missed
-    void c.sync.start(true);                                           // resync 1: its snapshot (101-160) is delayed
-    const r1 = c.pending[0];
-    for (let i = 0; i < 100; i++) s.post();                            // 161-260 missed too
-    void c.sync.start(true);                                           // resync 2 (the stream reconnected)
-    const r2 = c.pending[1];
-    await c.answer(r2, false);                                         // HTTP 503
-    await c.answer(r1, true);                                          // the delayed first snapshot is released: it is stale
-    expect(c.ids).toEqual(range(1, 60));                               // not applied
-    expect(c.log.gap).toBe(true);
-    c.live(s.post());                                                  // live row 261
-    expect(c.ids).toEqual(range(1, 60));                               // held back: the UI does not jump 160 -> 261, and "Load earlier" is not offered
-    expect(c.log.gap).toBe(true);
-    await c.sync.older();
-    expect(c.pending.length).toBe(0);                                  // no older-page request while the gap is open
+afterEach(() => { vi.restoreAllMocks(); });
 
-    expect(c.sync.retrying).toBe(true);                                // a retry is scheduled
-    await c.fire(c.timers[0]);                                         // the retry: its snapshot (202-261) is taken now
-    c.live(s.post());                                                  // live row 262 while it is in flight: held back too
-    expect(c.ids).toEqual(range(1, 60));
-    await c.answer(c.pending[0], true);                                // the retry succeeds: snapshot 202-261, plus the buffered 262 replayed
-    expect(c.log.gap).toBe(false);
-    expect(c.ids).toEqual(range(202, 262));
-    void c.sync.older();                                               // "Load earlier" now asks before=202: nothing between is unreachable
-    expect(c.pending[0].before).toBe(202);
-  });
+// ── the reported orderings, step by step ──
 
-  it("an older response that fails later is ignored: it schedules no retry and does not touch the backoff", async () => {
+describe("a server restart during catch-up (rows 161 buffered in epoch A, 162-300 written meanwhile, snapshot 241-300 in epoch B)", () => {
+  for (const replayable of [true, false]) {
+    it(`never shows 161 next to 241, and Load earlier reaches 162-240 (the new process ${replayable ? "replays" : "cannot replay: resync"})`, async () => {
+      const s = new Server();
+      for (let i = 0; i < 160; i++) s.post();
+      const c = await liveClient(s);
+      expect(c.seqs()).toEqual(range(101, 160));
+      // something makes the tab catch up (here: the server says resync); its snapshot request is held
+      c.stream!.conn!.queue.push({ event: "resync", data: "{}" });
+      c.deliver();
+      expect(c.sync.catchingUp).toBe(true);
+      await c.advance(RETRY_MIN_SPACING_MS);
+      const held = c.pending()[0];
+      s.post();                                                        // 161, live on the stream: buffered
+      c.deliver();
+      expect(c.sync.buffered).toBe(1);
+      // the bot restarts: the connection and the held request die; 162-300 are written while the tab is away
+      c.drop();
+      s.restart();
+      c.serve(held, netErr());
+      await c.settle(held);
+      for (let i = 162; i <= 300; i++) s.post();
+      if (!replayable) s.prune(10);
+      c.connect();                                                     // since_rev = 161 (the buffered run): replayed, or resync
+      c.deliver();
+      await c.advance(RETRY_CAP_MS);
+      await c.answer();                                                // the snapshot of epoch B: 241-300, head 300
+      expect(c.sync.catchingUp).toBe(false);
+      expect(c.seqs()).toEqual(range(241, 300));
+      expect(c.log.rev).toBe(300);
+      c.connect();                                                     // the stream reopened from head_rev 300
+      c.deliver();
+      s.post();
+      c.deliver();
+      expect(c.seqs()).toEqual(range(241, 301));
+      const p = c.sync.older(); await c.answer(); await p;             // Load earlier: before_seq = 241
+      expect(c.reqs[c.reqs.length - 1].before).toBe(241);
+      expect(c.seqs()).toEqual(range(181, 301));
+      while (c.log.more) { void c.sync.older(); await c.answer(); }
+      expect(c.seqs()).toEqual(range(1, 301));
+      expect(c.log.more).toBe(false);
+    });
+  }
+
+  it("an edit buffered in the old epoch never overwrites a newer edit persisted after the restart", async () => {
     const s = new Server();
-    for (let i = 0; i < 10; i++) s.post();
-    const c = new Client(s);
-    void c.sync.start(true);
-    const r1 = c.pending[0];
-    void c.sync.start(true);
-    const r2 = c.pending[1];
-    await c.answer(r1, false);                                         // the superseded request fails
-    expect(c.errors).toEqual([]);
-    expect(c.sync.retrying).toBe(false);
-    await c.answer(r2, true);
-    expect(c.log.gap).toBe(false);
-    expect(c.ids).toEqual(range(6, 10));
+    for (let i = 0; i < 160; i++) s.post();
+    const c = await liveClient(s);
+    c.stream!.conn!.queue.push({ event: "resync", data: "{}" });
+    c.deliver();
+    await c.advance(RETRY_MIN_SPACING_MS);
+    const held = c.pending()[0];
+    s.edit(150, "old edit");                                           // rev 161, buffered in epoch A
+    s.edit(159, "old edit of 159");                              // rev 162 (row 159)
+    c.deliver();
+    expect(c.sync.buffered).toBe(2);
+    c.drop(); s.restart();
+    for (let i = 161; i <= 299; i++) s.post();
+    s.edit(150, "new edit");                                           // persisted in epoch B, newer
+    s.edit(159, "new edit of 159");
+    c.serve(held, netErr()); await c.settle(held);
+    c.connect(); c.deliver();
+    await c.advance(RETRY_CAP_MS);
+    await c.answer();
+    c.connect(); c.deliver();
+    expect(c.sync.catchingUp).toBe(false);
+    while (c.log.more) { void c.sync.older(); await c.answer(); }
+    expect(c.text(150)).toBe("new edit");
+    expect(c.text(159)).toBe("new edit of 159");
+    expect(c.seqs()).toEqual(range(1, 299));
   });
 });
 
-describe("retry with backoff", () => {
-  it("1s, 2s, 4s ... capped at 30s, back to 1s after a success", async () => {
-    expect([0, 1, 2, 3, 4, 5, 6, 40].map(retryDelay)).toEqual([1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+describe("a reconnect before the first stream cursor", () => {
+  it("history 503, stream open, retry snapshot held at 2-61, drop before any id, 62 written while away, reconnect, release, 63: shows 2-63", async () => {
     const s = new Server();
-    for (let i = 0; i < 10; i++) s.post();
+    for (let i = 0; i < 61; i++) s.post();
     const c = new Client(s);
-    void c.sync.start(true);
-    const delays: number[] = [];
-    for (let i = 0; i < 8; i++) {
-      await c.answer(c.pending[0], false);
-      delays.push(c.timers[0].ms);
-      await c.fire(c.timers[0]);
+    c.sync.start();
+    await c.answer(http(503));
+    expect(c.stream).toBeDefined();                                    // tasks and typing still flow
+    c.connect(); c.deliver();                                          // since_rev: none (no snapshot yet)
+    await c.advance(1000);                                             // the backoff retry
+    const held = c.pending()[0];
+    c.serve(held);                                                     // the server answers 2-61, head 61 ... the answer is on its way
+    c.drop();                                                          // the stream drops before any change came through
+    s.post();                                                          // 62, while disconnected
+    c.connect(); c.deliver();
+    await c.settle(held);
+    expect(c.seqs()).toEqual(range(2, 61));
+    c.connect(); c.deliver();                                          // reopened from head_rev 61: 62 is replayed
+    s.post();                                                          // 63
+    c.deliver();
+    expect(c.seqs()).toEqual(range(2, 63));
+    expect(c.log.rev).toBe(63);
+  });
+});
+
+describe("auth: a refusal only ends the session it was sent under", () => {
+  it("a delayed 401 to a request of the old token, after sign-out and a fresh sign-in, does not sign the new session out", async () => {
+    const lost = vi.fn();
+    setOnAuthLost(lost);
+    const answers: ((r: Response) => void)[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise<Response>((r) => { answers.push(r); }));
+    setToken("old");
+    const late = api.history(undefined).catch((e: unknown) => e);
+    clearToken();                                                      // signed out ...
+    setToken("new");                                                   // ... and in again
+    answers[0](new Response(JSON.stringify({ error: "nope" }), { status: 401 }));
+    expect(await late).toBeInstanceOf(ApiError);
+    expect(lost).not.toHaveBeenCalled();
+    const current = api.history(undefined).catch((e: unknown) => e);   // a refusal of the CURRENT session does sign out
+    answers[1](new Response("{}", { status: 401 }));
+    await current;
+    expect(lost).toHaveBeenCalledTimes(1);
+    clearToken();
+  });
+
+  it("a persistent 403 is never retried: not on a timer, not when the tab becomes visible, not on a reconnect", async () => {
+    const s = new Server();
+    s.post();
+    const c = new Client(s);
+    c.sync.start();
+    await c.answer(http(403));
+    expect(c.sync.stopped).toBe(true);
+    expect(c.liveTimers()).toHaveLength(0);
+    for (let i = 0; i < 5; i++) {
+      c.sync.retryNow();
+      c.drop(); c.connect();
+      await c.advance(RETRY_CAP_MS * 2);
     }
-    expect(delays).toEqual([1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
-    expect(c.log.gap).toBe(true);                                      // still pending
-    await c.answer(c.pending[0], true);
-    expect(c.log.gap).toBe(false);
-    expect(c.timers.length).toBe(0);
-    void c.sync.start(true);                                           // the next failure starts from the beginning
-    await c.answer(c.pending[0], false);
-    expect(c.timers[0].ms).toBe(RETRY_FIRST_MS);
-    expect(RETRY_CAP_MS).toBe(30000);
+    await c.sync.older();
+    expect(c.reqs).toHaveLength(1);
   });
 
-  it("a reconnect or the tab becoming visible retries at once instead of waiting; with nothing failed it does nothing", async () => {
+  it("a 403 to Load earlier also stops every later request", async () => {
     const s = new Server();
-    for (let i = 0; i < 10; i++) s.post();
-    const c = new Client(s);
+    for (let i = 0; i < 100; i++) s.post();
+    const c = await liveClient(s);
+    const p = c.sync.older().catch((e: unknown) => e);
+    await c.answer(http(403));
+    expect(await p).toBeInstanceOf(ApiError);
+    c.stream!.conn!.queue.push({ event: "resync", data: "{}" });
+    c.deliver();
     c.sync.retryNow();
-    expect(c.pending.length).toBe(0);
-    void c.sync.start(true);
-    await c.answer(c.pending[0], false);
-    expect(c.timers.length).toBe(1);
-    c.sync.retryNow();                                                 // the stream reconnected
-    expect(c.timers.length).toBe(0);                                   // the backoff timer is gone ...
-    expect(c.pending.length).toBe(1);                                  // ... the request is out
-    c.sync.retryNow();                                                 // a request in flight: no second one
-    expect(c.pending.length).toBe(1);
-    await c.answer(c.pending[0], true);
-    expect(c.log.gap).toBe(false);
+    await c.advance(RETRY_CAP_MS * 2);
+    expect(c.reqs).toHaveLength(2);
   });
 
-  it("a resync event while a retry is waiting replaces the timer with a request", async () => {
+  it("sign-out with a stalled logout and a 503 retry pending: the retry, the stream and any late answer are dead at the click", async () => {
     const s = new Server();
-    for (let i = 0; i < 10; i++) s.post();
     const c = new Client(s);
-    void c.sync.start(true);
-    await c.answer(c.pending[0], false);
-    void c.sync.start(true);
-    expect(c.timers.length).toBe(0);
-    expect(c.pending.length).toBe(1);
+    c.sync.start();
+    await c.answer(http(503));
+    c.connect();
+    expect(c.liveTimers()).toHaveLength(1);
+    const state = { current: false };
+    let logouts = 0, done = 0;
+    const out = signOut(state, { stopSync: () => c.sync.stop(), logout: () => { logouts++; return new Promise(() => undefined); }, done: () => { done++; } });
+    void signOut(state, { stopSync: () => c.sync.stop(), logout: () => { logouts++; return Promise.resolve(); }, done: () => { done++; } });
+    expect(c.sync.stopped).toBe(true);                                 // before the logout request settles
+    expect(c.liveTimers()).toHaveLength(0);
+    expect(c.stream).toBeUndefined();
+    for (let i = 0; i < 5; i++) { c.sync.retryNow(); await c.advance(RETRY_CAP_MS); }
+    expect(c.reqs).toHaveLength(1);
+    expect([logouts, done]).toEqual([1, 0]);                           // one logout, still stalled
+    void out;
+  });
+});
+
+describe("bounds", () => {
+  it("100,000 events while history keeps failing stay bounded, and four reconnects leave at most one history request pending", async () => {
+    const s = new Server();
+    const c = new Client(s);
+    c.sync.start();
+    await c.answer(http(503));
+    c.connect(); c.deliver();
+    let maxBuf = 0;
+    for (let i = 0; i < 100_000; i++) {
+      s.post();
+      if (i % 997 === 0) s.head++;                                     // a hole now and then (a change this connection never saw)
+      c.deliver();
+      maxBuf = Math.max(maxBuf, c.sync.buffered);
+    }
+    expect(maxBuf).toBeLessThanOrEqual(BUFFER_MAX);
+    for (let i = 0; i < 4; i++) {
+      c.drop(); c.connect(); c.deliver(); c.sync.retryNow();
+      await c.advance(RETRY_MIN_SPACING_MS);
+      expect(c.pending().length).toBeLessThanOrEqual(1);
+      expect(c.sync.inFlight).toBeLessThanOrEqual(1);
+    }
+    expect(c.pending().length).toBeLessThanOrEqual(1);
+  });
+});
+
+// ── the state machine's rules ──
+
+describe("retries", () => {
+  it("1s, 2s, 4s ... capped at 30s for 5xx and network errors, back to 1s after a success; a 404 is not retried on a timer", async () => {
+    const s = new Server();
+    const c = new Client(s);
+    c.sync.start();
+    const waits: number[] = [];
+    for (let i = 0; i < 7; i++) {
+      await c.answer(i % 2 ? netErr() : http(503));
+      const t = c.liveTimers()[0];
+      waits.push(t.at - c.t);
+      await c.advance(t.at - c.t);
+    }
+    expect(waits).toEqual([1000, 2000, 4000, 8000, 16000, 30000, 30000]);
+    await c.answer();
+    expect(c.sync.catchingUp).toBe(false);
+    c.connect();
+    c.stream!.conn!.queue.push({ event: "resync", data: "{}" });
+    c.deliver();
+    await c.advance(RETRY_MIN_SPACING_MS);                             // catch-up asks again, but not closer than the minimum spacing
+    await c.answer(http(503));
+    expect(c.liveTimers()[0].at - c.t).toBe(1000);
+    await c.advance(1000);
+    await c.answer(http(404));
+    expect(c.liveTimers()).toHaveLength(0);
+  });
+
+  it("the tab becoming visible retries sooner, never closer than the minimum spacing; a reconnect does so only after a network error", async () => {
+    const s = new Server();
+    const c = new Client(s);
+    c.sync.start();
+    for (let i = 0; i < 5; i++) { await c.answer(http(503)); await c.advance(c.liveTimers()[0].at - c.t); }
+    await c.answer(http(503));                                         // the 6th failure: the next timer retry is 30s away
+    c.connect();                                                       // reachable all along (5xx): no early retry
+    expect(c.pending()).toHaveLength(0);
+    c.sync.retryNow();                                                 // visible: brought forward to the spacing, not now
+    expect(c.pending()).toHaveLength(0);
+    await c.advance(RETRY_MIN_SPACING_MS);
+    expect(c.pending()).toHaveLength(1);
+    c.sync.retryNow(); c.sync.retryNow();
+    expect(c.pending()).toHaveLength(1);                               // one in flight is enough
+    await c.answer(netErr());
+    const n = c.reqs.length;
+    c.drop(); c.connect();                                             // after a network error a reconnect means "reachable again"
+    await c.advance(RETRY_MIN_SPACING_MS);
+    expect(c.reqs.length).toBe(n + 1);
   });
 
   it("stop() cancels the retry and ignores late responses", async () => {
     const s = new Server();
-    for (let i = 0; i < 10; i++) s.post();
-    const c = new Client(s);
-    void c.sync.start(true);
-    await c.answer(c.pending[0], false);
-    c.sync.stop();
-    expect(c.timers.length).toBe(0);
+    for (let i = 0; i < 100; i++) s.post();
+    // a late snapshot
+    const a = new Client(s);
+    a.honourAbort = false;
+    a.sync.start();
+    await a.answer(http(503));
+    await a.advance(1000);
+    const late = a.pending()[0];
+    a.serve(late, undefined);
+    const updates = a.updates;
+    a.sync.stop();
+    expect(a.liveTimers()).toHaveLength(0);
+    expect(late.signal.aborted).toBe(true);
+    await a.settle(late);                                              // the answer arrives anyway (a fetch that ignores the abort)
+    expect(a.log.rev).toBeNull();
+    expect(a.seqs()).toEqual([]);
+    expect(a.updates).toBe(updates);
+    expect(a.streams.every((st) => st.stopped)).toBe(true);
+    await a.advance(RETRY_CAP_MS * 4);
+    expect(a.reqs).toHaveLength(2);
+    // a late page, and a late stream event
+    const b = await liveClient(s);
+    b.honourAbort = false;
+    const page = b.sync.older();
+    const req = b.pending()[0];
+    b.serve(req);
+    const hooks = b.stream!.hooks;
+    const before = [...b.seqs()];
+    b.sync.stop();
+    expect(req.signal.aborted).toBe(true);
+    await b.settle(req);
+    await page;
+    s.post();
+    hooks.onEvent(s.event(s.head, "message", s.maxSeq()));
+    expect(b.seqs()).toEqual(before);
+    expect(b.log.rev).toBe(100);
   });
 });
 
-// ---- the property test ------------------------------------------------------------------------------------------------------------------------
+describe("gaps and resyncs are detected by rev", () => {
+  it("a change that skips a rev starts catch-up: snapshot, then the stream reopens from its head_rev", async () => {
+    const s = new Server();
+    for (let i = 0; i < 10; i++) s.post();
+    const c = await liveClient(s);
+    s.post(); s.head++; s.post();                                      // 11, then (a change never sent) then 13 at rev 13
+    c.stream!.conn!.queue.splice(0, 1);                                 // 11 was lost on the way
+    c.deliver();
+    expect(c.sync.catchingUp).toBe(true);
+    expect(c.seqs()).toEqual(range(1, 10));                            // nothing placed across the hole
+    expect(c.sync.canLoadOlder).toBe(false);
+    await c.advance(RETRY_MIN_SPACING_MS);
+    await c.answer();
+    expect(c.seqs()).toEqual(range(1, 12));
+    expect(c.stream!.hooks.since()).toBe(s.head);
+  });
 
-function rng(seed: number): () => number {                             // mulberry32
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+  it("a hello that does not resume from what the tab has starts catch-up", async () => {
+    const s = new Server();
+    s.post();
+    const c = await liveClient(s);
+    c.drop();
+    s.prune(0); s.post(); s.post(); s.prune(1);                        // the cursor fell out of the change log
+    c.connect(); c.deliver();
+    expect(c.sync.catchingUp).toBe(true);
+    await c.advance(RETRY_MIN_SPACING_MS);
+    await c.answer();
+    expect(c.seqs()).toEqual([1, 2, 3]);
+  });
+
+  it("a page requested before a snapshot is discarded; Load earlier is off while catching up", async () => {
+    const s = new Server();
+    for (let i = 0; i < 200; i++) s.post();
+    const c = await liveClient(s);
+    c.honourAbort = false;
+    void c.sync.older();
+    const page = c.pending()[0];
+    c.serve(page);
+    c.stream!.conn!.queue.push({ event: "resync", data: "{}" });
+    c.deliver();                                                       // the page is aborted: it belongs to the list the snapshot replaces
+    expect(page.signal.aborted).toBe(true);
+    expect(c.sync.canLoadOlder).toBe(false);
+    await c.settle(page);                                              // its answer arrives anyway: ignored
+    expect(c.seqs()).toEqual(range(141, 200));
+    await c.advance(RETRY_MIN_SPACING_MS);
+    await c.answer();
+    expect(c.seqs()).toEqual(range(141, 200));
+    expect(c.sync.canLoadOlder).toBe(true);
+  });
+});
+
+// ── property: randomized interleavings over a multi-epoch server ──
+
+function rng(seed: number): () => number {
+  let x = seed * 2654435761 >>> 0 || 1;
+  return () => { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x / 4294967296; };
 }
 
-/** The invariant: every id between the oldest and the newest shown message is shown (anything older is reachable through "Load earlier" or the
- *  pending resync), while a resync is pending nothing newer than what was shown when it started appears, and a pending resync is always either
- *  in flight or scheduled for retry (it can never stall). */
-function checkInvariant(c: Client, gapMax: { v: number | undefined }, trace: string[]): void {
-  const ids = c.ids;
-  const where = () => `\n${trace.slice(-25).join("\n")}\nshown: ${ids.join(",")}`;
-  for (let i = 1; i < ids.length; i++) if (ids[i] !== ids[i - 1] + 1) throw new Error(`hole ${ids[i - 1]} -> ${ids[i]}${where()}`);
-  if (ids.length && ids[ids.length - 1] > c.server.maxId) throw new Error(`shows a row the server does not have${where()}`);
-  if (c.log.gap) {
-    if (gapMax.v === undefined) gapMax.v = ids.length ? ids[ids.length - 1] : 0;
-    else if (ids.length && ids[ids.length - 1] > gapMax.v) throw new Error(`a live row appeared while the resync is pending (max ${gapMax.v})${where()}`);
-    if (!(c.lastSnap && !c.lastSnap.settled) && !c.sync.retrying) throw new Error(`gap pending but no request in flight and no retry scheduled${where()}`);
-  } else gapMax.v = undefined;
-}
+describe("property: restarts, durable replay, drops before the first id, 5xx/401/403, out-of-order answers, edits", () => {
+  const SEEDS = 450;
+  const STEPS = 160;
 
-async function converge(c: Client, rnd: () => number, trace: string[]): Promise<void> {
-  const s = c.server;
-  trace.push("-- converge");
-  for (let i = 0; i < 80 && (c.pending.length || c.timers.length || c.log.gap); i++) {
-    const reqs = [...c.pending];
-    while (reqs.length) { const r = reqs.splice(Math.floor(rnd() * reqs.length), 1)[0]; if (c.pending.includes(r)) await c.answer(r, true); }
-    for (const t of [...c.timers]) if (c.timers.includes(t)) await c.fire(t);
-  }
-  if (c.log.gap || c.pending.length) throw new Error(`did not converge: still pending\n${trace.slice(-25).join("\n")}`);
-  for (let i = 0; i < 200 && c.ids.length && c.ids[0] > 1; i++) {      // "Load earlier" until the beginning
-    const n = c.pending.length;
-    void c.sync.older().catch(() => undefined);
-    await flush();
-    if (c.pending.length > n) await c.answer(c.pending[c.pending.length - 1], true);
-  }
-  void s;
-}
-
-describe("property: randomized interleavings of resyncs, responses, pages, live messages and edits", () => {
-  const SEEDS = 400;
-  const STEPS = 90;
-
-  it(`keeps every message reachable and converges to the server state (${SEEDS} seeds x ${STEPS} steps)`, async () => {
-    let resyncs = 0, failed = 0, superseded = 0, gaps = 0;
+  it(`every seq between the oldest and newest shown is shown, older ones stay reachable, no older edit wins, and it converges (${SEEDS} seeds)`, async () => {
+    const stats = { restarts: 0, resyncs: 0, auth: 0, converged: 0, outOfOrder: 0, gaps: 0 };
     for (let seed = 1; seed <= SEEDS; seed++) {
       const rnd = rng(seed);
-      const pick = <T,>(xs: T[]): T => xs[Math.floor(rnd() * xs.length)];
-      const s = new Server(2 + Math.floor(rnd() * 6));
-      const initial = 1 + Math.floor(rnd() * 12);
-      for (let i = 0; i < initial; i++) s.post();
+      const s = new Server();
+      s.replayMax = 5 + Math.floor(rnd() * 60);
+      for (let i = Math.floor(rnd() * 150); i > 0; i--) s.post();
       const c = new Client(s);
+      c.honourAbort = rnd() < 0.5;                                     // else a superseded request still answers, late and out of order
+      const authSeed = rnd() < 0.15;
+      const failP = rnd() * 0.5;
       const trace: string[] = [`seed ${seed}`];
-      const gapMax: { v: number | undefined } = { v: undefined };
-      const failP = rnd() * 0.6;
-      let connected = true;
-      let missed: LiveEvent[] = [];
-      try {
-        void c.sync.start();
-        trace.push("initial load");
-        for (let step = 0; step < STEPS; step++) {
-          const r = rnd();
-          if (r < 0.2) {
-            const ev = s.post();
-            trace.push(`post ${(ev.data as ChatMessage).id}`);
-            if (connected) c.live(ev); else missed.push(ev);
-          } else if (r < 0.3 && s.rows.size) {
-            const ev = s.edit(1 + Math.floor(rnd() * s.rows.size));
-            trace.push(`edit ${(ev.data as { id: number }).id}`);
-            if (connected) c.live(ev); else missed.push(ev);
-          } else if (r < 0.36 && connected) {
-            connected = false;
-            trace.push("disconnect");
-          } else if (r < 0.46 && !connected) {
-            connected = true;
-            if (missed.length && rnd() < 0.6) {                        // the cursor fell out of the ring: the server says resync
-              trace.push("reconnect + resync");
-              missed = [];
-              resyncs++;
-              if (c.pending.some((q) => q.kind === "snap")) superseded++;
-              void c.sync.start(true);
-            } else {
-              trace.push(`reconnect, replay ${missed.length}`);
-              for (const ev of missed) c.live(ev);
-              missed = [];
-              c.sync.retryNow();
-            }
-          } else if (r < 0.52 && connected) {
-            trace.push("resync event");
-            resyncs++;
-            if (c.pending.some((q) => q.kind === "snap")) superseded++;
-            void c.sync.start(true);
-          } else if (r < 0.58) {
-            trace.push("older");
-            void c.sync.older().catch(() => undefined);
-          } else if (r < 0.64 && c.timers.length) {
-            const t = pick(c.timers);
-            trace.push(`timer ${t.ms}`);
-            await c.fire(t);
-          } else if (r < 0.68) {
-            trace.push("visible");
-            c.sync.retryNow();
-          } else if (c.pending.length) {
-            const q = pick(c.pending);
-            const ok = rnd() >= failP;
-            trace.push(`answer ${q.kind}${q.before ? ` before=${q.before}` : ""} ${ok ? "ok" : "503"}${q === c.lastSnap ? " (newest)" : ""}`);
-            if (!ok) failed++;
-            await c.answer(q, ok);
-          }
-          await flush();
-          if (c.log.gap) gaps++;
-          checkInvariant(c, gapMax, trace);
+      const shownRev = new Map<number, number>();
+      let authDeadAt: number | null = null;
+
+      const check = (where: string) => {
+        const ctx = `${trace.slice(-25).join(" | ")} @ ${where}`;
+        const seqs = c.seqs();
+        for (let i = 1; i < seqs.length; i++) expect(seqs[i], `contiguous: ${ctx}`).toBe(seqs[i - 1] + 1);
+        if (seqs.length && seqs[0] > 1) expect(c.log.more, `older rows reachable: ${ctx}`).toBe(true);
+        for (const m of c.log.messages) {
+          expect(s.versions.get(m.seq)?.get(m.rev)?.text, `a real version: ${ctx}`).toBe(m.text);
+          expect(m.rev, `no older copy over a newer one (seq ${m.seq}): ${ctx}`).toBeGreaterThanOrEqual(shownRev.get(m.seq) ?? 0);
+          shownRev.set(m.seq, m.rev);
         }
-        if (!connected) {
-          connected = true;
-          if (missed.length) {
-            trace.push("final reconnect + resync");
-            void c.sync.start(true);
-          }
-          missed = [];
-        }
-        await converge(c, rnd, trace);
-        checkInvariant(c, gapMax, trace);
-        const want = [...s.rows.values()].map(({ id, text, edited, buttons }) => ({ id, text, edited, buttons }));
-        const got = c.log.messages.map(({ id, text, edited, buttons }) => ({ id, text, edited, buttons }));
-        expect(got, `seed ${seed} did not converge to the server state\n${trace.slice(-30).join("\n")}`).toEqual(want);
-      } catch (e) {
-        throw new Error(`seed ${seed}: ${(e as Error).message}`);
+        expect(c.pending().filter((q) => !q.signal.aborted).length, `at most one history request: ${ctx}`).toBeLessThanOrEqual(1);
+        expect(c.sync.inFlight, `at most one history request: ${ctx}`).toBeLessThanOrEqual(1);
+        expect(c.sync.buffered, `bounded buffer: ${ctx}`).toBeLessThanOrEqual(BUFFER_MAX);
+        if (authDeadAt !== null) expect(c.reqs.length, `nothing after a 401/403: ${ctx}`).toBe(authDeadAt);
+      };
+      const failure = (): unknown => {
+        const r = rnd();
+        if (authSeed && r < 0.05) return http(rnd() < 0.5 ? 401 : 403);
+        if (r < failP * 0.5) return http(rnd() < 0.8 ? 503 : 500);
+        if (r < failP) return netErr();
+        if (r < failP + 0.03) return http(404);
+        return undefined;
+      };
+
+      c.sync.start();
+      for (let step = 0; step < STEPS; step++) {
+        const r = rnd();
+        if (r < 0.16) { trace.push(`post ${s.post()}`); }
+        else if (r < 0.24 && s.rows.size) { const q = 1 + Math.floor(rnd() * s.maxSeq()); s.edit(q); trace.push(`edit ${q}@${s.head}`); }
+        else if (r < 0.30) { trace.push("drop"); c.drop(); }
+        else if (r < 0.38) { if (c.connect()) trace.push(`connect since=${c.stream!.conn!.queue[0]?.data}`); }
+        else if (r < 0.56) { trace.push(`deliver ${c.deliver(1 + Math.floor(rnd() * 6))}`); }
+        else if (r < 0.64) {                                           // the server answers a request (the answer may arrive much later)
+          const u = c.unserved();
+          if (u.length) { const f = failure(); c.serve(u[0], f); trace.push(`serve #${u[0].n}${f ? ` fail ${(f as ApiError).status ?? "net"}` : ""}`); }
+        } else if (r < 0.72) {                                         // an answer arrives, possibly out of order
+          const served = c.pending().filter((q) => q.served);
+          if (served.length) { const q = served[Math.floor(rnd() * served.length)]; if (q.signal.aborted || q !== c.pending()[0]) stats.outOfOrder++; trace.push(`settle #${q.n}`); await c.settle(q); }
+        } else if (r < 0.75) {                                         // restart: connections and unanswered requests die; durable state stays
+          stats.restarts++;
+          trace.push("restart");
+          c.drop(); s.restart();
+          for (const q of c.unserved()) c.serve(q, netErr());
+          if (rnd() < 0.3) { s.prune(Math.floor(rnd() * 20)); trace.push(`prune floor=${s.floor}`); }
+        } else if (r < 0.79) { s.down = !s.down; trace.push(`down=${s.down}`); if (s.down) c.drop(); }
+        else if (r < 0.85) { const ms = [500, 1000, 2000, 5000, 30000][Math.floor(rnd() * 5)]; trace.push(`advance ${ms}`); await c.advance(ms); }
+        else if (r < 0.88) { trace.push("visible"); c.sync.retryNow(); }
+        else if (r < 0.94) { trace.push("older"); void c.sync.older().catch(() => undefined); }
+        else if (r < 0.96 && s.head > 0 && c.stream?.conn) {          // a stale copy of an earlier change (an old connection's straggler)
+          const ch = s.changes[Math.floor(rnd() * s.changes.length)];
+          if (ch) { const v = s.versions.get(ch.seq)!.get(ch.rev)!; c.stream.conn.queue.unshift({ id: String(ch.rev), event: ch.kind, data: JSON.stringify(v) }); trace.push(`stale ${ch.rev}`); }
+        } else if (r < 0.98 && c.stream?.conn) { c.stream.conn.queue.unshift({ event: "resync", data: "{}" }); stats.resyncs++; trace.push("resync"); }
+        else { await flush(); }
+        await flush();
+        if (authDeadAt === null && c.errors.some((e) => e instanceof ApiError && (e.status === 401 || e.status === 403))) authDeadAt = c.reqs.length;
+        if (authDeadAt === null && c.sync.stopped) authDeadAt = c.reqs.length;
+        check(`step ${step}`);
       }
+      if (authDeadAt !== null) {                                       // after a refusal: nothing is ever requested again
+        stats.auth++;
+        s.down = false;
+        for (let i = 0; i < 5; i++) { c.drop(); c.connect(); c.deliver(); c.sync.retryNow(); await c.advance(RETRY_CAP_MS); }
+        check("after auth");
+        continue;
+      }
+      // heal: the server is up and answers everything; the tab must converge to the server's state
+      s.down = false;
+      trace.push("heal");
+      for (let round = 0; round < 60; round++) {
+        c.connect();
+        c.deliver();
+        for (const q of c.pending()) await c.settle(q);
+        if (!c.sync.catchingUp && c.log.rev === s.head && c.stream?.conn && !c.stream.conn.queue.length && !c.pending().length) break;
+        c.sync.retryNow();
+        await c.advance(RETRY_CAP_MS);
+        check(`heal ${round}`);
+      }
+      const ctx = trace.slice(-30).join(" | ");
+      expect(c.sync.catchingUp, `converged: ${ctx}`).toBe(false);
+      expect(c.log.rev, `current: ${ctx}`).toBe(s.head);
+      check("healed");
+      if (s.rows.size) expect(c.seqs()[c.seqs().length - 1], `newest shown: ${ctx}`).toBe(s.maxSeq());
+      for (let i = 0; i < 20 && c.log.more; i++) { void c.sync.older(); for (const q of c.pending()) await c.settle(q); }
+      expect(c.seqs(), `everything reachable: ${ctx}`).toEqual(range(1, s.maxSeq()));
+      for (const m of c.log.messages) expect(m.rev, `newest copy of ${m.seq}: ${ctx}`).toBe(s.rows.get(m.seq)!.rev);
+      stats.converged++;
     }
-    // the run must actually have exercised the interesting cases
-    expect(resyncs).toBeGreaterThan(SEEDS);
-    expect(failed).toBeGreaterThan(SEEDS);
-    expect(superseded).toBeGreaterThan(SEEDS / 4);
-    expect(gaps).toBeGreaterThan(SEEDS);
-  });
+    expect(stats.converged + stats.auth).toBe(SEEDS);
+    expect(stats.converged).toBeGreaterThan(SEEDS / 2);
+    expect(stats.restarts).toBeGreaterThan(SEEDS);
+    expect(stats.outOfOrder).toBeGreaterThan(0);
+  }, 120_000);
 });

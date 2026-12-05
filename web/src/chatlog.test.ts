@@ -1,224 +1,94 @@
 import { describe, expect, it } from "vitest";
-import { ChatLog, mergeById } from "./chatlog";
+import { ChatLog, HIDDEN_MAX, type Change } from "./chatlog";
 import type { ChatMessage } from "./types";
 
-const msg = (id: number, text = `m${id}`, o: Partial<ChatMessage> = {}): ChatMessage => ({
-  id, ts: "2026-12-05 10:00:00", role: "bot", text, buttons: null, attach: null, reply_to: null, edited: false, ...o,
+const msg = (seq: number, rev = seq, text = `m${seq}`, o: Partial<ChatMessage> = {}): ChatMessage => ({
+  id: seq, seq, rev, ts: "2026-12-05 10:00:00", role: "bot", text, buttons: null, attach: null, reply_to: null, edited: false, ...o,
 });
-const ids = (l: ChatLog) => l.messages.map((m) => m.id);
+const rows = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => msg(a + i));
+const ids = (l: ChatLog) => l.messages.map((m) => m.seq);
+const created = (seq: number, rev = seq): Change => ({ rev, kind: "message", row: msg(seq, rev) });
+const edited = (seq: number, rev: number, text = `e${seq}.${rev}`): Change => ({ rev, kind: "edit", row: msg(seq, rev, text, { edited: true }) });
+const text = (l: ChatLog, seq: number) => l.messages.find((m) => m.seq === seq)?.text;
 
-describe("history load racing live events", () => {
-  it("keeps a live message that arrives while the history response is pending", () => {
+describe("ChatLog: a snapshot plus every later change in rev order", () => {
+  it("applies a change only when it continues the count: rev = lastRev + 1; older is a duplicate, newer is a gap (not applied)", () => {
     const log = new ChatLog();
-    log.beginLoad();
-    log.live({ id: "ab:5", event: "message", data: msg(5) });         // delivered before the history response came back
-    expect(ids(log)).toEqual([5]);                                     // shown at once
-    log.finishLoad({ messages: [msg(1), msg(2), msg(3), msg(4)], last: "ab:4" });   // the snapshot predates m5
-    expect(ids(log)).toEqual([1, 2, 3, 4, 5]);                         // the old code replaced the list here and lost m5
+    expect(log.applyChange(created(1))).toBe("gap");                  // no snapshot yet: nothing to continue
+    log.applySnapshot(rows(1, 10), 10, false);
+    expect(log.rev).toBe(10);
+    expect(log.applyChange(created(11))).toBe("applied");
+    expect(log.applyChange(created(11))).toBe("duplicate");
+    expect(log.applyChange(created(13))).toBe("gap");
+    expect(ids(log)).toEqual(rows(1, 11).map((m) => m.seq));          // 13 is not shown across the hole
+    expect(log.rev).toBe(11);
   });
 
-  it("does not duplicate a live message the snapshot already contains", () => {
+  it("a snapshot replaces the list and restarts the count from its head_rev (pages and changes from before it are gone)", () => {
     const log = new ChatLog();
-    log.beginLoad();
-    log.live({ id: "ab:5", event: "message", data: msg(5) });
-    log.finishLoad({ messages: [msg(3), msg(4), msg(5)], last: "ab:5" });
-    expect(ids(log)).toEqual([3, 4, 5]);
-  });
-
-  it("applies a live edit that is newer than the snapshot, and ignores one the snapshot already has", () => {
-    const log = new ChatLog();
-    log.beginLoad();
-    log.live({ id: "ab:6", event: "edit", data: { id: 4, text: "new" } });
-    log.finishLoad({ messages: [msg(4, "old", { buttons: [[["Yes", "y"]]] })], last: "ab:5" });
-    expect(log.messages[0]).toMatchObject({ text: "new", buttons: null, edited: true });
-
-    const log2 = new ChatLog();
-    log2.beginLoad();
-    log2.live({ id: "ab:6", event: "edit", data: { id: 4, text: "edited once" } });
-    log2.finishLoad({ messages: [msg(4, "edited once", { edited: true })], last: "ab:6" });      // snapshot is current to the edit
-    expect(log2.messages[0].text).toBe("edited once");
-  });
-
-  it("a resync reload discards the older pages already shown (it restarts from the snapshot) and keeps the live tail", () => {
-    const log = new ChatLog();
-    log.finishLoad({ messages: [msg(10), msg(11)], last: "ab:2" });
-    log.finishPage(log.beginPage(), { messages: [msg(7), msg(8), msg(9)], last: "ab:1" });                             // "load earlier"
-    expect(ids(log)).toEqual([7, 8, 9, 10, 11]);
-    log.beginLoad(true);                                               // the stream said resync (what production does)
-    log.live({ id: "ab:9", event: "message", data: msg(13) });
-    expect(ids(log)).toEqual([7, 8, 9, 10, 11]);                       // held back until the snapshot lands: no 11 -> 13 jump
-    log.finishLoad({ messages: [msg(10), msg(11), msg(12)], last: "ab:8" });
-    expect(ids(log)).toEqual([10, 11, 12, 13]);                        // 7-9 are gone (reachable through "load earlier"), 13 replayed on top
-  });
-
-  it("a replayed duplicate message does not undo a later edit", () => {
-    const log = new ChatLog();
-    log.finishLoad({ messages: [msg(1, "orig")], last: "ab:1" });
-    log.live({ id: "ab:2", event: "edit", data: { id: 1, text: "fixed" } });
-    log.live({ id: "ab:1", event: "message", data: msg(1, "orig") });
-    expect(log.messages[0].text).toBe("fixed");
-  });
-
-  it("mergeById sorts by id", () => {
-    expect(mergeById([msg(3)], [msg(1), msg(2)]).map((m) => m.id)).toEqual([1, 2, 3]);
-  });
-});
-
-describe("resync and pagination", () => {
-  const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => msg(a + i));
-
-  it("a resync restarts from the snapshot, so 'load earlier' continues from it (no unreachable gap)", () => {
-    const log = new ChatLog();
-    log.beginLoad();
-    log.finishLoad({ messages: range(1, 60), last: "ab:60" });
-    log.beginLoad(true);                                               // the cursor fell out of the ring
-    log.finishLoad({ messages: range(101, 160), last: "ab:160" });
-    expect(ids(log)[0]).toBe(101);
-    expect(ids(log).length).toBe(60);                                  // no 60 -> 101 jump
-    const t = log.beginPage();                                         // "load earlier" asks before=101
-    expect(log.finishPage(t, { messages: range(41, 100), last: "ab:160" })).toBe(true);
+    log.applySnapshot(rows(101, 160), 160, true);
+    expect(log.applyPage(rows(41, 100), log.gen, true)).toBe(true);
     expect(ids(log)[0]).toBe(41);
-    expect(ids(log).slice(55, 65)).toEqual([96, 97, 98, 99, 100, 101, 102, 103, 104, 105]);
+    const gen = log.gen;
+    log.applySnapshot(rows(241, 300), 300, true);
+    expect(ids(log)).toEqual(rows(241, 300).map((m) => m.seq));
+    expect(log.rev).toBe(300);
+    expect(log.applyPage(rows(1, 40), gen, false)).toBe(false);       // requested under the earlier snapshot: it would not adjoin the list
+    expect(ids(log)[0]).toBe(241);
   });
 
-  it("drops an older page requested before a resync", () => {
+  it("an edit applies by max(rev): an older copy can never overwrite a newer one", () => {
     const log = new ChatLog();
-    log.beginLoad();
-    log.finishLoad({ messages: range(61, 120), last: "ab:120" });
-    const t = log.beginPage();
-    log.beginLoad(true);
-    log.finishLoad({ messages: range(201, 260), last: "ab:260" });
-    expect(log.finishPage(t, { messages: range(1, 60), last: "ab:120" })).toBe(false);
-    expect(ids(log)[0]).toBe(201);
+    log.applySnapshot([msg(1), msg(2, 7, "e2.7", { edited: true })], 7, false);   // row 2 is newer than... itself at rev 5
+    expect(log.applyChange(edited(1, 8))).toBe("applied");
+    expect(text(log, 1)).toBe("e1.8");
+    // a replayed change carries the row as it is now (rev 10), later changes of that row then change nothing
+    expect(log.applyChange({ rev: 9, kind: "edit", row: msg(1, 10, "e1.10", { edited: true }) })).toBe("applied");
+    expect(log.applyChange({ rev: 10, kind: "edit", row: msg(1, 10, "e1.10", { edited: true }) })).toBe("applied");
+    expect(text(log, 1)).toBe("e1.10");
+    // a page with an older copy of a shown row does not bring it back
+    expect(log.applyPage([msg(1, 3, "stale")], log.gen, false)).toBe(true);
+    expect(text(log, 1)).toBe("e1.10");
   });
 
-  it("a delayed older page cannot show stale text after a live edit", () => {
+  it("an edit of a row older than the oldest shown is counted but not shown; Load earlier brings the current copy", () => {
     const log = new ChatLog();
-    log.beginLoad();
-    log.finishLoad({ messages: range(61, 120), last: "ab:120" });
-    const t = log.beginPage();
-    log.live({ id: "ab:121", event: "edit", data: { id: 70, text: "new" } });     // a shown row, edited meanwhile
-    log.live({ id: "ab:122", event: "edit", data: { id: 30, text: "newer" } });   // a row the page is about to bring in
-    log.finishPage(t, { messages: [msg(30, "old30"), msg(70, "old70")], last: "ab:120" });
-    const by = (i: number) => log.messages.find((m) => m.id === i)!.text;
-    expect(by(70)).toBe("new");
-    expect(by(30)).toBe("newer");
-  });
-});
-
-describe("review blockers: overlapping resyncs and overlapping older-page requests", () => {
-  const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => msg(a + i));
-  const text = (l: ChatLog, id: number) => l.messages.find((m) => m.id === id)?.text;
-
-  it("an older resync response delivered after a newer one is discarded, so there is no 160 -> 261 gap", () => {
-    const log = new ChatLog();
-    log.finishLoad({ messages: range(1, 60), last: "ab:60" });
-    const r1 = log.beginLoad(true);                                    // resync 1: its snapshot (101-160) is delayed
-    const r2 = log.beginLoad(true);                                    // resync 2: snapshot 201-260
-    log.finishLoad({ messages: range(201, 260), last: "ab:260" }, r2);
-    log.finishLoad({ messages: range(101, 160), last: "ab:160" }, r1); // the first response finally arrives (stale)
-    log.live({ id: "ab:261", event: "message", data: msg(261) });
-    expect(ids(log)).toEqual(Array.from({ length: 61 }, (_, i) => 201 + i));   // 201..261, nothing from 101-160, no jump
-    // "Load earlier" asks before=201 (the first row shown): nothing between it and the next row is unreachable
-    expect(ids(log)[0]).toBe(201);
+    log.applySnapshot(rows(51, 60), 60, true);
+    expect(log.applyChange(edited(5, 61))).toBe("applied");
+    expect(ids(log)[0]).toBe(51);
+    log.applyPage([...rows(41, 50)], log.gen, true);
+    expect(ids(log)).toEqual(rows(41, 60).map((m) => m.seq));
   });
 
-  it("a stale resync response does not consume or clear the live events buffered for the latest one", () => {
+  it("a page served before an edit of one of its rows, arriving after the edit was counted, shows the edited copy", () => {
     const log = new ChatLog();
-    log.finishLoad({ messages: range(1, 60), last: "ab:60" });
-    const r1 = log.beginLoad(true);
-    const r2 = log.beginLoad(true);
-    log.live({ id: "ab:261", event: "message", data: msg(261) });      // arrives while both are in flight
-    expect(log.finishLoad({ messages: range(101, 160), last: "ab:160" }, r1)).toBe(false);
-    expect(log.finishLoad({ messages: range(201, 260), last: "ab:260" }, r2)).toBe(true);
-    expect(ids(log)).toEqual(Array.from({ length: 61 }, (_, i) => 201 + i));
+    log.applySnapshot(rows(51, 60), 60, true);
+    const gen = log.gen;                                               // Load earlier asks for the rows before 51 ...
+    const page = rows(41, 50);                                         // ... and the server answers them as of rev 60
+    expect(log.applyChange(edited(45, 61, "newer"))).toBe("applied");  // then 45 is edited: counted, not shown yet
+    expect(log.applyPage(page, gen, true)).toBe(true);
+    expect(text(log, 45)).toBe("newer");
+    expect(log.applyPage([msg(45)], log.gen, true)).toBe(true);        // remembered only until shown; the shown copy still wins by rev
+    expect(text(log, 45)).toBe("newer");
   });
 
-  it("a newer resync that fails never makes the older one eligible again (the blocker: 160 -> 261 with 161-260 unreachable)", () => {
+  it("remembers at most HIDDEN_MAX unshown rows: one more is a gap (the caller catches up), and a snapshot forgets them", () => {
     const log = new ChatLog();
-    log.finishLoad({ messages: range(1, 60), last: "ab:60" });
-    const r1 = log.beginLoad(true);                                    // snapshot of 101-160, delayed
-    const r2 = log.beginLoad(true);                                    // 161-260 were missed: a second resync
-    log.abortLoad(r2);                                                 // HTTP 503
-    expect(log.finishLoad({ messages: range(101, 160), last: "ab:160" }, r1)).toBe(false);   // superseded for good
-    log.live({ id: "ab:261", event: "message", data: msg(261) });
-    expect(ids(log)).toEqual(range(1, 60).map((m) => m.id));            // still the old contiguous rows: 261 is held back, nothing jumps
-    expect(log.gap).toBe(true);
-    const r3 = log.beginLoad(true);                                    // the retry
-    expect(log.finishLoad({ messages: range(201, 260), last: "ab:260" }, r3)).toBe(true);
-    expect(log.gap).toBe(false);
-    expect(ids(log)).toEqual(Array.from({ length: 61 }, (_, i) => 201 + i));   // the snapshot, plus the buffered live row 261
+    log.applySnapshot(rows(5001, 5010), 5010, true);
+    let rev = 5010;
+    for (let seq = 1; seq <= HIDDEN_MAX; seq++) expect(log.applyChange(edited(seq, ++rev))).toBe("applied");
+    expect(log.applyChange(edited(1, ++rev))).toBe("applied");         // the same row again: no new entry
+    expect(log.applyChange(edited(HIDDEN_MAX + 1, rev + 1))).toBe("gap");
+    expect(log.rev).toBe(rev);                                         // not counted
+    log.applySnapshot(rows(5001, 5010), rev + 1, true);
+    expect(log.applyChange(edited(HIDDEN_MAX + 1, rev + 2))).toBe("applied");
   });
 
-  it("a failed resync keeps the gap open, holds live messages back, and the retry replays them", () => {
+  it("an empty snapshot then new messages", () => {
     const log = new ChatLog();
-    log.finishLoad({ messages: range(1, 60), last: "ab:60" });
-    log.abortLoad(log.beginLoad(true));
-    expect(log.gap).toBe(true);
-    log.live({ id: "ab:261", event: "message", data: msg(261) });
-    log.live({ id: "ab:262", event: "edit", data: { id: 5, text: "e5" } });   // an edit of a shown row applies at once
-    expect(ids(log).includes(261)).toBe(false);
-    expect(text(log, 5)).toBe("e5");
-    expect(log.finishLoad({ messages: range(1, 60), last: "ab:60" })).toBe(false);   // nothing in flight: a tokenless response is not applicable either
-    const t = log.beginLoad();                                         // even a plain load begun in the gap is a resync
-    log.finishLoad({ messages: range(201, 260), last: "ab:260" }, t);
-    expect(ids(log)[0]).toBe(201);
-    expect(ids(log).at(-1)).toBe(261);
-    expect(log.gap).toBe(false);
-  });
-
-  it("an older page that lands while the gap is open is dropped (replaying the held-back live rows would show them across the hole)", () => {
-    const log = new ChatLog();
-    log.finishLoad({ messages: range(61, 120), last: "ab:120" });
-    const p = log.beginPage();
-    log.beginLoad(true);
-    log.live({ id: "ab:300", event: "message", data: msg(300) });
-    expect(log.finishPage(p, { messages: range(1, 60), last: "ab:120" })).toBe(false);
-    expect(ids(log).includes(300)).toBe(false);
-  });
-
-  it("a live edit survives when the second of two 'load earlier' requests starts after it (and the first response predates the edit)", () => {
-    const log = new ChatLog();
-    log.finishLoad({ messages: range(61, 120), last: "ab:120" });
-    const p1 = log.beginPage();                                        // first click, response held
-    log.live({ id: "ab:121", event: "edit", data: { id: 30, text: "edited" } });
-    const p2 = log.beginPage();                                        // second click
-    const edited = range(1, 60).map((m) => (m.id === 30 ? msg(30, "edited", { edited: true }) : m));
-    log.finishPage(p1, { messages: range(1, 60), last: "ab:120" });    // predates the edit
-    log.finishPage(p2, { messages: edited, last: "ab:121" });          // contains the edit
-    expect(text(log, 30)).toBe("edited");
-    expect(log.messages.find((m) => m.id === 30)!.edited).toBe(true);
-  });
-
-  it("the second request's response also wins when no live event was seen: the newest copy of a row is kept", () => {
-    const log = new ChatLog();
-    log.finishLoad({ messages: range(61, 120), last: "ab:120" });
-    const p1 = log.beginPage();
-    const p2 = log.beginPage();
-    const edited = range(1, 60).map((m) => (m.id === 30 ? msg(30, "edited", { edited: true }) : m));
-    log.finishPage(p1, { messages: range(1, 60), last: "ab:120" });
-    log.finishPage(p2, { messages: edited, last: "ab:121" });
-    expect(text(log, 30)).toBe("edited");
-  });
-
-  it("an older page response delivered after a newer one cannot bring a stale copy back", () => {
-    const log = new ChatLog();
-    log.finishLoad({ messages: range(61, 120), last: "ab:120" });
-    const p1 = log.beginPage();
-    const p2 = log.beginPage();
-    const edited = range(1, 60).map((m) => (m.id === 30 ? msg(30, "edited", { edited: true }) : m));
-    log.finishPage(p2, { messages: edited, last: "ab:121" });
-    log.finishPage(p1, { messages: range(1, 60), last: "ab:120" });
-    expect(text(log, 30)).toBe("edited");
-  });
-
-  it("pageBusy reports an older-page request in flight until it finishes or is aborted", () => {
-    const log = new ChatLog();
-    log.finishLoad({ messages: range(61, 120), last: "ab:120" });
-    expect(log.pageBusy).toBe(false);
-    const p = log.beginPage();
-    expect(log.pageBusy).toBe(true);
-    log.abortPage(p);
-    expect(log.pageBusy).toBe(false);
+    log.applySnapshot([], 0, false);
+    expect(log.applyChange(created(1))).toBe("applied");
+    expect(log.applyChange(created(2))).toBe("applied");
+    expect(ids(log)).toEqual([1, 2]);
   });
 });

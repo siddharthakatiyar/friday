@@ -1,18 +1,21 @@
 """The web UI's event stream: one in-process hub that the `web` chat adapter and the portal's watcher publish to, and every open
 browser tab (a Server-Sent Events connection) subscribes to.
 
-Every published event gets an id `<epoch>:<n>` (the epoch changes with each process start) and is kept in a small ring, so a tab that
-reconnects with `Last-Event-ID` gets what it missed. If the id is too old or from another process, it gets a single `resync` event
-and reloads its history instead. Events carry only data the owner may see; the portal authenticates the connection."""
+Chat changes (a new message, an edit) are durable: each one is a row of the database's change log (db.chat_changes) with a global,
+gap-free counter `rev`, and the hub only fans them out. Their SSE event id is that rev. A tab that reconnects passes the last rev it applied
+and the portal replays every later change from the database (friday/web/webui.py), so neither a dropped connection nor a restart of this
+process loses one; when it cannot (the rev is unknown or too old) it says `resync` and the tab reloads its history.
+
+Everything else (typing, toasts, task-list changes) is ephemeral: no id, never replayed. `epoch` (per process) is only a hint for the
+tabs; correctness comes from rev. Events carry only data the owner may see; the portal authenticates the connection.
+"""
 from __future__ import annotations
 
 import asyncio
 import secrets
-from collections import deque
 from typing import Any
 
-RING = 500          # events kept for resume
-QUEUE = 1000        # a tab that falls this far behind is dropped; it reconnects and resumes
+QUEUE = 1000        # a tab that falls this far behind is dropped; it reconnects and resumes from the database
 
 
 class Sub:
@@ -24,47 +27,27 @@ class Sub:
 
 
 class Hub:
-    def __init__(self, ring: int = RING) -> None:
+    def __init__(self) -> None:
         self.epoch = secrets.token_hex(3)
-        self.seq = 0
-        self.ring: deque[dict] = deque(maxlen=ring)
         self.subs: set[Sub] = set()
+        self.published_rev: int | None = None           # the newest chat change fanned out (webchat publishes the change log in order)
 
-    def publish(self, event: str, data: Any) -> str:
-        self.seq += 1
-        ev = {"id": f"{self.epoch}:{self.seq}", "event": event, "data": data}
-        self.ring.append(ev)
+    def publish(self, event: str, data: Any, rev: int | None = None) -> dict:
+        """Fan an event out to every tab. `rev`: the change counter of a durable chat change (its SSE id); None for ephemeral events."""
+        ev = {"id": str(rev) if rev is not None else None, "rev": rev, "event": event, "data": data}
         for s in list(self.subs):
             try:
                 s.q.put_nowait(ev)
             except asyncio.QueueFull:
                 s.dead = True
                 self.subs.discard(s)
-        return ev["id"]
+        return ev
 
-    def _after(self, last: str | None) -> list[dict] | None:
-        """Events after `last`; None means "cannot resume" (other process, or older than the ring)."""
-        epoch, _, n = (last or "").partition(":")
-        if epoch != self.epoch or not n.isdigit():
-            return None
-        n = int(n)
-        if n > self.seq:
-            return None
-        if n == self.seq:
-            return []
-        if self.ring and int(self.ring[0]["id"].split(":")[1]) > n + 1:
-            return None                                  # fell out of the ring
-        return [e for e in self.ring if int(e["id"].split(":")[1]) > n]
-
-    def subscribe(self, last_id: str | None = None) -> tuple[Sub, list[dict]]:
-        """A new subscriber and its backlog: the missed events, a `resync` marker, or nothing (a fresh connection)."""
+    def subscribe(self) -> Sub:
+        """A new subscriber: it gets everything published from now on (its backlog, if any, comes from the database)."""
         sub = Sub()
-        backlog: list[dict] = []
-        if last_id:
-            missed = self._after(last_id)
-            backlog = missed if missed is not None else [{"id": f"{self.epoch}:{self.seq}", "event": "resync", "data": {}}]
         self.subs.add(sub)
-        return sub, backlog
+        return sub
 
     def unsubscribe(self, sub: Sub) -> None:
         self.subs.discard(sub)

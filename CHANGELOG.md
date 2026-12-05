@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   build committed in `friday/web/static/`, no CDN): the central chat pinned above the tasks grouped as Needs you / In progress / Queued / Settled, a task
   view (header with repo, branch, PR, CI and review state; timeline of events, the bot's messages and the redacted agent transcript; the `/api/act`
   actions; a reply box that routes to the task), safe markdown, buttons, drag/drop/paste files, voice-note recording, light and dark themes. One
-  Server-Sent Events stream (`/api/web/events`, resumable with `Last-Event-ID`) replaces polling. Auth: `friday ui [--open]` prints a one-time login
+  Server-Sent Events stream (`/api/web/events`, resumable from a durable change counter: `?since_rev=` replays missed chat changes from the database, also across restarts) replaces polling. Auth: `friday ui [--open]` prints a one-time login
   link that trades for a session token the page keeps in `localStorage` and sends as `Authorization: Bearer` (not a cookie: cookies are shared by every
   port on 127.0.0.1), bound to the signing-key generation so rotating `state/portal.token` revokes every session; login-ticket redemptions are
   persisted (`web_tickets`); open event streams end on sign-out, expiry or rotation and drop a client that stops reading; the history load merges

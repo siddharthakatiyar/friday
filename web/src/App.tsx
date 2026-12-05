@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, setOnAuthLost } from "./api";
+import { api, ApiError, authRefused, setOnAuthLost } from "./api";
 import { ChatLog } from "./chatlog";
 import { ChatView } from "./ChatView";
 import { HistorySync } from "./historysync";
 import { Login, ticketFrom } from "./Login";
 import { clearToken, getToken, setToken } from "./session";
+import { signOut as runSignOut } from "./signout";
 import { startStream } from "./sse";
 import { Sidebar } from "./Sidebar";
 import { TaskView } from "./TaskView";
@@ -76,12 +77,15 @@ export function App() {
   const go = useCallback((r: Route) => { location.hash = hashOf(r); }, []);
   useEffect(() => { if (route.kind === "chat") setUnread(0); }, [route, messages.length]);
 
-  const log = useRef(new ChatLog());
   const sync = useRef<HistorySync | null>(null);
+  const signingOut = useRef(false);
   const loadOlder = useCallback(async () => { await sync.current?.older(); }, []);
 
-  // The server refused the session (signed out elsewhere, expired, key rotated): back to the sign-in page.
+  // The server refused the session (signed out elsewhere, expired, key rotated): back to the sign-in page. Only ever for the CURRENT session:
+  // api.ts and sse.ts tag every request with the token generation it was sent under and call this only if that is still the current one.
   const authLost = useCallback(() => {
+    sync.current?.stop();
+    sync.current = null;
     clearToken();
     setMe(null);
     setState(null);
@@ -91,55 +95,47 @@ export function App() {
   }, []);
   useEffect(() => { setOnAuthLost(authLost); }, [authLost]);
 
-  // History first (a snapshot with the event id it is current to), then ONE event stream that resumes from that id: chat, edits, typing, task
-  // changes. Live events are merged by message id and kept while a history load is in flight, so none is lost to the race (chatlog.ts).
+  // The chat: one HistorySync per session owns the history requests and the ONE event stream (chat changes, typing, task changes). It shows a
+  // snapshot plus every later change in the server's rev order, detects a gap by rev and catches up with a fresh snapshot and a replay from
+  // the server's database (historysync.ts, chatlog.ts).
   useEffect(() => {
     if (!me) return;
-    const chat = (log.current = new ChatLog());
-    let stream: { stop: () => void } | null = null;
+    signingOut.current = false;
+    const chat = new ChatLog();
     let dead = false;
-    const publish = () => setMessages(chat.messages);
-    // One HistorySync owns every history request: a superseded response is never applied, and a failed one is retried with backoff (a resync
-    // that failed leaves the chat in a catching-up state, live messages held back, until a snapshot lands; historysync.ts).
     const hs = (sync.current = new HistorySync({
       log: chat,
-      fetchHistory: (before) => api.history(before),
+      fetchHistory: (before, signal) => api.history(before, signal),
+      openStream: (hooks) => startStream({
+        url: "/api/web/events", token: getToken, since: hooks.since, onAuthLost: authRefused,
+        onOpen: hooks.onOpen, onDrop: hooks.onDrop, onEvent: hooks.onEvent,
+      }),
       after: (fn, ms) => { const t = window.setTimeout(fn, ms); return () => window.clearTimeout(t); },
-      onSnapshot: (h) => { setMore(h.more); publish(); },
-      onPage: (h) => { setMore(h.more); publish(); },
-      onGap: setCatchingUp,
+      now: () => Date.now(),
+      onUpdate: () => { setMessages(chat.messages); setMore(chat.more); setCatchingUp(hs.catchingUp); },
+      onApplied: (c) => {
+        if (c.kind !== "message") return;
+        setLastMsg(c.row.id);
+        if (c.row.role === "bot") { setTypingAt(0); if (routeRef.current.kind !== "chat") setUnread((n) => n + 1); }
+      },
+      onLive: setLive,
+      onEvent: (ev) => {
+        let data: unknown;
+        try { data = JSON.parse(ev.data); } catch { return; }
+        switch (ev.event) {
+          case "tasks": setState(data as State); break;
+          case "typing": setTypingAt((data as { at: number }).at ? Date.now() : 0); break;
+          case "toast": notify((data as { text: string }).text); break;
+        }
+      },
       onError: (e, attempt) => { if (attempt === 1 && !dead) notify(errText(e), "error"); },
     }));
+    setCatchingUp(true);
     const onVisible = () => { if (document.visibilityState === "visible") hs.retryNow(); };
     document.addEventListener("visibilitychange", onVisible);
-    void (async () => {
-      const last = await hs.start();
-      if (dead) return;
-      stream = startStream({
-        url: "/api/web/events", token: getToken, lastId: last, onAuthLost: authLost,
-        onOpen: () => { setLive(true); hs.retryNow(); }, onDrop: () => setLive(false),
-        onEvent: (ev) => {
-          const data = JSON.parse(ev.data) as unknown;
-          switch (ev.event) {
-            case "tasks": setState(data as State); break;
-            case "message": {
-              const m = data as ChatMessage;
-              chat.live({ id: ev.id, event: "message", data: m });
-              publish();
-              setLastMsg(m.id);
-              if (m.role === "bot") { setTypingAt(0); if (routeRef.current.kind !== "chat") setUnread((n) => n + 1); }
-              break;
-            }
-            case "edit": chat.live({ id: ev.id, event: "edit", data }); publish(); break;
-            case "typing": setTypingAt((data as { at: number }).at ? Date.now() : 0); break;
-            case "toast": notify((data as { text: string }).text); break;
-            case "resync": void hs.start(true); void api.state().then(setState).catch(() => undefined); break;
-          }
-        },
-      });
-    })();
-    return () => { dead = true; stream?.stop(); hs.stop(); document.removeEventListener("visibilitychange", onVisible); };
-  }, [me, notify, authLost]);
+    hs.start();
+    return () => { dead = true; hs.stop(); if (sync.current === hs) sync.current = null; document.removeEventListener("visibilitychange", onVisible); };
+  }, [me, notify]);
 
   useEffect(() => { const h = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(h); }, []);
   const thinking = (typingAt > 0 && now - typingAt < THINK_MS) || state?.bot.teammate === "thinking";
@@ -153,9 +149,12 @@ export function App() {
   async function pause() {
     try { const r = await api.act(state?.bot.paused ? "unpause" : "pause"); notify(r.message); } catch (e) { notify(errText(e), "error"); }
   }
-  async function signOut() {
-    try { await api.logout(); } catch { /* already gone */ }
-    authLost();
+  function signOut() {
+    return runSignOut(signingOut, {
+      stopSync: () => { sync.current?.stop(); sync.current = null; setLive(false); },   // before the logout request settles (signout.ts)
+      logout: api.logout,
+      done: authLost,
+    });
   }
 
   if (booting) return <div className="boot">Loading…</div>;

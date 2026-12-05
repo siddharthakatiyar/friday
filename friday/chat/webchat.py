@@ -2,8 +2,9 @@
 care which one it talks to. The UI itself is served by the portal (friday/web/webui.py), which authenticates every request and calls the
 `feed_*` methods below; this adapter turns them into Telegram-shaped updates (`message` / `callback_query`) that `Bot.poll` reads.
 
-Output goes into the SQLite chat log (db.chat_log) first, so the history survives a reload or restart, and then onto the event hub that
-every open tab listens to. Message ids are ints (CHAT_ID_BASE + the log row), so msg_map, ask_msgs, edit and reply routing work unchanged.
+Output goes into the SQLite chat log (db.chat_log) first, together with a row of its durable change log (db.chat_changes, counter `rev`), so
+the history and every change survive a reload or restart; then the change log is fanned out, in rev order, to the event hub that every open
+tab listens to. Message ids are ints (CHAT_ID_BASE + the log row), so msg_map, ask_msgs, edit and reply routing work unchanged.
 Files the owner attaches are saved under generated names in state/web/files and handed to the bot by an opaque token (`download_file`
 copies them into the inbox, where on_photo / on_document take over exactly as for Slack and Telegram)."""
 from __future__ import annotations
@@ -22,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from friday import config
-from friday.db import CHAT_ID_BASE, CHAT_TEXT_MAX
+from friday.db import CHAT_CHANGES_KEEP, CHAT_ID_BASE, CHAT_TEXT_MAX
 from friday.web.hub import hub_of
 
 log = logging.getLogger("workbot")
@@ -71,6 +72,8 @@ class WebChat:
         self.bot = bot
         self.chat_id = config.CHAT_ID or 1               # the id every fed update carries; Bot.poll compares against it
         self.hub = hub_of(bot)
+        if self.hub.published_rev is None:               # changes from before this process were never live: tabs load them as history
+            self.hub.published_rev = bot.store.chat_head_rev()
         self.q: asyncio.Queue = asyncio.Queue()
         self.uid = 0
         self.files_dir: Path = config.STATE_DIR / "web" / "files"     # tests point this at a temp dir
@@ -110,6 +113,7 @@ class WebChat:
                 if p is not None:
                     p.unlink(missing_ok=True)
                     n += 1
+            self._publish()                              # the expired rows are edits: open tabs drop the file links
         return n
 
     def purge_files(self, now: float | None = None) -> int:
@@ -137,10 +141,18 @@ class WebChat:
                 pass
         return out
 
-    def _publish_message(self, mid: int, row: dict | None = None) -> None:
-        row = row or self.store.chat_get(mid)
-        if row:
-            self.hub.publish("message", row)
+    def _publish(self) -> None:
+        """Fan out, in rev order, every chat change the log has that the tabs have not been sent yet. The live stream is thus exactly the
+        durable change log (db.chat_changes): same order, same revs, nothing published that a replay would not also deliver."""
+        hub, st = self.hub, self.store
+        since = hub.published_rev if hub.published_rev is not None else st.chat_head_rev()
+        changes = st.chat_changes_since(since, CHAT_CHANGES_KEEP)
+        if changes is None:                              # cannot happen in one process; tabs see the hole in the revs and reload
+            hub.published_rev = st.chat_head_rev()
+            return
+        for c in changes:
+            hub.publish(c["kind"], c["row"], rev=c["rev"])
+            hub.published_rev = c["rev"]
 
     # ── output (the Telegram interface) ──
     async def send_ids(self, text: str, buttons: list[list[tuple[str, str]]] | None = None) -> list[int]:
@@ -151,7 +163,7 @@ class WebChat:
             last = i == len(parts) - 1
             mid = self.store.chat_add("bot", part, [[list(b) for b in row] for row in buttons] if buttons and last else None)
             ids.append(mid)
-            self._publish_message(mid)
+            self._publish()
         return ids
 
     async def send(self, text: str, buttons: list[list[tuple[str, str]]] | None = None) -> int | None:
@@ -169,7 +181,7 @@ class WebChat:
             attach = {"kind": "image" if img else "file", "name": clean_name(path.name), "file": token, "size": dest.stat().st_size,
                       "mime": img or mimetypes.guess_type(path.name)[0] or "application/octet-stream"}
             mid = self.store.chat_add("bot", caption or "", attach=attach)
-            self._publish_message(mid)
+            self._publish()
             return mid
         except OSError as e:
             log.warning("web chat file send: %s", type(e).__name__)
@@ -184,7 +196,7 @@ class WebChat:
     async def edit(self, message_id: int, text: str) -> None:
         """Replace a message's text and drop its buttons (what the bot relies on after a tap)."""
         if self.store.chat_edit(message_id, text):
-            self.hub.publish("edit", {"id": message_id, "text": (text or "")[:CHAT_TEXT_MAX], "buttons": None})
+            self._publish()
 
     async def typing(self, origin: dict | None = None) -> None:
         """The tab shows "thinking…" for a few seconds after each ping (the teammate pings every 4 s while it works)."""
@@ -230,7 +242,7 @@ class WebChat:
         """The owner typed `text` (optionally replying to message `reply_to`). Returns its message id."""
         reply_to = reply_to if reply_to and self.store.chat_get(reply_to) else None
         mid = self.store.chat_add("user", text, reply_to=reply_to)
-        self._publish_message(mid)
+        self._publish()
         self.q.put_nowait({"update_id": self._next(), "message": {**self._message(mid, reply_to), "text": text}})
         return mid
 
@@ -266,7 +278,7 @@ class WebChat:
         reply_to = reply_to if reply_to and self.store.chat_get(reply_to) else None
         mid = self.store.chat_add("user", caption, attach={"kind": "audio" if voice else "image" if img else "file", "name": name,
                                                            "file": token, "size": size, "mime": mime}, reply_to=reply_to)
-        self._publish_message(mid)
+        self._publish()
         m = self._message(mid, reply_to)
         if voice:
             m["voice"] = {"file_id": token, "mime_type": mime, "file_size": size}

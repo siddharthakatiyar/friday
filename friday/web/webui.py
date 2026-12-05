@@ -4,11 +4,12 @@
   POST /api/web/login           {ticket}    trade a one-time login link ticket for a session token (returned in the body, never a cookie)
   POST /api/web/logout
   GET  /api/web/me              who am I + limits
-  GET  /api/web/events          Server-Sent Events: chat messages, edits, typing, task changes (resume with Last-Event-ID)
+  GET  /api/web/events?since_rev=N   Server-Sent Events: chat messages and edits (event id = their rev), typing, task changes
   GET  /api/web/state           tasks (light rows) and what needs the owner
   GET  /api/web/task?id=X       one task: header, PR state, events, the bot's messages about it
   GET  /api/web/trace?id=X&since=N   the redacted transcript of what the agent is doing (claudetrace)
-  GET  /api/web/history?before=&limit=   the central chat's messages + `last`, the event id to resume the stream from;  GET /api/web/file?id=M   an attachment
+  GET  /api/web/history?before_seq=&limit=   the central chat's messages + `head_rev`, the change counter the snapshot is current to
+  GET  /api/web/file?id=M       an attachment
   POST /api/web/send {text, reply_to?} | /reply {task, text} | /click {message_id, data} | /act {task, action}
   POST /api/web/upload?name=&mime=&caption=&reply_to=   raw body = the file;  /api/web/audio?mime=   raw body = a voice note
 
@@ -21,7 +22,18 @@ The event stream is a `fetch` stream (EventSource cannot send headers), so it au
 Every /api/web/* call except login needs the bearer token. The Host check (DNS rebinding) is the portal's and runs first. A session is
 bound to the portal signing key generation (a fingerprint of state/portal.token): rotate the key and every session, ticket and open event
 stream stops working. Open streams are tied to their session and end on sign-out, expiry or revocation. Authentication lives in
-`WebUI.authenticate` and nowhere else, so a multi-user sign-in (OIDC) replaces that one function later."""
+`WebUI.authenticate` and nowhere else, so a multi-user sign-in (OIDC) replaces that one function later.
+
+History sync is server-authoritative (db.Store's chat_log section): every message has a durable `seq` (its id, the page key: before_seq) and
+the `rev` of its latest change; every change has a durable, gap-free `rev`. /history answers rows + `head_rev`, read before the rows, so the
+rows are at least as new as it. The stream's events carry their rev as the SSE id; a tab connects with since_rev = the last rev it applied
+(on its first connect: the snapshot's head_rev) and gets every later change replayed from the database, in order, then live ones, or a
+single `resync` event when that is impossible (since_rev unknown, older than the change log keeps, or too far behind). Each stream starts
+with `hello` {epoch, head_rev, since_rev}: the since_rev the server is resuming from (null: none, nothing replayed). The tab detects a hole
+by rev (web/src/historysync.ts) instead of guessing.
+
+Shutdown (Portal.stop): the listener closes first, a stream request that still arrives gets 503, every open stream is ended, also one that
+opened meanwhile, and whatever has not closed within STOP_GRACE is cut."""
 from __future__ import annotations
 
 import asyncio
@@ -51,6 +63,9 @@ TICKET_TTL = 300
 STATIC = Path(__file__).resolve().parent / "static"
 UPLOAD_PATHS = ("/api/web/upload", "/api/web/audio")
 STOP_GRACE = 1.0                  # on shutdown, how long open streams get to say goodbye before their connections are cut
+STOP_CUT_WAIT = 0.5                 # ... and how long stop() then waits for the cut connections to report closed
+STOP_POLL = 0.02
+REPLAY_MAX = 1000                   # a tab further behind than this many changes gets `resync` (one snapshot is cheaper than the replay)
 DRAIN_TIMEOUT = 10.0                # a client that cannot take what we write within this long is dropped (it reconnects and resumes)
 REPLAY_CHUNK = 50                   # events written per drain while replaying a backlog
 CHECK_EVERY = 5.0                   # an open stream re-checks its session this often (and on the sign-out signal)
@@ -216,8 +231,9 @@ def task_detail(bot: Any, row: Any) -> dict:
 class EventStream:
     """An open Server-Sent Events response, bound to the session that opened it. Portal._client calls `stream` instead of writing a finished body."""
 
-    def __init__(self, ui: "WebUI", sub: Any, backlog: list[dict], first: dict, sid: str = "") -> None:
+    def __init__(self, ui: "WebUI", sub: Any, backlog: list[dict], first: dict, sid: str = "", rev: int | None = None) -> None:
         self.ui, self.sub, self.backlog, self.first, self.sid = ui, sub, backlog, first, sid
+        self.rev = rev                                        # the newest chat change this tab has been sent (live ones at or below it are duplicates)
         self.writer: Any = None
         self.done = asyncio.Event()                           # the handler has finished
         self.closed = asyncio.Event()                         # ... and the connection is really closed (the socket can still be flushing after `done`)
@@ -270,6 +286,10 @@ class EventStream:
         self.writer = writer
         gone = asyncio.ensure_future(reader.read(1))            # EOF: the tab went away (watched from the start, also while the backlog is written)
         try:
+            if self.ui.stopping:                                # accepted before the portal began to stop: refuse, never start streaming
+                writer.write(self.ui._json(503, {"error": "shutting down"}))
+                await self._flush(writer)
+                return
             writer.write((f"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\n"
                           f"X-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: close\r\n{HARDEN}\r\nretry: 2000\n\n").encode())
             frames = [*self.backlog, self.first]
@@ -289,8 +309,12 @@ class EventStream:
                     ev = getter.result()
                     if ev is None or self.sub.dead or not self.ui.session_ok(self.sid):     # the session may have ended while we waited
                         break
-                    writer.write(self.frame(ev))
-                    last = time.monotonic()
+                    rev = ev.get("rev")
+                    if rev is None or self.rev is None or rev > self.rev:                # a change the replay already carried is not sent twice
+                        if rev is not None:
+                            self.rev = rev
+                        writer.write(self.frame(ev))
+                        last = time.monotonic()
                 else:
                     getter.cancel()
                     if gone.done():
@@ -325,6 +349,7 @@ class WebUI:
         self._last = ""
         self.streams: set[EventStream] = set()
         self.lingering: set[EventStream] = set()          # handler finished, socket possibly still flushing
+        self.stopping = False                             # stop() began: new streams are refused
 
     # ── auth: the one place that decides who the caller is ──
     @property
@@ -503,17 +528,39 @@ class WebUI:
         if path == "/api/web/trace":
             return self._json(200, self.portal.trace_api(q))
         if path == "/api/web/history":
-            before = int(arg("before")) if arg("before").isdigit() else None
+            b = arg("before_seq") or arg("before")
+            before = int(b) if b.isdigit() else None
             lim = min(max(int(arg("limit", "60")) if arg("limit", "60").isdigit() else 60, 1), 200)
+            head = bot.store.chat_head_rev()               # read BEFORE the rows: every row is at least as new as head_rev, never older
             rows = bot.store.chat_history(before, lim + 1)
-            return self._json(200, {"messages": rows[-lim:], "more": len(rows) > lim, "last": self.hub.ring[-1]["id"] if self.hub.ring else f"{self.hub.epoch}:0"})
+            return self._json(200, {"messages": rows[-lim:], "more": len(rows) > lim, "head_rev": head, "epoch": self.hub.epoch})
         if path == "/api/web/file":
             return self._file(int(arg("id")) if arg("id").isdigit() else 0)
         if path == "/api/web/events":
-            sub, backlog = self.hub.subscribe(headers.get("last-event-id") or arg("last") or None)
+            if self.stopping:
+                return self._json(503, {"error": "shutting down"})
+            sub, backlog, rev = self.subscribe(arg("since_rev") or headers.get("last-event-id") or "")
             self.ensure_watcher()
-            return EventStream(self, sub, backlog, {"event": "tasks", "data": web_state(bot)}, sess["sid"])
+            return EventStream(self, sub, backlog, {"event": "tasks", "data": web_state(bot)}, sess["sid"], rev)
         return self._json(404, {"error": "not found"})
+
+    def subscribe(self, raw_since: str) -> tuple[Any, list[dict], int | None]:
+        """A new stream's subscription, backlog and replay cursor. Subscribing and reading the database happen with no await in between, so
+        every change is either in the backlog or published to the subscription afterwards (the stream drops the overlap by rev).
+          no since_rev            hello, then live changes only (the tab has no snapshot yet: it is catching up anyway)
+          since_rev = N           hello, every change with rev > N from the durable change log, then live ones
+          N unknown/too old/far   hello, `resync` (the tab reloads its history and reconnects from the new snapshot's head_rev)"""
+        sub = self.hub.subscribe()
+        st = self.bot.store
+        head = st.chat_head_rev()
+        raw = (raw_since or "").strip()
+        since = int(raw) if raw.isdigit() else None
+        changes = (st.chat_changes_since(since, REPLAY_MAX) if since is not None else None) if raw else []
+        hello = {"event": "hello", "data": {"epoch": self.hub.epoch, "head_rev": head, "since_rev": since if changes is not None and raw else None}}
+        if changes is None:
+            reason = "unknown" if since is None or since > head else "too old"
+            return sub, [hello, {"event": "resync", "data": {"head_rev": head, "epoch": self.hub.epoch, "reason": reason}}], None
+        return sub, [hello, *({"id": str(c["rev"]), "rev": c["rev"], "event": c["kind"], "data": c["row"]} for c in changes)], head
 
     # ── POST ──
     async def _post(self, path: str, q: dict, body: bytes, sess: dict) -> bytes:
@@ -593,6 +640,7 @@ class WebUI:
         chat = self.chat
         if chat is not None:
             n = chat.sweep(now)
+        self.bot.store.chat_prune_changes()
         sessions = self._load()
         stale = [k for k, v in sessions.items() if v["exp"] <= (now or time.time())]
         for k in stale:
@@ -612,16 +660,30 @@ class WebUI:
                 log.warning("web ui sweep: %s", type(e).__name__)
             await asyncio.sleep(SWEEP_EVERY)
 
+    def _unclosed(self) -> list[EventStream]:
+        return [s for s in {*self.streams, *self.lingering} if not s.closed.is_set()]
+
     async def stop(self) -> None:
-        live = list(self.streams)                         # open event streams would keep the server from closing
-        for s in live:
+        """End every event stream within a bounded time. From the first line on new streams are refused (503); the portal has already closed
+        its listener. Open streams are ended, and the set is re-read until the grace runs out, so a stream that opened meanwhile (a request
+        accepted before the listener closed) is ended too; whatever is still open after STOP_GRACE (a stalled client, a socket that will not
+        finish flushing) is cut. Never waits longer than STOP_GRACE + STOP_CUT_WAIT."""
+        self.stopping = True
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + STOP_GRACE
+        while pending := self._unclosed():
+            for s in pending:
+                s.close()
+            left = deadline - loop.time()
+            if left <= 0:
+                break
+            await asyncio.sleep(min(STOP_POLL, left))
+        for s in self._unclosed():
             s.close()
-        every = {*live, *self.lingering}                  # also streams whose handler is done but whose socket is still flushing
-        if every:                                         # a short grace to deliver `signout`; a stalled client is cut, never waited for
-            await asyncio.wait([asyncio.ensure_future(s.closed.wait()) for s in every], timeout=STOP_GRACE)
-            for s in every:
-                if not s.closed.is_set():
-                    s.abort()
+            s.abort()
+        cut = loop.time() + STOP_CUT_WAIT                 # a cut transport reports closed at once; do not wait for one that does not
+        while self._unclosed() and loop.time() < cut:
+            await asyncio.sleep(STOP_POLL)
         if self._sweeper is not None:
             self._sweeper.cancel()
             await asyncio.gather(self._sweeper, return_exceptions=True)

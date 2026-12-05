@@ -38,6 +38,8 @@ log = logging.getLogger("workbot")
 MAX_BODY = 64 * 1024
 REQ_TIMEOUT = 10.0
 UPLOAD_TIMEOUT = 120.0          # a whole file upload (loopback, so this is generous)
+STOP_IDLE = 0.5                 # on stop, after the event streams are gone: how long other connections get before they are cut
+STOP_CAP = 5.0                  # stop() never takes longer than this
 _PR_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 
 
@@ -273,14 +275,24 @@ class Portal:
         log.info("portal listening on http://%s:%d/", self.host, self.port)
 
     async def stop(self) -> None:
+        """Stop within a bounded time (about STOP_GRACE when tabs are open; STOP_CAP at worst): close the listener FIRST, so nothing new can
+        connect while the open event streams get their grace, then end the streams (webui.stop also ends one opened by a request accepted just
+        before), then wait briefly for the remaining connections and cut them."""
+        server, self.server = self.server, None
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        if server:
+            server.close()
         await self.webui.stop()
-        if self.server:
-            self.server.close()
+        if server:
             try:
-                await asyncio.wait_for(self.server.wait_closed(), 5)      # never wait on a stalled client
+                await asyncio.wait_for(server.wait_closed(), STOP_IDLE)       # e.g. a request whose headers never came
             except asyncio.TimeoutError:
-                log.warning("portal: closing with connections still open")
-            self.server = None
+                server.abort_clients()
+                try:
+                    await asyncio.wait_for(server.wait_closed(), max(0.1, STOP_CAP - (loop.time() - t0)))
+                except asyncio.TimeoutError:
+                    log.warning("portal: closing with connections still open")
 
     # ── plumbing ──
     @staticmethod

@@ -1,7 +1,8 @@
 export interface Button { 0: string; 1: string }          // [label, callback data]
 export interface Attach { kind: "image" | "file" | "audio"; name: string; file: string; size: number; mime: string; expired?: boolean }
 export interface ChatMessage {
-  id: number; ts: string; role: "bot" | "user"; text: string;
+  /** `seq` = the message id: durable and strictly increasing, the history's page key. `rev` = the change counter of its latest change. */
+  id: number; seq: number; rev: number; ts: string; role: "bot" | "user"; text: string;
   buttons: [string, string][][] | null; attach: Attach | null; reply_to: number | null; edited: boolean;
 }
 export interface Task {
