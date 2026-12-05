@@ -9070,6 +9070,103 @@ async def test_orchid_without_routing_table_behaves_as_before_and_submit_needs_t
         finally:
             fake.stop()
 
+
+SAND_REPO = OrchidRepo("orchid-sandbox", "https://github.com/acme/orchid-sandbox.git", ("src/**", "tests/**"),
+                       ({"test_id": "unit", "command": ["pytest"], "timeout_seconds": 600, "required": True},),
+                       "main", ("src/secrets.*", ".github/**"), ())
+
+
+@orchid_test
+async def test_orchid_plan_step_takes_over_when_the_repo_becomes_known():
+    """The T-24 sequence: a chat task starts with an empty `repo`, the first work turn runs locally, and its first
+    action (propose_plan) names a single repo Orchid owns. That turn must stop before any change and hand the task
+    over, not keep running locally."""
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d, repos=(SAND_REPO,), repo=None)
+        try:
+            b.store.update(OTID, repo="")                                   # the bug: the repo column is still empty at the first work turn
+            assert b.orchid.repo_for(b.store.get(OTID)) is None             # so route() at the turn's start declines it
+            sess = b.make_session(OTID)
+            sess.turn = orchid_turn(b)                                      # the running work turn
+            res = await b.propose_plan(sess, ["orchid-sandbox"], "add subtract()")
+            assert sess.stop_requested and sess.orchid_taken
+            assert "Orchid" in res and "approved" not in res
+            assert b.store.get(OTID)["repo"] == "orchid-sandbox"
+            # handed straight over (no [orchid.routing]): Orchid owns it now, nothing runs locally past the plan step
+            assert len(posts(fake)) == 1 and orchid_errors("task_submission", posts(fake)[0][2]) == []
+            assert b.store.get(OTID)["status"] == "working" and any("Handed to Orchid" in t for t in texts(b))
+            # the gate hook denies any further local tool in this turn, so it cannot make a worktree/commit/push
+            deny = await sess.gate_hook({"tool_name": "Bash", "tool_input": {"command": "git worktree add"}, "cwd": "/x"}, "i", None)
+            assert deny["hookSpecificOutput"]["permissionDecision"] == "deny"
+            assert await sess.gate_hook({"tool_name": "mcp__workbot__report_progress", "tool_input": {}, "cwd": "/x"}, "i", None) == {}
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_plan_step_shows_the_card_when_routing_rules_are_on():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d, repos=(SAND_REPO,), repo=None)
+        cfg = _dc.replace(cfg, routing=OrchidRouting((OrchidRule("orchid", repos=("orchid-sandbox",)),)))
+        b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+        try:
+            sess = b.make_session(OTID)
+            sess.turn = orchid_turn(b)
+            res = await b.propose_plan(sess, ["orchid-sandbox"], "add subtract()")
+            assert sess.stop_requested and sess.orchid_taken
+            # routing rules on: nothing is submitted, the confirmation card is shown instead
+            assert posts(fake) == [] and fake.tasks == {}
+            assert any("ready to confirm" in t for t in texts(b)) and b.store.get(OTID)["status"] == "triaged"
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_plan_step_stays_local_when_the_repo_is_not_routed():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d, repos=(SAND_REPO,), repo=None)
+        try:
+            sess = b.make_session(OTID)
+            sess.turn = orchid_turn(b)
+            res = await b.propose_plan(sess, ["some-other-repo"], "x")
+            assert "approved" in res and not sess.stop_requested and not sess.orchid_taken
+            assert posts(fake) == [] and b.store.get(OTID)["repo"] == "some-other-repo"
+            # a multi-repo plan never hands over either, even when one repo is Orchid's
+            sess2 = b.make_session(OTID)
+            sess2.turn = orchid_turn(b)
+            res2 = await b.propose_plan(sess2, ["orchid-sandbox", "some-other-repo"], "x")
+            assert "approved" in res2 and not sess2.stop_requested and not sess2.orchid_taken and posts(fake) == []
+        finally:
+            fake.stop()
+
+
+@test
+async def test_orchid_plan_step_stays_local_when_orchid_is_off():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))                                          # [orchid] off: b.orchid is None
+        assert b.orchid is None
+        b.store.create_task("T-24", "adhoc", "add subtract()", {"description": "add subtract()"}, status="working")
+        sess = b.make_session("T-24")
+        res = await b.propose_plan(sess, ["orchid-sandbox"], "add subtract()")
+        assert "approved" in res and not sess.stop_requested and not sess.orchid_taken
+        assert b.store.get("T-24")["repo"] == "orchid-sandbox"
+
+
+@orchid_test
+async def test_orchid_new_adhoc_task_sets_the_repo_from_a_known_hint():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d, repos=(SAND_REPO,), repo=None)
+        try:
+            tid = await b.new_adhoc_task("add subtract()", "orchid-sandbox")
+            assert b.store.get(tid)["repo"] == "orchid-sandbox"          # set up front: the first work turn already routes
+            assert b.orchid.repo_for(b.store.get(tid)) is SAND_REPO
+            # a hint that is not a known repo is left to the plan step (no column, no routing)
+            tid2 = await b.new_adhoc_task("tweak the widget", "some-other-repo")
+            assert b.store.get(tid2)["repo"] in (None, "") and b.orchid.repo_for(b.store.get(tid2)) is None
+        finally:
+            fake.stop()
+
+
 def _slack_pdf_event(**kw):
     return {"ts": "100.000001", "channel": "D1", "text": "JSV-1583. use this to update the endpoints we audit.",
             "files": [{"name": "Logging.pdf", "mimetype": "application/pdf", "size": 1234,

@@ -271,6 +271,7 @@ class Session:
         self.client: ClaudeSDKClient | None = None
         self.busy = False
         self.stop_requested = False
+        self.orchid_taken = False                # the plan step just revealed a repo Orchid owns: this turn was handed over
         self.last_activity = ""
         self.last_activity_at = 0.0
         self.permission_mode: str | None = None      # reported by the CLI's init message
@@ -796,6 +797,9 @@ class Bot:
             self.store.add_event(tid, "note", f"plan proposed: repos={', '.join(names)} :: {short(summary, 300)}")
         if len(names) == 1:
             self.add_approved(tid, names)
+            if await self.orchid_after_plan(sess, names):
+                return (f"⛔ {names[0]} is handled by Orchid, so I've sent this task there and I'm stopping here. "
+                        "Do not change anything in this turn.")
             return f"approved: you may change {names[0]}. Go ahead."
         # Multi-repo plans no longer wait for a Go tap (2026-11-12: "it should not ask very basic things"). He is told,
         # and can still say stop/hold; nothing outward-facing happens without the ship/PR rules anyway.
@@ -805,6 +809,38 @@ class Bot:
         await self.say(tid, f"📋 Going ahead in {len(names)} repos: {', '.join(names)}.\n\n{summary[:800]}\n\n(Say stop if you want me to hold.)",
                        kind="status")
         return f"approved: you may change {', '.join(names)}. Go ahead."
+
+    async def orchid_after_plan(self, sess: "Session", names: list[str]) -> bool:
+        """A plan step just made the task's repo known. If that single repo is one Orchid owns (or the `[orchid.routing]`
+        rules send it there), stop this local turn before it changes anything and hand the task over — with routing rules
+        on, the confirmation card is shown instead. True when the turn was taken over (so the caller must not go on)."""
+        if self.orchid is None or sess.tid == "chat" or len(names) != 1:
+            return False
+        task = self.store.get(sess.tid)
+        if task is None or self.orchid.repo_for(task) is None:
+            return False
+        sess.stop_requested = True
+        sess.orchid_taken = True
+        turn = sess.turn or Turn(sess.tid, "work", None, 0)
+        try:
+            await self.orchid.route(sess, turn, task)
+        except Exception as e:
+            log.exception("orchid takeover after plan failed for %s", sess.tid)
+            self.store.set_status(sess.tid, "error")
+            self.store.add_event(sess.tid, "error", f"orchid: {type(e).__name__}: {short(e, 300)}")
+            await self.say(sess.tid, f"⚠️ Orchid hand-off failed ({type(e).__name__}); not running it locally. Tap Resume to try again.",
+                           self.task_buttons(sess.tid, "error"), kind="status")
+        if sess.client is not None:
+            self.spawn(self._interrupt_after_takeover(sess))
+        return True
+
+    async def _interrupt_after_takeover(self, sess: "Session") -> None:
+        """Stop the running CLI now that the turn is Orchid's. Fired after the plan tool returns so it never blocks the
+        tool callback; the PreToolUse gate already denies any further local tool in the meantime."""
+        try:
+            await self.executor.interrupt(sess.client)
+        except Exception as e:
+            log.warning("interrupt after plan for %s failed: %s", sess.tid, type(e).__name__)
 
     async def wait_repos_free(self, sess: "Session", names: list[str]) -> str | None:
         """Parallel tasks may not share a repo: wait (up to 30 min) until the other session lets go."""
@@ -934,6 +970,10 @@ class Bot:
 
     async def gate_hook(self, sess: "Session", inp: dict, tool_use_id: str | None, ctx: Any) -> dict:
         name = inp.get("tool_name", "")
+        if sess.orchid_taken and not name.startswith("mcp__workbot__"):
+            # the plan step just handed this task to Orchid: no local tool may change anything in this turn
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": "This task was just handed to Orchid. End the turn now; do not change anything."}}
         tin = inp.get("tool_input") or {}
         tid = sess.tid
         row = self.store.get(tid) if tid != "chat" else None
@@ -1587,6 +1627,7 @@ class Bot:
         if tid != "chat" and (task is None or (task["status"] in CLOSED and turn.kind == "work")):
             return
         sess.kind, sess.turn, sess.stop_requested = turn.kind, turn, False
+        sess.orchid_taken = False
         prev = task["status"] if task else None
         if task is not None and self.orchid is not None:
             try:
@@ -1663,6 +1704,8 @@ class Bot:
                 if self.is_empty(out) and not sess.stop_requested:
                     await self.report_empty(sess, turn, task, prev, out)
                     return
+            if sess.orchid_taken:
+                return         # the plan step revealed a repo Orchid owns: already handed over (or card shown); nothing local to record
             await self.finish_turn(sess, turn, task, prev, out)
         except Exception as e:
             log.exception("execute failed for %s", tid)
@@ -3376,6 +3419,11 @@ class Bot:
         tid = self.store.next_adhoc_id()
         full = desc + (f"\n\nRepo hint from {OWNER}: {repo_hint}" if repo_hint else "")
         self.store.create_task(tid, "adhoc", short(desc.splitlines()[0], 80), {"description": full}, status="triaged")
+        # A repo named up front is set on the task immediately, so the first work turn already routes (to Orchid when the
+        # repo is under [orchid.repos]); a hint that isn't a known repo is left to the plan step to resolve.
+        hint = Path(str(repo_hint).strip().rstrip("/")).name if str(repo_hint).strip() else ""
+        if hint and self.orchid is not None and self.orchid.cfg.repo(hint) is not None:
+            self.store.update(tid, repo=hint)
         t = self.enqueue_turn(tid, "work", None, PRIO_NORMAL)
         await self.say(tid, f"📥 Got it, I've queued this (number {self.position(t)} in line): {short(desc, 120)}", kind="status")
         return tid
