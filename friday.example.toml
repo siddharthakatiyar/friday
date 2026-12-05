@@ -62,6 +62,21 @@ api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x
 # attempts = 3
 # wall_clock_seconds = 7200
 # usd = 0                                # 0 = no dollar budget
+
+# Optional event bridge: Orchid's events update the task thread, Jira and the dashboard on their own (docs/ORCHID.md). Off by default.
+# [orchid.bridge]
+# enabled = true
+# thread = true                          # concise, deduplicated, rate-limited thread messages
+# dashboard = true                       # state, gates, cost, PR link and the Orchid task id/revision on the portal
+# jira = false                           # comment on the ticket at: started, PR opened, blocked / needs you, failed, done
+# min_interval_seconds = 20              # progress messages at most this often per task; milestones are never held back
+# max_text = 400                         # cap on Orchid-supplied text (it is untrusted data)
+# jira_attempts = 4                      # bounded retries for a Jira write, then dropped (logged); never blocks the events
+# jira_retry_seconds = 60
+# start_status = ""                      # optional Jira moves per milestone (your board's status names); empty = comment only
+# pr_status = ""
+# blocked_status = ""
+# done_status = ""                       # Orchid "done" = PR ready for review, not merged
 # [orchid.repos.acme-api]                # the routing allowlist: repo directory name -> what Orchid needs
 # url = "https://github.com/acme/api.git"
 # base_ref = "main"

@@ -41,7 +41,7 @@ from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
 from friday import config
 from friday.executors import orchid_compile as oc
 from friday.executors import orchid_routing as routing
-from friday.settings import Orchid, OrchidRepo, OrchidRouting
+from friday.settings import Orchid, OrchidBridgeCfg, OrchidRepo, OrchidRouting
 
 log = logging.getLogger("workbot")
 
@@ -104,6 +104,7 @@ class OrchidConfig:
     usd: float = 0.0
     repos: tuple[OrchidRepo, ...] = ()
     routing: OrchidRouting | None = None      # None = the allowlist alone routes; a table = rules + the owner's confirmation card
+    bridge: OrchidBridgeCfg = OrchidBridgeCfg()   # the event bridge (orchid_bridge.py); off unless [orchid.bridge] enabled = true
 
     @classmethod
     def load(cls, settings: Orchid | None = None) -> "OrchidConfig":
@@ -112,7 +113,7 @@ class OrchidConfig:
             raise ValueError("orchid.enabled is false (see docs/ORCHID.md)")
         if not o.token_file:
             raise ValueError("orchid.enabled = true needs orchid.token_file")
-        cfg = cls(o.url.rstrip("/"), o.token_file, o.poll_seconds, o.retry_seconds, o.attempts, o.wall_clock_seconds, o.usd, o.repos, o.routing)
+        cfg = cls(o.url.rstrip("/"), o.token_file, o.poll_seconds, o.retry_seconds, o.attempts, o.wall_clock_seconds, o.usd, o.repos, o.routing, o.bridge)
         _check_base_url(cfg.url)
         return cfg
 
@@ -295,7 +296,9 @@ def revise_key(task_id: str, feedback: str) -> str:
 
 
 def _s(v: Any, n: int = 300) -> str:
-    return " ".join(str(v).split())[:n]
+    """Text from an event payload, one line, capped. It is untrusted: no backticks (the Slack converter would pass a code span through
+    unescaped) and no square brackets (markdown links, Jira `[~user]` mentions); the chat adapter escapes `<`, `>` and `&`."""
+    return " ".join(_CTRL.sub(" ", str(v)).replace("`", "'").replace("[", "(").replace("]", ")").split())[:n]
 
 
 def _https(v: Any) -> str | None:
@@ -564,6 +567,10 @@ class OrchidBridge:
         self.cfg = executor.cfg
         self.down = ""                                       # why the last poll failed, "" while Orchid answers
         self._unknown_noted: set[str] = set()
+        self.br = None                                       # the event bridge (orchid_bridge.py), only with [orchid.bridge] enabled = true
+        if self.cfg.bridge.enabled:
+            from friday.executors.orchid_bridge import EventBridge
+            self.br = EventBridge(self, self.cfg.bridge)
 
     # ── routing ──
     def repo_for(self, task: Any) -> OrchidRepo | None:
@@ -905,6 +912,8 @@ class OrchidBridge:
                     await self.poll_once()
                 if self.bot.store.kv_json("orchid:revise_pending", []):
                     await self.flush_pending()
+                if self.br is not None and self.br.pending():
+                    self.br.kick()                           # Jira retries run in the background, never in this loop
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -992,6 +1001,8 @@ class OrchidBridge:
         b = load_binding(store, tid)
         if row is None or b is None:
             return
+        if self.br is not None and not self.br.begin(tid, ev):
+            return                                           # this task already handled the event (restart, re-poll, lost global cursor)
         if ev["type"] not in EVENT_TYPES:
             up = Update(note=f"orchid event type {ev['type']!r} is not handled")
         else:
@@ -1011,6 +1022,11 @@ class OrchidBridge:
         if up.state or up.ended:
             over = bool(up.ended) or up.state in TERMINAL_STATES or bool(b.get("ended"))
             save_binding(store, tid, {**b, "state": up.state or b.get("state"), "ended": over})
+        if self.br is not None:
+            if not closed and up.status:
+                store.set_status(tid, up.status, priority=0)
+            await self.br.handle(tid, ev, up, load_binding(store, tid) or b, closed=closed)
+            return
         if closed:
             return                                           # the owner already closed it here: never reopen it
         if up.status:
