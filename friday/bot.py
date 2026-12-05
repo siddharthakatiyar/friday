@@ -332,6 +332,7 @@ class Bot:
     def __init__(self, tg: Any = None, store: Store | None = None, force: bool = False,
                  work_dir: Path | str | None = None, setting_sources: list[str] | None = None,
                  effort: str | None = None, executor: Any = None) -> None:
+        self.store = store or Store(DB_PATH, model=MODEL)   # before the chat adapter: the web adapter reads the chat log at build time
         self.tg = tg or chat_registry.build(config.CHAT, self)
         self.executor = executor if executor is not None else build_executor()
         self.orchid = None                       # OrchidBridge, only when [orchid] enabled = true (docs/ORCHID.md)
@@ -339,7 +340,6 @@ class Bot:
             from friday.executors import build_orchid_executor
             from friday.executors.orchid import OrchidBridge
             self.orchid = OrchidBridge(self, build_orchid_executor())
-        self.store = store or Store(DB_PATH, model=MODEL)
         self.avail = availability.Availability(self.store, clock=lambda: time.time())   # durable per provider/account limits
         # small direct API calls (off unless [providers] api_calls); each call is accounted in the store's api_calls table
         self.small = llmapi.SmallCalls(self.store, self.avail, llmapi.SmallCallConfig.from_settings(config.SETTINGS.providers))
