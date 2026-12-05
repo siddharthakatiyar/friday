@@ -157,6 +157,26 @@ class OrchidRepo:
 
 
 @dataclass(frozen=True)
+class OrchidRule:
+    """One `[[orchid.routing.rules]]` entry. Every condition that is set must hold (AND); an unset one matches anything. First match wins."""
+    route: str                                            # "orchid" | "local"
+    repos: tuple[str, ...] = ()                           # repo directory names, any of
+    labels: tuple[str, ...] = ()                          # ticket labels, any of (case-insensitive)
+    types: tuple[str, ...] = ()                           # ticket issue types, any of (case-insensitive)
+    max_size: str = ""                                    # "S" | "M" | "L": the size estimate must be at most this (an unknown size never matches)
+
+
+@dataclass(frozen=True)
+class OrchidRouting:
+    """`[orchid.routing]`: which tasks go to Orchid. Absent (`Orchid.routing is None`) = the plain `[orchid.repos]` allowlist, as before.
+    Present = these rules decide, a task goes to Orchid only after a rule says so AND its repo is under `[orchid.repos]` AND the owner
+    taps Start on the confirmation card."""
+    rules: tuple[OrchidRule, ...] = ()
+    default: str = "local"                                # what no rule matching does
+    require_narrow_scope: bool = False                    # no Start until the scope is narrower than the repo default (the owner edits it)
+
+
+@dataclass(frozen=True)
 class Orchid:
     """`[orchid]`: the optional hand-off of tasks to Orchid's Execution API v1 (docs/ORCHID.md). Off by default.
 
@@ -170,6 +190,7 @@ class Orchid:
     wall_clock_seconds: int = 7200
     usd: float = 0.0                                      # 0 = no dollar budget on the task
     repos: tuple[OrchidRepo, ...] = ()                    # the routing allowlist; empty = nothing goes to Orchid
+    routing: OrchidRouting | None = None                  # None = the allowlist alone routes; a table = rules + a confirmation card
 
 
 @dataclass(frozen=True)
@@ -293,7 +314,8 @@ _FIELDS: tuple[_F, ...] = (
 _DEV_POLICY_KEY = ("dev", "policy")
 # `orchid.repos` is the other one: a table of tables (one per repository), validated by `_orchid_repos` below.
 _ORCHID_REPOS_KEY = ("orchid", "repos")
-_FREE_TABLES = (_DEV_POLICY_KEY, _ORCHID_REPOS_KEY)
+_ORCHID_ROUTING_KEY = ("orchid", "routing")
+_FREE_TABLES = (_DEV_POLICY_KEY, _ORCHID_REPOS_KEY, _ORCHID_ROUTING_KEY)
 
 # Variables that stay in the environment on purpose: secrets, and process wiring that is not policy.
 ENV_ONLY = ("ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "TELEGRAM_BOT_TOKEN", "WORKBOT_SLACK_BOT_TOKEN", "WORKBOT_SLACK_APP_TOKEN", "WORKBOT_ENV_FILE", "FRIDAY_CONFIG")
@@ -469,6 +491,14 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
         except SettingsError as e:
             raise SettingsError(f"{path}: {e}") from None
 
+    present, raw_routing = _get(data, _ORCHID_ROUTING_KEY)
+    orchid_routing: OrchidRouting | None = None
+    if present:
+        try:
+            orchid_routing = _orchid_routing(raw_routing)
+        except SettingsError as e:
+            raise SettingsError(f"{path}: {e}") from None
+
     def build(cls: type, prefix: tuple[str, ...]) -> Any:
         kw: dict[str, Any] = {}
         for fl in fields(cls):
@@ -479,6 +509,8 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
                 kw[fl.name] = policy
             elif sub == _ORCHID_REPOS_KEY:
                 kw[fl.name] = orchid_repos
+            elif sub == _ORCHID_ROUTING_KEY:
+                kw[fl.name] = orchid_routing
             elif fl.type in ("Telegram", "Slack", "T3"):
                 kw[fl.name] = build({"Telegram": Telegram, "Slack": Slack, "T3": T3}[fl.type], sub)
         return cls(**kw)
@@ -563,8 +595,58 @@ def _orchid_repos(raw: Any) -> tuple[OrchidRepo, ...]:
     return tuple(out)
 
 
+_ROUTING_KEYS = {"rules", "default", "require_narrow_scope"}
+_RULE_KEYS = {"route", "repos", "labels", "types", "max_size"}
+SIZES = ("S", "M", "L")
+
+
+def _orchid_routing(raw: Any) -> OrchidRouting:
+    """`[orchid.routing]` -> OrchidRouting. Strict: a typo must not silently route a task to Orchid."""
+    if not isinstance(raw, dict):
+        raise SettingsError("orchid.routing must be a table")
+    extra = sorted(set(raw) - _ROUTING_KEYS)
+    if extra:
+        raise SettingsError(f"unknown key {extra[0]!r} in [orchid.routing]; allowed: {sorted(_ROUTING_KEYS)}")
+    default = raw.get("default", "local")
+    if default not in ("local", "orchid"):
+        raise SettingsError(f"orchid.routing.default must be 'local' or 'orchid', got {default!r}")
+    narrow = raw.get("require_narrow_scope", False)
+    if not isinstance(narrow, bool):
+        raise SettingsError("orchid.routing.require_narrow_scope must be true or false")
+    rules_raw = raw.get("rules", [])
+    if not isinstance(rules_raw, list):
+        raise SettingsError("orchid.routing.rules must be an array of tables ([[orchid.routing.rules]])")
+    rules = []
+    for i, t in enumerate(rules_raw):
+        where = f"orchid.routing.rules[{i}]"
+        if not isinstance(t, dict):
+            raise SettingsError(f"{where} must be a table")
+        extra = sorted(set(t) - _RULE_KEYS)
+        if extra:
+            raise SettingsError(f"unknown key {extra[0]!r} in [[orchid.routing.rules]]; allowed: {sorted(_RULE_KEYS)}")
+        if t.get("route") not in ("orchid", "local"):
+            raise SettingsError(f"{where}.route must be 'orchid' or 'local', got {t.get('route')!r}")
+        lists = {}
+        for k in ("repos", "labels", "types"):
+            v = t.get(k, [])
+            if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
+                raise SettingsError(f"{where}.{k} must be a list of non-empty strings")
+            lists[k] = tuple(x.strip() for x in v)
+        if any("/" in r or r in (".", "..") for r in lists["repos"]):
+            raise SettingsError(f"{where}.repos entries are repo directory names, not paths")
+        size = t.get("max_size", "")
+        if size not in ("", *SIZES):
+            raise SettingsError(f"{where}.max_size must be one of {list(SIZES)}, got {size!r}")
+        if not (lists["repos"] or lists["labels"] or lists["types"] or size):
+            raise SettingsError(f"{where} sets no condition; it would match every task. Use orchid.routing.default instead")
+        rules.append(OrchidRule(t["route"], lists["repos"], lists["labels"], lists["types"], size))
+    return OrchidRouting(tuple(rules), default, narrow)
+
+
 def _cross_check(s: Settings, path: str) -> None:
     """Rules that span keys."""
+    if s.orchid.routing is not None and not s.orchid.enabled:
+        raise SettingsError(f"{path}: [orchid.routing] needs orchid.enabled = true (routing is off with Orchid off)")
     if s.orchid.enabled:
         if not s.orchid.url.startswith(("http://", "https://")):
             raise SettingsError(f"{path}: orchid.url must be an http:// or https:// URL")

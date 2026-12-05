@@ -41,9 +41,49 @@ required_tests = [{ test_id = "unit", command = ["npm", "test"], timeout_seconds
 
 A `work` turn goes to Orchid when **the task has a repository and that repository is under `[orchid.repos]`**. Everything else (no
 repo yet, another repo, `fix` and `ship` turns of a task Orchid never owned, the teammate) stays on the local executor exactly as
-before. Once Orchid owns a task, its follow-up messages and its PR feedback go to Orchid (`revise`, see below) and `ship` is not run from here: Orchid owns the branch and
-draft PR. There is no ticket compiler yet (roadmap Phase 2), so the contract is built from the task's title and description plus the repo's
-`[orchid.repos.<name>]` entry: nothing about the repository is guessed.
+before (with `[orchid.routing]`, rules decide instead of the bare allowlist). Once Orchid owns a task, its follow-up messages and its PR feedback go to Orchid (`revise`, see below) and `ship` is not run from here: Orchid owns the branch and
+draft PR. Without `[orchid.routing]` there is no ticket compiler: the contract is built from the task's title and description plus the repo's
+`[orchid.repos.<name>]` entry, and nothing about the repository is guessed.
+
+## Routing rules, the ticket compiler and the confirmation card (optional, off by default)
+
+Add `[orchid.routing]` (needs `orchid.enabled = true`) to decide per task instead of per repository, and to put the owner's tap in front of every submission:
+
+```toml
+[orchid.routing]
+default = "local"                # no rule matched: local (or "orchid", still only for allowlisted repos)
+require_narrow_scope = false     # true: Start is not offered until the owner narrows the scope
+[[orchid.routing.rules]]         # first match wins; all set conditions must hold
+route = "local"
+labels = ["security"]
+[[orchid.routing.rules]]
+route = "orchid"
+repos = ["acme-api"]             # repo directory names (the triage verdict's single repo, or the task's repo)
+types = ["Bug", "Task"]          # Jira issue type, case-insensitive
+max_size = "M"                   # triage size S|M|L: at most this; an unknown size never matches
+```
+
+* **Rules** (`friday/executors/orchid_routing.py`, pure). Inputs: repo, ticket labels, issue type, size estimate, and the owner's override
+  (`/route TASK orchid|local|auto`, or Keep local on the card), which beats every rule. A verdict of `orchid` for a repo that is not under
+  `[orchid.repos]` is downgraded to local (Orchid never gets a task F.R.I.D.A.Y. has no contract data for). More than one repo, or none, in the
+  triage verdict leaves the repo unknown, so the task stays local. No table = the allowlist alone; an empty table = nothing routes.
+* **Compiler** (`friday/executors/orchid_compile.py`, pure). Builds the `task_submission` and validates it (a mirror of Orchid's schema, checked against
+  the real schema file in the tests; Orchid validates again on receipt). **Ticket text is data**: it only fills `objective`, `requirements`,
+  `acceptance_criteria` and the commit subject, cleaned of control characters, capped, never interpreted. Repo URL, base, test commands, budget, risk
+  and the prohibited set come from `[orchid.repos.<name>]`, never from the ticket. Scope: paths the ticket names are used only when they fall inside the
+  repo's configured `owned_files` and outside `prohibited_files` (plus the configured test paths); otherwise the configured default is used and the card
+  says **"Scope not determined"**. Paths outside the owned set are ignored and listed. No acceptance criteria in the ticket is flagged too, and the base
+  commit is left for Orchid to pick (`base_sha` is not guessed).
+* **Card.** Start (the triage Start button, `/work`, or any work turn for a rule-routed task) posts the compiled summary instead of queueing it, in Slack
+  (through `to_mrkdwn`) and Telegram, with **Start on Orchid**, **Edit scope** and **Keep local**:
+  * *Start on Orchid* stores the confirmed contract and queues the task; the work turn then submits exactly that document (a new `revision` on a
+    Resume, no new card). A card whose digest no longer matches what would be sent (the ticket or an amendment changed) is refused and re-shown.
+    The button is absent while the card has a blocker (for example `require_narrow_scope` with an un-narrowed scope).
+  * *Edit scope* is reply-to-amend: reply to the card with lines `allow: a, b` (replace the allowed paths), `add: c`, `deny: d` (prohibit),
+    `criteria: text`, or `reset`. Paths must be repository-relative (Orchid's path rule); a bad line is explained and changes nothing. The card is re-posted.
+  * *Keep local* sets the owner override to local and queues the task on the local executor.
+* **Never without the tap.** `OrchidBridge.route` shows the card for an unconfirmed rule-routed task and returns without a request; `submit_task`
+  also refuses (`OrchidRefused`) when routing is on and no confirmed contract exists. The fake Orchid server in the tests sees no `POST /v1/tasks` before Start.
 
 ## What happens, step by step
 
@@ -126,7 +166,8 @@ follow redirects. Contract documents are size-limited by Orchid (1 MiB bodies).
   emit those events yet. The messages say to answer in Orchid.
 * `pause`, `resume` (Orchid implements them now; not wired here), `retry`, `continue_review` (`501` in Orchid), `GET /v1/capacity` in the availability model, SSE or signed webhooks
   instead of polling, per-principal tokens and TLS (all Orchid-side first).
-* The **ticket compiler** and a confirmation card: the contract comes from the repo entry in friday.toml, not from a compiled ticket.
+* Compiler follow-ups: pinning `base_sha` (needs a git lookup), per-ticket test selection (ContextOS impact), scope suggestions from ContextOS
+  rather than only from paths in the ticket, and answering the card from the portal.
 * Jira comments and the dashboard's Orchid rows (the bridge writes task status, PRs and cost, which the existing portal already shows).
 * `cost` events are assumed to carry a running total; check this when Orchid starts emitting them.
 * A live run against a real `orchidctl serve`: this change is verified against a fake server built from Orchid's contract examples only.

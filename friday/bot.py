@@ -2416,6 +2416,8 @@ class Bot:
             row = self.store.create_task(key, "jira", "", {"extra_context": context} if context else {}, status="triaged")
         elif context:
             self.store.merge_details(key, extra_context=context)
+        if self.orchid is not None and await self.orchid.gate(key, context):      # routed to Orchid by the rules: the card comes first, nothing is queued
+            return
         prompt = continue_prompt(key, context) if (row["session_id"] or row["started_at"]) else None
         t = self.enqueue_turn(key, "work", prompt, PRIO_NORMAL)
         await self.say(key, f"📥 Queued: number {self.position(t)} in line.", kind="status")
@@ -2822,6 +2824,8 @@ class Bot:
                 tid, mk = m
                 if mk == "approval":
                     return "team", teammate.TEAM_ID        # "yes, allow it" -> decide_card, with the card in the snapshot
+                if mk == "orchid_card" and self.orchid is not None and self.orchid.awaiting(tid):
+                    return "orchid", tid                   # a reply to an open Orchid card amends its scope
                 if tid not in NO_TAG and self.store.get(tid):
                     return "task", tid
         return "team", teammate.TEAM_ID
@@ -2855,6 +2859,8 @@ class Bot:
         shown = f"{text}\n\n(attached image: {path}; look at it with the Read tool)" if path else text
         if kind == "ask":
             await self.resolve_ask(target, shown, via="reply")
+        elif kind == "orchid":
+            await self.orchid.amend(target, text)
         elif kind == "task":
             await self.queue_chat(target, shown)
         else:
@@ -2987,6 +2993,13 @@ class Bot:
             label = await self.mentions.on_tap(mid, action)
             await mark(label, edit=not label.startswith(("unknown", "already")))
             return
+        if data.startswith("o:"):                        # an Orchid confirmation card: Start / Edit scope / Keep local (only Start reaches Orchid)
+            if self.orchid is None:
+                await mark("Orchid is off", edit=False)
+                return
+            label, edit = await self.orchid.on_tap(data)
+            await mark(label, edit=edit)
+            return
         if data.startswith("a:"):
             _, key, sid = data.split(":", 2)
             await mark(f"🔗 attaching {sid[:8]}…")
@@ -3118,7 +3131,7 @@ class Bot:
                 "/focus ID – note which task you mean by \"it\"\n/attach ID <session-uuid> – bind an existing Claude Code session to a task\n/resume ID [extra] – continue a task's session\n"
                 "/done ID – close a task\n/log ID – last events\n"
                 "/status – what's running, queued, locked, usage limit\n/digest – summary now\n/overnight – keep working past sign-off until the queue drains\n"
-                "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work KEY [context] – queue a ticket\n/skip KEY – drop a ticket\n"
+                "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work KEY [context] – queue a ticket\n/route KEY orchid|local|auto – where a ticket runs (only with [orchid.routing])\n/skip KEY – drop a ticket\n"
                 "/queue – show queue\n"
                 "/progress [ID] – last steps of a task (default: all running)\n/live on|off – the self-updating \"working\" message per turn\n"
                 "/mentions – check Slack for mentions of you now\n/notes – lessons I wrote down from earlier tasks; /learn ID – write them for a task now\n/trace ID [n] – what Claude is really doing on a task (its own transcript, plus a live view link)\n/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – start our chat over (tasks are untouched)\n/quit – shut down\n\n"
@@ -3218,6 +3231,9 @@ class Bot:
         elif cmd == "/work" and arg:
             key, _, ctx = arg.partition(" ")
             await self.enqueue(key, ctx.strip())
+        elif cmd == "/route" and arg:
+            key, _, val = arg.partition(" ")
+            await self.reply(self.orchid.set_override(key.upper(), val) if self.orchid is not None else "Orchid is off (see docs/ORCHID.md).")
         elif cmd == "/skip" and arg:
             key = arg.split()[0].upper()
             await self.skip_task(key)
