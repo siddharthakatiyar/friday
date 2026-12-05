@@ -45,6 +45,13 @@ before (with `[orchid.routing]`, rules decide instead of the bare allowlist). On
 draft PR. Without `[orchid.routing]` there is no ticket compiler: the contract is built from the task's title and description plus the repo's
 `[orchid.repos.<name>]` entry, and nothing about the repository is guessed.
 
+A task often starts with no repository yet (an ad-hoc chat request, a Slack mention): its first `work` turn runs locally, and its
+very first step is to call `propose_plan` — which is where the repository becomes known. That step is the other routing point:
+when it proposes a **single** repository Orchid would own (under `[orchid.repos]`, or chosen by the `[orchid.routing]` rules), the
+local turn is stopped before it changes anything (no worktree, commit or push) and the task is handed to Orchid — with routing
+rules on, the confirmation card is shown instead. A repository named up front in the request (the teammate's `repo_hint` that
+matches a `[orchid.repos]` entry) is set on the task at creation, so its first turn routes without a local plan step at all.
+
 ## Routing rules, the ticket compiler and the confirmation card (optional, off by default)
 
 Add `[orchid.routing]` (needs `orchid.enabled = true`) to decide per task instead of per repository, and to put the owner's tap in front of every submission:
