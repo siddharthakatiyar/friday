@@ -1,0 +1,26 @@
+/* What she is holding right now, for the "On my desk" rail: what waits on the owner, what she is running, what is out for review. Pure, so it
+ * can be tested against a State without a browser. */
+import { groupOf } from "./tasks";
+import type { State, Task } from "./types";
+
+export interface DeskCall { task: string; title: string; kind: string; text: string }
+export interface DeskRun { task: string; title: string; percent: number | null; repo: string; branch: string }
+export interface DeskReview { task: string; title: string; prs: number; handedOff: boolean }
+export interface Desk { calls: DeskCall[]; running: DeskRun[]; review: DeskReview[] }
+
+const KIND: Record<string, string> = { question: "A question", handoff: "A hand-off", card: "A decision" };
+export const kindWord = (k: string): string => KIND[k] ?? "Your call";
+
+export function deskOf(state: State | null): Desk {
+  if (!state) return { calls: [], running: [], review: [] };
+  const byId = new Map(state.tasks.map((t) => [t.id, t]));
+  const title = (id: string): string => byId.get(id)?.title || id;
+  const calls: DeskCall[] = state.needs.map((n) => ({ task: n.task, title: title(n.task), kind: n.kind, text: n.text }));
+  // a task that waits on the owner without a pending card (a triaged question, an error) still belongs on the desk
+  for (const t of state.tasks) if (groupOf(t) === "needs" && !calls.some((c) => c.task === t.id)) calls.push({ task: t.id, title: t.title || t.id, kind: t.status === "error" ? "error" : "question", text: "" });
+  const running = state.tasks.filter((t: Task) => t.running && groupOf(t) !== "settled").map((t) => ({ task: t.id, title: t.title || t.id, percent: t.percent, repo: t.repo, branch: t.branch }));
+  const review = state.tasks.filter((t) => t.prs > 0 && !t.running && groupOf(t) !== "needs" && !["done", "skipped"].includes(t.status)).map((t) => ({ task: t.id, title: t.title || t.id, prs: t.prs, handedOff: t.handed_off }));
+  return { calls, running, review };
+}
+
+export const deskEmpty = (d: Desk): boolean => !d.calls.length && !d.running.length && !d.review.length;

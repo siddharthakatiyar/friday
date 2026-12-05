@@ -108,10 +108,6 @@ CREATE TABLE IF NOT EXISTS chat_changes (
     kind TEXT NOT NULL,
     msg_row INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS web_tickets (
-    nonce TEXT PRIMARY KEY,
-    exp INTEGER NOT NULL
-);
 """
 
 # The web chat adapter's message ids are CHAT_ID_BASE + chat_log.id: far above Telegram's small ids and below Slack's ts-derived ones,
@@ -515,17 +511,6 @@ class Store:
                 self.db.execute("UPDATE chat_log SET attach=? WHERE id=?", (json.dumps({**keep, "file": "", "expired": True}), r["id"]))
                 self._chat_change("edit", r["id"])
         return out
-
-    # ── web login tickets: a redeemed ticket stays redeemed across restarts ──
-    def web_ticket_redeem(self, nonce: str, exp: int, now: float) -> bool:
-        """Mark a login ticket used. Atomic (the primary key), so the same ticket can never be redeemed twice, even by two requests at once or
-        after a restart. False: it was already used. Rows whose ticket has expired anyway are dropped (nobody can present them any more)."""
-        self.db.execute("DELETE FROM web_tickets WHERE exp < ?", (int(now),))
-        try:
-            self.db.execute("INSERT INTO web_tickets(nonce, exp) VALUES(?, ?)", (nonce, int(exp)))
-        except sqlite3.IntegrityError:
-            return False
-        return True
 
     # ── deploy locks ──
     def claim_lock(self, target: str, task_id: str) -> tuple[bool, str, str]:

@@ -2,7 +2,7 @@
 
 A personal, chat-steered coding bot. It runs on your own Mac, picks up Jira tickets and ad-hoc tasks, works them with the
 [Claude Agent SDK](https://docs.claude.com) in your own repositories, deploys to **dev** and tests there, opens **draft** pull
-requests, and talks to you over Telegram or a private Slack DM. A small local web portal shows every task's progress, time
+requests, and talks to you over Telegram or a private Slack DM. A local web UI (browser, loopback only) shows every task's progress, time
 spent and ETA.
 
 **It never posts anywhere as you**: anything that could be mistaken for you (PR comments and reviews, merges, Jira writes,
@@ -34,8 +34,6 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
   (`WORKBOT_JIRA_REVIEW_MOVE=1`).
 - **Back to main after testing.** When a task's dev deploy slot is released and nobody waits for it, the bot redeploys
   `WORKBOT_RESTORE_BRANCH` (default `main`) to that target so dev returns to a known state.
-- **Portal.** `http://127.0.0.1:47821/` (loopback only): status, what needs you, running work, every task with progress, ETA and
-  PR links, deploy locks, cost, live transcripts, and a read-only Jira board page at `/jira`.
 - **Web UI.** `chat.adapter = "web"` makes the browser the owner chat: a sidebar with the central F.R.I.D.A.Y. chat pinned on top and
   every task grouped (Needs you, In progress, Queued, Settled), a task view with its timeline, live agent transcript, actions and a reply box,
   files, pasted images and voice-note recording, live updates over one event stream. Served by the portal at `/ui/`; see [Web UI](#web-ui).
@@ -82,7 +80,7 @@ Telegram (long poll) or Slack (Socket Mode) -> friday/bot.py (`python -m friday`
    |-- friday/prs.py             gh reads (the only write is `gh pr ready` during a hand-off you tapped)
    |-- friday/jira.py            twg reads (writes only the hand-off comment / optional move)
    |-- friday/handoff.py         hand-off flow + Slack Web API transport
-   |-- friday/web/               portal.py + portal.html + jira.html (local web portal + JSON API, 127.0.0.1); webui.py + hub.py + static/ (the browser UI)
+   |-- friday/web/               portal.py (the 127.0.0.1 HTTP server); webui.py + hub.py + static/ (the browser UI)
    |-- web/                      React + Vite + TypeScript source of the browser UI; `npm run build` writes friday/web/static/ (committed)
    |-- friday/settings.py        friday.toml: typed schema, loader, legacy-env fallback (config.py reads it)
    |-- friday/chat/              base.py (ChatAdapter), registry.py, tgapi.py, tgformat.py, slackio.py, slackchat.py, webchat.py, mentions.py
@@ -202,9 +200,9 @@ settings (everything except the tokens and `HOME_GATEWAY_MACS`). Nothing that na
 | `WORKBOT_COMPANY` | empty | team/company name in prompts |
 | `WORKBOT_JQL` | your open tickets | Jira query for the 09:00 triage |
 | `WORKBOT_JIRA_PROJECT` | empty | project key (examples, default board query) |
-| `WORKBOT_JIRA_BOARD_JQL` | project + your tickets | query of the portal's `/jira` page |
+| `WORKBOT_JIRA_BOARD_JQL` | project + your tickets | deprecated, unused (the old `/jira` page was removed) |
 | `WORKBOT_JIRA_SITE` | empty | `https://<site>.atlassian.net` for "Open in Jira" links |
-| `WORKBOT_JIRA_BOARD_COLUMN` | empty | part of your board column's status name ("On my board" tab) |
+| `WORKBOT_JIRA_BOARD_COLUMN` | empty | deprecated, unused (the old `/jira` page was removed) |
 | `WORKBOT_JIRA_POLL` | `300` | seconds between Jira board checks |
 | `WORKBOT_JIRA_REVIEW_MOVE` / `_STATUS` / `_REVIEWER_ID` | `0` / `PR Reviewing` / empty | hand-off moves the ticket and assigns a reviewer |
 | `WORKBOT_GH_ACCOUNTS` | empty | your own gh accounts, comma-separated |
@@ -264,24 +262,28 @@ deploy guard refuse every deploy; it is never read as a looser policy. Without `
 ## Commands
 
 You do not need them: just talk to the bot. `/task <desc>` new ad-hoc task · `/tasks` · `/focus ID` · `/resume ID [extra]` ·
-`/done ID` · `/log ID` · `/trace ID [n]` · `/progress [ID]` · `/live on|off` · `/attach ID <session-uuid>` (bind an existing
+`/done ID` · `/log ID` · `/trace ID [n]` (the last steps, plus a link to the task in the web UI) · `/progress [ID]` · `/live on|off` · `/attach ID <session-uuid>` (bind an existing
 Claude Code session) · `/status` · `/digest` · `/overnight` · `/triage` · `/work KEY [context]` · `/skip KEY` · `/queue` ·
 `/release TARGET` (free a deploy slot) · `/stop [ID]` · `/pause`, `/resume` · `/notes`, `/learn ID` · `/mentions` · `/new` (start
 the teammate chat over) · `/quit`.
 
 ## Portal
 
-Started inside the bot process: **http://127.0.0.1:47821/** (`WORKBOT_PORTAL_PORT`; loopback only, a busy port only logs a
-warning). GETs need a loopback `Host` header; POSTs need `Authorization: Bearer $(cat state/portal.token)` (created on first start,
-mode 0600, git-ignored). Main endpoints: `GET /api/state`, `GET /api/running?id=X`, `POST /api/say {task, text}`,
-`POST /api/text {text, task?}`, `GET /api/jira`, `GET /api/trace?id=X`, `POST /api/act`. `task` accepts an id or a unique
-number (`123` for `ABC-123`). The browser app lives under `/ui/` and `/api/web/*` (see [Web UI](#web-ui)). Details: docs/ARCHITECTURE.md section 7.
+Started inside the bot process on **http://127.0.0.1:47821/** (`WORKBOT_PORTAL_PORT`; loopback only, a busy port only logs a warning, `Host`
+header checked against DNS rebinding). It serves the web UI under `/ui/` and `/api/web/*` (see [Web UI](#web-ui)); `GET /` redirects to `/ui/`.
+The old dashboard at `/`, `/jira` and `/trace` and the bearer-token JSON API (`/api/state`, `/api/say`, `/api/text`, `/api/act`, `/api/jira`,
+`/api/trace`, `/api/running`) were removed: use `/ui/`. Details: docs/ARCHITECTURE.md section 7.
 
 ## Web UI
 
-A browser tab as the owner chat, until a hosted chat (Slack) is allowed again. Layout: a **sidebar** (the central **F.R.I.D.A.Y.** chat pinned
-on top; below it the tasks as *Needs you*, *In progress*, *Queued* and *Settled* (collapsed), each row with ticket key, title, status and a live
-dot while it runs; filter by key or title with `/` or Ctrl/Cmd-K, arrow keys move through the rows) and a **main pane**:
+A browser tab as the owner chat, until a hosted chat (Slack) is allowed again. The look is "Quiet Instrument": hairline chrome around a serif that
+speaks like a colleague (no chat bubbles), warm graphite in the dark theme and bone paper in the light one, fonts bundled so it works offline.
+Layout: a **sidebar** (a *presence ring* with her name pinned on top, which is also the link to the central chat: idle, listening, thinking,
+working, needs you and line-down each have their own colour and motion, and `prefers-reduced-motion` gets a still frame per state; below it the
+tasks as *Needs you*, *In progress*, *Queued* and *Settled* (collapsed), each row with ticket key, title, a status in words and a live indicator;
+filter by key or title with `/`, arrow keys move through the rows), a **main pane**, and an **On my desk** rail (what waits on you, what she is
+running, what is out for review; hide it with the button in the top bar). `Ctrl/Cmd-K` opens the command palette, `N` starts a new ticket, `T`
+toggles the theme, `Esc` closes whatever is open.
 
 - **Chat.** Markdown (safe: text is never rendered as HTML), Enter sends, Shift+Enter is a new line, confirmation cards and other buttons are
   clickable, a "thinking…" indicator while it works, reply to any message (a reply to a task's message goes to that task), drop, paste or pick
@@ -292,39 +294,48 @@ dot while it runs; filter by key or title with `/` or Ctrl/Cmd-K, arrow keys mov
 - **Task view.** Key, title, status, repo and branch, PR with CI and review state, progress; actions (start, stop, done, reopen, skip, hand
   off; pause or resume the whole bot); a timeline merging the task's events, the bot's messages about it and the redacted transcript of what the
   agent is doing (filters for agent steps, tool output, thinking, prompts); a reply box that sends to that task.
+- **Jira tickets.** Every ticket key in the chat, a task, the desk or the rail offers **View ticket** (an in-app drawer: status, priority,
+  assignee, description, acceptance criteria, linked PRs and branches, comments, read through `twg`) and **Open in Jira** (a new tab; the site
+  comes from `[jira] site`, nothing is hardcoded, and the link is simply absent when it is not set). **New ticket** (the rail, `N`, the task
+  header, or "Make this a ticket" on any message) opens a modal that she fills in completely from the task or the recent chat (project, type,
+  summary, description, acceptance criteria, priority, labels, components, assignee, parent, linked task); each drafted field carries a
+  "drafted" tag until you edit it. Nothing reaches Jira until you press Create and then confirm; the create is audit-logged (an attempt and a
+  result record in `state/audit.jsonl`, actor owner) and answers with the new key and link. The draft uses the small direct API calls when `[providers] api_calls` is
+  on, and a plain first pass from the context when it is not.
 - **Live.** One Server-Sent Events stream carries new messages, edits, typing and task changes; it reconnects by itself and resumes from the last
   event id. Nothing polls.
 
-![The central chat with a confirmation card, and a task view](docs/screenshots/web-ui-chat-dark.png)
+![The central chat with a confirmation card and the On my desk rail](docs/screenshots/web-ui-chat-dark.png)
 ![A running task: header, PR state, agent transcript and reply box](docs/screenshots/web-ui-task-dark.png)
+![A ticket read in place, in the light theme](docs/screenshots/web-ui-ticket-drawer-light.png)
+![A new ticket, drafted by F.R.I.D.A.Y. from the conversation](docs/screenshots/web-ui-create-ticket-dark.png)
 
 **Turn it on.** In `friday.toml` set `[chat] adapter = "web"` (or `WORKBOT_CHAT=web`) and restart. History is kept in the bot's SQLite
 database (`chat_log`), so it survives reloads and restarts. Telegram and Slack are unchanged and stay selectable; with another adapter `/ui/` still shows
 and controls tasks, the chat is simply not served.
 
-**Open it.** `uv run python -m friday ui --open` (or `friday ui` if the console script is installed) prints a one-time login link such as
-`http://127.0.0.1:47821/ui/#t=...` (`--open` also opens it). It is valid once, for five minutes, and signs that browser in for 30 days
-(a session token the page keeps in its own origin's `localStorage`, never a cookie). There is nothing else to do: open the link, and the UI is
-at `http://127.0.0.1:<port>/ui/` from then on (bookmark it; no new link until you sign out, 30 days pass, or sessions are revoked).
+**Open it.** Go to `http://127.0.0.1:47821/ui/` (your `WORKBOT_PORTAL_PORT`; `GET /` redirects there), or run
+`uv run python -m friday ui --open` (`friday ui` if the console script is installed), which prints that address and opens it. Bookmark it.
 
-**Revoking sessions.** Sign out in the UI (ends that session and closes its open event streams at once). To end **every** session, rotate the
-signing key: delete `state/portal.token` and restart the bot (a new key is created on start). Sessions and login links are bound to the key
-generation (a fingerprint of the token), so after a rotation all of them stop working, open streams included, and the next `friday ui` link
-signs you in again. Login links are single use even across restarts (redemptions are stored in SQLite, `web_tickets`).
+**There is no login.** This is the single-user build, so the page opens straight into the conversation: no link, no sign-in screen, no session
+token, no sign-out. **Any process on this Mac can reach it** (it is `127.0.0.1` only, so nothing off the machine can), and whatever reaches it can
+message the bot as you, create Jira tickets after the confirm step, upload files and stop or start tasks. Sign-in returns with multi-user support
+(OIDC); it will replace the single function `WebUI.authenticate`, and nothing else has to change.
 
-**Security.** Loopback only, with the portal's `Host` check against DNS rebinding. **Why not a cookie:** browsers scope cookies by host and
-ignore the port (RFC 6265 §8.5), so a session cookie from `127.0.0.1:47821` would be sent to every other service on `127.0.0.1` (dev servers,
-other tools). The session token lives in `localStorage`, which is per origin including the port, and goes out only as `Authorization: Bearer` on
-this origin's own requests, so nothing else on the machine ever sees it (and there is no CSRF to defend against; a browser-sent `Origin` must
-still be this server). Attachments are fetched the same way and shown from blob URLs; the event stream is a `fetch` stream, not `EventSource`,
-for the same reason. Every `/api/web/*` call except login needs the token. An open event stream is tied to its session: it ends on sign-out,
-expiry or key rotation (checked every few seconds), and a client that stops reading is dropped after a timeout. Uploads are authenticated
-before a byte is read, are capped by `FRIDAY_MAX_DOC_MB`, and are stored under generated names (`state/web/files`), checked by content (images
-by their magic bytes, voice notes by webm/ogg/mp4/wav/mp3 headers; anything else is refused) and served back only as inline images or as
-downloads under `CSP: sandbox`. Staged files nobody used are swept hourly, and files in the chat history are deleted
-`[chat.web] attachment_retention_days` (default 90, `0` = keep) after their message; the text stays. The page itself runs under a strict CSP (no inline script, no CDN, nothing
-external). **Trade-off:** the token is readable by any JavaScript that runs on this origin, including the legacy portal pages served from the same
-port; an `HttpOnly` cookie would have prevented that, at the cost of the cross-service leak above. The CSP is what keeps foreign script out. All sign-in decisions go through one function, `WebUI.authenticate`, so multi-user sign-in (OIDC) replaces that single function later.
+**What protects it without a login.** The aim is that a *web page* (another tab, a dev server, an ad) cannot drive it through your browser:
+- the listener binds `127.0.0.1` only, and the portal's `Host` check (DNS rebinding) runs first;
+- every `/api/web/*` request must come from this origin: a browser-sent `Origin` must be exactly this server (`http://<Host>`), and
+  `Sec-Fetch-Site`, when sent, must be `same-origin` or `none`;
+- every POST and the event stream also need the custom header `X-Friday: 1`, which the UI always sends and which a cross-origin page cannot add
+  without a CORS preflight (this server never grants one); JSON bodies must be `Content-Type: application/json`, so they cannot be a "simple" form post.
+
+Not covered, on purpose: a local program (a malicious npm script, another user's process on a shared Mac) can send those headers itself.
+Attachments are fetched with the header and shown from blob URLs; the event stream is a `fetch` stream, not `EventSource` (which cannot send the
+header). Uploads are checked (origin and header) before a byte is read, are capped by `FRIDAY_MAX_DOC_MB`, and are stored under generated names
+(`state/web/files`), checked by content (images by their magic bytes, voice notes by webm/ogg/mp4/wav/mp3 headers; anything else is refused) and
+served back only as inline images or as downloads under `CSP: sandbox`. Staged files nobody used are swept hourly, and files in the chat history
+are deleted `[chat.web] attachment_retention_days` (default 90, `0` = keep) after their message; the text stays. The page itself runs under a
+strict CSP (no inline script, no CDN, nothing external). An old `state/portal.token` file is no longer read or written; delete it if you like.
 
 **Develop it.** The source is in `web/` (React, Vite, TypeScript, exact-pinned dependencies, `package-lock.json` committed). The build output in
 `friday/web/static/` **is committed**, so the bot runs without node:
@@ -335,7 +346,7 @@ npm ci            # once
 npm test          # vitest: markdown escaping, task grouping, the history/live-event race, the SSE client
 npm run build     # type-checks, then rebuilds ../friday/web/static (commit the result)
 npm run dev       # Vite dev server on :5173, proxying /api to the bot on :47821
-uv run python scripts/web_demo.py   # a throwaway bot with seeded tasks and a toy responder; prints a login link
+uv run python scripts/web_demo.py   # a throwaway bot with seeded tasks and a toy responder; prints the address (no login)
 ```
 
 ## Safety model

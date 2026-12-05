@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
 import { size } from "./format";
+import { Icon } from "./icons";
+import { setListening } from "./listening";
 import { useNotify } from "./ui";
 import { useVoice, voiceSupported } from "./useVoice";
 
@@ -21,27 +23,46 @@ interface Props {
   quote?: Quote | null;
   onClearQuote?: () => void;
   focusKey?: string;
+  /** Tap-to-send prompts shown above the box (the central chat). */
+  suggest?: string[];
+  /** Set for a task's reply box: the key it is scoped to. */
+  scope?: string;
 }
 
-export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, addFiles, quote, onClearQuote, focusKey }: Props) {
+let uid = 0;
+
+export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, addFiles, quote, onClearQuote, focusKey, suggest, scope }: Props) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const area = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const voice = useVoice();
   const notify = useNotify();
+  const me = useRef(`composer-${++uid}`);
+  const [focused, setFocused] = useState(false);
 
   useEffect(() => { area.current?.focus(); }, [focusKey, quote]);
   useEffect(() => {
     const a = area.current;
-    if (a) { a.style.height = "auto"; a.style.height = `${Math.min(a.scrollHeight, 200)}px`; }
+    if (a) { a.style.height = "auto"; a.style.height = `${Math.min(a.scrollHeight, 180)}px`; }
   }, [text]);
+  // she is "listening" while the owner is in the box or recording; the presence ring reads this
+  useEffect(() => { setListening(`${me.current}:mic`, voice.recording); }, [voice.recording]);
+  // being in the box is not enough (it is focused on load); she listens while there is something being said
+  useEffect(() => { setListening(`${me.current}:focus`, focused && text.length > 0); }, [focused, text]);
+  useEffect(() => { const id = me.current; return () => { setListening(`${id}:focus`, false); setListening(`${id}:mic`, false); }; }, []);
 
   async function send() {
     const t = text.trim();
     if ((!t && !files.length) || busy) return;
     setBusy(true);
     try { await onSend(t, files); setText(""); setFiles?.([]); } catch (e) { notify(e instanceof Error ? e.message : String(e), "error"); } finally { setBusy(false); area.current?.focus(); }
+  }
+
+  async function suggested(s: string) {
+    if (busy) return;
+    setBusy(true);
+    try { await onSend(s, []); } catch (e) { notify(e instanceof Error ? e.message : String(e), "error"); } finally { setBusy(false); }
   }
 
   function key(e: KeyboardEvent<HTMLTextAreaElement>) {
@@ -59,47 +80,53 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
       if (blob && onVoice) { setBusy(true); try { await onVoice(blob); } catch (e) { notify(e instanceof Error ? e.message : String(e), "error"); } finally { setBusy(false); } }
       return;
     }
-    try { await voice.start(); } catch { notify("The browser did not give access to the microphone.", "error"); }
+    try { await voice.start(); } catch { notify("The browser didn’t give me the microphone.", "error"); }
   }
 
   const mm = `${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, "0")}`;
+  const canSend = !busy && (!!text.trim() || files.length > 0);
   return (
-    <div className="composer">
-      {quote && (
-        <div className="quote-bar"><span>Replying to “{quote.text.slice(0, 120)}”</span><button className="ghost" onClick={onClearQuote} aria-label="Cancel reply">✕</button></div>
-      )}
-      {files.length > 0 && (
-        <ul className="chips" aria-label="Attachments">
-          {files.map((f, i) => (
-            <li key={`${f.name}${i}`} className="chip">
-              {f.type.startsWith("image/") && <Thumb file={f} />}
-              <span>{f.name} <em>{size(f.size)}</em></span>
-              <button className="ghost" onClick={() => setFiles?.(files.filter((_, j) => j !== i))} aria-label={`Remove ${f.name}`}>✕</button>
-            </li>
-          ))}
-        </ul>
-      )}
-      <div className="composer-row">
-        {addFiles && (
-          <>
-            <input ref={picker} type="file" multiple hidden onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
-            <button className="icon" onClick={() => picker.current?.click()} title="Attach files (or drop / paste them)" aria-label="Attach files">📎</button>
-          </>
+    <div className="dock">
+      {suggest && suggest.length > 0 && !voice.recording && <div className="sugs" aria-label="Suggestions">{suggest.map((s) => <button type="button" key={s} onClick={() => void suggested(s)} disabled={busy}>{s.toLowerCase()}</button>)}</div>}
+      <div className={`comp ${scope ? "scoped" : ""}`}>
+        {scope && <div className="replyto"><Icon name="chat" size={12} />To <b>{scope}</b> only<span className="sp" />nothing else sees this</div>}
+        {quote && (
+          <div className="quote-bar"><span>Replying to “{quote.text.slice(0, 120)}”</span><button type="button" className="ibtn" onClick={onClearQuote} aria-label="Cancel reply"><Icon name="close" size={13} /></button></div>
+        )}
+        {files.length > 0 && (
+          <ul className="chips-files" aria-label="Attachments">
+            {files.map((f, i) => (
+              <li key={`${f.name}${i}`} className="chip">
+                {f.type.startsWith("image/") && <Thumb file={f} />}
+                <span>{f.name} <em>{size(f.size)}</em></span>
+                <button type="button" className="ibtn" onClick={() => setFiles?.(files.filter((_, j) => j !== i))} aria-label={`Remove ${f.name}`}><Icon name="close" size={12} /></button>
+              </li>
+            ))}
+          </ul>
         )}
         {voice.recording ? (
-          <div className="recording" role="status"><span className="rec-dot" /> Recording {mm}</div>
+          <div className="rec" role="status"><span className="tmr">Recording {mm}</span><span className="lbl">Say it the way you’d say it to me.</span></div>
         ) : (
-          <textarea ref={area} value={text} onChange={(e) => setText(e.target.value)} onKeyDown={key} onPaste={paste} rows={1} placeholder={placeholder} aria-label={placeholder} />
+          <textarea ref={area} value={text} onChange={(e) => setText(e.target.value)} onKeyDown={key} onPaste={paste} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} rows={1} placeholder={placeholder} aria-label={placeholder} />
         )}
-        {onVoice && voiceSupported() && (
-          <>
-            {voice.recording && <button className="icon" onClick={voice.cancel} title="Discard the recording" aria-label="Discard the recording">🗑</button>}
-            <button className={`icon ${voice.recording ? "danger" : ""}`} onClick={() => void toggleRecording()} disabled={busy && !voice.recording} title={voice.recording ? "Stop and send the voice note" : "Record a voice note"} aria-label={voice.recording ? "Stop and send the voice note" : "Record a voice note"}>{voice.recording ? "■" : "🎙"}</button>
-          </>
-        )}
-        {!voice.recording && <button className="primary" onClick={() => void send()} disabled={busy || (!text.trim() && !files.length)}>Send</button>}
+        <div className="ctools">
+          {addFiles && (
+            <>
+              <input ref={picker} type="file" multiple hidden onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
+              <button type="button" className="ibtn" onClick={() => picker.current?.click()} title="Attach files (or drop or paste them)" aria-label="Attach files"><Icon name="clip" size={17} /></button>
+            </>
+          )}
+          {onVoice && voiceSupported() && (
+            <>
+              {voice.recording && <button type="button" className="ibtn" onClick={voice.cancel} title="Discard the recording" aria-label="Discard the recording"><Icon name="close" size={16} /></button>}
+              <button type="button" className={`ibtn ${voice.recording ? "on" : ""}`} onClick={() => void toggleRecording()} disabled={busy && !voice.recording} title={voice.recording ? "Stop and send the voice note" : "Record a voice note"} aria-label={voice.recording ? "Stop and send the voice note" : "Record a voice note"}><Icon name={voice.recording ? "stop" : "mic"} size={17} /></button>
+            </>
+          )}
+          <span className="sp" />
+          <span className="hint">↵ send · ⇧↵ newline</span>
+          {!voice.recording && <button type="button" className="send" onClick={() => void send()} disabled={!canSend} aria-label="Send"><Icon name="send" size={16} /></button>}
+        </div>
       </div>
-      <div className="hint">Enter to send · Shift+Enter for a new line</div>
     </div>
   );
 }

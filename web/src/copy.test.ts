@@ -1,0 +1,48 @@
+import { describe, expect, it } from "vitest";
+import { countsOf, greeting, mastLine, railVoice, taskVoice } from "./copy";
+import { deskOf } from "./deskData";
+import { groupOf } from "./tasks";
+import type { State, Task } from "./types";
+
+const t = (o: Partial<Task>): Task => ({ id: "ABC-1", title: "T", status: "working", source: "jira", running: false, needs: false, ready: null, percent: null, repo: "", branch: "", updated: "", prs: 0, rev: 0, handed_off: false, ...o });
+
+describe("her voice", () => {
+  it("greets by the hour", () => {
+    expect(greeting(new Date(2026, 11, 5, 9))).toBe("Good morning");
+    expect(greeting(new Date(2026, 11, 5, 16))).toBe("Good afternoon");
+    expect(greeting(new Date(2026, 11, 5, 21))).toBe("Good evening");
+    expect(greeting(new Date(2026, 11, 5, 2))).toBe("Still up");
+  });
+  it("summarises where things stand in plain sentences", () => {
+    expect(mastLine({ needs: 2, working: 1, queued: 2 }, { id: "ABC-101", title: "Rate limiting on /v2/scan" })).toBe("Two things need you. I’m on ABC-101, Rate limiting on /v2/scan. Two are queued behind it.");
+    expect(mastLine({ needs: 0, working: 0, queued: 0 })).toMatch(/Nothing is waiting/);
+    expect(mastLine({ needs: 1, working: 3, queued: 0 }, { id: "ABC-1", title: "" })).toContain("and two more are moving");
+  });
+  it("counts the groups", () => {
+    expect(countsOf([t({ running: true }), t({ status: "waiting" }), t({ status: "queued" }), t({ status: "done" })], groupOf)).toEqual({ needs: 1, working: 1, queued: 1 });
+  });
+  it("words each status", () => {
+    expect(railVoice(t({ status: "waiting" }))).toBe("needs a decision");
+    expect(railVoice(t({ status: "working", running: true, percent: 60 }))).toBe("60% in");
+    expect(railVoice(t({ status: "queued" }))).toBe("next in line");
+    expect(railVoice(t({ status: "pr_open", handed_off: true }))).toBe("handed off");
+    expect(taskVoice(t({ running: true }), null, true)).toMatch(/Paused/);
+    expect(taskVoice(t({ status: "waiting" }), { note: "", why_waiting: "which delimiter", pr: null }, false)).toBe("Waiting on you: which delimiter.");
+    expect(taskVoice(t({}), { note: "writing the tests", why_waiting: null, pr: null }, false)).toBe("writing the tests.");
+  });
+});
+
+describe("what is on her desk", () => {
+  const state = (tasks: Task[], needs: State["needs"] = []): State => ({ tasks, needs, bot: { state: "", paused: false, spend_today: 0, slots_used: 0, slots_total: null, teammate: "idle" } });
+  it("splits calls, running work and what is out for review", () => {
+    const d = deskOf(state([t({ id: "ABC-1", running: true, percent: 60, repo: "api" }), t({ id: "ABC-2", status: "waiting", needs: true, title: "CSV" }), t({ id: "ABC-3", status: "pr_open", prs: 1 }), t({ id: "ABC-4", status: "done" })],
+      [{ task: "ABC-2", kind: "question", text: "Include archived?" }]));
+    expect(d.calls).toEqual([{ task: "ABC-2", title: "CSV", kind: "question", text: "Include archived?" }]);
+    expect(d.running.map((r) => [r.task, r.percent])).toEqual([["ABC-1", 60]]);
+    expect(d.review.map((r) => r.task)).toEqual(["ABC-3"]);
+  });
+  it("keeps a waiting task on the desk even without a pending card", () => {
+    expect(deskOf(state([t({ id: "ABC-9", status: "error", needs: true })])).calls[0]).toMatchObject({ task: "ABC-9", kind: "error" });
+    expect(deskOf(null)).toEqual({ calls: [], running: [], review: [] });
+  });
+});

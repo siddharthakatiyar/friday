@@ -2473,7 +2473,7 @@ class Bot:
 
     async def show_trace(self, arg: str) -> None:
         """/trace ID [n]: the last n things Claude actually did on a task, read from its session transcript (not the bot's own
-        summaries), plus a link to the live view. Read-only."""
+        summaries), plus a link to the task in the web UI (/ui/). Read-only."""
         parts = arg.split()
         raw = parts[0] if parts else (self.focus or "")
         n = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 15
@@ -2487,7 +2487,7 @@ class Bot:
             return
         ev = trace.page(portal.trace_file(self, row), None, tail=min(max(n, 1), 60))["events"]
         ev = [e for e in ev if e["kind"] != "think"]
-        link = f"\n\n🔍 Live view (this Mac only): {self.portal.trace_url(tid)}" if self.portal else ""
+        link = f"\n\n🔍 Live view in the web UI (this Mac only): {self.portal.task_url(tid)}" if self.portal and self.portal.port else ""
         body = trace.render_text(ev) or "(no activity recorded yet)"
         live = " · running" if tid in self.slots else ""
         await self.tg.send(f"🔍 {tid} · {row['status']}{live}: last {len(ev)} steps\n\n{body}{link}")
@@ -2502,7 +2502,7 @@ class Bot:
         self.store.update(tid, done_at=None)
         audit.action("task_reopen", tid)
         self.store.set_status(tid, "pr_open" if self.store.pr_urls(tid) else "review")
-        self.store.add_event(tid, "note", "reopened from the dashboard")
+        self.store.add_event(tid, "note", "reopened from the web UI")
         return ""
 
     async def done_task(self, tid: str) -> bool:
@@ -3197,8 +3197,8 @@ class Bot:
                 "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work KEY [context] – queue a ticket\n/route KEY orchid|local|auto – where a ticket runs (only with [orchid.routing])\n/skip KEY – drop a ticket\n"
                 "/queue – show queue\n"
                 "/progress [ID] – last steps of a task (default: all running)\n/live on|off – the self-updating \"working\" message per turn\n"
-                "/mentions – check Slack for mentions of you now\n/notes – lessons I wrote down from earlier tasks; /learn ID – write them for a task now\n/trace ID [n] – what Claude is really doing on a task (its own transcript, plus a live view link)\n/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – start our chat over (tasks are untouched)\n/quit – shut down\n\n"
-                "I never post anywhere for you. Progress for all tasks: the local portal."
+                "/mentions – check Slack for mentions of you now\n/notes – lessons I wrote down from earlier tasks; /learn ID – write them for a task now\n/trace ID [n] – what Claude is really doing on a task (its own transcript, plus a link to the task in the web UI)\n/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – start our chat over (tasks are untouched)\n/quit – shut down\n\n"
+                "I never post anywhere for you. Progress for all tasks: the web UI (/ui/ on the local portal; `friday ui --open` opens it)."
             )
         elif cmd == "/status":
             counts: dict[str, int] = {}
@@ -3888,7 +3888,7 @@ class Bot:
 
 
 def main() -> None:
-    if sys.argv[1:2] == ["ui"]:    # `friday ui [--open]`: a one-time login link for the web UI (friday/web/webui.py)
+    if sys.argv[1:2] == ["ui"]:    # `friday ui [--open]`: print/open the web UI's address (friday/web/webui.py)
         from friday.web import webui
         sys.exit(webui.cli(sys.argv[2:]))
     if "--selftest" in sys.argv:   # live end-to-end test with a fake Telegram and throwaway repos

@@ -19,8 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the file into the outbox first. **`workspace.allowed_paths` no longer widens what can be sent**, and the temp dir, `/tmp` and the workspace are no longer send roots.
 - Audit log `state/audit.jsonl` (0600, append-only apart from retention): every outbound message (adapter, destination, length, hash of the redacted text,
   whether redaction changed it; the text only with `security.audit_keep_text`), every file sent or refused, and every state-changing action with who triggered it
-  (owner, model, schedule, system) and the task id. `security.audit_retention_days` (default 90), pruned at startup and daily. `GET /api/audit` (bearer token) and `/audit [n]`.
-- File permissions: `state/` is created 0700; the database (and its `-wal`/`-shm`), `portal.token`, the audit log, the inbox and the outbox are 0600 files in 0700
+  (owner, model, schedule, system) and the task id. `security.audit_retention_days` (default 90), pruned at startup and daily. Read it with `/audit [n]` or `GET /api/web/audit?n=&kind=&since=` (the web UI's API, behind its guard). Jira tickets created from the web UI are audit records too (`jira_create_ticket_attempt` and `jira_create_ticket`, actor owner, the linked task), replacing the `web:audit` store list.
+- File permissions: `state/` is created 0700; the database (and its `-wal`/`-shm`), a leftover `portal.token`, the audit log, the inbox and the outbox are 0600 files in 0700
   directories, and `friday/harden.py` tightens anything looser at startup (only under the state dir) and logs what it changed.
 - `docs/slack-app-manifest.yml`: removed the scopes for features that are not built (`users:read.email`, `usergroups:read`, `mpim:history`, `mpim:read`,
   `dnd:read`, `canvases:write`, `lists:write`, `pins:write`) and documented why each remaining scope is needed. `chat:write.customize` stays: the hand-off post
@@ -44,8 +44,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "(attached file: PATH, name: ..., type: ...; read it with the Read tool)", with the sender's name and MIME type length-capped and control characters
   removed. Images behave exactly as before.
 
+### Removed
+
+- The web UI's login, for now (multi-user support brings sign-in back): the one-time link, `POST /api/web/login` and `/logout`, the session token
+  (`localStorage`, `Authorization: Bearer`), sessions with expiry and key generations, the `web_tickets` table, the sign-in screen and Sign out button,
+  `state/portal.token` and `load_token` (an old file is ignored, not deleted). `/ui/` now opens straight into the conversation. `friday ui [--open]`
+  just prints (and opens) `http://127.0.0.1:<port>/ui/`. **This means any process on this Mac can reach the web UI and act as the owner.** What protects
+  it instead: the 127.0.0.1-only listener, the `Host` check, every `/api/web/*` request must be same-origin (`Origin` exactly `http://<Host>`,
+  `Sec-Fetch-Site` same-origin or none), and every POST and the event stream must carry `X-Friday: 1` (which a cross-origin page cannot add without a
+  CORS preflight, never granted); JSON bodies must be `application/json`. `WebUI.authenticate` stays as the single seam an OIDC sign-in replaces.
+- The old browser dashboard: the page at `/` (and `/index.html`), the Jira board page `/jira` and the trace page `/trace`, with their endpoints `/api/state`,
+  `/api/running`, `/api/jira`, `/api/jira/item`, `/api/trace` (bearer or read-only trace key), `/api/say`, `/api/text` and `/api/act` (bearer token or
+  same-origin click). Use `/ui/`: `GET /` and `/index.html` now redirect there and every other old path is a 404. Dead code went with them
+  (`portal.html`, `jira.html`, the inline pages, `snapshot`, `done_open_view`, `cache_view`, `account_email`, `jira.board_snapshot`, the portal's Jira
+  and PR-state caches, the trace key). `[jira] board_jql` and `board_column` (and their env vars) are now ignored but still accepted so existing
+  files load. `state/portal.token` stays: it signs web UI sessions and login tickets.
+
+### Changed
+
+- The chat `/trace ID` command now links to the task in the web UI (`http://127.0.0.1:<port>/ui/#/task/<id>`) with no token in the URL, instead of the
+  old trace page with a read-only key.
+
 ### Added
 
+- Web UI redesign ("Quiet Instrument") and Jira in the browser. A calm instrument look: serif voice for F.R.I.D.A.Y.'s own words (no bubbles), a *presence ring*
+  that shows idle, listening, thinking, working, needs-you and line-down (one canvas engine, still frames under `prefers-reduced-motion`), a time-aware
+  greeting with live counts, an **On my desk** rail, a command palette (Ctrl/Cmd-K), light and dark themes, fonts bundled (no CDN). Every ticket reference
+  offers **View ticket** (in-app drawer: status, assignee, description with acceptance criteria, linked PRs, comments) and **Open in Jira** (new tab, from
+  `[jira] site`). **New ticket** drafts every field from the task or the recent chat and tags it "drafted" until the owner edits it; creating needs an
+  explicit confirm and is audit-logged. Backend: `jira.create_ticket` (`twg jira workitem create`, markdown description), `jira.jira_url`, `GET
+  /api/web/ticket`, `POST /api/web/draft-ticket`, `POST /api/web/create-ticket`, `jira_site` in `/api/web/me`. The assistant's tone line in `prompts.py`
+  now says calm, precise, warm, slightly dry.
 - Browser web UI and the `web` chat adapter (`chat.adapter = "web"`). `friday/chat/webchat.py` implements `ChatAdapter` like `slackchat.py`: Telegram-shaped
   `message` / `callback_query` updates, int message ids (`CHAT_ID_BASE` + the row), edits that drop buttons, typing, `answer_callback` toasts, files in
   both directions (uploads are staged under generated names and fetched by `download_file`, so `on_photo` / `on_document` work unchanged; `send_photo` /
@@ -53,13 +82,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   build committed in `friday/web/static/`, no CDN): the central chat pinned above the tasks grouped as Needs you / In progress / Queued / Settled, a task
   view (header with repo, branch, PR, CI and review state; timeline of events, the bot's messages and the redacted agent transcript; the `/api/act`
   actions; a reply box that routes to the task), safe markdown, buttons, drag/drop/paste files, voice-note recording, light and dark themes. One
-  Server-Sent Events stream (`/api/web/events`, resumable from a durable change counter: `?since_rev=` replays missed chat changes from the database, also across restarts) replaces polling. Auth: `friday ui [--open]` prints a one-time login
-  link that trades for a session token the page keeps in `localStorage` and sends as `Authorization: Bearer` (not a cookie: cookies are shared by every
-  port on 127.0.0.1), bound to the signing-key generation so rotating `state/portal.token` revokes every session; login-ticket redemptions are
-  persisted (`web_tickets`); open event streams end on sign-out, expiry or rotation and drop a client that stops reading; the history load merges
+  Server-Sent Events stream (`/api/web/events`, resumable from a durable change counter: `?since_rev=` replays missed chat changes from the database, also across restarts) replaces polling. Auth (since removed, see "Removed"): a one-time login link
+  traded for a bearer session token; open event streams drop a client that stops reading; the history load merges
   live events by id; voice uploads are checked by magic bytes; orphan uploads are swept hourly and history attachments expire after
   `[chat.web] attachment_retention_days` (90); `WebUI.chat` sees through the SOC2 `Guarded` wrapper. A browser-sent `Origin` must be this server,
-  uploads are authenticated before the body is read and capped by `FRIDAY_MAX_DOC_MB`; the Host check stays; sign-in lives in one function
+  uploads are checked before the body is read and capped by `FRIDAY_MAX_DOC_MB`; the Host check stays; the caller is decided in one function
   (`WebUI.authenticate`) for a later OIDC swap. The old dashboard and the bearer-token API are unchanged; Telegram and Slack stay. Not included: voice notes
   are recorded and delivered as `voice` updates, but the bot has no transcription path yet. Run it: README "Web UI".
 - Slack conversation experience. "Working on it" signals: `assistant.threads.setStatus` ("is thinking…", `assistant:write`) in the owner's DM / assistant

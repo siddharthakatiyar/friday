@@ -35,10 +35,12 @@ Please read this before running the bot; several protections are intentionally n
   are not scanned. See [docs/SECURITY_CONTROLS.md](docs/SECURITY_CONTROLS.md). Jira ticket text, PR comments and Slack messages from other people are treated as data, but
   prompt injection through them is possible.
 - **Access control.** Only the configured Telegram chat id (or the resolved Slack owner) can steer the bot; others get
-  read-only `status` / `help` at most. The local portal binds to 127.0.0.1, checks the `Host` header and requires a bearer
-  token for writes. The conversational teammate is read-only (a Bash allow-list of read-only commands).
+  read-only `status` / `help` at most. The local portal binds to 127.0.0.1, checks the `Host` header and serves only the web UI
+  (`/ui/`, `/api/web/*`). **The web UI has no login** (single-user build): any process on the Mac can reach it and act as you. What
+  protects it is the loopback bind, the Host check and, for every `/api/web/*` call, a same-origin check plus a custom `X-Friday` header on POSTs and the
+  event stream, so a web page in your browser cannot drive it. Sign-in returns with multi-user support. The conversational teammate is read-only (a Bash allow-list of read-only commands).
 - **Secrets.** Tokens live in `.env` (mode 600, git-ignored) and in the `gh` / `twg` / Claude credential stores. The bot
   never logs tokens; HTTP client logging is silenced because request URLs can contain the Telegram token.
 
 Reports that show a way to bypass the approval gate, the chat allowlist, the teammate's read-only guard, the portal's
-authentication or the outbound path checks are especially welcome.
+same-origin protections or the outbound path checks are especially welcome.

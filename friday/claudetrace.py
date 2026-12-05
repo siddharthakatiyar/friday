@@ -57,12 +57,13 @@ MAX_EVENTS = 400         # per request
 #      and the markers - > < * # |, as in YAML lists or `curl -v` output; also after an escaped \n in JSON-escaped text),
 #      or at the start of a quoted string (curl -H "Cookie: ...", also with escaped quotes), take the whole rest of that line
 #      or string as the value, before any code check: Cookie: ThemeMode=dark; PHPSESSID=... is redacted. An Authorization
-#      value keeps a known scheme word (Token, HMAC, Negotiate, ...): it becomes `Token [redacted]`. Left alone: a lone scheme word, a shell
-#      reference ($TOKEN, ${X}, $(cmd)) or an <angle placeholder>, and, at the start of a real line, a Python annotation
-#      (`authorization: str | None = None`; then only the value after its `=` is judged).
+#      value keeps a known scheme word (Token, HMAC, Negotiate, ...): it becomes `Token [redacted]`. Left alone: a lone
+#      scheme word, a shell reference ($TOKEN, ${X}, $(cmd)) or an <angle placeholder>, and, at the start of a real line or
+#      in a Markdown code span, a Python annotation (`authorization: str | None = None`; then only its `= value` is judged).
 #   2. Quoted values, for any secret name: "...", '...', `...`, bash $'...', escaped \"...\" inside another string,
 #      Python literals with a b / r / u / f / rb / br / fr / rf prefix, and triple-quoted strings, are redacted when
-#      they are 3+ characters long, except literals (null, None, true, ...), numbers (for names other than password kind),
+#      they are 3+ characters long, except literals (null, None, true, ...), numbers and version ranges (^6.0.1) for
+#      names other than password kind,
 #      a lone shell reference, {placeholder} (f"Bearer {token}") or `...`, and the fetch() credentials modes omit / include /
 #      same-origin. Backslash escapes the next character except in shell '...'; a value that opened with
 #      k backslashes before its quote ends at the same quote with the matching escape level. A quoted value may span
@@ -139,6 +140,7 @@ _SEP_AHEAD = re.compile(r"(?:\\*[\"'`])?[ \t]{0,16}(?:=(?!=)|:(?!:)|%3[DdAa])")
 _ENVNAME = re.compile(r"-*[A-Z][A-Z0-9_]*")
 _CAPWORDS = re.compile(r"(?:[A-Z][a-z]+)+")
 _NUM = re.compile(r"[+-]?[0-9][0-9_,.]*")
+_VERSION = re.compile(r"[\^~<>=v]{0,3}[0-9]+(?:\.[0-9]+){1,3}(?:[-+][0-9A-Za-z.]{1,20})?")
 _SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9_-]{0,31})[ \t]+(?=\S)")
 _DIGIT = re.compile(r"[0-9]")
 _ALPHA = re.compile(r"[A-Za-z]")
@@ -173,7 +175,8 @@ _BENIGN = frozenset({"primary", "foreign", "sort", "partition", "cache", "public
                      "tag", "natural", "surrogate", "node", "hot", "short", "message", "dedup", "deduplication", "idempotent",
                      "ledger", "outbox", "inbox", "kv", "state", "queue", "lock", "bucket", "dedupe", "registry", "config", "setting",
                      "settings", "env", "pref", "preference", "react", "list", "table", "menu", "nav", "tab", "route", "sidebar",
-                     "focus", "query", "data", "render", "local", "printable", "keyboard", "shortcut", "modifier"})
+                     "focus", "query", "data", "render", "local", "printable", "keyboard", "shortcut", "modifier", "ticket", "issue",
+                     "jira", "project", "board", "epic", "sprint"})
 _AUTH_FLAGS = frozenset({"require", "requires", "required", "use", "uses", "no", "skip", "enable", "enabled", "disable", "disabled",
                          "need", "needs", "with", "without", "has", "is", "allow", "allowed", "o", "pre", "re", "un", "mfa", "two", "factor"})
 _DESCRIPTOR = frozenset({"type", "count", "limit", "budget", "usage", "used", "total", "max", "min", "url", "uri", "endpoint", "path",
@@ -181,6 +184,7 @@ _DESCRIPTOR = frozenset({"type", "count", "limit", "budget", "usage", "used", "t
                          "hint", "policy", "prefix", "format", "enabled", "required", "rotation", "version", "id", "ids"})
 _STRONG = ("secret", "token", "credential", "authorization", "apikey", "accesskey", "privatekey", "sessionid")
 _PASSWORDISH = ("password", "passwd", "passphrase", "passcode")
+_NOT_TOKEN = frozenset({"tokens", "tokenizer", "tokenizers", "tokenize", "tokenized", "tokenizing", "tokenization"})
 NONE, GENERIC, PASSWORD, BARE, AUTH, COOKIE = range(6)
 _KIND_CACHE: dict[str, int] = {}
 
@@ -196,7 +200,7 @@ def _classify(words: list[str]) -> int:
     if len(words) == 1 and last in ("pass", "auth"):
         return BARE
     secret_word = last if len(words) == 1 else None
-    strong = "".join(w for w in words if w != "tokens")                # max_tokens, input_tokens: counters, not tokens
+    strong = "".join(w for w in words if w not in _NOT_TOKEN)          # max_tokens (a counter), css-tokenizer: not tokens
     if any(w in joined for w in _PASSWORDISH) or "pwd" in words or (last == "pass" and len(words) > 1):
         kind = PASSWORD
     elif (any(w in strong for w in _STRONG)
@@ -377,8 +381,8 @@ def _quoted(text: str, n: int, i: int, q: tuple[str, str, str, int, bool, bool],
     s = content.strip()
     if len(s) < 3 or s.lower() in _LITERALS or s == "[redacted]" or _is_ref(s) or s in _FETCH_MODES:
         return None
-    if kind not in (PASSWORD, BARE) and _NUM.fullmatch(s):
-        return None
+    if kind not in (PASSWORD, BARE) and (_NUM.fullmatch(s) or _VERSION.fullmatch(s)):
+        return None                                # a number, or a version range ("tough-cookie": "^6.0.1")
     if kind == AUTH:
         if _lone_schemes(s):
             return None                            # "Bearer " + tok
