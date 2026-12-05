@@ -1,51 +1,80 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { Composer } from "./Composer";
+import { EMPTY, taskVoice } from "./copy";
 import { hm, when } from "./format";
+import { Icon } from "./icons";
 import { Markdown } from "./markdown";
+import { Spark } from "./Spark";
+import { bucketize } from "./sparkMath";
 import { statusLabel } from "./tasks";
+import { jiraUrl } from "./ticket";
+import { Linkify, useTickets } from "./TicketCtx";
 import type { Task, TaskDetail, TraceEvent } from "./types";
-import { errText, LiveDot, Pill, useNotify } from "./ui";
+import { errText, useNotify } from "./ui";
 
 type Item =
   | { key: string; t: number; type: "event"; kind: string; text: string }
   | { key: string; t: number; type: "bot"; id: number; text: string; attach?: string; buttons: [string, string][][] | null }
   | { key: string; t: number; type: "trace"; ev: TraceEvent };
 
-const ACTION: Record<string, { label: string; tone?: string; confirm?: string }> = {
-  start: { label: "Start", tone: "primary" }, stop: { label: "Stop", tone: "danger" }, done: { label: "Mark done", confirm: "Mark this task done?" },
-  skip: { label: "Skip", confirm: "Skip this task?" }, reopen: { label: "Reopen" }, handoff: { label: "Hand off for review" },
+const ACTION: Record<string, { label: string; tone?: string; confirm?: string; icon?: "play" | "stop" | "check" | "refresh" }> = {
+  start: { label: "Start", tone: "pri", icon: "play" }, stop: { label: "Stop", tone: "danger", icon: "stop" }, done: { label: "Mark done", confirm: "Mark this task done?", icon: "check" },
+  skip: { label: "Skip", confirm: "Skip this task?" }, reopen: { label: "Reopen", icon: "refresh" }, handoff: { label: "Hand off for review", tone: "pri" },
 };
 
-const ciTone = (s: string) => (s === "passing" ? "ok" : s === "failing" ? "bad" : s === "pending" ? "warn" : "");
-const reviewTone = (s: string) => (s === "approved" ? "ok" : s === "changes requested" ? "bad" : "");
-const prNum = (u: string) => /\/pull\/(\d+)/.exec(u)?.[1] ?? "";
+const prNum = (u: string): string => /\/pull\/(\d+)/.exec(u)?.[1] ?? "";
+const prRepo = (u: string): string => /github\.com\/[^/]+\/([^/]+)\/pull/.exec(u)?.[1] ?? "PR";
 
-function PrChip({ pr }: { pr: NonNullable<TaskDetail["pr"]> }) {
-  const repo = /github\.com\/[^/]+\/([^/]+)\/pull/.exec(pr.url)?.[1] ?? "PR";
+function PrCell({ pr }: { pr: NonNullable<TaskDetail["pr"]> }) {
+  const ci = pr.ci === "passing" ? ["chip-ok", "CI green"] : pr.ci === "failing" ? ["chip-bad", "CI failing"] : pr.ci === "pending" ? ["chip-run", "CI running"] : ["", "CI unknown"];
   return (
-    <div className="pr">
-      <a href={pr.url} target="_blank" rel="noreferrer noopener">{repo}#{prNum(pr.url)}</a>
-      <Pill tone={pr.state === "merged" ? "ok" : pr.state === "closed" ? "bad" : ""}>{pr.state}</Pill>
-      <Pill tone={ciTone(pr.ci)}>CI {pr.ci}</Pill>
-      <Pill tone={reviewTone(pr.review)}>review: {pr.review}</Pill>
-      {pr.failing.length > 0 && <span className="muted" title={pr.failing.join(", ")}>{pr.failing.slice(0, 2).join(", ")}</span>}
-      {pr.more.map((u) => <a key={u} href={u} target="_blank" rel="noreferrer noopener">#{prNum(u)}</a>)}
+    <>
+      <div className="v prl">
+        <Icon name="pr" size={14} />
+        <a href={pr.url} target="_blank" rel="noopener noreferrer">{prRepo(pr.url)}#{prNum(pr.url)}</a>
+        <span className="tag">{pr.state}</span>
+        <span className={ci[0]}>● {ci[1]}</span>
+      </div>
+      <div className="sub" title={pr.failing.join(", ")}>Review: {pr.review}{pr.failing.length ? ` · ${pr.failing.slice(0, 2).join(", ")}` : ""}{pr.more.length ? ` · +${pr.more.length} more` : ""}</div>
+    </>
+  );
+}
+
+/** One row of the timeline: a node on the rule, and what happened. */
+function Row({ time, node, kind, children }: { time: number; node: string; kind: string; children: React.ReactNode }) {
+  return (
+    <div className={`ev k-${kind}`}>
+      <time className="tm" title={time ? new Date(time).toLocaleString() : ""}>{time ? (Date.now() - time < 86400000 ? hm(time) : when(time)) : ""}</time>
+      <div className="nd"><i className={node} /></div>
+      <div>{children}</div>
     </div>
   );
 }
 
-function TraceLine({ ev }: { ev: TraceEvent }) {
-  if (ev.kind === "say") return <div className="tl-say"><Markdown text={ev.text} /></div>;
-  if (ev.kind === "tool") return <code className="tl-tool">{ev.text}</code>;
-  if (ev.kind === "result") return <details className={`tl-result ${ev.ok === false ? "bad" : ""}`}><summary>{ev.tool ?? "result"} output{ev.ok === false ? " (failed)" : ""}</summary><pre>{ev.text}</pre></details>;
-  return <div className={`tl-${ev.kind}`}><pre>{ev.text}</pre></div>;
+function TraceRow({ it }: { it: Extract<Item, { type: "trace" }> }) {
+  const ev = it.ev;
+  switch (ev.kind) {
+    case "say": return <Row time={it.t} node="dot" kind="note"><div className="note"><Markdown text={ev.text} /></div></Row>;
+    case "think": return <Row time={it.t} node="th" kind="think"><div className="thk"><Markdown text={ev.text} /></div></Row>;
+    case "tool": return <Row time={it.t} node="sq" kind="step"><div className="step"><code className="tg">{ev.text}</code></div></Row>;
+    case "result": return (
+      <Row time={it.t} node={ev.ok === false ? "tn bad" : "tn"} kind="cmd">
+        <details className="cmd">
+          <summary><Icon name="chev" size={12} /><span className="c">{ev.tool ?? "result"} output</span><span className={`ex ${ev.ok === false ? "bad" : "ok"}`}>{ev.ok === false ? "failed" : "ok"}</span></summary>
+          <pre className="cmd-out">{ev.text}</pre>
+        </details>
+      </Row>
+    );
+    default: return <Row time={it.t} node="sq" kind="step"><div className="step"><span className="vb">{ev.kind}</span><span className="tg">{ev.text}</span></div></Row>;
+  }
 }
 
 interface Props { task: Task; rowKey: string; lastMessageId: number; paused: boolean }
 
 export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   const notify = useNotify();
+  const { site, view, draft } = useTickets();
   const [d, setD] = useState<TaskDetail | null>(null);
   const [trace, setTrace] = useState<TraceEvent[]>([]);
   const [total, setTotal] = useState(0);
@@ -79,18 +108,25 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   useEffect(() => { const h = window.setTimeout(() => void loadDetail(), 300); return () => window.clearTimeout(h); }, [rowKey, lastMessageId, loadDetail]);
   useEffect(() => { if (task.rev !== revRef.current) { revRef.current = task.rev; void loadTrace(false); } }, [task.rev, loadTrace]);
 
-  const items = useMemo<Item[]>(() => {
+  const all = useMemo<Item[]>(() => {
     if (!d) return [];
     const out: Item[] = [
       ...d.events.map((e, i): Item => ({ key: `e${i}`, t: e.t, type: "event", kind: e.kind, text: e.text })),
       ...d.messages.map((m): Item => ({ key: `m${m.id}`, t: m.t, type: "bot", id: m.id, text: m.text, attach: m.attach?.name, buttons: m.buttons })),
-      ...trace.filter((e) => (e.kind === "say" || e.kind === "tool" ? show.steps : e.kind === "result" ? show.output : e.kind === "think" ? show.thinking : show.prompts))
-        .map((ev): Item => ({ key: `t${ev.n}`, t: Date.parse(ev.ts) || 0, type: "trace", ev })),
+      ...trace.map((ev): Item => ({ key: `t${ev.n}`, t: Date.parse(ev.ts) || 0, type: "trace", ev })),
     ];
     return out.sort((a, b) => a.t - b.t);
-  }, [d, trace, show]);
+  }, [d, trace]);
 
-  useLayoutEffect(() => { const el = box.current; if (el && stick.current) el.scrollTop = el.scrollHeight; }, [items]);
+  const visible = useMemo(() => all.filter((it) => it.type !== "trace" || (it.ev.kind === "say" || it.ev.kind === "tool" ? show.steps : it.ev.kind === "result" ? show.output : it.ev.kind === "think" ? show.thinking : show.prompts)), [all, show]);
+  const activity = useMemo(() => {
+    const ts = all.map((i) => i.t).filter(Boolean);
+    if (ts.length < 2) return null;
+    const from = Math.min(...ts), to = Math.max(Date.now(), ...ts);
+    return { values: bucketize(ts, 24, from, to), span: to - from };
+  }, [all]);
+
+  useLayoutEffect(() => { const el = box.current; if (el && stick.current) el.scrollTop = el.scrollHeight; }, [visible]);
 
   async function act(a: string) {
     const spec = ACTION[a];
@@ -114,65 +150,78 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   }
 
   const running = d?.running ?? task.running;
+  const tone = paused && running ? "paused" : running ? "work" : task.needs ? "need" : task.status === "queued" || task.status === "triaged" ? "queued" : task.status === "done" || task.status === "skipped" ? "done" : "work";
+  const title = d?.title || task.title || "(untitled)";
+  const url = jiraUrl(site, id);
+  const percent = d?.percent ?? task.percent;
+  const segs = (n: number, f: number) => Array.from({ length: n }, (_, i) => <i key={i} className={`${i < f ? "f" : ""} ${running && !paused && i === f ? "h" : ""}`} />);
+
   return (
     <section className="pane task">
-      <header className="pane-head task-head">
-        <div className="title-row">
-          <span className="key">{id}</span>
-          <h2>{d?.title || task.title || "(untitled)"}</h2>
+      <div className="colw thead">
+        <div className="trow1">
+          <div className="thead-l">
+            <div className="tkey"><b>{id}</b><span className={`st ${tone}`}><i />{paused && running ? "Paused" : running ? "Working" : statusLabel(task)}</span></div>
+            <h1>{title}</h1>
+            <p className="tvoice"><Linkify text={taskVoice(task, d, paused)} /></p>
+          </div>
+          <div className="tact" role="toolbar" aria-label="Task actions">
+            <button type="button" className="btn sm" onClick={() => view(id)}><Icon name="ticket" size={14} /><span className="l">View ticket</span></button>
+            {url && <a className="btn sm" href={url} target="_blank" rel="noopener noreferrer" title="Open in Jira" aria-label="Open in Jira"><Icon name="ext" size={14} /><span className="l">Jira</span></a>}
+            <button type="button" className="btn sm" onClick={() => draft({ task: id })} title="Draft a new ticket from this task"><Icon name="plus" size={14} /><span className="l">New ticket</span></button>
+            {(d?.actions ?? []).map((a) => <button type="button" key={a} className={`btn sm ${ACTION[a]?.tone ?? ""}`} onClick={() => void act(a)}>{ACTION[a]?.icon && <Icon name={ACTION[a].icon!} size={13} />}<span className="l">{ACTION[a]?.label ?? a}</span></button>)}
+            <button type="button" className="btn sm icon-only" onClick={() => void act(paused ? "unpause" : "pause")} title={paused ? "Resume everything" : "Pause everything (nothing new starts)"} aria-label={paused ? "Resume the whole bot" : "Pause the whole bot"}><Icon name={paused ? "play" : "pause"} size={13} /></button>
+          </div>
         </div>
-        <div className="sub-row">
-          <Pill tone={running ? "ok" : task.needs ? "warn" : ""}>{running && <LiveDot />} {running ? "running" : statusLabel(task)}</Pill>
-          {(d?.repo || task.repo) && <span className="muted mono">{d?.repo || task.repo}{(d?.branch || task.branch) ? ` · ${d?.branch || task.branch}` : ""}</span>}
-          {d?.percent != null && <span className="muted">{d.percent}%</span>}
-          {d?.spent && d.spent !== "—" && <span className="muted">{d.spent} active · ${d.cost.toFixed(2)}</span>}
-          {d?.pr && <PrChip pr={d.pr} />}
+        <div className="meta">
+          <div className="cell w2"><label>Repo · branch</label><div className="v mono"><Icon name="branch" size={14} />{d?.repo || task.repo || "—"}</div><div className="sub">{d?.branch || task.branch || "no branch yet"}</div></div>
+          <div className="cell"><label>Progress</label><div className="v mono">{percent != null ? `${percent}%` : "—"}</div>{percent != null && <div className="segs">{segs(24, Math.round((percent / 100) * 24))}</div>}</div>
+          <div className="cell narrow"><label>Active</label><div className="v mono">{d?.spent && d.spent !== "—" ? d.spent : "—"}</div></div>
+          <div className="cell narrow"><label>Cost</label><div className="v mono">{d ? `$${d.cost.toFixed(2)}` : "—"}</div></div>
+          {activity && <div className="cell narrow"><label>Activity</label><div className="v"><Spark values={activity.values} label={`${all.length} things recorded`} /></div></div>}
+          <div className="cell w2"><label>Pull request</label>{d?.pr ? <PrCell pr={d.pr} /> : <div className="v none">No PR yet. Not before it’s ready.</div>}</div>
         </div>
-        {d?.percent != null && <div className="bar"><i style={{ width: `${d.percent}%` }} /></div>}
-        {(d?.note || d?.why_waiting) && <p className="note">{d.note}{d.note && d.why_waiting ? " · " : ""}{d.why_waiting ? `waiting: ${d.why_waiting}` : ""}</p>}
-        <div className="actions" role="toolbar" aria-label="Task actions">
-          {(d?.actions ?? []).map((a) => <button key={a} className={ACTION[a]?.tone ?? ""} onClick={() => void act(a)}>{ACTION[a]?.label ?? a}</button>)}
-          <button className="ghost" onClick={() => void act(paused ? "unpause" : "pause")} title="Pause or resume the whole bot">{paused ? "Resume bot" : "Pause bot"}</button>
-        </div>
-      </header>
-
-      <div className="filters" role="group" aria-label="Timeline filters">
-        {([["steps", "Agent steps"], ["output", "Tool output"], ["thinking", "Thinking"], ["prompts", "Prompts sent"]] as const).map(([k, label]) => (
-          <label key={k}><input type="checkbox" checked={show[k]} onChange={(e) => setShow({ ...show, [k]: e.target.checked })} /> {label}</label>
-        ))}
-        <span className="muted">{total ? `${total} transcript steps` : d && !d.session ? "no agent session yet" : ""}</span>
       </div>
 
-      <div className="timeline" ref={box} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }} role="log" aria-label="Task timeline">
-        {!d && <p className="empty">Loading…</p>}
-        {d && items.length === 0 && <p className="empty">Nothing recorded for this task yet.</p>}
-        {items.map((it) => (
-          <div key={it.key} className={`tl ${it.type} ${it.type === "event" ? `ev-${it.kind}` : it.type === "trace" ? `tr-${it.ev.kind}` : ""}`}>
-            <time title={it.t ? new Date(it.t).toLocaleString() : ""}>{it.t ? (Date.now() - it.t < 86400000 ? hm(it.t) : when(it.t)) : ""}</time>
-            <div className="tl-body">
-              {it.type === "event" && <><span className="tag">{it.kind === "answer" ? "you" : it.kind}</span> {it.kind === "answer" ? it.text.replace(/^\(chat\) /, "") : it.text}</>}
-              {it.type === "bot" && (
-                <>
-                  <span className="tag bot">F.R.I.D.A.Y.</span>
-                  <Markdown text={it.text || (it.attach ? `📎 ${it.attach}` : "")} />
-                  {it.buttons && (
-                    <div className="btn-rows">
-                      {it.buttons.map((row, i) => (
-                        <div className="btn-row" key={i}>
-                          {row.map(([label, data]) => <button key={data} className="choice" onClick={() => void tap(it.id, data)}>{label}</button>)}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </>
-              )}
-              {it.type === "trace" && <TraceLine ev={it.ev} />}
+      <div className="timeline scroll" ref={box} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }} role="log" aria-label="Task timeline">
+        <div className="colw">
+          <div className="tlh">
+            <h2>Timeline <span>{total ? `${total} transcript steps` : d && !d.session ? "no agent session yet" : ""}</span></h2>
+            <div className="togs filters" role="group" aria-label="Timeline filters">
+              {([["steps", "Agent steps"], ["output", "Tool output"], ["thinking", "Thinking"], ["prompts", "Prompts sent"]] as const).map(([k, label]) => (
+                <button type="button" key={k} className={`tog ${show[k] ? "on" : ""}`} aria-pressed={show[k]} onClick={() => setShow({ ...show, [k]: !show[k] })}><i />{label}</button>
+              ))}
             </div>
           </div>
-        ))}
+          <div className="tl">
+            {!d && <p className="empty quiet">Reading the record…</p>}
+            {d && visible.length === 0 && <div className="empty"><p>{all.length ? EMPTY.timelineFiltered : EMPTY.timeline}</p></div>}
+            {visible.map((it) => {
+              if (it.type === "trace") return <TraceRow key={it.key} it={it} />;
+              if (it.type === "bot") {
+                const card = it.buttons?.some((r) => r.length);
+                return (
+                  <Row key={it.key} time={it.t} node={card ? "ask" : "dot"} kind={card ? "ask" : "note"}>
+                    {card ? (
+                      <div className="askc brk">
+                        <div className="eyebrow"><i />Needs you</div>
+                        <Markdown text={it.text || it.attach || ""} />
+                        <div className="btns">{it.buttons!.flatMap((row, ri) => row.map(([label, data], bi) => <button type="button" key={data} className={`btn ${ri === 0 && bi === 0 ? "pri" : ""}`} onClick={() => void tap(it.id, data)}>{label}</button>))}</div>
+                      </div>
+                    ) : <div className="note"><Markdown text={it.text || (it.attach ? it.attach : "")} /></div>}
+                  </Row>
+                );
+              }
+              if (it.kind === "answer") return <Row key={it.key} time={it.t} node="you" kind="you"><div className="youm"><div className="who">YOU</div><div className="txt">{it.text.replace(/^\(chat\) /, "")}</div></div></Row>;
+              if (it.kind === "turn") return <Row key={it.key} time={it.t} node="tu" kind="turn"><div className="turn">{it.text}</div></Row>;
+              if (it.kind === "note") return <Row key={it.key} time={it.t} node="dot" kind="note"><div className="note"><Markdown text={it.text} /></div></Row>;
+              return <Row key={it.key} time={it.t} node="sq" kind="step"><div className="step"><span className="vb">{it.kind}</span><span className="tg">{it.text}</span></div></Row>;
+            })}
+          </div>
+        </div>
       </div>
 
-      <Composer placeholder={`Reply to ${id} (goes to this task)`} onSend={async (t) => reply(t)} focusKey={id} />
+      <div className="colw dock-wrap"><Composer placeholder={`Tell me what to change on ${id}…`} onSend={async (t) => reply(t)} focusKey={id} scope={id} /></div>
     </section>
   );
 }

@@ -1,9 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, ApiError, setOnAuthLost } from "./api";
+import { ApiError } from "./api";
 import { ChatLog } from "./chatlog";
 import { BUFFER_MAX, HistorySync, RETRY_CAP_MS, RETRY_MIN_SPACING_MS, type Fetched, type StreamHooks } from "./historysync";
-import { clearToken, setToken } from "./session";
-import { signOut } from "./signout";
 import type { SseEvent } from "./sse";
 import type { ChatMessage } from "./types";
 
@@ -83,7 +81,7 @@ class FakeStream {
 }
 
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
-const http = (status: number) => new ApiError(status, `${status}`, 0);
+const http = (status: number) => new ApiError(status, `${status}`);
 const netErr = () => new TypeError("Failed to fetch");
 
 class Client {
@@ -300,26 +298,7 @@ describe("a reconnect before the first stream cursor", () => {
   });
 });
 
-describe("auth: a refusal only ends the session it was sent under", () => {
-  it("a delayed 401 to a request of the old token, after sign-out and a fresh sign-in, does not sign the new session out", async () => {
-    const lost = vi.fn();
-    setOnAuthLost(lost);
-    const answers: ((r: Response) => void)[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise<Response>((r) => { answers.push(r); }));
-    setToken("old");
-    const late = api.history(undefined).catch((e: unknown) => e);
-    clearToken();                                                      // signed out ...
-    setToken("new");                                                   // ... and in again
-    answers[0](new Response(JSON.stringify({ error: "nope" }), { status: 401 }));
-    expect(await late).toBeInstanceOf(ApiError);
-    expect(lost).not.toHaveBeenCalled();
-    const current = api.history(undefined).catch((e: unknown) => e);   // a refusal of the CURRENT session does sign out
-    answers[1](new Response("{}", { status: 401 }));
-    await current;
-    expect(lost).toHaveBeenCalledTimes(1);
-    clearToken();
-  });
-
+describe("403: refused by the origin checks, nothing is retried", () => {
   it("a persistent 403 is never retried: not on a timer, not when the tab becomes visible, not on a reconnect", async () => {
     const s = new Server();
     s.post();
@@ -351,24 +330,17 @@ describe("auth: a refusal only ends the session it was sent under", () => {
     expect(c.reqs).toHaveLength(2);
   });
 
-  it("sign-out with a stalled logout and a 503 retry pending: the retry, the stream and any late answer are dead at the click", async () => {
+  it("a 403 on the event stream stops the snapshot retry timer for good", async () => {
     const s = new Server();
     const c = new Client(s);
     c.sync.start();
     await c.answer(http(503));
-    c.connect();
     expect(c.liveTimers()).toHaveLength(1);
-    const state = { current: false };
-    let logouts = 0, done = 0;
-    const out = signOut(state, { stopSync: () => c.sync.stop(), logout: () => { logouts++; return new Promise(() => undefined); }, done: () => { done++; } });
-    void signOut(state, { stopSync: () => c.sync.stop(), logout: () => { logouts++; return Promise.resolve(); }, done: () => { done++; } });
-    expect(c.sync.stopped).toBe(true);                                 // before the logout request settles
+    c.stream!.hooks.onForbidden();
+    expect(c.sync.stopped).toBe(true);
     expect(c.liveTimers()).toHaveLength(0);
-    expect(c.stream).toBeUndefined();
     for (let i = 0; i < 5; i++) { c.sync.retryNow(); await c.advance(RETRY_CAP_MS); }
     expect(c.reqs).toHaveLength(1);
-    expect([logouts, done]).toEqual([1, 0]);                           // one logout, still stalled
-    void out;
   });
 });
 
@@ -545,7 +517,7 @@ function rng(seed: number): () => number {
   return () => { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x / 4294967296; };
 }
 
-describe("property: restarts, durable replay, drops before the first id, 5xx/401/403, out-of-order answers, edits", () => {
+describe("property: restarts, durable replay, drops before the first id, 5xx/403, out-of-order answers, edits", () => {
   const SEEDS = 450;
   const STEPS = 160;
 
@@ -577,11 +549,11 @@ describe("property: restarts, durable replay, drops before the first id, 5xx/401
         expect(c.pending().filter((q) => !q.signal.aborted).length, `at most one history request: ${ctx}`).toBeLessThanOrEqual(1);
         expect(c.sync.inFlight, `at most one history request: ${ctx}`).toBeLessThanOrEqual(1);
         expect(c.sync.buffered, `bounded buffer: ${ctx}`).toBeLessThanOrEqual(BUFFER_MAX);
-        if (authDeadAt !== null) expect(c.reqs.length, `nothing after a 401/403: ${ctx}`).toBe(authDeadAt);
+        if (authDeadAt !== null) expect(c.reqs.length, `nothing after a 403: ${ctx}`).toBe(authDeadAt);
       };
       const failure = (): unknown => {
         const r = rnd();
-        if (authSeed && r < 0.05) return http(rnd() < 0.5 ? 401 : 403);
+        if (authSeed && r < 0.05) return http(403);
         if (r < failP * 0.5) return http(rnd() < 0.8 ? 503 : 500);
         if (r < failP) return netErr();
         if (r < failP + 0.03) return http(404);
@@ -618,7 +590,7 @@ describe("property: restarts, durable replay, drops before the first id, 5xx/401
         } else if (r < 0.98 && c.stream?.conn) { c.stream.conn.queue.unshift({ event: "resync", data: "{}" }); stats.resyncs++; trace.push("resync"); }
         else { await flush(); }
         await flush();
-        if (authDeadAt === null && c.errors.some((e) => e instanceof ApiError && (e.status === 401 || e.status === 403))) authDeadAt = c.reqs.length;
+        if (authDeadAt === null && c.errors.some((e) => e instanceof ApiError && e.status === 403)) authDeadAt = c.reqs.length;
         if (authDeadAt === null && c.sync.stopped) authDeadAt = c.reqs.length;
         check(`step ${step}`);
       }

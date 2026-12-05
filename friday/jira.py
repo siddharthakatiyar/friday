@@ -1,10 +1,12 @@
 """Jira access via the twg CLI. Read-only, except the owner-tapped hand-off: the PR comment (add_comment) and moving the ticket to review
-(move_for_review), and the optional Orchid event bridge (`[orchid.bridge]`, off by default), which comments and moves the ticket through
-add_comment and set_status. The agent itself never writes to Jira."""
+(move_for_review), the optional Orchid event bridge (`[orchid.bridge]`, off by default), which comments and moves the ticket through
+add_comment and set_status, and ONE owner-confirmed write: create_ticket, called only by the web UI's create-ticket endpoint after the owner
+reviewed the draft and confirmed it explicitly. The agent itself never writes to Jira."""
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any
 
 from friday import config
@@ -44,6 +46,160 @@ def adf_text(node: Any) -> str:
     if t in ("paragraph", "heading", "codeBlock", "blockquote", "rule"):
         return inner + "\n"
     return inner
+
+
+# ── ADF -> markdown (what the web UI's ticket drawer renders; adf_text above stays the plain form the portal uses) ──
+
+_BLOCKS = {"paragraph", "heading", "bulletList", "orderedList", "listItem", "codeBlock", "blockquote", "panel", "rule", "taskList", "taskItem",
+           "table", "tableRow", "tableCell", "tableHeader", "doc", "mediaSingle", "mediaGroup", "expand", "nestedExpand", "decisionList"}
+
+
+def _wrap_mark(text: str, marks: Any) -> str:
+    if not text.strip():
+        return text
+    lead, core, trail = text[:len(text) - len(text.lstrip())], text.strip(), text[len(text.rstrip()):]
+    for m in marks if isinstance(marks, list) else []:
+        t = m.get("type") if isinstance(m, dict) else None
+        if t == "code":
+            core = f"`{core}`"
+        elif t == "strong":
+            core = f"**{core}**"
+        elif t == "em":
+            core = f"*{core}*"
+        elif t == "strike":
+            core = f"~~{core}~~"
+        elif t == "link":
+            href = str((m.get("attrs") or {}).get("href") or "")
+            if re.match(r"https?://", href, re.I):
+                core = f"[{core}]({href})"
+    return lead + core + trail
+
+
+def _md_inline(nodes: Any) -> str:
+    out = []
+    for n in nodes if isinstance(nodes, list) else [nodes]:
+        if isinstance(n, str):
+            out.append(n)
+        elif not isinstance(n, dict):
+            continue
+        elif n.get("type") == "text":
+            out.append(_wrap_mark(n.get("text", ""), n.get("marks")))
+        elif n.get("type") == "hardBreak":
+            out.append("  \n")
+        elif n.get("type") in _BLOCKS:
+            out.append(_md_blocks([n]))
+        else:
+            out.append(adf_text(n))              # mention, emoji, inlineCard and anything unknown
+    return "".join(out)
+
+
+def _md_cell(n: dict) -> str:
+    return " ".join(_md_blocks(n.get("content") or []).split()).replace("|", "\\|")
+
+
+def _md_list(node: dict, ordered: bool) -> str:
+    lines, i = [], int((node.get("attrs") or {}).get("order") or 1)
+    for item in node.get("content") or []:
+        if not isinstance(item, dict):
+            continue
+        mark = f"{i}. " if ordered else "- "
+        i += 1
+        parts = [x for x in (item.get("content") or []) if isinstance(x, dict)]
+        text = ""
+        for k, c in enumerate(parts):
+            piece = _md_block(c)
+            if not piece:
+                continue
+            text += piece if k == 0 else ("\n" if c.get("type") in ("bulletList", "orderedList", "taskList") else "\n\n") + piece
+        pad = " " * len(mark)
+        rows = text.split("\n")
+        lines.append(mark + rows[0] + "".join("\n" + (pad + r if r else r) for r in rows[1:]))
+    return "\n".join(lines)
+
+
+def _md_quote(inner: str) -> str:
+    return "\n".join("> " + r if r else ">" for r in inner.split("\n"))
+
+
+def _md_block(n: Any) -> str:
+    if isinstance(n, str):
+        return n.strip()
+    if not isinstance(n, dict):
+        return ""
+    try:
+        t, c = n.get("type"), n.get("content") or []
+        if t == "paragraph":
+            return _md_inline(c).strip()
+        if t == "heading":
+            lvl = n.get("attrs", {}).get("level") if isinstance(n.get("attrs"), dict) else 1
+            return "#" * min(max(lvl if isinstance(lvl, int) else 1, 1), 6) + " " + _md_inline(c).strip()
+        if t in ("bulletList", "orderedList"):
+            return _md_list(n, t == "orderedList")
+        if t == "taskList":
+            rows = []
+            for it in c:
+                if isinstance(it, dict) and it.get("type") == "taskItem":
+                    done = str((it.get("attrs") or {}).get("state", "")).upper() == "DONE"
+                    body = _md_blocks(it.get("content") or []) if any(isinstance(x, dict) and x.get("type") in _BLOCKS for x in it.get("content") or []) else _md_inline(it.get("content") or [])
+                    rows.append(f"- [{'x' if done else ' '}] " + " ".join(body.split()))
+                elif isinstance(it, dict) and it.get("type") == "taskList":
+                    rows.append("\n".join("  " + r for r in _md_block(it).split("\n")))
+            return "\n".join(rows)
+        if t == "codeBlock":
+            code = adf_text(c).rstrip("\n")
+            lang = re.sub(r"[^\w+#.-]", "", str((n.get("attrs") or {}).get("language") or ""))
+            fence = "````" if "```" in code else "```"
+            return f"{fence}{lang}\n{code}\n{fence}"
+        if t in ("blockquote", "panel"):
+            return _md_quote(_md_blocks(c))
+        if t == "rule":
+            return "---"
+        if t == "table":
+            rows = []
+            for r in c:
+                cells = [_md_cell(x) for x in (r.get("content") or []) if isinstance(x, dict)] if isinstance(r, dict) else []
+                if cells:
+                    rows.append("- " + " | ".join(cells))
+            return "\n".join(rows)
+        if t in ("doc", "expand", "nestedExpand", "listItem", "taskItem", "tableCell", "tableHeader", "tableRow"):
+            return _md_blocks(c)
+        return adf_text(n).strip()
+    except Exception:  # noqa: BLE001  (an odd node never breaks the ticket view: its plain text instead)
+        try:
+            return adf_text(n).strip()
+        except Exception:  # noqa: BLE001
+            return ""
+
+
+def _md_blocks(nodes: Any) -> str:
+    items = nodes if isinstance(nodes, list) else [nodes]
+    inline_run: list[Any] = []
+    out: list[str] = []
+    for n in items:
+        if isinstance(n, dict) and n.get("type") in _BLOCKS:
+            if inline_run:
+                out.append(_md_inline(inline_run).strip())
+                inline_run = []
+            out.append(_md_block(n))
+        else:
+            inline_run.append(n)
+    if inline_run:
+        out.append(_md_inline(inline_run).strip())
+    return "\n\n".join(x for x in out if x)
+
+
+def adf_markdown(node: Any) -> str:
+    """Flatten Atlassian Document Format to markdown: headings, paragraphs, marks, nested lists, task lists, fenced code, quotes and panels,
+    rules, tables (as rows). Never raises: an odd node falls back to its plain text."""
+    if node is None:
+        return ""
+    try:
+        return _md_blocks(node).strip()
+    except Exception:  # noqa: BLE001
+        try:
+            return adf_text(node).strip()
+        except Exception:  # noqa: BLE001
+            return ""
 
 
 def _issues(payload: dict) -> list[dict]:
@@ -134,10 +290,7 @@ async def set_status(key: str, status: str) -> str | None:
     return f"status {cur or '?'} -> {status}"
 
 
-# ── board view for the portal (read-only) ──
-
-_BOARD_FIELDS = "summary,status,labels,assignee,issuetype,priority,updated,created,resolution,resolutiondate,reporter"
-BOARD_JQL = config.JIRA_BOARD_JQL          # WORKBOT_JIRA_BOARD_JQL (default: WORKBOT_JIRA_PROJECT's tickets + yours)
+# ── ticket rows for the web UI's ticket drawer (read-only) ──
 
 
 def _person(u: Any) -> dict | None:
@@ -157,13 +310,113 @@ def _ticket_row(it: dict) -> dict:
     }
 
 
-async def board_snapshot() -> dict:
-    """Every ticket on the board (BOARD_JQL) plus anything assigned to the owner elsewhere, flagged `mine`."""
-    allq = _issues(await twg_json("jira", "workitem", "query", "--jql", BOARD_JQL, "--fields", _BOARD_FIELDS, "-n", "500"))
-    mineq = _issues(await twg_json("jira", "workitem", "query", "--jql", "assignee = currentUser()", "--fields", "summary", "-n", "500"))
-    mine = {i["key"] for i in mineq}
-    rows = [{**_ticket_row(i), "mine": i["key"] in mine} for i in allq]
-    return {"tickets": rows, "total": len(rows)}
+KEY_RE = re.compile(r"[A-Z][A-Z0-9_]+-\d+")
+PROJECT_RE = re.compile(r"[A-Z][A-Z0-9_]+")
+
+
+def valid_key(key: object) -> bool:
+    return isinstance(key, str) and KEY_RE.fullmatch(key) is not None
+
+
+def jira_url(key: str, fallback: str = "") -> str:
+    """The browse URL of a ticket: from the configured site, else `fallback` (what twg returned), else "". Never a hardcoded domain."""
+    if config.JIRA_SITE and valid_key(key):
+        return f"{config.JIRA_SITE}/browse/{key}"
+    return fallback or ""
+
+
+def _names(v: Any) -> list[str]:
+    out = []
+    for x in v if isinstance(v, list) else []:
+        n = x.get("name") if isinstance(x, dict) else x
+        if isinstance(n, str) and n:
+            out.append(n)
+    return out
+
+
+def _sprint(it: dict) -> str:
+    """Best effort: the active (else last) sprint's name from `sprint` or the usual agile custom field."""
+    cands = [it.get("sprint")] + [v for k, v in it.items() if k.startswith("customfield_") and isinstance(v, list) and v and isinstance(v[0], dict) and "state" in v[0] and "name" in v[0]]
+    for c in cands:
+        items = c if isinstance(c, list) else [c]
+        items = [x for x in items if isinstance(x, dict) and x.get("name")]
+        if items:
+            act = [x for x in items if str(x.get("state", "")).lower() == "active"]
+            return str((act or items)[-1]["name"])
+        if isinstance(c, str) and c:
+            return c
+    return ""
+
+
+def _estimate(it: dict) -> str:
+    tt = it.get("timetracking") if isinstance(it.get("timetracking"), dict) else {}
+    if tt.get("originalEstimate"):
+        return str(tt["originalEstimate"])
+    for v in (it.get("estimate"), it.get("storyPoints"), it.get("customfield_10016")):
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return f"{v:g} points"
+        if isinstance(v, str) and v:
+            return v
+    return ""
+
+
+def _parent(it: dict) -> str:
+    p = it.get("parent")
+    k = p.get("key") if isinstance(p, dict) else p
+    return k if valid_key(k) else ""
+
+
+# ── the one owner-confirmed write ──
+
+def create_args(project: str, issue_type: str, summary: str, description: str = "", priority: str | None = None,
+                labels: list[str] | None = None, assignee: str | None = None, components: list[str] | None = None,
+                parent: str | None = None) -> list[str]:
+    """The twg arguments of `workitem create` (pure, so tests can assert them). Empty/None values omit their flag; the description is markdown."""
+    project, issue_type, summary = (project or "").strip(), (issue_type or "").strip(), (summary or "").strip()
+    if not project or not issue_type or not summary:
+        raise ValueError("project, issue type and summary are required")
+    if "\n" in summary or "\r" in summary or len(summary) > 255:
+        raise ValueError("summary must be a single line of at most 255 characters")
+    # Every value is bound to its option with `--opt=value`, so a value that starts with "-" (or otherwise looks like a flag)
+    # can never be re-parsed as a separate option. twg (>=1.3.9) accepts this form, including multiline values.
+    a = ["jira", "workitem", "create", f"--space={project}", f"--type={issue_type}", f"--summary={summary}"]
+    if (description or "").strip():
+        a += [f"--description={description}", "--description-format=markdown"]
+    if priority:
+        a += [f"--priority={priority}"]
+    if labels:
+        a += [f"--labels={','.join(labels)}"]
+    if assignee:
+        a += [f"--assignee={assignee}"]
+    if parent:
+        a += [f"--parent={parent}"]
+    if components:
+        a += [f"--fields-json={json.dumps({'components': [{'name': c} for c in components]})}"]
+    return a
+
+
+def _created(payload: Any) -> tuple[str, str]:
+    """(key, url) from whatever shape twg answered: {data:{key}}, {key}, {issue:{key}}, a list of those."""
+    seen: list[Any] = [payload]
+    while seen:
+        n = seen.pop(0)
+        if isinstance(n, list):
+            seen += n
+        elif isinstance(n, dict):
+            if valid_key(n.get("key")):
+                u = str(n.get("url") or "")
+                return n["key"], u if u.startswith("http") else ""
+            seen += [n[k] for k in ("data", "issue", "workitem", "fields") if k in n]
+    raise RuntimeError("twg did not return the new ticket's key")
+
+
+async def create_ticket(project: str, issue_type: str, summary: str, description: str = "", priority: str | None = None,
+                        labels: list[str] | None = None, assignee: str | None = None, components: list[str] | None = None,
+                        parent: str | None = None) -> dict:
+    """Create one Jira ticket. Only the web UI's confirmed create-ticket call comes here. Returns {"key", "url"} (url may be "")."""
+    args = create_args(project, issue_type, summary, description, priority, labels, assignee, components, parent)
+    key, url = _created(await twg_json(*args))
+    return {"key": key, "url": url}
 
 
 async def ticket_full(key: str) -> dict:
@@ -173,6 +426,14 @@ async def ticket_full(key: str) -> dict:
         raise RuntimeError("ticket not found")
     it = items[0]
     comments = (it.get("comment") or {}).get("comments") or []
-    return {**_ticket_row(it), "description": adf_text(it.get("description")).strip()[:12000], "url": it.get("url") or "",
+    extra: dict[str, Any] = {"components": [], "sprint": "", "estimate": "", "parent": ""}
+    for k, fn in (("components", lambda: _names(it.get("components"))), ("sprint", lambda: _sprint(it)), ("estimate", lambda: _estimate(it)),
+                  ("parent", lambda: _parent(it))):
+        try:
+            extra[k] = fn()
+        except Exception:  # noqa: BLE001  (best effort: an odd field shape never breaks the ticket view)
+            pass
+    return {**_ticket_row(it), **extra, "description": adf_text(it.get("description")).strip()[:12000], "url": it.get("url") or "",
+            "description_md": adf_markdown(it.get("description"))[:12000],
             "comments": [{"author": (c.get("author") or {}).get("displayName") or "?", "at": c.get("created") or "",
-                          "text": adf_text(c.get("body")).strip()[:4000]} for c in comments[-50:]]}
+                          "text": adf_text(c.get("body")).strip()[:4000], "text_md": adf_markdown(c.get("body"))[:4000]} for c in comments[-50:]]}

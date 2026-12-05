@@ -3630,6 +3630,17 @@ def test_portal_eta_math():
     assert portal.eta_text(30, 0) == "—"
 
 
+@test
+def test_portal_host_check_accepts_bracketed_ipv6_loopback():
+    from friday.web import portal
+    p = portal.Portal.__new__(portal.Portal)          # host_ok reads only its headers argument, no server needed
+    for h in ("127.0.0.1", "127.0.0.1:47821", "localhost", "localhost:47821", "[::1]", "[::1]:47821"):
+        assert p.host_ok({"host": h}), h
+    for h in ("evil.example", "evil.example:47821", "example.com", "[::2]", "[::2]:47821", "[::1]evil", "192.168.1.5"):
+        assert not p.host_ok({"host": h}), h
+    assert not p.host_ok({})                          # no Host header at all
+
+
 async def http(port, method, path, body=None, token=None, host="127.0.0.1"):
     r, w = await asyncio.open_connection("127.0.0.1", port)
     data = json.dumps(body).encode() if body is not None else b""
@@ -3645,64 +3656,39 @@ async def http(port, method, path, body=None, token=None, host="127.0.0.1"):
 
 
 @test
-async def test_portal_http_state_auth_and_write_endpoints():
+async def test_portal_serves_only_the_web_ui_and_the_old_dashboard_is_gone():
     from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = new_bot(dd)
-        b.store.create_task("ABC-7", "jira", "Seven", status="working")
-        b.store.update("ABC-7", started_at="2026-11-12 09:00:00", pr_url="https://github.com/o/r/pull/7")
-        b.store.kv_set_json("progress:ABC-7", {"percent": 40, "done": ["a"], "left": ["b", "c"], "note": "", "at": "2026-11-12T10:00:00"})
-        b.store.kv_set("active_ms:ABC-7", str(2 * 3600_000))
-        b.store.create_task("ABC-8", "jira", "Eight", {"ready": False, "question": "which endpoint?"}, status="triaged")
         b.store.create_task("T-1", "adhoc", "adhoc one", status="review")
-        b.store.add_event("T-1", "note", "hello")
-        tp = dd / "portal.token"
-        p = portal.Portal(b, port=0, token_path=tp)
+        p = portal.Portal(b, port=0)
         await p.start()
         try:
-            assert p.port and tp.stat().st_mode & 0o777 == 0o600 and len(tp.read_text().strip()) == 64
-            tok = tp.read_text().strip()
-            code, body = await http(p.port, "GET", "/")
-            assert code == 200 and b"<title>workbot</title>" in body and b"/api/state" in body and b"cdn" not in body.lower()
-            code, body = await http(p.port, "GET", "/api/state")
-            st = json.loads(body)
-            assert code == 200 and {t["id"] for t in st["tasks"]} == {"ABC-7", "T-1"}
-            t7 = next(t for t in st["tasks"] if t["id"] == "ABC-7")
-            assert t7["percent"] == 40 and t7["left"] == ["b", "c"] and t7["eta"].startswith("~3h left") and t7["prs"] == ["https://github.com/o/r/pull/7"]
-            assert next(t for t in st["tasks"] if t["id"] == "T-1")["eta"] == "—"
-            assert st["triaged"][0]["id"] == "ABC-8" and st["triaged"][0]["question"] == "which endpoint?"
-            assert st["bot"]["state"] == "running" and st["bot"]["slots_total"] == b.parallel
-            # open question and card show up as "needs you"
-            b.ask_order.append("a1"); b.ask_info["a1"] = ("T-1", "use Go?"); b.pending["a1"] = asyncio.get_running_loop().create_future()
-            st = json.loads((await http(p.port, "GET", "/api/state"))[1])
-            assert st["needs_you"]["questions"][0]["text"] == "use Go?"
-            # rebinding guard and unknown paths
-            assert (await http(p.port, "GET", "/api/state", host="evil.example"))[0] == 403
-            assert (await http(p.port, "GET", "/nope"))[0] == 404
-            # writes: no token -> 401, wrong token -> 401, right token -> works
-            assert (await http(p.port, "POST", "/api/say", {"task": "T-1", "text": "hi"}))[0] == 401
-            assert (await http(p.port, "POST", "/api/say", {"task": "T-1", "text": "hi"}, token="x" * 64))[0] == 401
-            assert (await http(p.port, "POST", "/api/text", {"text": "hi"}))[0] == 401
-            n = len(b.tg.sent)
-            code, body = await http(p.port, "POST", "/api/say", {"task": "t-1", "text": "report from outside"}, token=tok)
-            out = json.loads(body)
-            assert code == 200 and out["ref"] and out["task"] == "T-1" and "report from outside" in b.tg.sent[n][1]
-            assert b.store.msg_task(out["ref"])[0] == "T-1"
-            assert (await http(p.port, "POST", "/api/say", {"task": "nope", "text": "x"}, token=tok))[0] == 400
-            # text: to a task, a bare number, a command, or the teammate
-            b.turns.clear()
-            assert json.loads((await http(p.port, "POST", "/api/text", {"text": "more please", "task": "T-1"}, token=tok))[1])["routed"] == "task T-1"
-            assert (b.turns[-1].task_id, b.turns[-1].kind, b.turns[-1].prompt) == ("T-1", "chat", "more please")
-            code, body = await http(p.port, "POST", "/api/text", {"text": "/status"}, token=tok)
-            assert code == 200 and json.loads(body)["routed"] == "command" and "running (" in b.tg.last()
-            code, body = await http(p.port, "POST", "/api/text", {"text": "what is going on?"}, token=tok)
-            assert json.loads(body)["routed"] == "teammate" and b.team.pending[-1]["text"] == "what is going on?"
-            assert (await http(p.port, "POST", "/api/text", {"text": ""}, token=tok))[0] == 400
-            # running
-            assert json.loads((await http(p.port, "GET", "/api/running?id=T-1"))[1]) == {"id": "T-1", "running": False}   # queued chat turns do not count
-            b.slots["ABC-7"] = b.make_session("ABC-7")
-            assert json.loads((await http(p.port, "GET", "/api/running?id=7"))[1]) == {"id": "ABC-7", "running": True}
+            assert p.port and not hasattr(p, "token")                    # no signing key or token file: there is no login
+            tok = "x" * 64                                               # an old bearer token means nothing any more
+            # "/" and "/index.html" send the browser to the web UI
+            for path in ("/", "/index.html"):
+                code, body = await http(p.port, "GET", path)
+                assert code == 302 and body == b"", (path, code)
+            r, w = await asyncio.open_connection("127.0.0.1", p.port)
+            w.write(f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{p.port}\r\n\r\n".encode()); await w.drain()
+            head = (await r.read()).split(b"\r\n\r\n")[0].decode().lower(); w.close()
+            assert "location: /ui/" in head
+            # the web UI itself is served
+            code, body = await http(p.port, "GET", "/ui/")
+            assert code == 200 and b"<html" in body.lower()
+            # every old page and endpoint is gone, with or without the old bearer token or the same-origin header
+            for method, path in (("GET", "/api/state"), ("GET", "/api/running?id=T-1"), ("GET", "/jira"), ("GET", "/api/jira"), ("GET", "/api/jira/item?key=ABC-7"),
+                                 ("GET", "/trace?task=T-1"), ("GET", "/api/trace?id=T-1"), ("POST", "/api/say"), ("POST", "/api/text"), ("POST", "/api/act"),
+                                 ("GET", "/nope")):
+                for token in (None, tok):
+                    code, body = await http(p.port, method, path, {"task": "T-1", "text": "hi", "action": "done"} if method == "POST" else None, token=token)
+                    assert code == 404 and json.loads(body)["ui"] == "/ui/", (method, path, code)
+            assert b.store.get("T-1")["status"] == "review" and not b.turns          # nothing was acted on
+            # the rebinding guard still runs first
+            assert (await http(p.port, "GET", "/", host="evil.example"))[0] == 403
+            assert (await http(p.port, "GET", "/api/web/me", host="evil.example"))[0] == 403
         finally:
             await p.stop()
 
@@ -3715,7 +3701,7 @@ async def test_portal_busy_port_is_a_warning_not_a_crash():
         b = new_bot(Path(d))
         busy = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
         try:
-            p = portal.Portal(b, port=busy.sockets[0].getsockname()[1], token_path=Path(d) / "t")
+            p = portal.Portal(b, port=busy.sockets[0].getsockname()[1])
             await p.start()
             assert p.server is None and p.port == 0
             await p.stop()
@@ -3994,47 +3980,6 @@ async def test_handoff_posts_nothing_to_slack_by_default():
         with slack_env(fs, SLACK_PR_POST=False), patched((jira, "comments_text", _c_text_all), (prs, "draft_state", _p_open)):
             _, res = await handoff.run_handoff(b.store, "ABC-9")
             assert res["slack"][0] == "skipped" and not fs.of("chat.postMessage") and not b.store.kv_json("slack_post:ABC-9")
-
-
-@test
-async def test_portal_jira_board_view_joins_tasks_caches_and_validates_key():
-    from friday import jira
-    from friday.web import portal
-    calls = {"n": 0}
-
-    async def snap():
-        calls["n"] += 1
-        return {"tickets": [{"key": "ABC-7", "summary": "Seven", "status": "BE/FE - A.DOE", "labels": ["QA-Testing"], "mine": True, "resolved": False},
-                            {"key": "ABC-9", "summary": "Nine", "status": "DISCUSSION", "labels": [], "mine": False, "resolved": False}], "total": 2}
-
-    async def full(key): return {"key": key, "comments": [{"author": "A", "at": "", "text": "PRs https://github.com/o/r/pull/8 and https://github.com/o/r/pull/7"}], "labels": []}
-
-    async def sview(u): return {"state": "merged" if u.endswith("/7") else "open", "draft": False, "feedback": 0}
-    with tempfile.TemporaryDirectory() as d:
-        b = new_bot(Path(d))
-        b.store.create_task("ABC-7", "jira", "Seven", status="review")
-        b.store.kv_set_json("prs:ABC-7", ["https://github.com/o/r/pull/7"])
-        p = portal.Portal(b, port=0, token_path=Path(d) / "t")
-        await p.start()
-        try:
-            with patched((jira, "board_snapshot", snap), (jira, "ticket_full", full), (prs, "slack_view", sview)):
-                code, body = await http(p.port, "GET", "/api/jira")
-                j = json.loads(body)
-                t7 = next(t for t in j["tickets"] if t["key"] == "ABC-7")
-                assert code == 200 and t7["task"] == "review" and t7["prs"] == 1 and next(t for t in j["tickets"] if t["key"] == "ABC-9")["task"] is None
-                await http(p.port, "GET", "/api/jira")
-                assert calls["n"] == 1                                            # cached
-                await http(p.port, "GET", "/api/jira?refresh=1")
-                assert calls["n"] == 2
-                code, body = await http(p.port, "GET", "/api/jira/item?key=ABC-7")
-                j = json.loads(body)
-                assert code == 200 and j["task"]["prs"] == ["https://github.com/o/r/pull/7"]
-                assert [(x["num"], x["state"]) for x in j["prs"]] == [(7, "merged"), (8, "open")], j["prs"]      # task PRs + PRs named in comments, deduped
-                assert (await http(p.port, "GET", "/api/jira/item?key=x;rm"))[0] == 400
-                assert (await http(p.port, "GET", "/jira"))[0] == 200
-                assert (await http(p.port, "POST", "/api/jira", {}))[0] == 405
-        finally:
-            await p.stop()
 
 
 @test
@@ -5084,7 +5029,7 @@ async def test_claudetrace_events_redaction_and_paging():
 
 
 @test
-async def test_trace_portal_auth_command_and_link():
+async def test_trace_command_links_to_the_web_ui_task_view_without_a_token():
     from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
@@ -5094,25 +5039,23 @@ async def test_trace_portal_auth_command_and_link():
         from friday import attach
         f = attach.session_file(b.work_dir, "sess1", b.projects_root); f.parent.mkdir(parents=True)
         f.write_text(json.dumps({"type": "assistant", "timestamp": "2026-11-14T08:00:02Z", "message": {"content": [{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "echo hi"}}]}}) + "\n")
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token"); b.portal = p
+        p = portal.Portal(b, port=0); b.portal = p
         await p.start()
         try:
-            tok = (dd / "portal.token").read_text().strip(); rk = p.trace_token()
-            assert rk != tok and len(rk) == 64
-            assert (await http(p.port, "GET", "/api/trace?id=ABC-7"))[0] == 401
-            assert (await http(p.port, "GET", "/api/trace?id=ABC-7", token="x" * 64))[0] == 401
-            for t in (tok, rk):
-                code, body = await http(p.port, "GET", "/api/trace?id=abc-7", token=t)
-                j = json.loads(body)
-                assert code == 200 and j["status"] == "working" and j["events"][0]["text"] == "$ echo hi" and j["next"] == 0
-            assert json.loads((await http(p.port, "GET", "/api/trace?id=ABC-7&since=0", token=rk))[1])["events"] == []
-            assert (await http(p.port, "POST", "/api/text", {"text": "hi"}, token=rk))[0] == 401   # the read-only key can't write
-            code, body = await http(p.port, "GET", "/trace?task=ABC-7")
-            assert code == 200 and b"/api/trace" in body and b"cdn" not in body.lower()
+            assert p.task_url("ABC-7") == f"http://127.0.0.1:{p.port}/ui/#/task/ABC-7"
+            # the old trace page and its token-keyed feed are gone; the transcript is read through the web UI only
+            assert (await http(p.port, "GET", "/trace?task=ABC-7"))[0] == 404
+            assert (await http(p.port, "GET", "/api/trace?id=ABC-7", token="x" * 64))[0] == 404
+            code, body = await http(p.port, "GET", "/api/web/trace?id=abc-7")
+            assert code == 200 and json.loads(body)["events"][0]["text"] == "$ echo hi"
             await b.on_command("/trace ABC-7")
             msg = b.tg.sent[-1][1]
-            assert "echo hi" in msg and f"#t={rk}" in msg and tok not in msg
+            assert "echo hi" in msg and f"http://127.0.0.1:{p.port}/ui/#/task/ABC-7" in msg
+            assert "#t=" not in msg and "token" not in msg.lower() and "/trace?task" not in msg and "key" not in msg.lower()      # nothing secret in the link
             await b.on_command("/trace NOPE"); assert "Usage: /trace" in b.tg.sent[-1][1]
+            b.portal = None                                                           # no portal running: the steps, no link
+            await b.on_command("/trace ABC-7")
+            assert "echo hi" in b.tg.sent[-1][1] and "Live view" not in b.tg.sent[-1][1]
         finally:
             await p.stop()
 
@@ -5255,7 +5198,6 @@ async def test_handoff_moves_ticket_to_review_and_skips_non_jira_tasks():
 
 @test
 async def test_done_tasks_with_open_prs_are_listed():
-    from friday.web import portal
     A, B_, C = (f"https://github.com/o/r/pull/{n}" for n in (91, 92, 93))
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); st = b.store
@@ -5269,13 +5211,11 @@ async def test_done_tasks_with_open_prs_are_listed():
         with patched((prs, "draft_state", ds)):
             assert await b.scan_done_prs() == 3 and sorted(reads) == sorted([A, B_, C])      # only the recent done tasks' PRs
             reads.clear(); assert await b.scan_done_prs() == 1 and reads == [A]              # merged ones are never read again
-        v = portal.done_open_view(b, dt.datetime.now())
-        assert [(x["id"], x["prs"]) for x in v] == [("ABC-20", [{"url": A, "draft": True}])]
-        assert portal.snapshot(b)["done_open"] == v
+        assert [u for u in st.pr_urls("ABC-20") if (st.kv_json(f"pr_state:{u}", None) or {}).get("state") == "OPEN"] == [A]      # the state the watcher keeps
         states[A] = ("MERGED", False)
         with patched((prs, "draft_state", ds)):
             await b.scan_done_prs()
-        assert portal.done_open_view(b, dt.datetime.now()) == []
+        assert not [u for u in st.pr_urls("ABC-20") if (st.kv_json(f"pr_state:{u}", None) or {}).get("state") == "OPEN"]
         async def boom(u): raise RuntimeError("gh down")
         st.create_task("ABC-24", "jira", "x", status="done"); st.update("ABC-24", pr_url="https://github.com/o/r/pull/94")
         with patched((prs, "draft_state", boom)):
@@ -5283,50 +5223,34 @@ async def test_done_tasks_with_open_prs_are_listed():
 
 
 @test
-async def test_dashboard_actions():
+async def test_portal_actions():
+    """The actions the web UI's buttons run (friday/web/webui.py -> Portal.act); the old /api/act endpoint is gone (see test_portal_serves_only_the_web_ui...)."""
     from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d); b = new_bot(dd)
         for tid, status in (("T-1", "review"), ("T-2", "done"), ("ABC-30", "triaged")):
             b.store.create_task(tid, "adhoc" if tid.startswith("T-") else "jira", f"task {tid}", status=status)
         b.store.update("T-1", pr_url="https://github.com/o/r/pull/5")
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token"); b.portal = p
-        await p.start()
-        try:
-            tok = (dd / "portal.token").read_text().strip(); port = p.port
-            async def post(body, hdr=None, token=None):
-                import asyncio as _a
-                r, w = await _a.open_connection("127.0.0.1", port)
-                raw = json.dumps(body).encode(); h = {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "Content-Length": str(len(raw)), **(hdr or {})}
-                if token: h["Authorization"] = "Bearer " + token
-                w.write(("POST /api/act HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h.items()) + "\r\n").encode() + raw); await w.drain()
-                data = await r.read(); w.close()
-                head, _, rest = data.partition(b"\r\n\r\n")
-                return int(head.split()[1]), json.loads(rest or b"{}")
-            ui = {"Sec-Fetch-Site": "same-origin", "X-Workbot-UI": "1"}
-            assert (await post({"action": "done", "task": "T-1"}))[0] == 401                                   # no token, no browser proof
-            assert (await post({"action": "done", "task": "T-1"}, {"Sec-Fetch-Site": "cross-site", "X-Workbot-UI": "1"}))[0] == 401
-            assert (await post({"action": "done", "task": "T-1"}, {"Sec-Fetch-Site": "same-origin"}))[0] == 401   # missing custom header
-            assert (await post({"action": "done", "task": "T-1"}, {**ui, "Origin": "http://evil.example"}))[0] == 401
-            assert b.store.get("T-1")["status"] == "review"
-            code, j = await post({"action": "done", "task": "t-1"}, ui)
-            assert code == 200 and j["ok"] and b.store.get("T-1")["status"] == "done"
-            assert (await post({"action": "reopen", "task": "T-1"}, ui))[1]["ok"] and b.store.get("T-1")["status"] == "pr_open" and b.store.get("T-1")["done_at"] is None
-            assert (await post({"action": "reopen", "task": "T-1"}, ui))[1]["ok"] is False                        # not done any more
-            j = (await post({"action": "start", "task": "T-1"}, ui))[1]
-            assert j["ok"] and any(t.task_id == "T-1" for t in b.turns)
-            assert (await post({"action": "start", "task": "T-1"}, ui))[1]["ok"] is False                         # already queued
-            assert (await post({"action": "start", "task": "T-2"}, ui))[1]["message"] == "it is done: reopen it first"
-            assert (await post({"action": "start", "task": "ABC-30"}, ui))[1]["ok"] and any(t.task_id == "ABC-30" for t in b.turns)
-            assert (await post({"action": "stop", "task": "T-1"}, ui))[1]["ok"] is False                          # nothing live to stop
-            assert (await post({"action": "pause"}, ui))[1]["ok"] and b.paused and (await post({"action": "unpause"}, tok and {} , tok))[1]["ok"] and not b.paused
-            b.store.create_task("ABC-31", "jira", "x", status="triaged")
-            assert (await post({"action": "skip", "task": "ABC-31"}, ui))[1]["ok"] and b.store.get("ABC-31")["status"] == "skipped"
-            assert (await post({"action": "explode", "task": "T-1"}, ui))[1]["message"] == "unknown action"
-            assert (await post({"action": "done", "task": "NOPE"}, ui))[1]["message"] == "no task matches"
-            assert portal.snapshot(b)["tasks"][0].keys() >= {"handed_off"}
-        finally:
-            await p.stop()
+        p = portal.Portal(b, port=0); b.portal = p
+        act = p.act
+        assert b.store.get("T-1")["status"] == "review"
+        j = await act({"action": "done", "task": "t-1"})
+        assert j["ok"] and b.store.get("T-1")["status"] == "done"
+        assert (await act({"action": "reopen", "task": "T-1"}))["ok"] and b.store.get("T-1")["status"] == "pr_open" and b.store.get("T-1")["done_at"] is None
+        assert (await act({"action": "reopen", "task": "T-1"}))["ok"] is False                        # not done any more
+        j = await act({"action": "start", "task": "T-1"})
+        assert j["ok"] and any(t.task_id == "T-1" for t in b.turns)
+        assert (await act({"action": "start", "task": "T-1"}))["ok"] is False                         # already queued
+        assert (await act({"action": "start", "task": "T-2"}))["message"] == "it is done: reopen it first"
+        assert (await act({"action": "start", "task": "ABC-30"}))["ok"] and any(t.task_id == "ABC-30" for t in b.turns)
+        assert (await act({"action": "stop", "task": "T-1"}))["ok"] is False                          # nothing live to stop
+        assert (await act({"action": "pause"}))["ok"] and b.paused and (await act({"action": "unpause"}))["ok"] and not b.paused
+        b.store.create_task("ABC-31", "jira", "x", status="triaged")
+        assert (await act({"action": "skip", "task": "ABC-31"}))["ok"] and b.store.get("ABC-31")["status"] == "skipped"
+        assert (await act({"action": "explode", "task": "T-1"}))["message"] == "unknown action"
+        assert (await act({"action": "done", "task": "NOPE"}))["message"] == "no task matches"
+        assert portal.task_view(b, b.store.get("T-1"), dt.datetime.now()).keys() >= {"handed_off"}
+        assert p.running("T-1") == {"id": "T-1", "running": True}                                      # the start above queued a work turn
 
 
 @test
@@ -7493,15 +7417,11 @@ async def test_small_calls_use_the_layer_renderer_and_keep_the_prefix_across_cal
         assert [x["text"] for x in a["messages"][0]["content"]] == ["REPO", "CTX", "first at 14:31"]
         assert json.dumps(a).count("cache_control") == 3                                                      # system, repo, context
         assert "cache_control" not in a["messages"][0]["content"][-1]
-        # per-provider cache-hit ratio for the dashboard, from the per-call accounting
+        # per-provider cache-hit ratio, from the per-call accounting
         rows = store.cache_by_provider()
         assert len(rows) == 1 and rows[0]["provider"] == "anthropic" and rows[0]["calls"] == 2
         assert rows[0]["cache_read"] == 6000 and abs(rows[0]["hit"] - 6000 / 10240) < 1e-9
-        from friday.web import portal
-        view = portal.cache_view(store, dt.datetime.now())
-        assert view[0]["provider"] == "anthropic" and abs(view[0]["hit"] - 6000 / 10240) < 1e-9
-        assert portal.cache_view(store, dt.datetime.now() + dt.timedelta(days=30)) == []                      # outside the window
-    assert "cache" in botmod.portal.page_html().lower() and 'id="cache"' in botmod.portal.page_html()
+        assert store.cache_by_provider((dt.datetime.now() + dt.timedelta(days=30)).isoformat(sep=" ", timespec="seconds"), None) == []     # outside the window
 
 
 @test
@@ -10194,13 +10114,18 @@ def web_bot(tmp: Path):
     return b
 
 
-async def whttp(port, method, path, *, token=None, origin=None, body=None, host=None, headers=None, raw=None):
-    """One request: returns (status, response headers (lowercase), body). `token` is the session token, sent as a bearer header."""
+async def whttp(port, method, path, *, origin=None, body=None, host=None, headers=None, raw=None, ui=True, ctype=None):
+    """One request: returns (status, response headers (lowercase), body). By default it sends what the web UI always sends: `X-Friday: 1`, and
+    `Content-Type: application/json` on a POST that is not a raw upload. `ui=False` leaves both out."""
     r, w = await asyncio.open_connection("127.0.0.1", port)
     data = raw if raw is not None else (json.dumps(body).encode() if body is not None else b"")
     head = f"{method} {path} HTTP/1.1\r\nHost: {host or '127.0.0.1:%d' % port}\r\nContent-Length: {len(data)}\r\n"
-    if token:
-        head += f"Authorization: Bearer {token}\r\n"
+    if ui:
+        head += "X-Friday: 1\r\n"
+        if method == "POST" and raw is None:
+            head += "Content-Type: application/json\r\n"
+    if ctype:
+        head += f"Content-Type: {ctype}\r\n"
     if origin:
         head += f"Origin: {origin}\r\n"
     for k, v in (headers or {}).items():
@@ -10214,19 +10139,10 @@ async def whttp(port, method, path, *, token=None, origin=None, body=None, host=
     return int(lines[0].split()[1]), {k.lower(): v for k, _, v in (ln.partition(": ") for ln in lines[1:])}, payload
 
 
-async def web_signin(p):
-    """Redeem a fresh login ticket: the session token."""
-    from friday.web import webui
-    code, hd, body = await whttp(p.port, "POST", "/api/web/login", body={"ticket": webui.mint_ticket(p.token)})
-    assert code == 200, body
-    assert "set-cookie" not in hd                      # never a cookie: cookies ignore ports
-    return json.loads(body)["token"]
-
-
-async def sse_open(port, token, last=None, since=None):
+async def sse_open(port, last=None, since=None, ui=True):
     r, w = await asyncio.open_connection("127.0.0.1", port)
     q = f"?since_rev={since}" if since is not None else ""
-    w.write((f"GET /api/web/events{q} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n"
+    w.write((f"GET /api/web/events{q} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n" + ("X-Friday: 1\r\n" if ui else "")
              + (f"Last-Event-ID: {last}\r\n" if last else "") + "\r\n").encode())
     await w.drain()
     head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 3)
@@ -10396,64 +10312,65 @@ async def test_web_adapter_buttons_callbacks_and_attachments_flow_through_the_bo
 
 
 @test
-async def test_web_ui_requires_a_bearer_session_and_checks_host_and_origin():
+async def test_web_ui_has_no_login_and_is_guarded_by_host_origin_and_the_custom_header():
     from friday.web import portal, webui
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = web_bot(dd)
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p = portal.Portal(b, port=0)
         await p.start()
         try:
             port = p.port
+            me = f"http://127.0.0.1:{port}"
             code, hd, body = await whttp(port, "GET", "/ui/")
             assert code == 200 and b"<div id=\"root\">" in body and "default-src 'none'" in hd["content-security-policy"] and "script-src 'self'" in hd["content-security-policy"]
             assert hd["x-frame-options"] == "DENY" and b"cdn" not in body.lower() and (await whttp(port, "GET", "/ui"))[0] == 302
             assert (await whttp(port, "GET", "/ui/assets/../portal.py"))[0] == 404 and (await whttp(port, "GET", "/ui/..%2fportal.py"))[0] == 404
-            for path in ("/api/web/me", "/api/web/state", "/api/web/history", "/api/web/events", "/api/web/task?id=T-1", "/api/web/trace?id=T-1", "/api/web/file?id=1"):
-                assert (await whttp(port, "GET", path))[0] == 401, path
-            for path in ("/api/web/send", "/api/web/act", "/api/web/reply", "/api/web/click", "/api/web/upload", "/api/web/audio"):
-                assert (await whttp(port, "POST", path, body={"text": "x"}))[0] == 401, path
-            assert (await whttp(port, "GET", "/api/web/me", token="forged"))[0] == 401
-            assert len(b.tg.q._queue) == 0                               # nothing reached the bot
-            # login: a ticket works once; tampered, expired and foreign ones never
-            ptok = p.token
-            good = webui.mint_ticket(ptok)
-            assert (await whttp(port, "POST", "/api/web/login", body={"ticket": good[:-1] + ("0" if good[-1] != "0" else "1")}))[0] == 401
-            assert (await whttp(port, "POST", "/api/web/login", body={"ticket": webui.mint_ticket(ptok, now=time.time() - 400)}))[0] == 401
-            assert (await whttp(port, "POST", "/api/web/login", body={"ticket": webui.mint_ticket("other-token")}))[0] == 401
-            assert (await whttp(port, "POST", "/api/web/login", body={"ticket": good}, origin="http://evil.example"))[0] == 403
-            assert (await whttp(port, "POST", "/api/web/login", body={"ticket": good}, host="evil.example"))[0] == 403
-            code, hd, body = await whttp(port, "POST", "/api/web/login", body={"ticket": good})
-            assert code == 200 and (await whttp(port, "POST", "/api/web/login", body={"ticket": good}))[0] == 401          # single use
-            assert "set-cookie" not in hd                      # the credential is never a cookie: cookies are shared by every port on 127.0.0.1
-            tok = json.loads(body)["token"]
-            assert b.store.kv_get("web:sessions") and tok not in b.store.kv_get("web:sessions")          # only a hash of the token is stored
-            # a cookie, even a "right" one, authenticates nothing; only the Authorization header does
-            assert (await whttp(port, "GET", "/api/web/me", headers={"Cookie": f"friday_session={tok}"}))[0] == 401
-            assert (await whttp(port, "GET", "/api/web/me", headers={"Authorization": f"Basic {tok}"}))[0] == 401
-            assert (await whttp(port, "GET", "/api/web/me", headers={"Authorization": f"Bearer {ptok}"}))[0] == 401         # the portal's own token is not a session
-            code, _, body = await whttp(port, "GET", "/api/web/me", token=tok)
-            me = json.loads(body)
-            assert code == 200 and "csrf" not in me and me["chat"] is True and me["max_upload"] == config.MAX_DOC_BYTES
-            # DNS rebinding: the right token on a wrong Host is refused; so are state-changing calls from another origin or site
-            assert (await whttp(port, "GET", "/api/web/me", token=tok, host="evil.example"))[0] == 403
-            send = lambda **kw: whttp(port, "POST", "/api/web/send", token=tok, body={"text": "hello"}, **kw)
+            # no sign-in: no token, no cookie, no session; the owner is simply the caller (the seam an OIDC sign-in replaces later)
+            code, _, body = await whttp(port, "GET", "/api/web/me")
+            j = json.loads(body)
+            assert code == 200 and j["user"] == "owner" and j["chat"] is True and j["max_upload"] == config.MAX_DOC_BYTES and "token" not in j
+            assert p.webui.authenticate({}) == {"user": "owner"}
+            assert not hasattr(p, "token") and not hasattr(webui, "mint_ticket") and not hasattr(p.webui, "login")
+            for path in ("/api/web/login", "/api/web/logout"):
+                assert (await whttp(port, "POST", path, body={"ticket": "x"}))[0] == 404, path           # the sign-in endpoints are gone
+            for path in ("/api/web/state", "/api/web/history", "/api/web/task?id=T-1", "/api/web/trace?id=T-1"):
+                assert (await whttp(port, "GET", path, origin=me))[0] in (200, 404), path                  # same-origin reads work as they are, no header needed
+            # DNS rebinding: a foreign Host is refused first, on every kind of request
+            assert (await whttp(port, "GET", "/api/web/me", host="evil.example"))[0] == 403
+            assert (await whttp(port, "POST", "/api/web/send", body={"text": "x"}, host="evil.example"))[0] == 403
+            # another origin or site is refused: a foreign Origin (on a read and on a write), a cross-site fetch, a "null" origin
+            send = lambda **kw: whttp(port, "POST", "/api/web/send", body={"text": "hello"}, **kw)
+            assert (await whttp(port, "GET", "/api/web/state", origin="http://evil.example"))[0] == 403
             assert (await send(origin="http://evil.example"))[0] == 403
-            assert (await send(origin=f"http://127.0.0.1:{port}", headers={"Sec-Fetch-Site": "cross-site"}))[0] == 403
-            assert (await whttp(port, "POST", "/api/web/send", body={"text": "hello"}, origin=f"http://127.0.0.1:{port}"))[0] == 401       # no token, no send
-            assert len(b.tg.q._queue) == 0
-            code, _, body = await send(origin=f"http://127.0.0.1:{port}")
-            assert code == 200 and json.loads(body)["id"] > 0 and (await b.tg.updates(None, timeout=1))[0]["message"]["text"] == "hello"
-            assert (await whttp(port, "POST", "/api/web/send", token=tok, body={"text": "  "}))[0] == 400
-            # a restart keeps the session (stored in the DB); logout ends it
-            p2 = portal.Portal(b, port=0, token_path=dd / "portal.token")
-            p2.token = ptok
-            assert p2.webui.authenticate({"authorization": f"Bearer {tok}"})["user"] == "owner"
-            assert (await whttp(port, "POST", "/api/web/logout", token=tok))[0] == 200
-            assert (await whttp(port, "GET", "/api/web/me", token=tok))[0] == 401
-            # the old dashboard and its bearer-token API are untouched
-            assert b"<title>workbot</title>" in (await whttp(port, "GET", "/"))[2] and (await whttp(port, "GET", "/api/state"))[0] == 200
-            assert (await whttp(port, "POST", "/api/text", body={"text": "hi"}))[0] == 401
+            assert (await send(origin="http://127.0.0.1:1"))[0] == 403                                       # same host, other port: another origin
+            assert (await send(origin="null"))[0] == 403
+            assert (await send(origin=me.replace("http", "https")))[0] == 403
+            assert (await send(origin=me, headers={"Sec-Fetch-Site": "cross-site"}))[0] == 403
+            assert (await send(origin=me, headers={"Sec-Fetch-Site": "same-site"}))[0] == 403
+            assert (await whttp(port, "GET", "/api/web/state", headers={"Sec-Fetch-Site": "cross-site"}))[0] == 403
+            # a POST needs the custom header the UI always sends (a cross-origin page cannot add it without a CORS preflight we never grant)
+            assert (await send(ui=False, ctype="application/json"))[0] == 403
+            assert (await send(ui=False, ctype="application/json", origin=me))[0] == 403
+            assert (await send(ui=False, ctype="application/json", headers={"X-Friday": "0"}))[0] == 403            # the value must be exactly 1
+            assert (await whttp(port, "POST", "/api/web/send", ui=False, ctype="text/plain", raw=b'{"text": "hello"}'))[0] == 403
+            # and JSON bodies must say so: a "simple" form post (text/plain, urlencoded, multipart) is refused even with the header
+            for ct in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"):
+                assert (await whttp(port, "POST", "/api/web/send", ctype=ct, raw=b'{"text": "hello"}'))[0] == 415, ct
+            assert len(b.tg.q._queue) == 0                               # nothing above reached the bot
+            # the event stream needs the header too
+            assert (await whttp(port, "GET", "/api/web/events", ui=False))[0] == 403
+            assert (await whttp(port, "GET", "/api/web/events", ui=False, origin="http://evil.example"))[0] == 403
+            # a same-origin request with the header works, with or without Origin / Sec-Fetch-Site (curl and old browsers send neither), and needs no token
+            for kw in ({}, {"origin": me}, {"origin": me, "headers": {"Sec-Fetch-Site": "same-origin"}}, {"headers": {"Sec-Fetch-Site": "none"}}):
+                code, _, body = await send(**kw)
+                assert code == 200 and json.loads(body)["id"] > 0, kw
+            assert [m["message"]["text"] for m in await b.tg.updates(None, timeout=1)] == ["hello"] * 4
+            assert (await whttp(port, "POST", "/api/web/send", body={"text": "  "}))[0] == 400
+            assert (await whttp(port, "POST", "/api/web/send", raw=b"{nope", ctype="application/json"))[0] == 400
+            # the old dashboard and its bearer-token API are gone: "/" sends the browser here, everything else answers 404
+            assert (await whttp(port, "GET", "/"))[0] == 302 and (await whttp(port, "GET", "/api/state"))[0] == 404
+            assert (await whttp(port, "POST", "/api/text", body={"text": "hi"}))[0] == 404
         finally:
             await p.stop()
 
@@ -10464,35 +10381,35 @@ async def test_web_ui_chat_is_refused_when_another_adapter_is_configured():
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = new_bot(dd)                          # FakeTG: not the web adapter
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p = portal.Portal(b, port=0)
         await p.start()
         try:
-            tok = await web_signin(p)
-            assert json.loads((await whttp(p.port, "GET", "/api/web/me", token=tok))[2])["chat"] is False
+            assert json.loads((await whttp(p.port, "GET", "/api/web/me"))[2])["chat"] is False
             for path, kw in (("/api/web/send", {"body": {"text": "x"}}), ("/api/web/upload", {"raw": b"x"})):
-                assert (await whttp(p.port, "POST", path, token=tok, **kw))[0] == 409
-            assert (await whttp(p.port, "GET", "/api/web/state", token=tok))[0] == 200            # tasks still work
+                assert (await whttp(p.port, "POST", path, **kw))[0] == 409
+            assert (await whttp(p.port, "GET", "/api/web/state"))[0] == 200            # tasks still work
         finally:
             await p.stop()
 
 
 @test
-async def test_web_ui_uploads_are_capped_authenticated_and_served_safely():
+async def test_web_ui_uploads_are_capped_guarded_and_served_safely():
     from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = web_bot(dd)
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p = portal.Portal(b, port=0)
         await p.start()
         old = config.MAX_DOC_BYTES
         try:
-            tok = await web_signin(p)
-            port, ok = p.port, {"token": tok, "origin": f"http://127.0.0.1:{p.port}"}
+            port, ok = p.port, {"origin": f"http://127.0.0.1:{p.port}"}
             config.MAX_DOC_BYTES = b.tg.max_upload = 1000
-            # no token / cross-site: refused before the body is read
-            assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", raw=b"x" * 10))[0] == 401
-            assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", token=tok, raw=b"x" * 10, origin="http://evil.example"))[0] == 403
-            assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", raw=b"x" * 10, host="evil.example", token=tok))[0] == 403
+            # no custom header / cross-site / foreign host: refused before the body is read
+            assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", raw=b"x" * 10, ui=False))[0] == 403
+            assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", raw=b"x" * 10, ui=False, origin=f"http://127.0.0.1:{port}"))[0] == 403
+            assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", raw=b"x" * 10, origin="http://evil.example"))[0] == 403
+            assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", raw=b"x" * 10, host="evil.example"))[0] == 403
+            assert (await whttp(port, "POST", "/api/web/audio?mime=audio/webm", raw=b"x" * 10, headers={"Sec-Fetch-Site": "cross-site"}))[0] == 403
             assert not list((dd / "web-files").glob("*")) if (dd / "web-files").exists() else True
             # the cap: at the limit is fine, one byte more is 413 and nothing is stored
             code, _, body = await whttp(port, "POST", "/api/web/upload?name=a.txt&mime=text/plain&caption=cap", raw=b"x" * 1000, **ok)
@@ -10507,18 +10424,18 @@ async def test_web_ui_uploads_are_capped_authenticated_and_served_safely():
             assert u["message"]["document"]["file_name"] == "a.txt" and u["message"]["caption"] == "cap"
             mid = u["message"]["message_id"]
             # served back: a document is a download, never rendered; an image is inline; HTML posing as an image is a download
-            code, hd, body = await whttp(port, "GET", f"/api/web/file?id={mid}", token=tok)
+            code, hd, body = await whttp(port, "GET", f"/api/web/file?id={mid}")
             assert code == 200 and body == b"x" * 1000 and hd["content-disposition"].startswith("attachment") and hd["content-type"].startswith("application/octet-stream")
             assert hd["x-content-type-options"] == "nosniff" and hd["content-security-policy"] == "sandbox"
             code, _, _ = await whttp(port, "POST", "/api/web/upload?name=p.png&mime=image/png", raw=PNG_1PX, **ok)
             (u,) = await b.tg.updates(None, timeout=1)
-            code, hd, body = await whttp(port, "GET", f"/api/web/file?id={u['message']['message_id']}", token=tok)
+            code, hd, body = await whttp(port, "GET", f"/api/web/file?id={u['message']['message_id']}")
             assert code == 200 and body == PNG_1PX and hd["content-type"] == "image/png" and hd["content-disposition"] == "inline"
             await whttp(port, "POST", "/api/web/upload?name=e.png&mime=image/png", raw=b"<script>1</script>", **ok)
             (u,) = await b.tg.updates(None, timeout=1)
-            hd = (await whttp(port, "GET", f"/api/web/file?id={u['message']['message_id']}", token=tok))[1]
+            hd = (await whttp(port, "GET", f"/api/web/file?id={u['message']['message_id']}"))[1]
             assert hd["content-disposition"].startswith("attachment") and hd["content-type"].startswith("application/octet-stream")
-            assert (await whttp(port, "GET", "/api/web/file?id=999", token=tok))[0] == 404
+            assert (await whttp(port, "GET", "/api/web/file?id=999"))[0] == 404
             # a voice note
             code, _, body = await whttp(port, "POST", "/api/web/audio?mime=audio/webm", raw=b"\x1aE\xdf\xa3 webm", **ok)
             (u,) = await b.tg.updates(None, timeout=1)
@@ -10555,13 +10472,12 @@ async def test_web_ui_event_stream_pushes_messages_state_and_resumes():
         dd = Path(d)
         b = web_bot(dd)
         b.store.create_task("T-1", "adhoc", "one", status="working")
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p = portal.Portal(b, port=0)
         await p.start()
         old = webui.WATCH_EVERY
         webui.WATCH_EVERY = 0.05
         try:
-            tok = await web_signin(p)
-            r, w, head = await sse_open(p.port, tok)
+            r, w, head = await sse_open(p.port)
             assert "200 OK" in head and "text/event-stream" in head and "no-store" in head
             (first,) = await sse_events(r, 1)
             assert first["event"] == "tasks" and "id" not in first and [t["id"] for t in first["data"]["tasks"]] == ["T-1"]
@@ -10579,13 +10495,13 @@ async def test_web_ui_event_stream_pushes_messages_state_and_resumes():
             w.close()
             # reconnect with Last-Event-ID: the tab gets what it missed (and the current state), not a replay of everything
             mid = await b.tg.send("while you were away")
-            r2, w2, _ = await sse_open(p.port, tok, last=eid)
+            r2, w2, _ = await sse_open(p.port, last=eid)
             hello, *evs = await sse_events(r2, 3, hello=True)
             assert hello["event"] == "hello" and hello["data"]["since_rev"] == int(eid) and hello["data"]["head_rev"] == int(eid) + 1
             assert [e["event"] for e in evs] == ["message", "tasks"] and evs[0]["data"]["id"] == mid and evs[0]["id"] == str(int(eid) + 1)
             w2.close()
             # an id from another process (a restart) or one that fell out of the ring: resync
-            r3, w3, _ = await sse_open(p.port, tok, last="aaaaaa:1")
+            r3, w3, _ = await sse_open(p.port, last="aaaaaa:1")
             assert (await sse_events(r3, 1))[0]["event"] == "resync"
             w3.close()
             await asyncio.sleep(0.2)
@@ -10659,17 +10575,16 @@ async def test_web_chat_changes_replay_from_the_database_in_rev_order_across_a_r
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = web_bot(dd)
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p = portal.Portal(b, port=0)
         await p.start()
         try:
-            tok = await web_signin(p)
             first = [await b.tg.send(f"m{i}") for i in range(3)]
-            code, _, body = await whttp(p.port, "GET", "/api/web/history?limit=60", token=tok)
+            code, _, body = await whttp(p.port, "GET", "/api/web/history?limit=60")
             snap = json.loads(body)
             assert code == 200 and snap["head_rev"] == 3 and snap["epoch"] == b.tg.hub.epoch
             assert [m["seq"] for m in snap["messages"]] == first and [m["rev"] for m in snap["messages"]] == [1, 2, 3]
             # the first connect already passes the snapshot's head_rev
-            r, w, _ = await sse_open(p.port, tok, since=snap["head_rev"])
+            r, w, _ = await sse_open(p.port, since=snap["head_rev"])
             hello, tasks = await sse_events(r, 2, hello=True)
             assert hello["data"] == {"epoch": b.tg.hub.epoch, "head_rev": 3, "since_rev": 3} and tasks["event"] == "tasks"
             w.close()
@@ -10681,14 +10596,14 @@ async def test_web_chat_changes_replay_from_the_database_in_rev_order_across_a_r
             await p.stop()
         b.store.db.close()
         b2 = web_bot(dd)                                       # a restart: the same database, everything else new
-        p2 = portal.Portal(b2, port=0, token_path=dd / "portal.token")
+        p2 = portal.Portal(b2, port=0)
         await p2.start()
         try:
             hub = b2.tg.hub
             assert hub.epoch != epoch_a and hub.published_rev == 5
             after = await b2.tg.send("after the restart")
             await b2.tg.edit(first[0], "m0 edited after the restart")
-            r, w, _ = await sse_open(p2.port, tok, since=3)
+            r, w, _ = await sse_open(p2.port, since=3)
             hello, *evs = await sse_events(r, 6, hello=True)
             assert hello["data"] == {"epoch": hub.epoch, "head_rev": 7, "since_rev": 3}
             assert [(e.get("id"), e["event"]) for e in evs] == [("4", "message"), ("5", "edit"), ("6", "message"), ("7", "edit"), (None, "tasks")]
@@ -10701,9 +10616,9 @@ async def test_web_chat_changes_replay_from_the_database_in_rev_order_across_a_r
             assert live["id"] == "8" and live["data"]["id"] == nxt and live["data"]["rev"] == 8
             w.close()
             # the history agrees: newest rows, head_rev current, paging by before_seq
-            h = json.loads((await whttp(p2.port, "GET", "/api/web/history?limit=2", token=tok))[2])
+            h = json.loads((await whttp(p2.port, "GET", "/api/web/history?limit=2"))[2])
             assert h["head_rev"] == 8 and [m["id"] for m in h["messages"]] == [after, nxt] and h["more"] is True
-            older = json.loads((await whttp(p2.port, "GET", f"/api/web/history?limit=60&before_seq={after}", token=tok))[2])
+            older = json.loads((await whttp(p2.port, "GET", f"/api/web/history?limit=60&before_seq={after}"))[2])
             assert [m["id"] for m in older["messages"]] == [*first, away] and older["messages"][0]["text"] == "m0 edited after the restart"
         finally:
             await p2.stop()
@@ -10715,16 +10630,15 @@ async def test_web_ui_stream_says_resync_when_since_rev_is_unknown_too_old_or_to
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = web_bot(dd)
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p = portal.Portal(b, port=0)
         await p.start()
         old = webui.REPLAY_MAX
         try:
-            tok = await web_signin(p)
             for i in range(6):
                 await b.tg.send(f"m{i}")                       # revs 1..6
 
             async def opening(n, since=None, last=None):
-                r, w, _ = await sse_open(p.port, tok, since=since, last=last)
+                r, w, _ = await sse_open(p.port, since=since, last=last)
                 evs = await sse_events(r, n, hello=True)
                 w.close()
                 return evs
@@ -10772,27 +10686,26 @@ async def test_web_ui_task_detail_trace_actions_and_replies():
             {"type": "assistant", "timestamp": "2026-12-05T09:00:01Z", "message": {"content": [{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": f"echo {secret}"}}]}},
             {"type": "user", "timestamp": "2026-12-05T09:00:02Z", "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": f"password=hunter2hunter2 {secret}"}]}}]) + "\n")
         ref = await b.say("ABC-7", "CI is red on lint", kind="pr")
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p = portal.Portal(b, port=0)
         await p.start()
         try:
-            tok = await web_signin(p)
-            ok = {"token": tok, "origin": f"http://127.0.0.1:{p.port}"}
-            code, _, body = await whttp(p.port, "GET", "/api/web/task?id=abc-7", token=tok)
+            ok = {"origin": f"http://127.0.0.1:{p.port}"}
+            code, _, body = await whttp(p.port, "GET", "/api/web/task?id=abc-7")
             t = json.loads(body)
             assert code == 200 and t["id"] == "ABC-7" and t["repo"] == "acme-backend" and t["branch"] == "feat/seven" and t["status"] == "working"
             assert t["pr"] == {"url": "https://github.com/o/r/pull/7", "more": [], "state": "open", "ci": "failing", "failing": ["lint"], "review": "changes requested"}
             assert t["actions"] == ["start", "done", "skip", "handoff"] and "abcdef1234567890abcdef" not in json.dumps(t)
             assert [e["kind"] for e in t["events"]] == ["note", "answer"] and any("CI is red" in m["text"] for m in t["messages"]) and t["messages"][0]["id"] == ref
-            assert (await whttp(p.port, "GET", "/api/web/task?id=nope", token=tok))[0] == 404
+            assert (await whttp(p.port, "GET", "/api/web/task?id=nope"))[0] == 404
             # the transcript is redacted; since= pages it
-            code, _, body = await whttp(p.port, "GET", "/api/web/trace?id=ABC-7", token=tok)
+            code, _, body = await whttp(p.port, "GET", "/api/web/trace?id=ABC-7")
             tr = json.loads(body)
             assert code == 200 and [e["kind"] for e in tr["events"]] == ["say", "tool", "result"] and secret not in body.decode() and "hunter2" not in body.decode()
-            assert json.loads((await whttp(p.port, "GET", f"/api/web/trace?id=ABC-7&since={tr['next']}", token=tok))[2])["events"] == []
+            assert json.loads((await whttp(p.port, "GET", f"/api/web/trace?id=ABC-7&since={tr['next']}"))[2])["events"] == []
             # actions go through the same code as /api/act
             code, _, body = await whttp(p.port, "POST", "/api/web/act", body={"task": "ABC-7", "action": "skip"}, **ok)
             assert code == 200 and json.loads(body)["ok"] and b.store.get("ABC-7")["status"] == "skipped"
-            t = json.loads((await whttp(p.port, "GET", "/api/web/task?id=ABC-7", token=tok))[2])
+            t = json.loads((await whttp(p.port, "GET", "/api/web/task?id=ABC-7"))[2])
             assert t["actions"] == ["reopen"]
             assert json.loads((await whttp(p.port, "POST", "/api/web/act", body={"task": "ABC-7", "action": "explode"}, **ok))[2])["ok"] is False
             assert json.loads((await whttp(p.port, "POST", "/api/web/act", body={"action": "pause"}, **ok))[2])["ok"] and b.paused
@@ -10803,131 +10716,52 @@ async def test_web_ui_task_detail_trace_actions_and_replies():
             assert (await whttp(p.port, "POST", "/api/web/reply", body={"task": "nope", "text": "x"}, **ok))[0] == 400
             assert (await whttp(p.port, "POST", "/api/web/reply", body={"text": "x"}, **ok))[0] == 400
             # state rows: the sidebar's inputs
-            st = json.loads((await whttp(p.port, "GET", "/api/web/state", token=tok))[2])
+            st = json.loads((await whttp(p.port, "GET", "/api/web/state"))[2])
             row = next(x for x in st["tasks"] if x["id"] == "ABC-7")
             assert row["status"] == "skipped" and st["bot"]["paused"] is True and st["bot"]["slots_total"] == (b.parallel if b.parallel < 1000 else None)
-            h = json.loads((await whttp(p.port, "GET", "/api/web/history?limit=2", token=tok))[2])
+            h = json.loads((await whttp(p.port, "GET", "/api/web/history?limit=2"))[2])
             assert len(h["messages"]) == 1 and h["more"] is False and h["head_rev"] >= 1
         finally:
             await p.stop()
 
 
 @test
-def test_web_ui_login_ticket_and_friday_ui_command():
+def test_friday_ui_command_prints_the_address_and_there_is_no_token_file_or_ticket_table():
     import contextlib
     import io
+    from friday import db
     from friday.web import portal, webui
-    tok = "t" * 64
-    now = 1_000_000.0
-    tk = webui.mint_ticket(tok, now=now)
-    nonce, exp = webui.parse_ticket(tok, tk, now=now + 10)
-    assert len(nonce) == 32 and exp == int(now) + webui.TICKET_TTL
-    assert webui.parse_ticket(tok, tk, now=now + webui.TICKET_TTL + 1) is None and webui.parse_ticket("x" * 64, tk, now=now + 10) is None
-    for bad in ("", "a.b.c", tk + "0", tk.replace(".", ":"), "g" * 32 + ".1.2"):
-        assert webui.parse_ticket(tok, bad, now=now + 10) is None
-    assert webui.mint_ticket(tok, now=now) != tk                    # a fresh nonce every time
-    with tempfile.TemporaryDirectory() as d:
-        old = config.PORTAL_TOKEN_PATH
-        config.PORTAL_TOKEN_PATH = Path(d) / "portal.token"
-        out = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-                assert webui.cli([]) == 0
-        finally:
-            config.PORTAL_TOKEN_PATH = old
-        url = out.getvalue().strip()
-        assert url.startswith(f"http://127.0.0.1:{config.PORTAL_PORT}/ui/#t=")
-        assert webui.parse_ticket((Path(d) / "portal.token").read_text().strip(), url.split("#t=")[1]) is not None
-        assert (Path(d) / "portal.token").stat().st_mode & 0o777 == 0o600
-    assert portal.load_token  # the same token file the portal's bearer auth uses
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        assert webui.cli([]) == 0
+    assert out.getvalue().strip() == f"http://127.0.0.1:{config.PORTAL_PORT}/ui/" and err.getvalue() == ""        # just the address: nothing to sign in with
+    assert not hasattr(portal, "load_token") and not hasattr(config, "PORTAL_TOKEN_PATH")
+    assert "web_tickets" not in db.SCHEMA and not hasattr(db.Store, "web_ticket_redeem")
 
 
 @test
-async def test_web_ui_tickets_stay_redeemed_across_restarts_and_a_rotated_key_revokes_sessions():
+async def test_web_ui_event_streams_end_when_the_portal_stops():
     from friday.web import portal, webui
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = web_bot(dd)
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p = portal.Portal(b, port=0)
         await p.start()
         try:
-            ticket = webui.mint_ticket(p.token)
-            # two requests redeem the same ticket at once: the primary key lets exactly one win
-            codes = sorted(c for c, _, _ in await asyncio.gather(*[whttp(p.port, "POST", "/api/web/login", body={"ticket": ticket}) for _ in range(4)]))
-            assert codes == [200, 401, 401, 401], codes
-            nonce, exp = webui.parse_ticket(p.token, ticket)
-            assert b.store.db.execute("SELECT exp FROM web_tickets WHERE nonce=?", (nonce,)).fetchone()["exp"] == exp
-            # a restart (a new Store and Portal on the same files) still knows the ticket was used, though it has not expired
-            tok = webui.mint_ticket(p.token)
-            first = p.webui.login(tok)
-            assert first and p.webui.session_ok(webui.hashlib.sha256(first.encode()).hexdigest())
-            b.store.db.close()
-            b2 = web_bot(dd)
-            p2 = portal.Portal(b2, port=0, token_path=dd / "portal.token")
-            p2.token = p.token
-            assert p2.webui.login(tok) is None and p2.webui.login(ticket) is None
-            assert p2.webui.authenticate({"authorization": f"Bearer {first}"})["user"] == "owner"        # the session survived the restart too
-            # expired nonces are pruned once nobody could present them any more
-            assert b2.store.web_ticket_redeem("b" * 32, int(time.time()) - 10, time.time())
-            assert b2.store.web_ticket_redeem("c" * 32, int(time.time()) + 100, time.time())
-            assert b2.store.db.execute("SELECT COUNT(*) AS n FROM web_tickets WHERE nonce=?", ("b" * 32,)).fetchone()["n"] == 0
-            assert not b2.store.web_ticket_redeem("c" * 32, int(time.time()) + 100, time.time())
-            # rotating the signing key (state/portal.token) revokes every session: they are bound to the key generation
-            p3 = portal.Portal(b2, port=0, token_path=dd / "portal.token")
-            p3.token = "rotated-" + "k" * 56
-            assert p3.webui.authenticate({"authorization": f"Bearer {first}"}) is None
-            assert not b2.store.kv_json("web:sessions")                         # and the stored sessions are dropped, not just ignored
-            assert p3.webui.login(webui.mint_ticket(p.token)) is None            # old-key tickets are dead too
-            new = p3.webui.login(webui.mint_ticket(p3.token))
-            assert new and p3.webui.authenticate({"authorization": f"Bearer {new}"})
-            assert p2.webui.authenticate({"authorization": f"Bearer {new}"}) is None        # a session of the new key is not valid under the old one
-            assert webui.keygen_of(p.token) != webui.keygen_of(p3.token) and p.token not in json.dumps(b2.store.kv_json("web:sessions"))
-        finally:
-            await p.stop()
-
-
-@test
-async def test_web_ui_event_streams_end_on_logout_expiry_and_key_rotation():
-    from friday.web import portal, webui
-    with tempfile.TemporaryDirectory() as d:
-        dd = Path(d)
-        b = web_bot(dd)
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
-        await p.start()
-        old = webui.CHECK_EVERY
-        webui.CHECK_EVERY = 0.05
-        try:
-            async def ended(r):
-                """The tab's view of a stream the server closed: the `signout` event, then EOF."""
-                evs = await sse_events(r, 1)
-                assert evs[0]["event"] == "signout", evs
-                assert await asyncio.wait_for(r.read(), 2) == b""
-            # sign-out closes that session's streams at once, and only that session's
-            tok, other = await web_signin(p), await web_signin(p)
-            r1, w1, _ = await sse_open(p.port, tok)
-            r2, w2, _ = await sse_open(p.port, other)
+            r1, w1, _ = await sse_open(p.port)
+            r2, w2, _ = await sse_open(p.port)
             await sse_events(r1, 1), await sse_events(r2, 1)
-            assert len(p.webui.streams) == 2 and (await whttp(p.port, "POST", "/api/web/logout", token=tok))[0] == 200
-            await ended(r1)
+            assert len(p.webui.streams) == 2
             await b.tg.send("still here")
-            assert (await sse_events(r2, 1))[0]["event"] == "message"
-            # an expired session: the periodic check ends the stream
-            sid = webui.hashlib.sha256(other.encode()).hexdigest()
-            p.webui._load()[sid]["exp"] = time.time() - 1
-            await ended(r2)
+            assert (await sse_events(r1, 1))[0]["event"] == "message" and (await sse_events(r2, 1))[0]["event"] == "message"
+            await p.stop()                                          # a restart ends every stream: the tabs reconnect and resume
+            for r in (r1, r2):
+                assert b"event: signout" not in await asyncio.wait_for(r.read(), 3)       # no sign-out exists any more: the stream just ends
             await asyncio.sleep(0.1)
-            assert not p.webui.streams and b.tg.hub.watching == 0 and (await whttp(p.port, "GET", "/api/web/me", token=other))[0] == 401
-            # a rotated key (the sessions were issued under the old one)
-            third = await web_signin(p)
-            r3, w3, _ = await sse_open(p.port, third)
-            await sse_events(r3, 1)
-            p.token = "rotated-" + "k" * 56
-            await ended(r3)
-            assert (await whttp(p.port, "GET", "/api/web/events", token=third))[0] == 401          # and a new stream is refused
-            for w in (w1, w2, w3):
+            assert not p.webui.streams and b.tg.hub.watching == 0
+            for w in (w1, w2):
                 w.close()
         finally:
-            webui.CHECK_EVERY = old
             await p.stop()
 
 
@@ -10953,11 +10787,8 @@ async def test_web_ui_event_stream_replays_in_chunks_and_drops_a_client_that_sto
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = web_bot(dd)
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
-        p.token = "p" * 64
+        p = portal.Portal(b, port=0)
         ui = p.webui
-        tok = ui.login(webui.mint_ticket(p.token))
-        sid = webui.hashlib.sha256(tok.encode()).hexdigest()
         old = (webui.DRAIN_TIMEOUT, webui.REPLAY_CHUNK, webui.CHECK_EVERY)
         webui.DRAIN_TIMEOUT, webui.REPLAY_CHUNK, webui.CHECK_EVERY = 0.1, 50, 0.05
         try:
@@ -10965,7 +10796,7 @@ async def test_web_ui_event_stream_replays_in_chunks_and_drops_a_client_that_sto
             # a long backlog goes out in chunks of REPLAY_CHUNK, each followed by a drain, never as one unsent pile
             sub = ui.hub.subscribe()
             sink = _Sink()
-            st = webui.EventStream(ui, sub, backlog, {"event": "tasks", "data": {}}, sid)
+            st = webui.EventStream(ui, sub, backlog, {"event": "tasks", "data": {}})
             task = asyncio.ensure_future(st.stream(asyncio.StreamReader(), sink))
             for _ in range(100):
                 if len(sink.drains) >= 3:
@@ -10977,13 +10808,13 @@ async def test_web_ui_event_stream_replays_in_chunks_and_drops_a_client_that_sto
             assert st not in ui.streams and sub not in ui.hub.subs
             # a client that never drains is dropped after DRAIN_TIMEOUT: the task ends and the subscription goes with it
             sub2 = ui.hub.subscribe()
-            st2 = webui.EventStream(ui, sub2, backlog, {"event": "tasks", "data": {}}, sid)
+            st2 = webui.EventStream(ui, sub2, backlog, {"event": "tasks", "data": {}})
             t0 = time.monotonic()
             await asyncio.wait_for(st2.stream(asyncio.StreamReader(), _Sink(stall=True)), 3)
             assert time.monotonic() - t0 < 1.5 and st2 not in ui.streams and sub2 not in ui.hub.subs
             # the same during live delivery (not only during the replay)
             sub3 = ui.hub.subscribe()
-            st3 = webui.EventStream(ui, sub3, [], {"event": "tasks", "data": {}}, sid)
+            st3 = webui.EventStream(ui, sub3, [], {"event": "tasks", "data": {}})
             sink3 = _Sink()
             task3 = asyncio.ensure_future(st3.stream(asyncio.StreamReader(), sink3))
             await asyncio.sleep(0.05)
@@ -11004,43 +10835,39 @@ class _TransportSink(_Sink):
 
 
 @test
-async def test_web_ui_event_stream_never_delivers_after_the_session_ends_and_aborts_a_stalled_client():
+async def test_web_ui_event_stream_never_delivers_after_it_is_closed_and_aborts_a_stalled_client():
     from friday.web import portal, webui
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = web_bot(dd)
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
-        p.token = "p" * 64
+        p = portal.Portal(b, port=0)
         ui = p.webui
-        tok = ui.login(webui.mint_ticket(p.token))
-        sid = webui.hashlib.sha256(tok.encode()).hexdigest()
         old = (webui.DRAIN_TIMEOUT, webui.CHECK_EVERY, webui.STOP_GRACE)
         webui.DRAIN_TIMEOUT, webui.CHECK_EVERY, webui.STOP_GRACE = 0.1, 5.0, 0.2
         try:
-            # the session expires while the stream waits on its queue; an event published right after must not be written (only `signout`)
+            # the stream is closed (the portal stops) while it waits on its queue; an event published right after must not be written
             sub = ui.hub.subscribe()
             sink = _TransportSink()
             written = []
             sink.write = lambda data: written.append(data)
-            st = webui.EventStream(ui, sub, [], {"event": "tasks", "data": {}}, sid)
+            st = webui.EventStream(ui, sub, [], {"event": "tasks", "data": {}})
             task = asyncio.ensure_future(st.stream(asyncio.StreamReader(), sink))
             await asyncio.sleep(0.05)
-            ui._load()[sid]["exp"] = time.time() - 1
-            ui.hub.publish("message", {"secret": "after-expiry"})
+            st.close()
+            ui.hub.publish("message", {"secret": "after-close"})
             await asyncio.wait_for(task, 2)
             out = b"".join(written)
-            assert b"after-expiry" not in out and b"event: signout" in out, out
+            assert b"after-close" not in out and b"signout" not in out, out
             # a stalled client: the transport is aborted at the write deadline
-            ui._load()[sid]["exp"] = time.time() + 100
             sub2 = ui.hub.subscribe()
             stalled = _TransportSink(stall=True)
-            st2 = webui.EventStream(ui, sub2, [], {"event": "tasks", "data": {}}, sid)
+            st2 = webui.EventStream(ui, sub2, [], {"event": "tasks", "data": {}})
             await asyncio.wait_for(st2.stream(asyncio.StreamReader(), stalled), 3)
             assert stalled.aborted
             # shutdown never waits on a stalled client: stop() aborts it after the short grace
             sub3 = ui.hub.subscribe()
             stalled3 = _TransportSink()
-            st3 = webui.EventStream(ui, sub3, [], {"event": "tasks", "data": {}}, sid)
+            st3 = webui.EventStream(ui, sub3, [], {"event": "tasks", "data": {}})
             webui.DRAIN_TIMEOUT = 30.0
             task3 = asyncio.ensure_future(st3.stream(asyncio.StreamReader(), stalled3))
             await asyncio.sleep(0.05)
@@ -11062,11 +10889,8 @@ async def test_web_ui_stop_aborts_a_stream_whose_handler_finished_while_the_sock
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = web_bot(dd)
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
-        p.token = "p" * 64
+        p = portal.Portal(b, port=0)
         ui = p.webui
-        tok = ui.login(webui.mint_ticket(p.token))
-        sid = webui.hashlib.sha256(tok.encode()).hexdigest()
         old = webui.STOP_GRACE
         webui.STOP_GRACE = 0.2
         try:
@@ -11076,7 +10900,7 @@ async def test_web_ui_stop_aborts_a_stream_whose_handler_finished_while_the_sock
                     await asyncio.sleep(30)
             sub = ui.hub.subscribe()
             sink = Sink()
-            st = webui.EventStream(ui, sub, [], {"event": "tasks", "data": {}}, sid)
+            st = webui.EventStream(ui, sub, [], {"event": "tasks", "data": {}})
             task = asyncio.ensure_future(st.stream(asyncio.StreamReader(), sink))
             await asyncio.sleep(0.05)
             st.close()
@@ -11085,7 +10909,7 @@ async def test_web_ui_stop_aborts_a_stream_whose_handler_finished_while_the_sock
             # a stream that is open and a stream that is done but not closed: both are cut after the grace, neither is waited for
             sub2 = ui.hub.subscribe()
             sink2 = Sink()
-            st2 = webui.EventStream(ui, sub2, [], {"event": "tasks", "data": {}}, sid)
+            st2 = webui.EventStream(ui, sub2, [], {"event": "tasks", "data": {}})
             task2 = asyncio.ensure_future(st2.stream(asyncio.StreamReader(), sink2))
             await asyncio.sleep(0.05)
             assert st in ui.lingering and st not in ui.streams     # finished, not yet closed: tracked so stop() can still cut it
@@ -11106,18 +10930,16 @@ async def test_web_portal_stop_closes_the_listener_first_and_ends_a_stream_opene
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = web_bot(dd)
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p = portal.Portal(b, port=0)
         await p.start()
         old_drain = webui.DRAIN_TIMEOUT
         t1 = None
         try:
-            tok = await web_signin(p)
             ui = p.webui
-            sid = webui.hashlib.sha256(tok.encode()).hexdigest()
             # stream 1: stalled (its drain never finishes)
             webui.DRAIN_TIMEOUT = 30.0
             stalled = _TransportSink()
-            st1 = webui.EventStream(ui, ui.hub.subscribe(), [], {"event": "tasks", "data": {}}, sid)
+            st1 = webui.EventStream(ui, ui.hub.subscribe(), [], {"event": "tasks", "data": {}})
             t1 = asyncio.ensure_future(st1.stream(asyncio.StreamReader(), stalled))
             await asyncio.sleep(0.05)
             stalled.stall = True
@@ -11132,12 +10954,12 @@ async def test_web_portal_stop_closes_the_listener_first_and_ends_a_stream_opene
             t0 = time.monotonic()
             stopping = asyncio.ensure_future(p.stop())
             await asyncio.sleep(0.1)                                       # inside the grace
-            w2.write(f"Authorization: Bearer {tok}\r\n\r\n".encode())
+            w2.write(b"X-Friday: 1\r\n\r\n")
             await w2.drain()
             # a brand-new connection during the grace: refused (the listener is closed), or at most answered without a stream
             try:
                 r3, w3 = await asyncio.open_connection("127.0.0.1", port)
-                w3.write(f"GET /api/web/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\n\r\n".encode())
+                w3.write(f"GET /api/web/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Friday: 1\r\n\r\n".encode())
                 await w3.drain()
                 got3 = await asyncio.wait_for(r3.read(), 3)
                 w3.close()
@@ -11156,7 +10978,7 @@ async def test_web_portal_stop_closes_the_listener_first_and_ends_a_stream_opene
             assert ui.streams <= {st1} and ui.stopping                    # (st1's fake transport cannot fail its drain, so its handler stays)
             # a stream handler that only starts now (its request was read before the stop) refuses at once
             late = _Sink()
-            st4 = webui.EventStream(ui, ui.hub.subscribe(), [], {"event": "tasks", "data": {}}, sid)
+            st4 = webui.EventStream(ui, ui.hub.subscribe(), [], {"event": "tasks", "data": {}})
             await asyncio.wait_for(st4.stream(asyncio.StreamReader(), late), 1)
             assert late.drains and b"503" in b"".join(late.pending or [b"503"]) and st4 not in ui.streams
         finally:
@@ -11195,23 +11017,22 @@ async def test_web_ui_finds_the_adapter_through_the_guarded_wrapper_of_the_soc2_
         dd = Path(d)
         b = web_bot(dd)
         raw = b.tg
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p = portal.Portal(b, port=0)
         await p.start()
         try:
-            tok = await web_signin(p)
-            ok = {"token": tok, "origin": f"http://127.0.0.1:{p.port}"}
+            ok = {"origin": f"http://127.0.0.1:{p.port}"}
             for wrap in (Guarded, lambda x: Guarded(Guarded(x)), Opaque):
                 b.tg = wrap(raw)
                 assert p.webui.chat in (raw, b.tg) and isinstance(raw, WebChat)          # unwrapped through `inner`, or the opaque wrapper itself
-                assert json.loads((await whttp(p.port, "GET", "/api/web/me", token=tok))[2])["chat"] is True
+                assert json.loads((await whttp(p.port, "GET", "/api/web/me"))[2])["chat"] is True
                 code, _, body = await whttp(p.port, "POST", "/api/web/send", body={"text": "through the wrapper"}, **ok)
                 assert code == 200, body
                 assert (await raw.updates(None, timeout=1))[0]["message"]["text"] == "through the wrapper"
                 assert (await whttp(p.port, "POST", "/api/web/upload?name=a.txt&mime=text/plain", raw=b"abc", **ok))[0] == 200
                 (u,) = await raw.updates(None, timeout=1)
-                assert (await whttp(p.port, "GET", f"/api/web/file?id={u['message']['message_id']}", token=tok))[2] == b"abc"
+                assert (await whttp(p.port, "GET", f"/api/web/file?id={u['message']['message_id']}"))[2] == b"abc"
             b.tg = Guarded(object())                              # a wrapped adapter that is not the web one
-            assert p.webui.chat is None and json.loads((await whttp(p.port, "GET", "/api/web/me", token=tok))[2])["chat"] is False
+            assert p.webui.chat is None and json.loads((await whttp(p.port, "GET", "/api/web/me"))[2])["chat"] is False
             b.tg = None
             assert p.webui.chat is None
         finally:
@@ -11233,11 +11054,10 @@ async def test_web_voice_uploads_are_checked_by_magic_bytes():
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = web_bot(dd)
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p = portal.Portal(b, port=0)
         await p.start()
         try:
-            tok = await web_signin(p)
-            ok = {"token": tok, "origin": f"http://127.0.0.1:{p.port}"}
+            ok = {"origin": f"http://127.0.0.1:{p.port}"}
             for claimed, head in (("audio/mpeg", heads["audio/ogg"]), ("video/webm", heads["audio/webm"]), ("audio/wav", heads["audio/wav"])):
                 code, _, body = await whttp(p.port, "POST", f"/api/web/audio?mime={claimed}", raw=head + b"payload", **ok)
                 (u,) = await b.tg.updates(None, timeout=1)
@@ -11269,7 +11089,7 @@ async def test_web_ui_sweeps_orphans_on_a_timer_and_expires_old_history_attachme
         dd = Path(d)
         b = web_bot(dd)
         chat = b.tg
-        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p = portal.Portal(b, port=0)
         old_sweep, old_days = webui.SWEEP_EVERY, config.WEB_ATTACHMENT_DAYS
         webui.SWEEP_EVERY = 0.05
         try:
@@ -11297,22 +11117,492 @@ async def test_web_ui_sweeps_orphans_on_a_timer_and_expires_old_history_attachme
             row = b.store.chat_get(aged_id)
             assert row["text"] == "cap aged.txt" and row["attach"] == {"kind": "file", "name": "aged.txt", "size": 8, "mime": "text/plain", "file": "", "expired": True}
             assert b.store.chat_get(young_id)["attach"]["file"] == young
-            tok = await web_signin(p)
-            assert (await whttp(p.port, "GET", f"/api/web/file?id={aged_id}", token=tok))[0] == 404
-            assert (await whttp(p.port, "GET", f"/api/web/file?id={young_id}", token=tok))[0] == 200
+            assert (await whttp(p.port, "GET", f"/api/web/file?id={aged_id}"))[0] == 404
+            assert (await whttp(p.port, "GET", f"/api/web/file?id={young_id}"))[0] == 200
             assert p.webui.sweep_once() == 0                                  # idempotent
             # retention 0 keeps everything
             config.WEB_ATTACHMENT_DAYS = 0
             keep, keep_id = attach("keep.txt", 500)
             assert p.webui.sweep_once() == 0 and chat.file_path(keep) and b.store.chat_get(keep_id)["attach"]["file"] == keep
-            # expired sessions are forgotten by the same sweep
-            sid = next(iter(p.webui._load()))
-            p.webui._load()[sid]["exp"] = time.time() - 1
-            p.webui.sweep_once()
-            assert sid not in p.webui._load() and sid not in (b.store.kv_json("web:sessions") or {})
         finally:
             webui.SWEEP_EVERY, config.WEB_ATTACHMENT_DAYS = old_sweep, old_days
             await p.stop()
+
+
+# ───────────────────────── Jira ticket read / draft / create from the web UI ─────────────────────────
+
+class TwgRecorder:
+    """Stands in for friday.jira.twg_json: records every call, answers from `answers` (a callable) or raises `fail`."""
+
+    def __init__(self, answer=None, fail=None):
+        self.calls, self.answer, self.fail = [], answer, fail
+
+    async def __call__(self, *args):
+        self.calls.append(list(args))
+        if self.fail:
+            raise self.fail
+        return self.answer(args) if self.answer else {"data": {"key": "ABC-200", "url": "https://tw.example/browse/ABC-200"}}
+
+
+class WithTwg:
+    """`with WithTwg(rec):` swaps friday.jira.twg_json and the Jira site/project config, restoring them afterwards."""
+
+    def __init__(self, rec, site="https://jira.example.test", project="ABC"):
+        self.rec, self.site, self.project = rec, site, project
+
+    def __enter__(self):
+        from friday import jira
+        self.old = (jira.twg_json, config.JIRA_SITE, config.JIRA_PROJECT)
+        jira.twg_json, config.JIRA_SITE, config.JIRA_PROJECT = self.rec, self.site, self.project
+        return self.rec
+
+    def __exit__(self, *exc):
+        from friday import jira
+        jira.twg_json, config.JIRA_SITE, config.JIRA_PROJECT = self.old
+
+
+def _ticket_payload(key="ABC-101"):
+    return {"data": {"key": key, "summary": "Export CSV uses the wrong delimiter", "status": {"name": "In Progress", "statusCategory": {"key": "indeterminate"}},
+                     "labels": ["export"], "priority": {"name": "High"}, "issuetype": {"name": "Bug"}, "assignee": {"accountId": "a1", "displayName": "Sid"},
+                     "components": [{"name": "dashboard-web"}, {"name": "export-worker"}], "parent": {"key": "ABC-50"},
+                     "customfield_10020": [{"name": "Sprint 7", "state": "closed"}, {"name": "Sprint 8", "state": "active"}],
+                     "timetracking": {"originalEstimate": "2d"},
+                     "description": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Semicolons, not commas."}]}]},
+                     "comment": {"comments": [{"author": {"displayName": "Robin"}, "created": "2026-12-05T09:00:00", "body": "plain text body"}]}}}
+
+
+class FakeSmall:
+    def __init__(self, result=None, ready=True, fail=None):
+        self.result, self._ready, self.fail, self.calls = result, ready, fail, []
+
+    def ready(self):
+        return self._ready
+
+    async def complete_json(self, purpose, prompt, **kw):
+        self.calls.append({"purpose": purpose, "prompt": prompt, **kw})
+        if self.fail:
+            raise self.fail
+        return self.result
+
+
+def _opt_vals(argv: list[str]) -> dict[str, str]:
+    """The create argv's options as {name: value}: every option is bound as a single `--name=value` element."""
+    opts = {}
+    for x in argv[3:]:
+        assert x.startswith("--") and "=" in x, f"option not bound with `=`: {x!r}"
+        name, _, value = x.partition("=")
+        opts[name] = value
+    return opts
+
+
+@test
+def test_jira_create_args_builds_flags_omits_empty_and_validates():
+    from friday import jira
+    a = jira.create_args("ABC", "Bug", "Wrong delimiter", "Body", "High", ["export", "regression"], "me", ["dashboard-web", "export-worker"], "ABC-50")
+    assert a[:3] == ["jira", "workitem", "create"]
+    o = _opt_vals(a)
+    assert o["--space"] == "ABC" and o["--type"] == "Bug" and o["--summary"] == "Wrong delimiter"
+    assert o["--description"] == "Body" and o["--description-format"] == "markdown"
+    assert o["--priority"] == "High" and o["--labels"] == "export,regression"
+    assert o["--assignee"] == "me" and o["--parent"] == "ABC-50"
+    assert json.loads(o["--fields-json"]) == {"components": [{"name": "dashboard-web"}, {"name": "export-worker"}]}
+    assert "--yes" not in a and "-y" not in a
+    m = jira.create_args("ABC", "Task", "Just a title")
+    assert m == ["jira", "workitem", "create", "--space=ABC", "--type=Task", "--summary=Just a title"]
+    n = jira.create_args("ABC", "Task", "T", "", None, [], None, [], "")
+    assert n == jira.create_args("ABC", "Task", "T")
+    for bad in (("", "Task", "s"), ("ABC", "", "s"), ("ABC", "Task", "  "), ("ABC", "Task", "two\nlines"), ("ABC", "Task", "x" * 256)):
+        try:
+            jira.create_args(*bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    assert jira.create_args("ABC", "Task", "x" * 255)
+
+
+@test
+def test_jira_create_args_preserves_leading_dashes_and_newlines_as_single_values():
+    from friday import jira
+    # a leading-dash summary must never become a separate flag (`-one` would be parsed as `-o`)
+    a = jira.create_args("ABC", "Bug", "-one weird summary", "a body", None, None, None, None, None)
+    assert a == ["jira", "workitem", "create", "--space=ABC", "--type=Bug", "--summary=-one weird summary", "--description=a body",
+                 "--description-format=markdown"]
+    # labels and components starting with "-" are joined/bound intact
+    o = _opt_vals(jira.create_args("ABC", "Bug", "s", "d", "High", ["-export", "regression"], "me", ["-dashboard-web"], "ABC-50"))
+    assert o["--labels"] == "-export,regression"
+    assert json.loads(o["--fields-json"]) == {"components": [{"name": "-dashboard-web"}]}
+    # a multiline description is one argv element, newlines intact
+    desc = "first line\nsecond line\n\n- bullet"
+    d = jira.create_args("ABC", "Bug", "s", desc)
+    assert f"--description={desc}" in d, d
+    # every value-bearing option uses the = form, so nothing after `create` is a bare flag
+    full = jira.create_args("ABC", "Bug", "-s", "-d", "-p", ["-l"], "-a", ["-c"], "ABC-1")
+    for x in full[3:]:
+        assert x.startswith("--") and "=" in x, x
+
+
+@test
+async def test_jira_create_ticket_parses_the_key_tolerantly_and_fails_loudly():
+    from friday import jira
+    shapes = [{"data": {"key": "ABC-7", "url": "https://x.test/browse/ABC-7"}}, {"key": "ABC-7", "url": "https://x.test/browse/ABC-7"},
+              {"data": {"issue": {"key": "ABC-7", "url": "https://x.test/browse/ABC-7"}}}, [{"ok": True, "data": {"key": "ABC-7", "url": "https://x.test/browse/ABC-7"}}]]
+    for shape in shapes:
+        rec = TwgRecorder(lambda a, shape=shape: shape)
+        with WithTwg(rec):
+            r = await jira.create_ticket("ABC", "Task", "Do it", "desc")
+        assert r == {"key": "ABC-7", "url": "https://x.test/browse/ABC-7"} and len(rec.calls) == 1 and rec.calls[0][:3] == ["jira", "workitem", "create"]
+    with WithTwg(TwgRecorder(lambda a: {"data": {"url": "https://x.test"}})):
+        try:
+            await jira.create_ticket("ABC", "Task", "Do it")
+            raise AssertionError("no key must raise")
+        except RuntimeError:
+            pass
+    with WithTwg(TwgRecorder(fail=RuntimeError("twg jira workitem create failed: boom"))):
+        try:
+            await jira.create_ticket("ABC", "Task", "Do it")
+            raise AssertionError("failure must raise")
+        except RuntimeError as e:
+            assert "boom" in str(e)
+    rec = TwgRecorder()
+    with WithTwg(rec):
+        try:
+            await jira.create_ticket("", "Task", "Do it")
+            raise AssertionError
+        except ValueError:
+            assert rec.calls == []                       # validation happens before twg is touched
+
+
+@test
+def test_jira_url_uses_the_configured_site_never_a_hardcoded_domain():
+    from friday import jira
+    old = config.JIRA_SITE
+    try:
+        config.JIRA_SITE = "https://jira.example.test"
+        assert jira.jira_url("ABC-1", "https://other.test/x") == "https://jira.example.test/browse/ABC-1"
+        config.JIRA_SITE = ""
+        assert jira.jira_url("ABC-1", "https://other.test/browse/ABC-1") == "https://other.test/browse/ABC-1"
+        assert jira.jira_url("ABC-1") == ""
+        config.JIRA_SITE = "https://jira.example.test"
+        assert jira.jira_url("not a key", "fb") == "fb"
+    finally:
+        config.JIRA_SITE = old
+    assert all(jira.valid_key(k) for k in ("ABC-1", "AB_C2-340")) and not any(jira.valid_key(k) for k in ("abc-1", "ABC", "ABC-", "A-1", "ABC-1; rm", "", None, 5))
+
+
+@test
+async def test_jira_ticket_full_adds_components_sprint_estimate_parent_without_losing_keys():
+    from friday import jira
+    with WithTwg(TwgRecorder(lambda a: _ticket_payload())):
+        t = await jira.ticket_full("ABC-101")
+    assert t["components"] == ["dashboard-web", "export-worker"] and t["sprint"] == "Sprint 8" and t["estimate"] == "2d" and t["parent"] == "ABC-50"
+    assert {"key", "summary", "status", "labels", "assignee", "reporter", "type", "priority", "description", "url", "comments"} <= set(t)
+    assert t["description"] == "Semicolons, not commas." and t["comments"][0]["author"] == "Robin"
+    odd = {"data": {"key": "ABC-1", "summary": "s", "components": "weird", "parent": 5, "timetracking": "x", "customfield_10020": "nope"}}
+    with WithTwg(TwgRecorder(lambda a: odd)):
+        t = await jira.ticket_full("ABC-1")
+    assert t["components"] == [] and t["sprint"] == "" and t["estimate"] == "" and t["parent"] == ""
+
+
+async def _ticket_server(dd):
+    from friday.web import portal
+    b = web_bot(dd)
+    p = portal.Portal(b, port=0)
+    await p.start()
+    return b, p
+
+
+def _seed_ticket_task(b):
+    st = b.store
+    st.create_task("ABC-101", "jira", "Export CSV uses the wrong delimiter", status="working")
+    st.update("ABC-101", repo="acme-backend", branch="fix/abc-101-csv", pr_url="https://github.com/acme/acme-backend/pull/412")
+    mid = st.chat_add("bot", "I found it: the writer joins with a semicolon.")
+    st.map_msg(mid, "ABC-101", "msg")
+    st.chat_add("user", "can you also check the header row? my token=abcdef1234567890abcd")
+    st.add_event("ABC-101", "note", "plan approved: use csv.writer with delimiter=','")
+    st.add_event("ABC-101", "turn", "ran the exporter with api_key=abcdef1234567890abcd and it printed semicolons")
+
+
+@test
+async def test_web_me_reports_the_jira_site_and_the_ticket_endpoint_checks_auth_and_key():
+    with tempfile.TemporaryDirectory() as d:
+        b, p = await _ticket_server(Path(d))
+        rec = TwgRecorder(lambda a: _ticket_payload())
+        try:
+            with WithTwg(rec, site="https://jira.example.test"):
+                me = json.loads((await whttp(p.port, "GET", "/api/web/me"))[2])
+                assert me["jira_site"] == "https://jira.example.test"
+                assert (await whttp(p.port, "GET", "/api/web/ticket?key=ABC-101", origin="http://evil.example"))[0] == 403
+                for bad in ("", "abc", "ABC-", "ABC-1;ls", "../x", "ABC-1%20x"):
+                    assert (await whttp(p.port, "GET", f"/api/web/ticket?key={bad}"))[0] == 400, bad
+                assert rec.calls == []
+            with WithTwg(rec, site=""):
+                assert json.loads((await whttp(p.port, "GET", "/api/web/me"))[2])["jira_site"] == ""
+        finally:
+            await p.stop()
+
+
+@test
+async def test_web_ticket_endpoint_returns_the_ticket_with_url_and_local_links_or_a_502():
+    with tempfile.TemporaryDirectory() as d:
+        b, p = await _ticket_server(Path(d))
+        try:
+            _seed_ticket_task(b)
+            rec = TwgRecorder(lambda a: _ticket_payload("ABC-101" if "ABC-101" in a else "ABC-999"))
+            with WithTwg(rec):
+                code, _, body = await whttp(p.port, "GET", "/api/web/ticket?key=ABC-101")
+                t = json.loads(body)
+                assert code == 200 and rec.calls[0][-3:] == ["workitem", "get", "ABC-101"]
+                assert t["key"] == "ABC-101" and t["url"] == "https://jira.example.test/browse/ABC-101" and t["sprint"] == "Sprint 8"
+                assert t["links"] == [{"kind": "pr", "label": "acme/acme-backend#412", "url": "https://github.com/acme/acme-backend/pull/412"},
+                                      {"kind": "branch", "label": "fix/abc-101-csv", "repo": "acme-backend"}]
+                other = json.loads((await whttp(p.port, "GET", "/api/web/ticket?key=ABC-999"))[2])
+                assert other["links"] == [] and other["url"] == "https://jira.example.test/browse/ABC-999"
+            with WithTwg(TwgRecorder(fail=RuntimeError("twg jira workitem get failed: no such issue token=abcdef1234567890abcd")), site=""):
+                code, _, body = await whttp(p.port, "GET", "/api/web/ticket?key=ABC-101")
+                assert code == 502 and "Traceback" not in body.decode() and "abcdef1234567890abcd" not in body.decode() and json.loads(body)["error"]
+            with WithTwg(TwgRecorder(lambda a: {"data": {"issues": []}})):
+                assert (await whttp(p.port, "GET", "/api/web/ticket?key=ABC-101"))[0] == 502
+        finally:
+            await p.stop()
+
+
+@test
+def test_ticketdraft_parse_draft_normalizes_strictly_and_fallback_is_deterministic():
+    from friday.web import ticketdraft as td
+    opts = td.options_for(["ABC", "XYZ"])
+    f = td.parse_draft({"summary": "  Fix\n the   thing  " + "x" * 400, "description": "d" * 9000, "acceptance_criteria": ["- [ ] one", "one", 5, "two"] + ["z%d" % i for i in range(20)],
+                        "issue_type": "bug", "priority": "urgent", "labels": ["Export Bug", "export bug", "a" * 80, 3] + list("abcdefghij"),
+                        "components": "not a list", "parent": "abc-12", "assignee": "Me"}, opts, "ABC")
+    assert "\n" not in f["summary"] and len(f["summary"]) == 255 and len(f["description"]) == 6000
+    assert f["issue_type"] == "Bug" and f["priority"] == "Medium" and f["project"] == "ABC"
+    assert f["acceptance_criteria"][:2] == ["one", "two"] and len(f["acceptance_criteria"]) == 8
+    assert f["labels"][0] == "Export-Bug" and len(f["labels"]) == 8 and all(len(x) <= 40 and " " not in x for x in f["labels"])
+    assert f["components"] == [] and f["parent"] == "ABC-12" and f["assignee"] == "me"
+    g = td.parse_draft({"summary": "s", "issue_type": "Epic", "parent": "nope", "assignee": "Robin Roe"}, opts, "XYZ")
+    assert g["issue_type"] == "Task" and g["parent"] == "" and g["assignee"] == "Robin Roe" and g["project"] == "XYZ" and g["acceptance_criteria"]
+    for bad in (None, "x", [], {"summary": ""}, {"summary": 5}, {"description": "no summary"}):
+        try:
+            td.parse_draft(bad, opts)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    ctx = {"label": "task ABC-101", "text": "Task ABC-101: Fix delimiter", "used": [], "task": "ABC-101", "title": "Fix delimiter", "last_user": ""}
+    a = td.fallback_draft(ctx, opts)
+    assert a == td.fallback_draft(ctx, opts) and a["summary"] == "Fix delimiter" and a["issue_type"] == "Task" and a["priority"] == "Medium"
+    assert len(a["acceptance_criteria"]) == 1 and "Fix delimiter" in a["acceptance_criteria"][0] and a["labels"] == [] and a["project"] == config.JIRA_PROJECT
+    c = td.fallback_draft({"label": "x", "text": "", "used": [], "task": "", "title": "", "last_user": "The export is broken. Please look. Thanks"}, opts)
+    assert c["summary"] == "The export is broken"
+
+
+@test
+async def test_web_draft_ticket_uses_the_model_falls_back_and_redacts_secrets():
+    with tempfile.TemporaryDirectory() as d:
+        b, p = await _ticket_server(Path(d))
+        try:
+            _seed_ticket_task(b)
+            post = lambda body, **kw: whttp(p.port, "POST", "/api/web/draft-ticket", body=body, **kw)
+            assert (await whttp(p.port, "POST", "/api/web/draft-ticket", body={}, ui=False))[0] == 403
+            good = {"summary": "Export CSV uses semicolons", "description": "Context here", "acceptance_criteria": ["Uses commas", "Header row kept"],
+                    "issue_type": "Bug", "priority": "High", "labels": ["export"], "components": ["dashboard-web"], "parent": "", "assignee": "me"}
+            # the model path (complete_json answers a bare dict; the real one returns (obj, result))
+            for answer in (good, (good, object())):
+                b.small = FakeSmall(answer)
+                code, _, body = await post({"task": "ABC-101", "hint": "mention the header, password=hunter2hunter2"})
+                r = json.loads(body)
+                assert code == 200 and r["ok"] and r["source"] == "model" and r["context"]["label"] == "task ABC-101" and r["context"]["used"]
+                assert r["fields"]["summary"] == {"value": "Export CSV uses semicolons", "drafted": True} and r["fields"]["issue_type"]["value"] == "Bug"
+                assert r["fields"]["linked_task"]["value"] == "ABC-101" and r["fields"]["project"]["value"] == "ABC" and r["fields"]["assignee"]["value"] == "me"
+                assert set(r["fields"]) == {"project", "issue_type", "summary", "description", "acceptance_criteria", "priority", "labels", "components", "assignee", "parent", "linked_task"}
+                assert all(v["drafted"] is True and isinstance(v["value"], (str, list)) for v in r["fields"].values())
+                assert r["options"]["issue_types"] == ["Task", "Bug", "Story"] and r["options"]["priorities"] == ["Highest", "High", "Medium", "Low", "Lowest"]
+                assert r["options"]["projects"][0] == "ABC" and re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", r["drafted_at"])
+            call = b.small.calls[0]
+            assert call["purpose"] == "web_ticket_draft" and call["task_id"] == "ABC-101" and call["max_tokens"] == 900 and call["system"]
+            assert "abcdef1234567890abcd" not in call["prompt"] and "[redacted]" in call["prompt"] and "csv.writer" in call["prompt"] and "mention the header" in call["prompt"] and "hunter2hunter2" not in call["prompt"]
+            # malformed / failing / not-ready model: the context fallback, same shape
+            for small in (FakeSmall({"summary": ""}), FakeSmall("a string"), FakeSmall(None), FakeSmall(fail=RuntimeError("api down")), FakeSmall({"summary": "unused"}, ready=False)):
+                b.small = small
+                r = json.loads((await post({"task": "ABC-101"}))[2])
+                assert r["source"] == "context" and r["fields"]["summary"]["value"] == "Export CSV uses the wrong delimiter" and r["fields"]["issue_type"]["value"] == "Task"
+                assert r["fields"]["priority"]["value"] == "Medium" and len(r["fields"]["acceptance_criteria"]["value"]) == 1
+                assert all(v["drafted"] is True for v in r["fields"].values()) and "abcdef1234567890abcd" not in json.dumps(r)
+            assert b.small.calls == []                                                       # not ready: never called
+            # from the central chat, with and without a message to centre on
+            b.small = FakeSmall(good)
+            r = json.loads((await post({}))[2])
+            assert r["source"] == "model" and r["context"]["label"].startswith("our chat at ") and r["fields"]["linked_task"]["value"] == ""
+            assert "header row" in b.small.calls[0]["prompt"] and "abcdef1234567890abcd" not in b.small.calls[0]["prompt"]
+            first = b.store.chat_history(None, 50)[0]["id"]
+            b.small = FakeSmall(None, ready=False)
+            r = json.loads((await post({"message_id": first}))[2])
+            assert r["source"] == "context" and r["context"]["used"] and r["fields"]["linked_task"]["value"] == ""
+            assert (await post({"task": "NOPE-1"}))[0] == 404
+            assert (await whttp(p.port, "POST", "/api/web/draft-ticket", raw=b"{nope", ctype="application/json"))[0] == 400
+        finally:
+            await p.stop()
+
+
+@test
+async def test_web_create_ticket_requires_confirm_validates_audits_and_refuses_double_clicks():
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        b, p = await _ticket_server(Path(d))
+        rec = TwgRecorder()
+        fields = {"project": "ABC", "issue_type": "Bug", "summary": "Export CSV uses the wrong delimiter", "description": "Semicolons appear.",
+                  "acceptance_criteria": ["Uses commas", "Header kept"], "priority": "High", "labels": ["export", "regression"],
+                  "components": ["dashboard-web"], "assignee": "me", "parent": "ABC-50"}
+        post = lambda body, **kw: whttp(p.port, "POST", "/api/web/create-ticket", body=body, **kw)
+        try:
+            _seed_ticket_task(b)
+            with WithTwg(rec):
+                assert (await whttp(p.port, "POST", "/api/web/create-ticket", body={"confirm": True, "fields": fields}, ui=False))[0] == 403
+                assert (await post({"confirm": True, "fields": fields}, origin="http://evil.example"))[0] == 403
+                assert (await post({"confirm": True, "fields": fields}, headers={"Sec-Fetch-Site": "cross-site"}))[0] == 403
+                for body in ({"fields": fields}, {"confirm": "true", "fields": fields}, {"confirm": 1, "fields": fields}, {"confirm": False, "fields": fields}):
+                    code, _, out = await post(body)
+                    assert code == 400 and json.loads(out)["error"].startswith("confirm required"), body
+                for missing in ("project", "issue_type", "summary"):
+                    assert (await post({"confirm": True, "fields": {**fields, missing: ""}}))[0] == 400, missing
+                assert (await post({"confirm": True}))[0] == 400 and (await post({"confirm": True, "fields": {**fields, "parent": "nope"}}))[0] == 400
+                assert rec.calls == []                                   # none of the rejected calls reached twg
+            b.store.kv_set_json("web:audit", [])
+            rec2 = TwgRecorder()
+            with WithTwg(rec2):
+                code, _, out = await post({"confirm": True, "fields": fields, "task": "ABC-101"})
+                r = json.loads(out)
+                assert code == 200 and r == {"ok": True, "key": "ABC-200", "url": "https://jira.example.test/browse/ABC-200"}, r
+                assert len(rec2.calls) == 1
+                c = rec2.calls[0]
+                assert c[:3] == ["jira", "workitem", "create"] and "--space=ABC" in c and "--type=Bug" in c
+                assert "--description-format=markdown" in c and "--assignee=me" in c and "--parent=ABC-50" in c
+                assert "--description=Semicolons appear.\n\n## Acceptance criteria\n- [ ] Uses commas\n- [ ] Header kept" in c
+                assert "--priority=High" in c and "--labels=export,regression" in c
+                assert json.loads(next(x for x in c if x.startswith("--fields-json=")).split("=", 1)[1]) == {"components": [{"name": "dashboard-web"}]}
+                audit = b.store.kv_json("web:audit")
+                assert len(audit) == 1 and audit[0]["ok"] is True and audit[0]["key"] == "ABC-200" and audit[0]["project"] == "ABC" and audit[0]["task"] == "ABC-101"
+                assert audit[0]["actor"] == "owner" and audit[0]["action"] == "jira.create_ticket" and audit[0]["source"] == "web-ui" and audit[0]["at"]
+                assert "Semicolons appear" not in json.dumps(audit) and "Uses commas" not in json.dumps(audit)
+                assert any(e["kind"] == "ticket" and "ABC-200" in e["text"] for e in b.store.recent_events("ABC-101", 5))
+                # a double click: identical project + summary within the window
+                code, _, out = await post({"confirm": True, "fields": fields, "task": "ABC-101"})
+                assert code == 409 and len(rec2.calls) == 1
+                # concurrent identical creates: exactly one reaches twg
+                rec3 = TwgRecorder()
+                import friday.jira as jira_mod
+                jira_mod.twg_json = rec3
+                f2 = {**fields, "summary": "A different ticket"}
+                res = await asyncio.gather(*[post({"confirm": True, "fields": f2}) for _ in range(3)])
+                assert sorted(x[0] for x in res) == [200, 409, 409] and len(rec3.calls) == 1
+                # after the window the same ticket may be created again
+                old = webui.DUP_WINDOW
+                webui.DUP_WINDOW = 0.0
+                try:
+                    assert (await post({"confirm": True, "fields": fields}))[0] == 200
+                finally:
+                    webui.DUP_WINDOW = old
+            # a non-account assignee is dropped and noted; an account id passes; no linked task: no event
+            rec4 = TwgRecorder()
+            with WithTwg(rec4):
+                webui.DUP_WINDOW, old = 0.0, webui.DUP_WINDOW
+                try:
+                    r = json.loads((await post({"confirm": True, "fields": {**fields, "assignee": "Robin Roe", "components": [], "parent": "", "labels": []}}))[2])
+                    assert r["ok"] and r["notes"] and not any(x.startswith("--assignee") for x in rec4.calls[0]) and not any(x.startswith("--fields-json") for x in rec4.calls[0]) and not any(x.startswith("--labels") for x in rec4.calls[0])
+                    r = json.loads((await post({"confirm": True, "fields": {**fields, "assignee": "712020:0a1b2c3d-4e5f", "acceptance_criteria": []}}))[2])
+                    assert "--assignee=712020:0a1b2c3d-4e5f" in rec4.calls[1] and "notes" not in r
+                    assert "--description=Semicolons appear." in rec4.calls[1]
+                finally:
+                    webui.DUP_WINDOW = old
+            # failure: 502, redacted, audited, and a retry is allowed
+            b.store.kv_set_json("web:audit", [])
+            with WithTwg(TwgRecorder(fail=RuntimeError("twg jira workitem create failed: nope token=abcdef1234567890abcd"))):
+                code, _, out = await post({"confirm": True, "fields": {**fields, "summary": "Will fail"}, "task": "ABC-101"})
+                r = json.loads(out)
+                assert code == 502 and r["ok"] is False and "abcdef1234567890abcd" not in out.decode() and "Traceback" not in out.decode()
+                audit = b.store.kv_json("web:audit")
+                assert len(audit) == 1 and audit[0]["ok"] is False and audit[0]["key"] == "" and audit[0]["summary"] == "Will fail"
+                assert "abcdef1234567890abcd" not in json.dumps(audit)
+            with WithTwg(TwgRecorder(lambda a: {"data": {"nokey": 1}})):
+                assert (await post({"confirm": True, "fields": {**fields, "summary": "Will fail"}}))[0] == 502        # a failed create does not block the retry
+            # the audit list is capped
+            b.store.kv_set_json("web:audit", [{"n": i} for i in range(webui.AUDIT_MAX + 50)])
+            with WithTwg(TwgRecorder()):
+                assert (await post({"confirm": True, "fields": {**fields, "summary": "One more"}}))[0] == 200
+            assert len(b.store.kv_json("web:audit")) == webui.AUDIT_MAX
+        finally:
+            await p.stop()
+
+
+def _adf_doc():
+    def t(x, *marks):
+        return {"type": "text", "text": x, **({"marks": [{"type": m} if isinstance(m, str) else m for m in marks]} if marks else {})}
+    def p(*c):
+        return {"type": "paragraph", "content": list(c)}
+    def li(*c):
+        return {"type": "listItem", "content": list(c)}
+    return {"type": "doc", "version": 1, "content": [
+        {"type": "heading", "attrs": {"level": 2}, "content": [t("Context")]},
+        p(t("Plain, "), t("bold", "strong"), t(" "), t("it", "em"), t(" "), t("code", "code"), t(" "), t("gone", "strike"), t(" "),
+          t("site", {"type": "link", "attrs": {"href": "https://example.test/x"}}), t(" "), t("bad", {"type": "link", "attrs": {"href": "javascript:alert(1)"}}),
+          {"type": "hardBreak"}, t("next line "), {"type": "mention", "attrs": {"text": "@Robin"}}, {"type": "emoji", "attrs": {"shortName": ":smile:"}}),
+        {"type": "bulletList", "content": [li(p(t("one")), {"type": "orderedList", "content": [li(p(t("nested a"))), li(p(t("nested b")))]}), li(p(t("two")))]},
+        {"type": "orderedList", "attrs": {"order": 3}, "content": [li(p(t("third"))), li(p(t("fourth")))]},
+        {"type": "codeBlock", "attrs": {"language": "python"}, "content": [t("def f():\n    return 1\n")]},
+        {"type": "blockquote", "content": [p(t("quoted")), p(t("twice"))]},
+        {"type": "panel", "attrs": {"panelType": "info"}, "content": [p(t("heads up"))]},
+        {"type": "rule"},
+        {"type": "taskList", "attrs": {"localId": "a"}, "content": [{"type": "taskItem", "attrs": {"state": "DONE"}, "content": [t("done thing")]},
+                                                                     {"type": "taskItem", "attrs": {"state": "TODO"}, "content": [t("open thing")]}]},
+        {"type": "table", "content": [{"type": "tableRow", "content": [{"type": "tableHeader", "content": [p(t("a"))]}, {"type": "tableHeader", "content": [p(t("b"))]}]},
+                                      {"type": "tableRow", "content": [{"type": "tableCell", "content": [p(t("1"))]}, {"type": "tableCell", "content": [p(t("2"))]}]}]},
+        {"type": "somethingNew", "content": [t("fallback text")]},
+    ]}
+
+
+@test
+def test_adf_markdown_renders_blocks_marks_lists_tasks_and_never_raises():
+    from friday import jira
+    md = jira.adf_markdown(_adf_doc())
+    lines = md.split("\n")
+    assert lines[0] == "## Context" and lines[1] == ""
+    assert "Plain, **bold** *it* `code` ~~gone~~ [site](https://example.test/x) bad" in md
+    assert "](javascript" not in md and "next line @Robin" in md
+    assert "- one\n  1. nested a\n  2. nested b\n- two" in md
+    assert "3. third\n4. fourth" in md
+    assert "```python\ndef f():\n    return 1\n```" in md
+    assert "> quoted\n>\n> twice" in md and "> heads up" in md and "\n---\n" in md
+    assert "- [x] done thing\n- [ ] open thing" in md
+    assert "- a | b\n- 1 | 2" in md and md.endswith("fallback text")
+    assert jira.adf_markdown(None) == "" and jira.adf_markdown("plain") == "plain" and jira.adf_markdown(5) == "" and jira.adf_markdown({}) == ""
+    assert jira.adf_markdown({"type": "doc", "content": "weird"}) is not None and jira.adf_markdown({"type": "heading", "attrs": "x", "content": [{"type": "text", "text": "H"}]}) == "# H"
+    assert jira.adf_markdown([{"type": "paragraph", "content": [{"type": "text", "text": "a"}]}, {"type": "paragraph", "content": [{"type": "text", "text": "b"}]}]) == "a\n\nb"
+    plain = jira.adf_text(_adf_doc())
+    assert "**" not in plain and "Context" in plain                       # adf_text is untouched: still plain
+
+
+@test
+async def test_ticket_full_and_the_web_ticket_endpoint_carry_markdown_with_plain_kept():
+    from friday import jira
+    payload = _ticket_payload()
+    payload["data"]["description"] = _adf_doc()
+    payload["data"]["comment"]["comments"][0]["body"] = {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "ship it", "marks": [{"type": "strong"}]}]}]}
+    with WithTwg(TwgRecorder(lambda a: payload)):
+        t = await jira.ticket_full("ABC-101")
+        assert t["description_md"].startswith("## Context") and "**" not in t["description"] and t["comments"][0]["text_md"] == "**ship it**" and t["comments"][0]["text"] == "ship it"
+        with tempfile.TemporaryDirectory() as d:
+            b, p = await _ticket_server(Path(d))
+            try:
+                r = json.loads((await whttp(p.port, "GET", "/api/web/ticket?key=ABC-101"))[2])
+            finally:
+                await p.stop()
+    assert isinstance(r["description"], str) and r["description"].startswith("## Context") and "**bold**" in r["description"] and "**" not in r["description_text"]
+    assert r["comments"][0]["text"] == "**ship it**" and r["comments"][0]["text_text"] == "ship it" and r["components"] == ["dashboard-web", "export-worker"]
+
+
+@test
+def test_ticketdraft_prompt_asks_for_plain_prose_and_imperative_criteria():
+    from friday.web import ticketdraft as td
+    low = td.SYSTEM.lower()
+    assert "plain prose" in low and "no bold" in low and "imperative" in low and "json" in low
 
 
 if __name__ == "__main__":

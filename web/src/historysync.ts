@@ -1,9 +1,9 @@
-import { isAuthError, type HistoryPage } from "./api";
+import { isForbidden, type HistoryPage } from "./api";
 import type { Change, ChatLog } from "./chatlog";
 import type { SseEvent } from "./sse";
 import type { ChatMessage } from "./types";
 
-// The chat's sync state machine: owns every history request and the event stream of one signed-in session, and feeds a ChatLog.
+// The chat's sync state machine: owns every history request and the event stream of one page session, and feeds a ChatLog.
 // Gaps are detected from the server's counters (chatlog.ts), never inferred:
 //
 //   live         the list = a snapshot + every change after its head_rev, in rev order. A stream event with rev = lastRev + 1 is applied; one at
@@ -21,8 +21,8 @@ import type { ChatMessage } from "./types";
 //
 // Retries: a snapshot that fails with a network error or a 5xx is retried with backoff (1s, 2s, 4s ... 30s). The tab becoming visible may
 // retry sooner, and so may the stream reconnecting after a NETWORK error (the server is reachable again; after a 5xx it was reachable all
-// along, so the backoff stands), but never sooner than RETRY_MIN_SPACING_MS after the previous attempt. A 401/403 stops all retries for good:
-// only a new session (a new HistorySync) asks again. Other errors are not retried on a timer.
+// along, so the backoff stands), but never sooner than RETRY_MIN_SPACING_MS after the previous attempt. A 403 (the server's origin / header checks refused this
+// page) stops all retries for good: only a new HistorySync (a page reload) asks again. Other errors are not retried on a timer.
 
 export type Fetched = HistoryPage;
 
@@ -32,6 +32,8 @@ export interface StreamHooks {
   onOpen: () => void;
   onDrop: () => void;
   onEvent: (ev: SseEvent) => void;
+  /** the server answered 403 to the stream: it has stopped for good */
+  onForbidden: () => void;
 }
 
 export interface SyncDeps {
@@ -61,7 +63,7 @@ export const RETRY_MIN_SPACING_MS = 2000;
 export const BUFFER_MAX = 1000;
 export const retryDelay = (failures: number): number => Math.min(RETRY_CAP_MS, RETRY_FIRST_MS * 2 ** Math.min(failures, 16));
 
-/** Network errors and 5xx are worth retrying on a timer; a 4xx is not (and a 401/403 never). */
+/** Network errors and 5xx are worth retrying on a timer; a 4xx is not (and a 403 never). */
 const statusOf = (e: unknown): number | undefined => {
   const status = (e as { status?: unknown } | null)?.status;
   return typeof status === "number" ? status : undefined;
@@ -73,7 +75,7 @@ interface Req { kind: "snap" | "page"; ctl: AbortController; token: number }
 export class HistorySync {
   private phase: "catchup" | "live" = "catchup";
   private dead = false;                  // stop() was called
-  private authDead = false;              // a 401/403: nothing is requested again in this session
+  private forbidden = false;              // a 403: nothing is requested again by this HistorySync
   private req: Req | null = null;        // the one history request in flight
   private reqToken = 0;
   private failures = 0;                  // consecutive failed snapshot requests
@@ -93,7 +95,7 @@ export class HistorySync {
   /** history requests in flight (0 or 1) */
   get inFlight(): number { return this.req ? 1 : 0; }
   get buffered(): number { return this.buf.length; }
-  get stopped(): boolean { return this.dead || this.authDead; }
+  get stopped(): boolean { return this.dead || this.forbidden; }
   /** "Load earlier" can be offered */
   get canLoadOlder(): boolean { return this.phase === "live" && this.d.log.more && !this.req && !this.stopped; }
 
@@ -105,7 +107,7 @@ export class HistorySync {
 
   /** The tab became visible again: a snapshot that is waiting out its backoff may be retried now (never closer than the minimum spacing). */
   retryNow(): void {
-    if (this.dead || this.authDead || this.phase !== "catchup" || this.req?.kind === "snap") return;
+    if (this.dead || this.forbidden || this.phase !== "catchup" || this.req?.kind === "snap") return;
     const now = this.d.now();
     const at = Math.max(now, this.lastAttempt + RETRY_MIN_SPACING_MS);
     if (this.retryAt !== null && this.retryAt <= at) return;          // the scheduled retry comes sooner anyway
@@ -126,7 +128,7 @@ export class HistorySync {
     } catch (e) {
       if (this.req !== req) return;                                    // superseded (aborted): nothing to report
       this.req = null;
-      if (isAuthError(e)) this.authDead = true;
+      if (isForbidden(e)) this.forbidden = true;
       this.d.onUpdate();
       throw e;
     }
@@ -136,7 +138,7 @@ export class HistorySync {
     this.d.onUpdate();
   }
 
-  /** The session is over (sign-out, unmount): cancel the retry, abort the request in flight, close the stream, ignore anything late. */
+  /** The page is done with it (unmount): cancel the retry, abort the request in flight, close the stream, ignore anything late. */
   stop(): void {
     this.dead = true;
     this.clearRetry();
@@ -173,7 +175,7 @@ export class HistorySync {
   }
 
   private async fetchSnapshot(): Promise<void> {
-    if (this.dead || this.authDead) return;
+    if (this.dead || this.forbidden) return;
     this.clearRetry();
     const req = this.begin("snap");                                    // supersedes (aborts) an older-page request
     this.lastAttempt = this.d.now();
@@ -203,15 +205,15 @@ export class HistorySync {
   private failed(e: unknown): void {
     const attempt = ++this.failures;
     this.netDown = statusOf(e) === undefined;
-    if (isAuthError(e)) {
-      this.authDead = true;                                            // for good: no timer, no visibility or reconnect retry
+    if (isForbidden(e)) {
+      this.forbidden = true;                                            // for good: no timer, no visibility or reconnect retry
       this.d.onError?.(e, attempt, null);
     } else if (retryable(e)) {
       const ms = retryDelay(attempt - 1);
       this.d.onError?.(e, attempt, ms);
       this.schedule(ms);
     } else this.d.onError?.(e, attempt, null);
-    if (!this.stream && !this.authDead) this.openStream();             // no snapshot yet: still show tasks and typing meanwhile
+    if (!this.stream && !this.forbidden) this.openStream();             // no snapshot yet: still show tasks and typing meanwhile
     this.d.onUpdate();
   }
 
@@ -223,7 +225,7 @@ export class HistorySync {
     this.buf = [];
     if (this.req?.kind === "page") this.abortReq();                    // the page belongs to the list the snapshot will replace
     if (was === "live") this.d.onUpdate();
-    if (this.authDead || this.req?.kind === "snap") return;            // the request in flight is enough (its head_rev + a replay = complete)
+    if (this.forbidden || this.req?.kind === "snap") return;            // the request in flight is enough (its head_rev + a replay = complete)
     this.retryNow();
   }
 
@@ -255,6 +257,7 @@ export class HistorySync {
       since: () => (mine() ? this.sinceRev() : undefined),
       onOpen: () => { if (mine()) { this.d.onLive?.(true); if (this.netDown) this.retryNow(); } },
       onDrop: () => { if (mine()) this.d.onLive?.(false); },
+      onForbidden: () => { if (mine()) { this.forbidden = true; this.clearRetry(); this.d.onLive?.(false); this.d.onUpdate(); } },
       onEvent: (ev) => { if (mine()) this.onStreamEvent(ev); },
     });
   }

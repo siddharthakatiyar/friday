@@ -96,7 +96,6 @@ SLACK_APP_TOKEN = os.environ.get("WORKBOT_SLACK_APP_TOKEN", "")                #
 SLACK_OWNER = _S.chat.slack.owner_id                                           # the owner's Slack user ID; unset = look up SLACK_OWNER_NAME
 SLACK_TARGET = _S.chat.slack.handoff_target                                    # "channel" (default) | "dm" (DM the reviewer)
 SLACK_CUSTOM_NAME = _S.chat.slack.custom_name
-PORTAL_TOKEN_PATH = STATE_DIR / "portal.token"                                # bearer token for the portal's write endpoints
 
 # priorities (higher runs first)
 PRIO_SHIP = 100
@@ -168,12 +167,12 @@ SLACK_REVIEWER_NAME = _S.chat.slack.reviewer_name
 # display name of the bot's Slack posts (needs chat:write.customize)
 SLACK_BOT_NAME = _S.chat.slack.bot_name or (f"{OWNER_NAME} (bot)" if _S.owner.name else "workbot")
 # Jira
-JIRA_PROJECT = _S.jira.project                                                      # project key, e.g. ABC (examples, board view)
+JIRA_PROJECT = _S.jira.project                                                      # project key, e.g. ABC (examples)
 JIRA_BOARD_JQL = _S.jira.board_jql or (
     f"project = {JIRA_PROJECT} OR assignee = currentUser() ORDER BY updated DESC" if JIRA_PROJECT
-    else "assignee = currentUser() ORDER BY updated DESC")                          # the portal's /jira page
-JIRA_SITE = _S.jira.site.rstrip("/")                                               # https://<site>.atlassian.net (portal links)
-JIRA_BOARD_COLUMN = _S.jira.board_column                                           # substring of your own board column's status
+    else "assignee = currentUser() ORDER BY updated DESC")                          # DEPRECATED, unused (the old /jira page is gone); kept so existing settings still load
+JIRA_SITE = _S.jira.site.rstrip("/")                                               # https://<site>.atlassian.net ("Open in Jira" links)
+JIRA_BOARD_COLUMN = _S.jira.board_column                                           # DEPRECATED, unused (the old /jira page is gone)
 # GitHub: the owner's own gh accounts (comma-separated; reviews by them are not "feedback"), and the account to retry with
 # when a repo is not visible to the active one. Empty = only the active account.
 GH_ACCOUNTS = _S.github.accounts
