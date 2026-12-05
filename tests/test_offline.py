@@ -10185,6 +10185,21 @@ def test_web_adapter_is_registered_selectable_and_implements_the_protocol():
 
 
 @test
+def test_bot_builds_the_web_adapter_itself_without_crashing():
+    """Production builds the chat adapter inside Bot.__init__ (no tg injected); the web adapter reads the chat log then, so the store
+    must exist first. Regression: AttributeError 'Bot' object has no attribute 'store' on every start with chat.adapter = "web"."""
+    from friday.chat.webchat import WebChat
+    old = config.CHAT
+    config.CHAT = "web"
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            b = botmod.Bot(store=Store(Path(d) / "t.db"), force=True)
+            assert isinstance(getattr(b.tg, "inner", b.tg), WebChat)
+    finally:
+        config.CHAT = old
+
+
+@test
 async def test_web_adapter_send_edit_buttons_persist_and_publish():
     from friday.chat.webchat import WebChat
     from friday.db import CHAT_ID_BASE
