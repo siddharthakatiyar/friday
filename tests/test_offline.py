@@ -6319,7 +6319,9 @@ def test_config_migrate_escapes_control_characters_including_del():
 @test
 def test_config_migrate_parse_error_names_variable_and_type_but_not_the_value():
     from friday import config_migrate
-    for var, val in (("WORKBOT_QUIT_HOUR", "hunter2-secret"), ("WORKBOT_PARALLEL", "nope-123"), ("WORKBOT_PORTAL_PORT", "redacted")):
+    for var, val in (("WORKBOT_QUIT_HOUR", "hunter2-secret"), ("WORKBOT_PARALLEL", "nope-123"), ("WORKBOT_PORTAL_PORT", "redacted"),
+                     ("WORKBOT_QUIT_HOUR", "77"), ("WORKBOT_MENTION_POLL", "-5123"),          # out of range
+                     ("WORKBOT_EXECUTOR", "SECRETEXEC"), ("WORKBOT_SLACK_TARGET", "secrettgt")):  # not an allowed choice
         try:
             config_migrate.env_derived({var: val})
         except fsettings.SettingsError as e:
@@ -6327,6 +6329,12 @@ def test_config_migrate_parse_error_names_variable_and_type_but_not_the_value():
             assert var in msg and val not in msg and "valid" in msg, (var, val, msg)
         else:
             raise AssertionError(f"{var} must fail")
+
+
+@test
+def test_config_migrate_quotes_keys_with_a_trailing_newline():
+    from friday import config_migrate
+    assert config_migrate._key("abc\n") != "abc\n" and config_migrate._key("abc") == "abc"
 
 
 @test

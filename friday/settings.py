@@ -415,8 +415,9 @@ def _from_legacy(f: _F, raw: str) -> Any:
         raise SettingsError(f"{f.env} (for {key}) is not a valid {f.kind}") from None
     try:
         return _check(f, v, "")
-    except SettingsError as e:
-        raise SettingsError(f"{f.env}: {e}") from None
+    except SettingsError:
+        # never echo the value: _check's message includes it, and env values can be secrets pasted in the wrong place
+        raise SettingsError(f"{f.env} (for {key}) is not a valid {f.kind}, or is out of range / not an allowed choice") from None
 
 
 # ───────────────────────────── the loader ─────────────────────────────

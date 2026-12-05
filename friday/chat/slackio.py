@@ -481,7 +481,7 @@ class SlackIO:
                 raise
             except Exception as e:  # noqa: BLE001
                 # The auth-backoff case is logged once by note_slack_auth_error(); don't re-log it every retry.
-                if not handoff.slack_auth_backed_off():
+                if not (handoff.slack_auth_backed_off() and "auth-backoff" in str(e)):
                     log.warning("slack socket: %s", short(str(e), 60) if isinstance(e, RuntimeError) else type(e).__name__)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60.0)

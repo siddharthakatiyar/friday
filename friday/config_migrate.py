@@ -81,7 +81,7 @@ def _dump(v: Any) -> str:
     raise TypeError(f"cannot serialize {type(v).__name__}")
 
 
-_BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def _basic(value: str) -> str:
@@ -113,7 +113,7 @@ def _basic(value: str) -> str:
 
 def _key(k: str) -> str:
     """A TOML key: bare when it can be, otherwise a quoted string (e.g. [orchid.repos."acme.com"])."""
-    return k if _BARE_KEY.match(k) else _basic(k)
+    return k if _BARE_KEY.fullmatch(k) else _basic(k)
 
 
 def _emit(out: list[str], table: dict, prefix: str = "") -> None:
