@@ -73,7 +73,8 @@ _AMEND_LINE = re.compile(r"^\s*(allow|add|deny|criteria|reset)\b\s*[:=]?\s*(.*)$
 
 
 def valid_path(p: str) -> bool:
-    return bool(p) and len(p) <= 1024 and bool(_REPO_PATH.match(p))
+    return (bool(p) and len(p) <= 1024 and bool(_REPO_PATH.match(p))
+            and not any(seg in (".", "..") for seg in p.split("/")))     # no bare `.`/`..` or `./` segments: stay inside the repo
 
 
 def parse_amend(text: str) -> tuple[Amend | None, list[str]]:

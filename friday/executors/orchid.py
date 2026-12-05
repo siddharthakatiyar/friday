@@ -626,7 +626,7 @@ class OrchidBridge:
             return None
         dec, inp = self.decision(task)
         repo = self.cfg.repo(inp.repo)
-        if repo is None:
+        if repo is None or dec.target != "orchid":       # e.g. Keep local was chosen: an older card's Start must not confirm it
             return None
         d = dict(store.details(tid))
         if d.get("extra_context"):

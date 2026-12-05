@@ -8604,13 +8604,25 @@ async def test_orchid_card_start_is_refused_when_stale_and_edit_by_reply_recompi
             fake.stop()
 
 
+@test
+def test_orchid_scope_paths_reject_dot_segments():
+    from friday.executors import orchid_compile as oc
+    for bad in (".", "..", "./src", "src/.", "src/./x", "../x", "src/../x", "/abs", ""):
+        assert not oc.valid_path(bad), bad
+    for good in ("src", "src/app.py", "src/**/*.py", ".github/workflows", "a.b/c"):
+        assert oc.valid_path(good), good
+
+
 @orchid_test
 async def test_orchid_card_keep_local_and_routing_override_never_reach_orchid():
     with tempfile.TemporaryDirectory() as d:
         fake, cfg, b = routed_setup(d)
         try:
             await b.enqueue(OTID)
-            await tap(b, last_card(b)[1][1][1][1])                                   # Keep local
+            card = last_card(b)
+            await tap(b, card[1][1][1][1])                                           # Keep local
+            await tap(b, card[1][0][0][1])                                           # then Start on that same, older card
+            assert posts(fake) == [] and orchidmod.load_confirmed(b.store, OTID) is None
             assert b.store.kv_get(f"orchid:route:{OTID}") == "local" and posts(fake) == [] and orchidmod.load_confirmed(b.store, OTID) is None
             assert b.orchid.repo_for(b.store.get(OTID)) is None                      # now local: the bridge declines the turn
             assert await b.orchid.route(b.make_session(OTID), orchid_turn(b), b.store.get(OTID)) is False
