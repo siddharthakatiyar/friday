@@ -1,3 +1,5 @@
+import type { CreateBody, DraftResponse } from "./draft";
+import type { TicketDetail } from "./ticket";
 import type { ChatMessage, Me, State, TaskDetail, Trace } from "./types";
 
 import { getToken, tokenGen } from "./session";
@@ -65,6 +67,9 @@ export const api = {
   act: (action: string, task?: string) => call<{ ok: boolean; message: string }>("POST", "/api/web/act", { action, task }),
   upload: (file: Blob, name: string, caption = "", reply_to?: number) =>
     call<{ ok: boolean; id: number }>("POST", `/api/web/upload?name=${encodeURIComponent(name)}&mime=${encodeURIComponent(file.type || "application/octet-stream")}&caption=${encodeURIComponent(caption)}${reply_to ? `&reply_to=${reply_to}` : ""}`, file),
+  ticket: (key: string) => call<TicketDetail>("GET", `/api/web/ticket?key=${encodeURIComponent(key)}`),
+  draftTicket: (ctx: { task?: string; message_id?: number; hint?: string }) => call<DraftResponse>("POST", "/api/web/draft-ticket", ctx),
+  createTicket: (body: CreateBody) => call<{ ok: boolean; key: string; url: string; notes?: string[] }>("POST", "/api/web/create-ticket", body),
   audio: (blob: Blob, reply_to?: number) =>
     call<{ ok: boolean; id: number }>("POST", `/api/web/audio?name=voice-note&mime=${encodeURIComponent(blob.type || "audio/webm")}${reply_to ? `&reply_to=${reply_to}` : ""}`, blob),
 };

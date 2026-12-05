@@ -11,6 +11,9 @@
   GET  /api/web/history?before_seq=&limit=   the central chat's messages + `head_rev`, the change counter the snapshot is current to
   GET  /api/web/file?id=M       an attachment
   POST /api/web/send {text, reply_to?} | /reply {task, text} | /click {message_id, data} | /act {task, action}
+  GET  /api/web/ticket?key=ABC-1   one Jira ticket (read-only): fields, description, comments, its Jira url, and the local task's PR/branch links
+  POST /api/web/draft-ticket {task?, message_id?, hint?}   a draft of ALL ticket fields from a task or the recent chat (model when available, else the context); sends nothing
+  POST /api/web/create-ticket {confirm: true, fields, task?}   create the reviewed ticket in Jira (explicit confirm, audited, serialized, no double-clicks)
   POST /api/web/upload?name=&mime=&caption=&reply_to=   raw body = the file;  /api/web/audio?mime=   raw body = a voice note
 
 Why a header token and not a cookie: browsers scope cookies by host, not by port (RFC 6265 §8.5), so a session cookie set by
@@ -52,8 +55,9 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from friday import claudetrace as trace
 from friday import config
+from friday import jira
 from friday.config import short
-from friday.web import portal
+from friday.web import portal, ticketdraft
 from friday.web.hub import hub_of
 
 log = logging.getLogger("workbot")
@@ -74,6 +78,9 @@ SWEEP_EVERY = 3600.0                # orphan uploads, expired attachments, expir
 WATCH_EVERY = 2.0                   # seconds between task-change checks while a tab is connected (server side; the tabs do not poll)
 SETTLED_DAYS = 30
 SETTLED_MAX = 80
+DUP_WINDOW = 10.0                   # an identical (project, summary) create within this many seconds is a double-click: refused with 409
+AUDIT_MAX = 200                     # entries kept in the store's `web:audit` list
+DRAFT_TIMEOUT = 75.0
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; "
        "media-src 'self' blob:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 HARDEN = f"Content-Security-Policy: {CSP}\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
@@ -350,6 +357,8 @@ class WebUI:
         self.streams: set[EventStream] = set()
         self.lingering: set[EventStream] = set()          # handler finished, socket possibly still flushing
         self.stopping = False                             # stop() began: new streams are refused
+        self._create_lock = asyncio.Lock()
+        self._recent_creates: dict[tuple[str, str], float] = {}
 
     # ── auth: the one place that decides who the caller is ──
     @property
@@ -519,12 +528,14 @@ class WebUI:
         if path == "/api/web/me":
             chat = self.chat
             return self._json(200, {"user": sess["user"], "chat": chat is not None, "max_upload": config.MAX_DOC_BYTES,
-                                    "owner": config.OWNER_NAME, "adapter": config.CHAT})
+                                    "owner": config.OWNER_NAME, "adapter": config.CHAT, "jira_site": config.JIRA_SITE or ""})
         if path == "/api/web/state":
             return self._json(200, web_state(bot))
         if path == "/api/web/task":
             row = bot.store.resolve(arg("id"))
             return self._json(200, task_detail(bot, row)) if row else self._json(404, {"error": "no task matches"})
+        if path == "/api/web/ticket":
+            return await self._ticket(arg("key"))
         if path == "/api/web/trace":
             return self._json(200, self.portal.trace_api(q))
         if path == "/api/web/history":
@@ -577,6 +588,10 @@ class WebUI:
             return self._json(200, await self.portal.act(data))
         if path == "/api/web/reply":                                  # a reply box on a task: routes to that task like /api/text
             return await self.portal.text({"task": data.get("task"), "text": data.get("text")}) if data.get("task") else self._json(400, {"error": "task required"})
+        if path == "/api/web/draft-ticket":
+            return await self._draft_ticket(data)
+        if path == "/api/web/create-ticket":
+            return await self._create_ticket(data)
         chat = self.chat
         if chat is None:
             return self._json(409, {"error": "the chat is not served here: set chat.adapter = \"web\" in friday.toml"})
@@ -592,6 +607,128 @@ class WebUI:
             ok = isinstance(mid, int) and isinstance(d, str) and chat.feed_click(mid, d)
             return self._json(200 if ok else 400, {"ok": ok})
         return self._json(404, {"error": "not found"})
+
+    # ── Jira tickets: read one, draft one, create one (the only write, confirmed by the owner) ──
+    @staticmethod
+    def _err(e: BaseException) -> str:
+        return trace.redact(short(str(e) or type(e).__name__, 300))
+
+    @staticmethod
+    def _pr_label(url: str) -> str:
+        m = re.match(r"https?://[^/]+/([^/]+/[^/]+)/pull/(\d+)", url)
+        return f"{m.group(1)}#{m.group(2)}" if m else short(url, 80)
+
+    async def _ticket(self, key: str) -> bytes:
+        key = (key or "").strip().upper()
+        if not jira.valid_key(key):
+            return self._json(400, {"error": "bad ticket key (expected like ABC-101)"})
+        try:
+            t = await jira.ticket_full(key)
+        except Exception as e:  # noqa: BLE001  (a Jira or twg failure is a 502 with a short message, never a traceback)
+            return self._json(502, {"error": self._err(e)})
+        t["url"] = jira.jira_url(key, t.get("url") or "")
+        t["description_text"], t["description"] = t["description"], t.get("description_md") or t["description"]      # the drawer renders markdown
+        t["comments"] = [{**c, "text_text": c["text"], "text": c.get("text_md") or c["text"]} for c in t["comments"]]
+        links: list[dict] = []
+        row = self.bot.store.resolve(key)
+        if row is not None:
+            links = [{"kind": "pr", "label": self._pr_label(u), "url": u} for u in self.bot.store.pr_urls(row["id"])]
+            if row["branch"]:
+                links.append({"kind": "branch", "label": row["branch"], "repo": row["repo"] or ""})
+        return self._json(200, {**t, "links": links})
+
+    def _ticket_options(self) -> dict:
+        projects: list[str] = [config.JIRA_PROJECT] if config.JIRA_PROJECT else []
+        for r in self.bot.store.db.execute("SELECT id FROM tasks ORDER BY updated_at DESC").fetchall():
+            m = re.match(r"([A-Z][A-Z0-9_]+)-\d+$", r["id"])
+            if m and m.group(1) not in projects:
+                projects.append(m.group(1))
+        return ticketdraft.options_for(projects)
+
+    async def _draft_ticket(self, data: dict) -> bytes:
+        bot, tk = self.bot, data.get("task")
+        mid, hint = data.get("message_id"), trace.redact(ticketdraft.norm_text(data.get("hint"), 1500))
+        row = None
+        if tk:
+            row = bot.store.resolve(str(tk)) if isinstance(tk, str) else None
+            if row is None:
+                return self._json(404, {"error": "no task matches"})
+        ctx = ticketdraft.build_context(bot, row["id"] if row else None, mid if isinstance(mid, int) and not isinstance(mid, bool) else None)
+        opts = self._ticket_options()
+        project = ticketdraft.default_project(ctx["task"], opts)
+        fields, source = None, "context"
+        if bot.small.ready():
+            try:
+                res = await asyncio.wait_for(bot.small.complete_json("web_ticket_draft", ticketdraft.build_prompt(ctx, hint, opts), system=ticketdraft.SYSTEM,
+                                                                     task_id=ctx["task"] or None, max_tokens=900), DRAFT_TIMEOUT)
+                obj = res[0] if isinstance(res, tuple) else res
+                fields, source = ticketdraft.parse_draft(obj, opts, project), "model"
+            except Exception as e:  # noqa: BLE001  (any failure: the deterministic draft; never an error to the owner)
+                log.info("web ticket draft: model unavailable (%s)", type(e).__name__)
+        if fields is None:
+            fields = ticketdraft.fallback_draft(ctx, opts, hint)
+        fields = {**fields, "linked_task": ctx["task"]}
+        return self._json(200, {"ok": True, "source": source, "context": {"label": ctx["label"], "used": ctx["used"]},
+                                "drafted_at": dt.datetime.now().isoformat(timespec="seconds"),
+                                "fields": {k: {"value": v, "drafted": True} for k, v in fields.items()}, "options": opts})
+
+    def _audit(self, **entry: Any) -> None:
+        """No audit module on this branch: log the write and keep the last AUDIT_MAX in the store (`web:audit`). Never a description body or a token."""
+        e = {"at": dt.datetime.now().isoformat(timespec="seconds"), "actor": "owner", "action": "jira.create_ticket", "source": "web-ui", **entry}
+        log.info("audit %s", json.dumps(e, ensure_ascii=False))
+        st = self.bot.store
+        st.kv_set_json("web:audit", ((st.kv_json("web:audit", []) or []) + [e])[-AUDIT_MAX:])
+
+    async def _create_ticket(self, data: dict) -> bytes:
+        if data.get("confirm") is not True:
+            return self._json(400, {"error": "confirm required: send confirm: true after the owner reviewed the draft"})
+        f = data.get("fields")
+        if not isinstance(f, dict):
+            return self._json(400, {"error": "fields required"})
+        td = ticketdraft
+        project, itype, summary = td.norm_project(f.get("project")), td.norm_choice(f.get("issue_type"), None, ""), td.norm_summary(f.get("summary"))
+        if not project or not itype or not summary:
+            return self._json(400, {"error": "project, issue_type and summary are required"})
+        parent = td.norm_line(f.get("parent"), 40)
+        if parent and not td.norm_key(parent):
+            return self._json(400, {"error": "parent must be a ticket key like ABC-12"})
+        notes: list[str] = []
+        who = td.norm_line(f.get("assignee"), 80)
+        assignee = "me" if who.lower() == "me" else None
+        if who and assignee is None:
+            if re.fullmatch(r"[0-9a-f]{24}|\d+:[\w-]{8,}", who):
+                assignee = who
+            else:
+                notes.append(f"assignee {short(who, 40)!r} was not set: Jira needs an account, so pick it in Jira")
+        ac = td.acceptance_list(f.get("acceptance_criteria"))
+        desc = td.norm_text(f.get("description"))
+        if ac:
+            desc += ("\n\n" if desc else "") + "## Acceptance criteria\n" + "\n".join(f"- [ ] {a}" for a in ac)
+        prio = td.norm_choice(f.get("priority"), None, "") or None
+        labels, comps = td.norm_list(f.get("labels"), label=True), td.norm_list(f.get("components"))
+        tk = data.get("task")
+        row = self.bot.store.resolve(tk) if isinstance(tk, str) and tk.strip() else None
+        linked = row["id"] if row else ""
+        async with self._create_lock:
+            now = time.monotonic()
+            self._recent_creates = {k: t for k, t in self._recent_creates.items() if now - t < DUP_WINDOW}
+            if (project, summary) in self._recent_creates:
+                return self._json(409, {"ok": False, "error": "an identical ticket was just created: not creating it twice"})
+            try:
+                made = await jira.create_ticket(project, itype, summary, desc, prio, labels, assignee, comps, parent or None)
+            except Exception as e:  # noqa: BLE001  (twg failures and ValueErrors alike: a short redacted 502, audited)
+                msg = self._err(e)
+                self._audit(ok=False, key="", project=project, summary=short(summary, 120), task=linked, error=short(msg, 200))
+                return self._json(502, {"ok": False, "error": msg})
+            self._recent_creates[(project, summary)] = time.monotonic()
+        key = made["key"]
+        self._audit(ok=True, key=key, project=project, summary=short(summary, 120), task=linked)
+        if linked:
+            self.bot.store.add_event(linked, "ticket", f"created {key} from the web UI")
+        out: dict[str, Any] = {"ok": True, "key": key, "url": jira.jira_url(key, made.get("url") or "")}
+        if notes:
+            out["notes"] = notes
+        return self._json(200, out)
 
     async def _upload(self, path: str, q: dict, body: bytes) -> bytes:
         chat = self.chat

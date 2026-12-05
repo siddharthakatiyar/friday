@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Web UI redesign ("Quiet Instrument") and Jira in the browser. A calm instrument look: serif voice for F.R.I.D.A.Y.'s own words (no bubbles), a *presence ring*
+  that shows idle, listening, thinking, working, needs-you and line-down (one canvas engine, still frames under `prefers-reduced-motion`), a time-aware
+  greeting with live counts, an **On my desk** rail, a command palette (Ctrl/Cmd-K), light and dark themes, fonts bundled (no CDN). Every ticket reference
+  offers **View ticket** (in-app drawer: status, assignee, description with acceptance criteria, linked PRs, comments) and **Open in Jira** (new tab, from
+  `[jira] site`). **New ticket** drafts every field from the task or the recent chat and tags it "drafted" until the owner edits it; creating needs an
+  explicit confirm and is audit-logged. Backend: `jira.create_ticket` (`twg jira workitem create`, markdown description), `jira.jira_url`, `GET
+  /api/web/ticket`, `POST /api/web/draft-ticket`, `POST /api/web/create-ticket`, `jira_site` in `/api/web/me`. The assistant's tone line in `prompts.py`
+  now says calm, precise, warm, slightly dry.
 - Browser web UI and the `web` chat adapter (`chat.adapter = "web"`). `friday/chat/webchat.py` implements `ChatAdapter` like `slackchat.py`: Telegram-shaped
   `message` / `callback_query` updates, int message ids (`CHAT_ID_BASE` + the row), edits that drop buttons, typing, `answer_callback` toasts, files in
   both directions (uploads are staged under generated names and fetched by `download_file`, so `on_photo` / `on_document` work unchanged; `send_photo` /

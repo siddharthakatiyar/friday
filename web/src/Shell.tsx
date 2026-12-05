@@ -1,0 +1,140 @@
+/* The frame around every screen: the rail with her presence, the main pane, the "On my desk" rail, and the layers that sit above them
+ * (ticket drawer, new-ticket modal, command palette). It owns the keyboard shortcuts and decides which presence state is showing. */
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { api } from "./api";
+import { countsOf } from "./copy";
+import { CreateTicket } from "./CreateTicket";
+import { Desk } from "./Desk";
+import { Icon } from "./icons";
+import { useListening } from "./listening";
+import { Palette, type PaletteItem } from "./Palette";
+import { Ring, useDrivePresence } from "./Presence";
+import { derivePresence } from "./presenceState";
+import { ShellCtx, type ShellApi } from "./shellctx";
+import { Sidebar } from "./Sidebar";
+import { groupOf } from "./tasks";
+import { TicketDrawer } from "./TicketDrawer";
+import { TicketCtx, type DraftFrom, type TicketApi } from "./TicketCtx";
+import type { Me, Route, State } from "./types";
+import { errText } from "./ui";
+
+interface Props {
+  me: Me;
+  state: State | null;
+  route: Route;
+  go: (r: Route) => void;
+  unread: number;
+  live: boolean;
+  thinking: boolean;
+  theme: string;
+  toggleTheme: () => void;
+  onPause: () => void;
+  onSignOut: () => void;
+  notify: (text: string, kind?: "info" | "error") => void;
+  children: ReactNode;
+}
+
+const typingIn = (t: EventTarget | null): boolean => {
+  const el = t as HTMLElement | null;
+  return !!el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable);
+};
+
+export function Shell({ me, state, route, go, unread, live, thinking, theme, toggleTheme, onPause, onSignOut, notify, children }: Props) {
+  const [drawer, setDrawer] = useState<string | null>(null);
+  const [modal, setModal] = useState<DraftFrom | null>(null);
+  const [pal, setPal] = useState(false);
+  const [desk, setDesk] = useState(() => { try { return localStorage.getItem("friday.desk") !== "0"; } catch { return true; } });
+  const everLive = useRef(false);
+  if (live) everLive.current = true;
+
+  useEffect(() => { try { localStorage.setItem("friday.desk", desk ? "1" : "0"); } catch { /* private mode */ } }, [desk]);
+
+  const tasks = state?.tasks ?? [];
+  const counts = useMemo(() => countsOf(tasks, groupOf), [tasks]);
+  const task = route.kind === "task" ? tasks.find((t) => t.id === route.id) ?? null : null;
+  const listening = useListening();
+  const presence = derivePresence({ offline: everLive.current && !live, thinking, listening, task, paused: !!state?.bot.paused, needs: counts.needs, working: counts.working });
+  useDrivePresence(presence, counts.working, theme);
+
+  const projects = useMemo(() => Array.from(new Set(tasks.map((t) => t.id.slice(0, t.id.lastIndexOf("-"))).filter(Boolean))), [tasks]);
+  const tickets: TicketApi = useMemo(() => ({
+    site: me.jira_site ?? "", projects,
+    view: (key) => { setModal(null); setDrawer(key); },
+    draft: (from) => { setDrawer(null); setModal(from); },
+  }), [me.jira_site, projects]);
+
+  const shell: ShellApi = useMemo(() => ({ owner: me.owner, state, route, go, paused: !!state?.bot.paused, live, palette: () => setPal(true) }), [me.owner, state, route, go, live]);
+
+  const layers = !!drawer || !!modal || pal;
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setPal((p) => !p); return; }
+      if (e.key === "Escape") {
+        if (pal) setPal(false); else if (modal) setModal(null); else if (drawer) setDrawer(null);
+        else if (typingIn(e.target)) (e.target as HTMLElement).blur();          // Esc leaves the box, so N and T work again
+        else return;
+        e.preventDefault();
+        return;
+      }
+      if (typingIn(e.target) || e.metaKey || e.ctrlKey || e.altKey || layers) return;
+      if (e.key === "n" || e.key === "N") { e.preventDefault(); setModal(route.kind === "task" ? { task: route.id } : {}); }
+      else if (e.key === "t" || e.key === "T") { e.preventDefault(); toggleTheme(); }
+    };
+    window.addEventListener("keydown", on);
+    return () => window.removeEventListener("keydown", on);
+  }, [pal, modal, drawer, layers, route, toggleTheme]);
+
+  // the layers lock the page behind them; the drawer and modal close when the route changes under them
+  useEffect(() => { setDrawer(null); setModal(null); }, [route]);
+
+  async function askAbout(key: string) {
+    setDrawer(null);
+    try { await api.send(`Where do we stand on ${key}?`); go({ kind: "chat" }); } catch (e) { notify(errText(e), "error"); }
+  }
+
+  const actions: PaletteItem[] = [
+    { group: "Actions", label: "New ticket", icon: "ticket", hint: "N", run: () => setModal(route.kind === "task" ? { task: route.id } : {}) },
+    { group: "Actions", label: "Open the conversation", icon: "chat", run: () => go({ kind: "chat" }) },
+    { group: "Actions", label: desk ? "Hide the desk" : "Show the desk", icon: "desk", run: () => setDesk((d) => !d) },
+    { group: "Actions", label: "Toggle light or dark theme", icon: "sun", hint: "T", run: toggleTheme },
+    { group: "Actions", label: state?.bot.paused ? "Resume me" : "Pause me", icon: state?.bot.paused ? "play" : "pause", run: onPause },
+    ...(route.kind === "task" ? [{ group: "This task", label: `View ${route.id}`, icon: "ticket" as const, run: () => setDrawer(route.id) }] : []),
+  ];
+
+  const crumb = route.kind === "task"
+    ? <><button type="button" className="crumb-a" onClick={() => go({ kind: "chat" })}>Conversation</button><span>/</span><span>Tasks</span><span>/</span><span className="cur">{route.id}</span></>
+    : <><span className="cur">Conversation</span><span>/</span><span>Today</span></>;
+
+  return (
+    <ShellCtx.Provider value={shell}>
+      <TicketCtx.Provider value={tickets}>
+        <div className={`app ${desk ? "with-desk" : ""}`}>
+          <Sidebar tasks={tasks} route={route} go={go} unread={unread} bot={state?.bot ?? null} live={live} theme={theme} toggleTheme={toggleTheme}
+            onPause={onPause} onSignOut={onSignOut} onNewTicket={() => setModal({})} presence={presence} needs={counts.needs} working={counts.working} />
+          <main className="main" id="main">
+            <div className="ambient" aria-hidden><Ring size={720} display={1100} ticks={170} alpha={0.2} lw={0.95} ambient /></div>
+            <header className="top">
+              <div className="crumb">{crumb}</div>
+              <div className="acts">
+                <button type="button" className={`ibtn ${desk ? "on-quiet" : ""}`} onClick={() => setDesk(!desk)} title={desk ? "Hide the desk" : "Show the desk"} aria-label={desk ? "Hide the desk" : "Show the desk"} aria-pressed={desk}><Icon name="desk" size={16} /></button>
+                <button type="button" className="palbtn" onClick={() => setPal(true)}><Icon name="search" size={13} /><span>Command</span><kbd>⌘K</kbd></button>
+              </div>
+            </header>
+            <div className="view">{children}</div>
+          </main>
+          {desk && <Desk />}
+        </div>
+        <div className={`scrim ${drawer || modal ? "on" : ""}`} onClick={() => { setDrawer(null); setModal(null); }} aria-hidden />
+        {drawer && <TicketDrawer key={drawer} keyId={drawer} site={me.jira_site ?? ""} onClose={() => setDrawer(null)} onAsk={(k) => void askAbout(k)} notify={notify} />}
+        {modal && (
+          <div className="mwrap on" onMouseDown={(e) => { if (e.target === e.currentTarget) setModal(null); }}>
+            <CreateTicket key={`${modal.task ?? ""}:${modal.message?.id ?? ""}`} from={modal} site={me.jira_site ?? ""} tasks={tasks.map((t) => ({ id: t.id, title: t.title }))}
+              onClose={() => setModal(null)} onView={(k) => { setModal(null); setDrawer(k); }} notify={notify} />
+          </div>
+        )}
+        {pal && <Palette actions={actions} tasks={tasks} go={(id) => go({ kind: "task", id })} onClose={() => setPal(false)} />}
+      </TicketCtx.Provider>
+    </ShellCtx.Provider>
+  );
+}
+

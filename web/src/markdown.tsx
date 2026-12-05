@@ -1,6 +1,7 @@
 /* A small, safe markdown renderer. It builds React elements only (never an HTML string), so every piece of model or user text reaches the
  * page as a text node: `<script>` shows up as the characters `<script>`. Raw HTML is not interpreted. Links must be http(s). */
 import { Fragment, type ReactNode } from "react";
+import { TicketRef } from "./TicketCtx";
 
 export const safeUrl = (u: string): string | null => (/^https?:\/\/[^\s<>"']+$/i.test(u) ? u : null);
 
@@ -8,13 +9,16 @@ type Rule = { re: RegExp; make: (m: RegExpExecArray, key: string) => ReactNode }
 
 const LINK_TAIL = /[.,;:!?)\]'"]+$/;
 
+/** A Jira key in running text (ABC-123) becomes a reference with "View ticket" and "Open in Jira". Never inside a link or code. */
+const REF_RULE: Rule = { re: /(?<![\w-])[A-Z][A-Z0-9]{1,9}-\d+(?![\w-])/, make: (m, k) => <TicketRef key={k} id={m[0]} /> };
+
 const RULES: Rule[] = [
   { re: /`([^`\n]+)`/, make: (m, k) => <code key={k}>{m[1]}</code> },
   {
     re: /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/,
     make: (m, k) => {
       const href = safeUrl(m[2]);
-      return href ? <a key={k} href={href} target="_blank" rel="noreferrer noopener">{inline(m[1], k)}</a> : <Fragment key={k}>{m[0]}</Fragment>;
+      return href ? <a key={k} href={href} target="_blank" rel="noreferrer noopener">{inline(m[1], k, false)}</a> : <Fragment key={k}>{m[0]}</Fragment>;
     },
   },
   { re: /\*\*(.+?)\*\*/, make: (m, k) => <strong key={k}>{inline(m[1], k)}</strong> },
@@ -30,16 +34,18 @@ const RULES: Rule[] = [
       return href ? <Fragment key={k}><a href={href} target="_blank" rel="noreferrer noopener">{url}</a>{tail}</Fragment> : <Fragment key={k}>{m[0]}</Fragment>;
     },
   },
+  REF_RULE,
 ];
 
 /** Inline markup of one line (or a few joined by newlines): code, links, bold, italic, strike, bare URLs. */
-export function inline(text: string, key = "i"): ReactNode[] {
+export function inline(text: string, key = "i", refs = true): ReactNode[] {
+  const rules = refs ? RULES : RULES.filter((r) => r !== REF_RULE);
   const out: ReactNode[] = [];
   let rest = text;
   let n = 0;
   while (rest) {
     let best: { m: RegExpExecArray; rule: Rule } | null = null;
-    for (const rule of RULES) {
+    for (const rule of rules) {
       const m = rule.re.exec(rest);
       if (m && (best === null || m.index < best.m.index)) best = { m, rule };
     }

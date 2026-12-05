@@ -7,7 +7,7 @@ import { Login, ticketFrom } from "./Login";
 import { clearToken, getToken, setToken } from "./session";
 import { signOut as runSignOut } from "./signout";
 import { startStream } from "./sse";
-import { Sidebar } from "./Sidebar";
+import { Shell } from "./Shell";
 import { TaskView } from "./TaskView";
 import type { ChatMessage, Me, Route, State } from "./types";
 import { errText, NotifyCtx, Toasts } from "./ui";
@@ -157,23 +157,20 @@ export function App() {
     });
   }
 
-  if (booting) return <div className="boot">Loading…</div>;
+  if (booting) return <div className="boot">Getting my bearings…</div>;
   if (!me) return <><Login onDone={() => void boot()} initialError={authError} /><Toasts items={toasts} /></>;
 
   return (
     <NotifyCtx.Provider value={notify}>
-      <div className="app">
-        <Sidebar tasks={state?.tasks ?? []} route={route} go={go} unread={unread} bot={state?.bot ?? null} live={live} theme={effTheme} toggleTheme={toggleTheme} onPause={() => void pause()} onSignOut={() => void signOut()} />
-        <main>
-          {route.kind === "chat" || (!task && !state) ? (
-            <ChatView messages={messages} hasMore={more && !catchingUp} catchingUp={catchingUp} loadOlder={loadOlder} thinking={thinking} enabled={me.chat} maxUpload={me.max_upload} />
-          ) : task ? (
-            <TaskView key={task.id} task={task} rowKey={rowKey} lastMessageId={lastMsg} paused={!!state?.bot.paused} />
-          ) : (
-            <section className="pane"><p className="empty">No task called {route.id}. <button className="ghost" onClick={() => go({ kind: "chat" })}>Back to the chat</button></p></section>
-          )}
-        </main>
-      </div>
+      <Shell me={me} state={state} route={route} go={go} unread={unread} live={live} thinking={thinking} theme={effTheme} toggleTheme={toggleTheme} notify={notify} onPause={() => void pause()} onSignOut={() => void signOut()}>
+        {route.kind === "chat" || (!task && !state) ? (
+          <ChatView messages={messages} hasMore={more && !catchingUp} catchingUp={catchingUp} loadOlder={loadOlder} thinking={thinking} enabled={me.chat} maxUpload={me.max_upload} />
+        ) : task ? (
+          <TaskView key={task.id} task={task} rowKey={rowKey} lastMessageId={lastMsg} paused={!!state?.bot.paused} />
+        ) : (
+          <section className="pane"><p className="empty quiet">I don’t have a task called {route.id}. <button className="ghost" onClick={() => go({ kind: "chat" })}>Back to the conversation</button></p></section>
+        )}
+      </Shell>
       <Toasts items={toasts} />
     </NotifyCtx.Provider>
   );
