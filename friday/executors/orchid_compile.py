@@ -36,6 +36,17 @@ def clean(text: Any, n: int = 500) -> str:
     return t if len(t) <= n else t[: n - 1].rstrip() + "…"
 
 
+def commit_subject(title: str, tid: str, n: int = 72) -> str:
+    """The commit subject Orchid requires verbatim: one line of at most `n` characters, cut at a word boundary, with no
+    trailing space or dangling punctuation (a worker cannot sensibly reproduce "... Add " as a subject)."""
+    t = " ".join(_CTRL.sub(" ", str(title or "")).split())      # NUL and other controls: Orchid refuses them in a subject
+    if len(t) > n:
+        head = t[: n + 1]
+        t = head.rsplit(" ", 1)[0] if " " in head else t[:n]
+    t = t.rstrip(" .,:;-\u2013\u2014\u2026([{")
+    return t if any(c.isalnum() for c in t) else tid
+
+
 def clean_block(text: Any, n: int = 20000) -> str:
     return _CTRL.sub(" ", str(text or "").replace("\r\n", "\n").replace("\r", "\n")).strip()[:n]
 
@@ -193,7 +204,7 @@ def compile_ticket(tid: str, title: str, details: Mapping[str, Any], repo: Orchi
     d = details or {}
     desc = clean_block(d.get("description"))
     head = clean(title or d.get("summary") or tid, 500)
-    sub = build_submission(tid, head, desc, repo, cfg, revision)
+    sub = build_submission(tid, head, desc, repo, cfg, revision, frozen_required=False)
     task = sub["task"]
     blockers: list[str] = []
     warnings: list[str] = []
@@ -224,8 +235,13 @@ def compile_ticket(tid: str, title: str, details: Mapping[str, Any], repo: Orchi
             blockers.append(f"Scope: {clean(p, 80)} is also prohibited")
     task["owned_files"], task["prohibited_files"] = owned, prohibited
     if not repo.frozen_interfaces:
-        task["frozen_interfaces"] = [{"interface_id": "outside-owned-files", "rule": "Files outside the owned set must not change.",
-                                      "locations": [prohibited[0]]}]
+        # Orchid reads each frozen location at the base commit: only concrete prohibited paths (the owner's `deny:` included) qualify
+        concrete = [p for p in prohibited if not any(c in p for c in "*?[")]
+        task["frozen_interfaces"] = [{"interface_id": "prohibited-files", "rule": "These files must not change.",
+                                      "locations": concrete}] if concrete else []
+        if not concrete:
+            blockers.append(f"Frozen files: none. Set [orchid.repos.{repo.name}].frozen_interfaces to files that exist at "
+                            f"{repo.base_ref}, or reply `deny: path/to/file` with one")
 
     # requirements and acceptance criteria: the ticket's own words, as data
     reqs = section_items(desc, ("requirements?", "what to do"))
@@ -237,7 +253,6 @@ def compile_ticket(tid: str, title: str, details: Mapping[str, Any], repo: Orchi
     if DEFAULT_CRITERION not in allc:
         allc.append(DEFAULT_CRITERION)
     task["acceptance_criteria"] = allc
-    task["required_commit"]["message_subject"] = clean(task["required_commit"]["message_subject"], 72) or tid
     errs = validate_submission(sub)
     size = str(d.get("size") or "").strip().upper()
     return Compiled(sub, tuple(blockers), tuple(warnings), source, size if size in ("S", "M", "L") else "", digest_of(sub), tuple(errs))

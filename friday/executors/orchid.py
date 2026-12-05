@@ -221,8 +221,11 @@ def orchid_task_id(correlation_id: str, revision: int) -> str:
     return f"{correlation_id}-r{revision}"
 
 
+GLOB_CHARS = re.compile(r"[*?\[]")
+
+
 def build_submission(tid: str, title: str, description: str, repo: OrchidRepo, cfg: OrchidConfig, revision: int = 1,
-                     extra: str = "") -> dict:
+                     extra: str = "", frozen_required: bool = True) -> dict:
     """The `task_submission` document for one F.R.I.D.A.Y. task. Everything about the repository comes from `[orchid.repos.<name>]`;
     nothing is guessed. Orchid validates it (JSON Schema, then server-side checks) and a refusal is reported with its details."""
     if not TASK_ID_RE.match(tid):
@@ -230,9 +233,15 @@ def build_submission(tid: str, title: str, description: str, repo: OrchidRepo, c
     title = " ".join((title or tid).split())
     body = (description or "").strip()
     objective = (title + ("\n\n" + body if body else "") + (f"\n\nFurther instructions from the owner:\n{extra.strip()}" if extra.strip() else ""))[:20000]
-    frozen = [dict(f) for f in repo.frozen_interfaces] or [
-        {"interface_id": "outside-owned-files", "rule": "Files outside the owned set must not change.",
-         "locations": [repo.prohibited_files[0]]}]
+    # Orchid reads every frozen location at the base commit, so it must be a real path, never a glob: derive the default only
+    # from concrete prohibited paths, and refuse before submitting when there are none.
+    concrete = [p for p in repo.prohibited_files if not GLOB_CHARS.search(p)]
+    frozen = [dict(f) for f in repo.frozen_interfaces] or ([
+        {"interface_id": "prohibited-files", "rule": "These files must not change.", "locations": concrete}] if concrete else [])
+    if not frozen and frozen_required:
+        raise OrchidAPIError(400, "frozen_interfaces_missing",
+                             f"set [orchid.repos.{repo.name}].frozen_interfaces to files that exist at {repo.base_ref} "
+                             "(prohibited_files has only glob patterns, which Orchid cannot read as frozen files)")
     budget: dict[str, Any] = {"attempts": cfg.attempts, "wall_clock_seconds": cfg.wall_clock_seconds}
     if cfg.usd > 0:
         budget["usd"] = cfg.usd
@@ -253,7 +262,7 @@ def build_submission(tid: str, title: str, description: str, repo: OrchidRepo, c
             "non_goals": ["Change nothing outside the owned files."],
             "acceptance_criteria": ["Every required test passes."],
             "required_tests": [dict(t) for t in repo.required_tests],
-            "required_commit": {"minimum_count": 1, "message_subject": title[:72], "trailers": {"Task-Id": tid}},
+            "required_commit": {"minimum_count": 1, "message_subject": oc.commit_subject(title, tid), "trailers": {"Task-Id": tid}},
             "required_report": {"schema": "worker_output/v1", "relative_path": f"var/reports/{tid}.json"},
         },
         "provider": {"constraints": {"allow_switch": False}},

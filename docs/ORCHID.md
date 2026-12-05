@@ -31,7 +31,7 @@ base_ref = "main"
 owned_files = ["src/**", "tests/**"]      # what the candidate may change
 prohibited_files = [".github/**"]         # default [".github/**"]
 required_tests = [{ test_id = "unit", command = ["npm", "test"], timeout_seconds = 600 }]
-# frozen_interfaces = [{ interface_id = "http", rule = "...", locations = ["src/http.ts"] }]   # default derived from prohibited_files
+# frozen_interfaces = [{ interface_id = "http", rule = "...", locations = ["src/http.ts"] }]   # real files at base_ref, never globs; default: the concrete (non-glob) prohibited_files, else set it
 # risk = "ordinary"                       # or "high_risk"
 ```
 
