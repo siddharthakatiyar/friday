@@ -676,9 +676,8 @@ def build_team_mcp(bot: Any):
     for name, (desc, schema, fn) in fns.items():
         def mk(name=name, desc=desc, schema=schema, fn=fn):
             async def run(args: dict) -> str:
-                audit.set_actor("model")                      # the teammate's tools act on the owner's behalf, but chosen by the model
                 try:
-                    with bot.capture_output() as buf:
+                    with audit.as_actor("model"), bot.capture_output() as buf:    # the owner's behalf, but chosen by the model
                         out = await fn(args or {})
                 except Exception as e:
                     log.exception("team tool %s failed", name)

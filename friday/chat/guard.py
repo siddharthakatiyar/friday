@@ -99,7 +99,7 @@ class Guarded:
         try:
             return outbox.read_checked(str(path), outbox.roots(extra))
         except ValueError as e:
-            log.warning("file send refused (%s): %s", Path(str(path)).name[:80], e)
+            log.warning("file send refused (%s): %s", redact(Path(str(path)).name)[:80], e)
             audit.file_refused(self._name, self._dest(), str(path), str(e))
             return None
 

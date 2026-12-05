@@ -5075,7 +5075,7 @@ async def test_mention_callback_routes_through_bot():
 async def test_claudetrace_events_redaction_and_paging():
     from friday import claudetrace as ct
     ents = [{"type": "queue-operation"}, {"type": "user", "timestamp": "2026-11-14T08:00:00Z", "message": {"content": "do the thing"}},
-            {"type": "assistant", "timestamp": "2026-11-14T08:00:01Z", "message": {"content": [{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "On it. token=xxxxxxxxxxxx"}]}},
+            {"type": "assistant", "timestamp": "2026-11-14T08:00:01Z", "message": {"content": [{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "On it. token=xxxxxx123456"}]}},
             {"type": "assistant", "timestamp": "2026-11-14T08:00:02Z", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls -la"}}]}},
             {"type": "user", "timestamp": "2026-11-14T08:00:03Z", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "a\nb xoxb-000-000-xxxxxxxxxxxxxxxxxxxxxxxx", "is_error": True}]}},
             {"type": "assistant", "isSidechain": True, "message": {"content": [{"type": "text", "text": "sub"}]}}]
@@ -10278,7 +10278,7 @@ def test_web_adapter_is_registered_selectable_and_implements_the_protocol():
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         a = registry.build("web", b)
-        assert isinstance(a, WebChat) and isinstance(a, ChatAdapter)
+        assert type(a).__name__ == "Guarded" and isinstance(a.inner, WebChat) and isinstance(a, ChatAdapter)   # wrapped like every adapter
         assert isinstance(a.last_ok, float) and a.chat_id == (config.CHAT_ID or 1)
         assert not hasattr(a, "feed_message")          # the teammate's typing loop treats feed_message as "Slack" and pings only with an origin
 
@@ -12173,7 +12173,7 @@ def test_redaction_of_long_google_keys_and_rotating_slack_tokens():
     assert redact("key AIza" + "A" * 39 + " end") == "key [redacted] end"
     assert redact("key AIza" + "Ab3_-" * 12 + " end") == "key [redacted] end"                    # longer than the usual 39 characters: no tail
     _X = "xo" + "x"                                                  # built at run time so the fixtures are not literal token-looking strings (push protection)
-    for tok in (_X + "e.xoxp-1-Mi0yNDk4NzY1NDMyMTA5ODc2NTQzMjE", _X + "e.xoxb-1-AbCdEfGhIjKlMnOpQrStUv", _X + "e-1-abcdefghijklmnopqrstuvwxyz", _X + "e.abcdefghij-klmnopqrst_uvwxyz"):
+    for tok in (_X + "e." + "xo" + "xp-1-Mi0yNDk4NzY1NDMyMTA5ODc2NTQzMjE", _X + "e." + "xo" + "xb-1-AbCdEfGhIjKlMnOpQrStUv", _X + "e-1-abcdefghijklmnopqrstuvwxyz", _X + "e.abcdefghij-klmnopqrst_uvwxyz"):
         assert redact(f"token {tok} done") == "token [redacted] done", tok
 
 
@@ -12275,6 +12275,12 @@ cases = {
     "  token: x\\n": "  token: x\n" * (N // 11), "password: Optional[x] ": " password: Optional[x]" * (N // 22),
     "token = f(": "token = f(" * (N // 10), "long key": ("p" * 119 + "key=") * (N // 123), "eyJ": "eyJ" * (N // 3),
     "https://a:": "https://a:" * (N // 10), "x_token%3D": "x_token%3D" * (N // 10), "secret: \"\"\\n": 'secret: ""\n' * (N // 11),
+    "cookie:1*300:": ("x " + ("cookie:" + "1" * 300 + ":") * 3250)[:N],
+    "authorization:1*300:": ("x " + ("authorization:" + "1" * 300 + ":") * 3250)[:N],
+    "cookie:1*299 ": ("x " + ("cookie:" + "1" * 299 + " ") * 3300)[:N], "token=a1(": "token=a1(" * (N // 9),
+    "api%5Fkey=": "api%5Fkey=" * (N // 10), "x=b\"": 'token=b"' * (N // 8), "password = \"\"\"": 'password = """' * (N // 14),
+    "Cookie: Str": "\nCookie: Str" * (N // 12), "`token=`": "`token=`" * (N // 8), "a://b:c@": "a://b:c@" * (N // 8),
+    "password: |\n": "password: |\n" * (N // 12), "(max_tokens=1)": "(max_tokens=1)" * (N // 14),
 }
 out = {}
 for name, text in cases.items():
@@ -12376,7 +12382,10 @@ def _fuzz_doc(rnd, n_frags):
         return " ".join(val() for _ in range(rnd.randint(2, 3)))
     benign = ["the build finished in 3 minutes", "sort_key=created_at", "cache_key=foo", "tests pass: all 325", "count=42",
               "Needs authorization: ask the owner before merging", '{"authorization": null, "status": 403}', "see ABC-123",
-              "Note on cookie: the browser drops SameSite=Lax on POST", "max_tokens=4096", "token_type=bearer", "ok"]
+              "Note on cookie: the browser drops SameSite=Lax on POST", "max_tokens=4096", "token_type=bearer", "ok",
+              "see `api_key=` and `cookie:` in the docs", "(max_tokens=100000)", 'session_id=kw.get("session_id")', "def f(password=getpass()):",
+              "http://localhost:8080?login=alice@example.com", "the task text can hold a secret: redacted like the rest",
+              '{"model": model, "max_tokens": max_tokens}', "session_id=self.session_id"]
     keys = ["DB_PASSWORD", "api_key", "API_SECRET", "github_token", "proxyAuthorization", "client-secret", "x.api.key", "sessionId", "DB_PASS"]
     parts, secrets, benigns = [], [], []
     for _ in range(n_frags):
@@ -12386,7 +12395,7 @@ def _fuzz_doc(rnd, n_frags):
             benigns.append(b)
             continue
         k, v = rnd.choice(keys), val()
-        shape = rnd.randrange(12)
+        shape = rnd.randrange(18)
         if shape == 0:
             frag = f"{k}={v}"
         elif shape == 1:
@@ -12411,6 +12420,22 @@ def _fuzz_doc(rnd, n_frags):
         elif shape == 10:
             v = spaced()
             frag = f'{k}="' + v.replace(" ", rnd.choice(["\n", "\r\n"]), 1) + '"'     # a quoted value across a line break
+        elif shape == 12:
+            q = rnd.choice(['"', "'"])
+            frag = f"{k} = {rnd.choice(['b', 'r', 'rb', 'Br', 'f', 'u'])}{q}{v}{q}"                   # Python string prefixes
+        elif shape == 13:
+            q = rnd.choice(['"' * 3, "'" * 3])
+            v = spaced()
+            frag = f"{k} = {q}{v.replace(' ', rnd.choice([' ', chr(10)]), 1)}{q}"            # triple-quoted, maybe across lines
+        elif shape == 14:
+            name = rnd.choice(["ThemeMode", "OptanonConsent", "SessionId", "String", "Str", "Optional"])
+            frag = f"\n{rnd.choice(['Cookie', 'Set-Cookie', 'cookie'])}: {name}={rnd.choice(['dark', '1', 'short'])}; PHPSESSID={v}\n"
+        elif shape == 15:
+            frag = f"{rnd.choice(['auth=bearer', 'token_type=bearer', 'auth: Bearer'])} {k} {rnd.choice(['=', ':', ':=', '=>'])} \"{v}\""
+        elif shape == 16:
+            frag = f'curl -H "Cookie: {rnd.choice(["ThemeMode", "Str"])}=1; sid={v}" https://h.example'
+        elif shape == 17:
+            frag = f'{k} = SecretStr("{v}")'
         else:
             frag = f'{k}=$\'{v}\''
         parts.append(frag)
@@ -12574,6 +12599,164 @@ async def test_files_are_staged_and_audited_under_the_redacted_name():
         assert _GH not in au.p.read_text()
     assert _guard._safe_name("a/b\\c") == "a_b_c" and _guard._safe_name("..") == "file"
     assert len(_guard._safe_name("x" * 400 + ".txt").encode()) <= 200 and _guard._safe_name("x" * 400 + ".txt").endswith(".txt")
+
+
+# ───────────────────────── redaction, round 4: leaks, code and prose, the repository corpus ─────────────────────────
+@test
+def test_redaction_round4_leaks_are_redacted():
+    from friday.claudetrace import redact
+    h = _HEX40
+    cases = [   # (text, parts that must be gone, exact output or None)
+        (f"Cookie: ThemeMode=dark; PHPSESSID={h}", [h, "ThemeMode"], "Cookie: [redacted]"),
+        (f'curl -H "Cookie: OptanonConsent=1; sid={h}" https://x.example', [h], 'curl -H "Cookie: [redacted]" https://x.example'),
+        (f"Set-Cookie: SessionId=short; cf_clearance={h}", [h], "Set-Cookie: [redacted]"),
+        (f"Cookie: String=dark; sid={h}", [h], "Cookie: [redacted]"),
+        (f"  > cookie: Str; sid={h}", [h], "  > cookie: [redacted]"),
+        (json.dumps(f"a\nCookie: ThemeMode=dark; PHPSESSID={h}\nb"), [h], '"a\\nCookie: [redacted]\\nb"'),
+        (f'auth=bearer aws_secret_access_key = "{_AWS_SECRET}"', [_AWS_SECRET], 'auth=bearer aws_secret_access_key = "[redacted]"'),
+        (f'token_type=bearer proxyAuthorization = "{_AWS_SECRET}"', [_AWS_SECRET], 'token_type=bearer proxyAuthorization = "[redacted]"'),
+        (f"auth: Bearer client_secret := '{_AWS_SECRET}'", [_AWS_SECRET], "auth: Bearer client_secret := '[redacted]'"),
+        ('SECRET_KEY = b"my_super_secret_signing_key"', ["my_super_secret"], 'SECRET_KEY = b"[redacted]"'),
+        ("password = b'my_super_secret_pw'", ["my_super_secret"], "password = b'[redacted]'"),
+        ('api_token = r"my_raw_secret\\value"', ["my_raw_secret"], 'api_token = r"[redacted]"'),
+        ('api_token = Rb"my_raw_secret_value"', ["my_raw_secret"], 'api_token = Rb"[redacted]"'),
+        ('password = """my secret\nsecond line"""\nx = 1', ["my secret", "second line"], 'password = """[redacted]"""\nx = 1'),
+        ("password = '''my secret pw'''", ["my secret"], "password = '''[redacted]'''"),
+        ('password = f"""unclosed secret', ["unclosed secret"], 'password = f"""[redacted]"""'),
+        ('password = SecretStr("hunter2hunter2")', ["hunter2hunter2"], 'password = SecretStr("[redacted]")'),
+        ("PROXY_AUTH=user:pass1234", ["pass1234"], "PROXY_AUTH=[redacted]"),
+        ('basic_auth = "user:pw1234"', ["pw1234"], 'basic_auth = "[redacted]"'),
+        ("https://h.example/?api%5Fkey=abcdef123456&x=1", ["abcdef123456"], "https://h.example/?api%5Fkey=[redacted]&x=1"),
+        ("password: |\n  my secret line\n  second\nnext: 1", ["my secret", "second"], "password: |\n  [redacted]\nnext: 1"),
+        ("password:\n  hunter2hunter2\nuser: bob", ["hunter2hunter2"], "password:\n  [redacted]\nuser: bob"),
+        ("DB_PASSWORD=supersecret", ["supersecret"], "DB_PASSWORD=[redacted]"),          # .env: a literal, whatever it looks like
+        ("mysql --password=supersecret -h db", ["supersecret"], "mysql --password=[redacted] -h db"),
+        ("session_id=abcdef123456", ["abcdef123456"], "session_id=[redacted]"),
+        ("pass=hunter2hunter2", ["hunter2hunter2"], "pass=[redacted]"),
+        ("db.pass = hunter2hunter2", ["hunter2hunter2"], "db.pass = [redacted]"),
+        ("token: Qx3abcDEFghiJKL0", ["Qx3abcDEFghiJKL0"], "token: [redacted]"),
+        ("the token: Qx3abcDEFghiJKL0 was rotated", ["Qx3abcDEFghiJKL0"], "the token: [redacted] was rotated"),
+    ]
+    for text, gone, exact in cases:
+        out = redact(text)
+        for g in gone:
+            assert g not in out, (text, out, g)
+        if exact is not None:
+            assert out == exact, (text, out)
+        assert redact(out) == out, (text, out)                                  # idempotent
+
+
+@test
+def test_redaction_round4_code_and_prose_are_left_alone():
+    from friday.claudetrace import redact
+    for plain in (
+        "see `api_key=` / `cookie:` / `password=`/`secret=`/`token=` and `Authorization: Bearer|Basic`",
+        "assignments such as `password=`/`token=` (`friday/chat/guard.py`, `friday/handoff.py`), and more `code`",
+        '{"api":"http://localhost:8080","email":"alice@example.com"}', "http://localhost:8080?login=alice@example.com",
+        "(max_tokens=100000)", "f(max_tokens=max_tokens)", '{"model": model, "max_tokens": max_tokens}',
+        "input_tokens=usage.input, output_tokens=usage.output, cache_read_tokens=usage.cache_read)", "[cache_write_tokens=1200]",
+        'session_id=kw.get("session_id")', "def f(password=getpass()):", "self.start(bot, sess, session_id=session_id,",
+        "await self._connect(session_id=new_id)", "RateLimitEvent(session_id=self.session_id))", "session_id=run.tid, result=up.text",
+        "const n={kind:t,token:++this.reqToken};", 'headers={"Authorization": f"Bearer {config.SLACK_BOT_TOKEN}"}',
+        "headers: { Authorization: `Bearer ${tok}` }", '{headers:{Authorization:"Bearer "+tok},cache:"no-store"}',
+        "# task text can hold a secret: redacted like every other outbound text",
+        "The server URL and token are secrets: FRIDAY_T3_URL, FRIDAY_T3_TOKEN.", "callers that hold a URL/token: log the type only",
+        "the values are secrets: never logged", "<user> ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 1",
+        'fetch(u, {cache: "no-store", credentials: "omit"})', "POSTs need `Authorization: Bearer $(cat state/portal.token)`",
+        "requires `Authorization: Bearer <state/portal.token>` for writes", "# $ per million tokens: (input, output).",
+        "`scheme://user:password@` in URLs", "def f(token: str, retries=3):", 'OUTBOX_KEY, LEDGER_KEY = "orchid:bridge:outbox", "x:y"',
+        "authorization: str | None = None", "    authorization: str,", "api_key: Optional[str] = None", "focusKey=\"chat\"",
+        'password = os.environ["DB_PASSWORD"]', "token = self._token", "api_key = key", "password=None", "token: t3_token,",
+        "secret = sha256(data).hexdigest()", "DB_PASSWORD=$DB_PASSWORD", 'token: "${{ secrets.GITHUB_TOKEN }}"', 'password = "..."',
+        "Cookie: $COOKIE", "Authorization: <token>", "MozPrintableKey:\"Unidentified\"",
+    ):
+        assert redact(plain) == plain, (plain, redact(plain))
+
+
+def _corpus_allowlist() -> dict[str, list[tuple[str, str]]]:
+    """Intentional example secrets in the repository (placeholders and demo fixtures): (text, what redact makes of it), per file.
+    Built at run time so no fixture here looks like a token."""
+    xb, xa = "xo" + "xb-replace-me", "xa" + "pp-replace-me"
+    return {
+        ".env.example": [("TELEGRAM_BOT_TOKEN=123456789:replace-with-your-bot-token", "TELEGRAM_BOT_TOKEN=[redacted]"),
+                         (f"WORKBOT_SLACK_BOT_TOKEN={xb}", "WORKBOT_SLACK_BOT_TOKEN=[redacted]"),
+                         (f"WORKBOT_SLACK_APP_TOKEN={xa}", "WORKBOT_SLACK_APP_TOKEN=[redacted]"),
+                         ("FRIDAY_T3_TOKEN=replace-me", "FRIDAY_T3_TOKEN=[redacted]")],
+        "friday/selftest.py": [('session_id="fake-session-1"', 'session_id="[redacted]"')],
+        "scripts/web_demo.py": [('"TELEGRAM_BOT_TOKEN": "demo"', '"TELEGRAM_BOT_TOKEN": "[redacted]"'),
+                                ('session_id="demo-sess"', 'session_id="[redacted]"'),
+                                ("# token=" + "abcdef1234567890abcd", "# token=[redacted]")],
+    }
+
+
+@test
+def test_redaction_leaves_the_repository_text_unchanged_except_its_example_secrets():
+    # The guard against over-redaction: every tracked text file (code, docs, the web bundle, CI config) goes through redact()
+    # unchanged, except the short list of intentional example secrets above. Test fixtures (tests/, *.test.ts) are skipped.
+    import subprocess
+
+    from friday.claudetrace import redact
+    rootdir = Path(__file__).resolve().parent.parent
+    r = subprocess.run(["git", "ls-files", "-z"], cwd=rootdir, capture_output=True, check=False)
+    if r.returncode != 0:
+        print("     corpus: not a git checkout, skipped")
+        return
+    allow = _corpus_allowlist()
+    checked, changed = 0, []
+    for rel in r.stdout.decode().split("\0"):
+        if not rel or rel.startswith("tests/") or ".test." in rel:
+            continue
+        try:
+            text = (rootdir / rel).read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue                                                    # images and other binary files
+        expected = text
+        for before, after in allow.get(rel, []):
+            assert before in text, (rel, before)                        # the allowlist stays honest
+            expected = expected.replace(before, after)
+        out = redact(text)
+        checked += 1
+        if out != expected:
+            a, b = expected.splitlines(), out.splitlines()
+            bad = next(((x, y) for x, y in zip(a, b) if x != y), (len(a), len(b)))
+            changed.append((rel, bad))
+    assert checked > 50, checked
+    assert not changed, changed[:10]
+    print(f"     corpus: {checked} tracked text files, unchanged apart from {sum(len(v) for v in allow.values())} example secrets")
+
+
+@test
+async def test_web_chat_output_goes_through_the_guard_redaction_outbox_and_audit():
+    from friday.chat import registry
+    from friday.chat.webchat import WebChat
+    with tempfile.TemporaryDirectory() as d, _Audited(d) as au:
+        dd = Path(d)
+        b = new_bot(dd)
+        outb = dd / "outbox"
+        outb.mkdir()
+        f = outb / f"{_GH}.txt"
+        f.write_bytes(b"hello")
+        old = (config.OUTBOX_DIR, config.SEND_STAGE_DIR)
+        config.OUTBOX_DIR, config.SEND_STAGE_DIR = outb, dd / "state" / "tmp" / "send"
+        try:
+            a = registry.build("web", b)
+            assert type(a).__name__ == "Guarded" and isinstance(a.inner, WebChat)
+            a.inner.files_dir = dd / "web-files"
+            b.tg = a
+            await a.send(_DIRTY)
+            ids = await a.send_ids(_DIRTY, [[("ok", "x")]])
+            await a.edit(ids[-1], _DIRTY)
+            assert await a.send_file(f, _DIRTY) and await a.send_photo(f, "")
+            assert await a.send_file(dd / f"{_GH}.pem", "") is None                    # outside the outbox: refused
+        finally:
+            config.OUTBOX_DIR, config.SEND_STAGE_DIR = old
+        rows = b.store.chat_history(limit=50)
+        assert len(rows) == 4, rows
+        dump = json.dumps(rows)
+        _assert_clean(dump)
+        assert [r["attach"]["name"] for r in rows if r.get("attach")] == ["[redacted].txt", "[redacted].txt"], rows
+        _assert_clean(au.p.read_text())
+        assert _GH not in au.p.read_text()
 
 
 if __name__ == "__main__":

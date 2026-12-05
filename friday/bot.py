@@ -622,7 +622,7 @@ class Bot:
             if as_photo and p.suffix.lower() not in IMAGE_EXT:
                 raise ValueError("send_photo needs a png/jpg/gif/webp; use send_file for other types")
         except ValueError as e:
-            log.warning("send_%s refused for %s: %s (%s)", "photo" if as_photo else "file", tid, e, Path(str(raw)).name[:80])
+            log.warning("send_%s refused for %s: %s (%s)", "photo" if as_photo else "file", tid, e, trace.redact(Path(str(raw)).name)[:80])
             audit.file_refused(config.CHAT, "owner", str(raw), str(e))
             if tid != "chat":
                 self.store.add_event(tid, "note", f"file not sent: {e}")
@@ -634,7 +634,7 @@ class Bot:
             return {"content": [{"type": "text", "text": "not sent: telegram upload failed"}], "is_error": True}
         self.store.map_msg(mid, tid, "photo" if as_photo else "file")
         if tid != "chat":
-            self.store.add_event(tid, "note", f"sent {'photo' if as_photo else 'file'} {p.name}")
+            self.store.add_event(tid, "note", f"sent {'photo' if as_photo else 'file'} {trace.redact(p.name)}")
         return {"content": [{"type": "text", "text": "sent"}]}
 
     # ── deploy locks ──
