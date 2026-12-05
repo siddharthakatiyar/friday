@@ -3156,7 +3156,7 @@ class Bot:
                 "/queue – show queue\n"
                 "/progress [ID] – last steps of a task (default: all running)\n/live on|off – the self-updating \"working\" message per turn\n"
                 "/mentions – check Slack for mentions of you now\n/notes – lessons I wrote down from earlier tasks; /learn ID – write them for a task now\n/trace ID [n] – what Claude is really doing on a task (its own transcript, plus a link to the task in the web UI)\n/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – start our chat over (tasks are untouched)\n/quit – shut down\n\n"
-                "I never post anywhere for you. Progress for all tasks: the web UI (/ui/ on the local portal; `friday ui` prints a sign-in link)."
+                "I never post anywhere for you. Progress for all tasks: the web UI (/ui/ on the local portal; `friday ui --open` opens it)."
             )
         elif cmd == "/status":
             counts: dict[str, int] = {}
@@ -3813,7 +3813,7 @@ class Bot:
 
 
 def main() -> None:
-    if sys.argv[1:2] == ["ui"]:    # `friday ui [--open]`: a one-time login link for the web UI (friday/web/webui.py)
+    if sys.argv[1:2] == ["ui"]:    # `friday ui [--open]`: print/open the web UI's address (friday/web/webui.py)
         from friday.web import webui
         sys.exit(webui.cli(sys.argv[2:]))
     if "--selftest" in sys.argv:   # live end-to-end test with a fake Telegram and throwaway repos

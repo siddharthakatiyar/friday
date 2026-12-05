@@ -18,6 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- The web UI's login, for now (multi-user support brings sign-in back): the one-time link, `POST /api/web/login` and `/logout`, the session token
+  (`localStorage`, `Authorization: Bearer`), sessions with expiry and key generations, the `web_tickets` table, the sign-in screen and Sign out button,
+  `state/portal.token` and `load_token` (an old file is ignored, not deleted). `/ui/` now opens straight into the conversation. `friday ui [--open]`
+  just prints (and opens) `http://127.0.0.1:<port>/ui/`. **This means any process on this Mac can reach the web UI and act as the owner.** What protects
+  it instead: the 127.0.0.1-only listener, the `Host` check, every `/api/web/*` request must be same-origin (`Origin` exactly `http://<Host>`,
+  `Sec-Fetch-Site` same-origin or none), and every POST and the event stream must carry `X-Friday: 1` (which a cross-origin page cannot add without a
+  CORS preflight, never granted); JSON bodies must be `application/json`. `WebUI.authenticate` stays as the single seam an OIDC sign-in replaces.
 - The old browser dashboard: the page at `/` (and `/index.html`), the Jira board page `/jira` and the trace page `/trace`, with their endpoints `/api/state`,
   `/api/running`, `/api/jira`, `/api/jira/item`, `/api/trace` (bearer or read-only trace key), `/api/say`, `/api/text` and `/api/act` (bearer token or
   same-origin click). Use `/ui/`: `GET /` and `/index.html` now redirect there and every other old path is a 404. Dead code went with them
@@ -47,13 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   build committed in `friday/web/static/`, no CDN): the central chat pinned above the tasks grouped as Needs you / In progress / Queued / Settled, a task
   view (header with repo, branch, PR, CI and review state; timeline of events, the bot's messages and the redacted agent transcript; the `/api/act`
   actions; a reply box that routes to the task), safe markdown, buttons, drag/drop/paste files, voice-note recording, light and dark themes. One
-  Server-Sent Events stream (`/api/web/events`, resumable from a durable change counter: `?since_rev=` replays missed chat changes from the database, also across restarts) replaces polling. Auth: `friday ui [--open]` prints a one-time login
-  link that trades for a session token the page keeps in `localStorage` and sends as `Authorization: Bearer` (not a cookie: cookies are shared by every
-  port on 127.0.0.1), bound to the signing-key generation so rotating `state/portal.token` revokes every session; login-ticket redemptions are
-  persisted (`web_tickets`); open event streams end on sign-out, expiry or rotation and drop a client that stops reading; the history load merges
+  Server-Sent Events stream (`/api/web/events`, resumable from a durable change counter: `?since_rev=` replays missed chat changes from the database, also across restarts) replaces polling. Auth (since removed, see "Removed"): a one-time login link
+  traded for a bearer session token; open event streams drop a client that stops reading; the history load merges
   live events by id; voice uploads are checked by magic bytes; orphan uploads are swept hourly and history attachments expire after
   `[chat.web] attachment_retention_days` (90); `WebUI.chat` sees through the SOC2 `Guarded` wrapper. A browser-sent `Origin` must be this server,
-  uploads are authenticated before the body is read and capped by `FRIDAY_MAX_DOC_MB`; the Host check stays; sign-in lives in one function
+  uploads are checked before the body is read and capped by `FRIDAY_MAX_DOC_MB`; the Host check stays; the caller is decided in one function
   (`WebUI.authenticate`) for a later OIDC swap. The old dashboard and the bearer-token API are unchanged; Telegram and Slack stay. Not included: voice notes
   are recorded and delivered as `voice` updates, but the bot has no transcription path yet. Run it: README "Web UI".
 - Slack conversation experience. "Working on it" signals: `assistant.threads.setStatus` ("is thinking…", `assistant:write`) in the owner's DM / assistant

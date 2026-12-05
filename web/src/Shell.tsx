@@ -29,7 +29,6 @@ interface Props {
   theme: string;
   toggleTheme: () => void;
   onPause: () => void;
-  onSignOut: () => void;
   notify: (text: string, kind?: "info" | "error") => void;
   children: ReactNode;
 }
@@ -39,7 +38,7 @@ const typingIn = (t: EventTarget | null): boolean => {
   return !!el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable);
 };
 
-export function Shell({ me, state, route, go, unread, live, thinking, theme, toggleTheme, onPause, onSignOut, notify, children }: Props) {
+export function Shell({ me, state, route, go, unread, live, thinking, theme, toggleTheme, onPause, notify, children }: Props) {
   const [drawer, setDrawer] = useState<string | null>(null);
   const [modal, setModal] = useState<DraftFrom | null>(null);
   const [pal, setPal] = useState(false);
@@ -110,7 +109,7 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
       <TicketCtx.Provider value={tickets}>
         <div className={`app ${desk ? "with-desk" : ""}`}>
           <Sidebar tasks={tasks} route={route} go={go} unread={unread} bot={state?.bot ?? null} live={live} theme={theme} toggleTheme={toggleTheme}
-            onPause={onPause} onSignOut={onSignOut} onNewTicket={() => setModal({})} presence={presence} needs={counts.needs} working={counts.working} />
+            onPause={onPause} onNewTicket={() => setModal({})} presence={presence} needs={counts.needs} working={counts.working} />
           <main className="main" id="main">
             <div className="ambient" aria-hidden><Ring size={720} display={1100} ticks={170} alpha={0.2} lw={0.95} ambient /></div>
             <header className="top">

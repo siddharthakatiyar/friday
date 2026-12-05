@@ -313,29 +313,28 @@ toggles the theme, `Esc` closes whatever is open.
 database (`chat_log`), so it survives reloads and restarts. Telegram and Slack are unchanged and stay selectable; with another adapter `/ui/` still shows
 and controls tasks, the chat is simply not served.
 
-**Open it.** `uv run python -m friday ui --open` (or `friday ui` if the console script is installed) prints a one-time login link such as
-`http://127.0.0.1:47821/ui/#t=...` (`--open` also opens it). It is valid once, for five minutes, and signs that browser in for 30 days
-(a session token the page keeps in its own origin's `localStorage`, never a cookie). There is nothing else to do: open the link, and the UI is
-at `http://127.0.0.1:<port>/ui/` from then on (bookmark it; no new link until you sign out, 30 days pass, or sessions are revoked).
+**Open it.** Go to `http://127.0.0.1:47821/ui/` (your `WORKBOT_PORTAL_PORT`; `GET /` redirects there), or run
+`uv run python -m friday ui --open` (`friday ui` if the console script is installed), which prints that address and opens it. Bookmark it.
 
-**Revoking sessions.** Sign out in the UI (ends that session and closes its open event streams at once). To end **every** session, rotate the
-signing key: delete `state/portal.token` and restart the bot (a new key is created on start). Sessions and login links are bound to the key
-generation (a fingerprint of the token), so after a rotation all of them stop working, open streams included, and the next `friday ui` link
-signs you in again. Login links are single use even across restarts (redemptions are stored in SQLite, `web_tickets`).
+**There is no login.** This is the single-user build, so the page opens straight into the conversation: no link, no sign-in screen, no session
+token, no sign-out. **Any process on this Mac can reach it** (it is `127.0.0.1` only, so nothing off the machine can), and whatever reaches it can
+message the bot as you, create Jira tickets after the confirm step, upload files and stop or start tasks. Sign-in returns with multi-user support
+(OIDC); it will replace the single function `WebUI.authenticate`, and nothing else has to change.
 
-**Security.** Loopback only, with the portal's `Host` check against DNS rebinding. **Why not a cookie:** browsers scope cookies by host and
-ignore the port (RFC 6265 §8.5), so a session cookie from `127.0.0.1:47821` would be sent to every other service on `127.0.0.1` (dev servers,
-other tools). The session token lives in `localStorage`, which is per origin including the port, and goes out only as `Authorization: Bearer` on
-this origin's own requests, so nothing else on the machine ever sees it (and there is no CSRF to defend against; a browser-sent `Origin` must
-still be this server). Attachments are fetched the same way and shown from blob URLs; the event stream is a `fetch` stream, not `EventSource`,
-for the same reason. Every `/api/web/*` call except login needs the token. An open event stream is tied to its session: it ends on sign-out,
-expiry or key rotation (checked every few seconds), and a client that stops reading is dropped after a timeout. Uploads are authenticated
-before a byte is read, are capped by `FRIDAY_MAX_DOC_MB`, and are stored under generated names (`state/web/files`), checked by content (images
-by their magic bytes, voice notes by webm/ogg/mp4/wav/mp3 headers; anything else is refused) and served back only as inline images or as
-downloads under `CSP: sandbox`. Staged files nobody used are swept hourly, and files in the chat history are deleted
-`[chat.web] attachment_retention_days` (default 90, `0` = keep) after their message; the text stays. The page itself runs under a strict CSP (no inline script, no CDN, nothing
-external). **Trade-off:** the token is readable by any JavaScript that runs on this origin, including any other page served from the same
-port; an `HttpOnly` cookie would have prevented that, at the cost of the cross-service leak above. The CSP is what keeps foreign script out. All sign-in decisions go through one function, `WebUI.authenticate`, so multi-user sign-in (OIDC) replaces that single function later.
+**What protects it without a login.** The aim is that a *web page* (another tab, a dev server, an ad) cannot drive it through your browser:
+- the listener binds `127.0.0.1` only, and the portal's `Host` check (DNS rebinding) runs first;
+- every `/api/web/*` request must come from this origin: a browser-sent `Origin` must be exactly this server (`http://<Host>`), and
+  `Sec-Fetch-Site`, when sent, must be `same-origin` or `none`;
+- every POST and the event stream also need the custom header `X-Friday: 1`, which the UI always sends and which a cross-origin page cannot add
+  without a CORS preflight (this server never grants one); JSON bodies must be `Content-Type: application/json`, so they cannot be a "simple" form post.
+
+Not covered, on purpose: a local program (a malicious npm script, another user's process on a shared Mac) can send those headers itself.
+Attachments are fetched with the header and shown from blob URLs; the event stream is a `fetch` stream, not `EventSource` (which cannot send the
+header). Uploads are checked (origin and header) before a byte is read, are capped by `FRIDAY_MAX_DOC_MB`, and are stored under generated names
+(`state/web/files`), checked by content (images by their magic bytes, voice notes by webm/ogg/mp4/wav/mp3 headers; anything else is refused) and
+served back only as inline images or as downloads under `CSP: sandbox`. Staged files nobody used are swept hourly, and files in the chat history
+are deleted `[chat.web] attachment_retention_days` (default 90, `0` = keep) after their message; the text stays. The page itself runs under a
+strict CSP (no inline script, no CDN, nothing external). An old `state/portal.token` file is no longer read or written; delete it if you like.
 
 **Develop it.** The source is in `web/` (React, Vite, TypeScript, exact-pinned dependencies, `package-lock.json` committed). The build output in
 `friday/web/static/` **is committed**, so the bot runs without node:
@@ -346,7 +345,7 @@ npm ci            # once
 npm test          # vitest: markdown escaping, task grouping, the history/live-event race, the SSE client
 npm run build     # type-checks, then rebuilds ../friday/web/static (commit the result)
 npm run dev       # Vite dev server on :5173, proxying /api to the bot on :47821
-uv run python scripts/web_demo.py   # a throwaway bot with seeded tasks and a toy responder; prints a login link
+uv run python scripts/web_demo.py   # a throwaway bot with seeded tasks and a toy responder; prints the address (no login)
 ```
 
 ## Safety model

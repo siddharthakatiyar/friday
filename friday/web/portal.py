@@ -1,8 +1,8 @@
 """Local web portal, started inside the bot process: the HTTP server on 127.0.0.1 behind the browser UI of the `web` chat adapter.
 
-  GET  /ui/  and  /api/web/*   the browser app (friday/web/webui.py): bearer session token (not a cookie: cookies ignore ports), SSE stream
+  GET  /ui/  and  /api/web/*   the browser app (friday/web/webui.py): no login, same-origin + custom-header checks, SSE stream
   GET  /  and  /index.html     302 -> /ui/ (the old dashboard, /jira and /trace pages and their /api endpoints were removed: they answer 404)
-state/portal.token is the signing key of web UI sessions and login tickets (created on first start, mode 0600).
+There is no login (single-user, loopback only); the web UI's own checks are in friday/web/webui.py.
 Plain asyncio streams with a tiny HTTP/1.1 handler: no dependencies, loopback only, Host header checked (DNS rebinding)."""
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import json
 import logging
 import os
 import re
-import secrets
 import time
 from pathlib import Path
 from typing import Any
@@ -21,7 +20,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 from friday import attach
 from friday import claudetrace as trace
 from friday import config
-from friday.config import PORTAL_PORT, PORTAL_TOKEN_PATH, short
+from friday.config import PORTAL_PORT, short
 
 log = logging.getLogger("workbot")
 
@@ -59,22 +58,6 @@ def eta_text(percent: int | None, active_ms: int) -> str:
     if rem is None:
         return "—"
     return f"~{fmt_ms(rem)} left (at {percent}% after {fmt_ms(active_ms)})"
-
-
-def load_token(path: Path = PORTAL_TOKEN_PATH) -> str:
-    """The bearer token for write endpoints; created (0600, 32 random bytes hex) on first use."""
-    try:
-        tok = path.read_text().strip()
-        if tok:
-            return tok
-    except FileNotFoundError:
-        pass
-    tok = secrets.token_hex(32)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(tok + "\n")
-    os.chmod(path, 0o600)
-    return tok
 
 
 # ───────────── state snapshot ─────────────
@@ -159,18 +142,15 @@ def bot_state_label(bot: Any) -> str:
 # ───────────── HTTP server ─────────────
 
 class Portal:
-    def __init__(self, bot: Any, port: int | None = None, token_path: Path | None = None, host: str = "127.0.0.1") -> None:
+    def __init__(self, bot: Any, port: int | None = None, host: str = "127.0.0.1") -> None:
         self.bot, self.host = bot, host
         self.want_port = PORTAL_PORT if port is None else port
-        self.token_path = token_path or PORTAL_TOKEN_PATH
-        self.token = ""
         self.server: asyncio.AbstractServer | None = None
         self.port = 0
         from friday.web import webui              # late: webui imports this module
         self.webui = webui.WebUI(self)
 
     async def start(self) -> None:
-        self.token = load_token(self.token_path)
         try:
             self.server = await asyncio.start_server(self._client, self.host, self.want_port, limit=1 << 16)
         except OSError as e:
@@ -301,7 +281,7 @@ class Portal:
         return host in ("127.0.0.1", "localhost", "::1")
 
     def task_url(self, tid: str) -> str:
-        """Where the web UI shows a task. No token in it: a browser that is signed in just opens it, any other shows the sign-in."""
+        """Where the web UI shows a task. Nothing secret in it: there is no login."""
         return f"http://127.0.0.1:{self.port}/ui/#/task/{quote(tid, safe='')}"
 
     async def route(self, method: str, target: str, headers: dict[str, str], body: bytes) -> bytes:

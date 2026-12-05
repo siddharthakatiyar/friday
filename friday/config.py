@@ -96,7 +96,6 @@ SLACK_APP_TOKEN = os.environ.get("WORKBOT_SLACK_APP_TOKEN", "")                #
 SLACK_OWNER = _S.chat.slack.owner_id                                           # the owner's Slack user ID; unset = look up SLACK_OWNER_NAME
 SLACK_TARGET = _S.chat.slack.handoff_target                                    # "channel" (default) | "dm" (DM the reviewer)
 SLACK_CUSTOM_NAME = _S.chat.slack.custom_name
-PORTAL_TOKEN_PATH = STATE_DIR / "portal.token"                                # bearer token for the portal's write endpoints
 
 # priorities (higher runs first)
 PRIO_SHIP = 100

@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, authRefused, setOnAuthLost } from "./api";
+import { api } from "./api";
 import { ChatLog } from "./chatlog";
 import { ChatView } from "./ChatView";
 import { HistorySync } from "./historysync";
-import { Login, ticketFrom } from "./Login";
-import { clearToken, getToken, setToken } from "./session";
-import { signOut as runSignOut } from "./signout";
 import { startStream } from "./sse";
 import { Shell } from "./Shell";
 import { TaskView } from "./TaskView";
@@ -22,7 +19,7 @@ const THINK_MS = 7000;
 
 export function App() {
   const [me, setMe] = useState<Me | null>(null);
-  const [authError, setAuthError] = useState("");
+  const [bootError, setBootError] = useState("");
   const [booting, setBooting] = useState(true);
   const [route, setRoute] = useState<Route>(parseRoute);
   const [state, setState] = useState<State | null>(null);
@@ -50,20 +47,14 @@ export function App() {
   useEffect(() => { document.documentElement.dataset.theme = effTheme; }, [effTheme]);
   const toggleTheme = () => { const n = effTheme === "dark" ? "light" : "dark"; setTheme(n); try { localStorage.setItem("friday.theme", n); } catch { /* private mode */ } };
 
-  // sign-in: a login link's fragment, or the session token kept from an earlier visit
+  // No sign-in on this single-user build: the page opens straight into the conversation. Only "who am I and what are the limits" is fetched first.
   const boot = useCallback(async () => {
+    setBooting(true);
     try {
-      const t = ticketFrom(location.hash);
-      if (t) {
-        history.replaceState(null, "", "/ui/#/chat");       // the ticket leaves the address bar (and history) before it is redeemed
-        try { setToken((await api.login(t)).token); } catch (e) { setAuthError(e instanceof ApiError ? e.message : errText(e)); }
-        setRoute({ kind: "chat" });
-      }
-      if (!getToken()) throw new ApiError(401, "signed out");
+      setBootError("");
       setMe(await api.me());
     } catch (e) {
-      if (!(e instanceof ApiError && e.status === 401)) setAuthError(errText(e));
-      else clearToken();
+      setBootError(errText(e));
       setMe(null);
     } finally { setBooting(false); }
   }, []);
@@ -78,36 +69,20 @@ export function App() {
   useEffect(() => { if (route.kind === "chat") setUnread(0); }, [route, messages.length]);
 
   const sync = useRef<HistorySync | null>(null);
-  const signingOut = useRef(false);
   const loadOlder = useCallback(async () => { await sync.current?.older(); }, []);
 
-  // The server refused the session (signed out elsewhere, expired, key rotated): back to the sign-in page. Only ever for the CURRENT session:
-  // api.ts and sse.ts tag every request with the token generation it was sent under and call this only if that is still the current one.
-  const authLost = useCallback(() => {
-    sync.current?.stop();
-    sync.current = null;
-    clearToken();
-    setMe(null);
-    setState(null);
-    setMessages([]);
-    setCatchingUp(false);
-    setLive(false);
-  }, []);
-  useEffect(() => { setOnAuthLost(authLost); }, [authLost]);
-
-  // The chat: one HistorySync per session owns the history requests and the ONE event stream (chat changes, typing, task changes). It shows a
-  // snapshot plus every later change in the server's rev order, detects a gap by rev and catches up with a fresh snapshot and a replay from
-  // the server's database (historysync.ts, chatlog.ts).
+  // The chat: one HistorySync owns the history requests and the ONE event stream (chat changes, typing, task changes). It shows a snapshot plus
+  // every later change in the server's rev order, detects a gap by rev and catches up with a fresh snapshot and a replay from the server's
+  // database (historysync.ts, chatlog.ts).
   useEffect(() => {
     if (!me) return;
-    signingOut.current = false;
     const chat = new ChatLog();
     let dead = false;
     const hs = (sync.current = new HistorySync({
       log: chat,
       fetchHistory: (before, signal) => api.history(before, signal),
       openStream: (hooks) => startStream({
-        url: "/api/web/events", token: getToken, since: hooks.since, onAuthLost: authRefused,
+        url: "/api/web/events", since: hooks.since, onForbidden: hooks.onForbidden,
         onOpen: hooks.onOpen, onDrop: hooks.onDrop, onEvent: hooks.onEvent,
       }),
       after: (fn, ms) => { const t = window.setTimeout(fn, ms); return () => window.clearTimeout(t); },
@@ -149,20 +124,23 @@ export function App() {
   async function pause() {
     try { const r = await api.act(state?.bot.paused ? "unpause" : "pause"); notify(r.message); } catch (e) { notify(errText(e), "error"); }
   }
-  function signOut() {
-    return runSignOut(signingOut, {
-      stopSync: () => { sync.current?.stop(); sync.current = null; setLive(false); },   // before the logout request settles (signout.ts)
-      logout: api.logout,
-      done: authLost,
-    });
-  }
 
   if (booting) return <div className="boot">Getting my bearings…</div>;
-  if (!me) return <><Login onDone={() => void boot()} initialError={authError} /><Toasts items={toasts} /></>;
+  if (!me) {
+    return (
+      <div className="boot" role="alert">
+        <div>
+          <p>I couldn’t reach the bot. Is it running?</p>
+          {bootError && <p className="quiet">{bootError}</p>}
+          <button type="button" className="btn" onClick={() => void boot()}>Try again</button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <NotifyCtx.Provider value={notify}>
-      <Shell me={me} state={state} route={route} go={go} unread={unread} live={live} thinking={thinking} theme={effTheme} toggleTheme={toggleTheme} notify={notify} onPause={() => void pause()} onSignOut={() => void signOut()}>
+      <Shell me={me} state={state} route={route} go={go} unread={unread} live={live} thinking={thinking} theme={effTheme} toggleTheme={toggleTheme} notify={notify} onPause={() => void pause()}>
         {route.kind === "chat" || (!task && !state) ? (
           <ChatView messages={messages} hasMore={more && !catchingUp} catchingUp={catchingUp} loadOlder={loadOlder} thinking={thinking} enabled={me.chat} maxUpload={me.max_upload} />
         ) : task ? (

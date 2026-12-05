@@ -107,7 +107,7 @@ api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x
 # timeout_seconds = 120
 
 [chat]
-adapter = "telegram"          # telegram | slack | web (friday/chat/registry.py). web = the browser UI at http://127.0.0.1:<portal_port>/ui/ (run `friday ui`; `/` redirects to `/ui/`)
+adapter = "telegram"          # telegram | slack | web (friday/chat/registry.py). web = the browser UI at http://127.0.0.1:<portal_port>/ui/ (`friday ui --open` opens it; no login, loopback only; `/` redirects to `/ui/`)
 
 [chat.telegram]
 chat_id = 123456789           # your numeric Telegram user id; the only chat served (0 = unset)

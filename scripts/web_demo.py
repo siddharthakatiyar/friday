@@ -3,7 +3,7 @@
 
     uv run python scripts/web_demo.py [--port 47900]
 
-Prints a one-time login link. Used for development and for the screenshots in the docs. The toy responder echoes what you type, answers
+Prints the address of the UI (there is no login). Used for development and for the screenshots in the docs. The toy responder echoes what you type, answers
 "buttons" with a card, and edits the card when you tap a button, so the whole adapter loop can be tried in a browser.
 
 Jira is faked end to end: `twg` is replaced by an in-process fake that serves ABC-101..ABC-105 and answers "create ticket" by printing
@@ -30,7 +30,7 @@ from friday import bot as botmod  # noqa: E402
 from friday import config, jira  # noqa: E402
 from friday.chat.webchat import WebChat  # noqa: E402
 from friday.db import CHAT_ID_BASE, Store  # noqa: E402
-from friday.web import portal, webui  # noqa: E402
+from friday.web import portal  # noqa: E402
 
 
 def png(w: int, h: int, rgb: tuple[int, int, int]) -> bytes:
@@ -271,9 +271,9 @@ async def main() -> None:
                 await b.tg.typing()
                 await asyncio.sleep(3)
         asyncio.get_running_loop().create_task(typing_loop())
-    p = portal.Portal(b, port=args.port, token_path=tmp / "portal.token")
+    p = portal.Portal(b, port=args.port)
     await p.start()
-    print(f"http://127.0.0.1:{p.port}/ui/#t={webui.mint_ticket(p.token)}", flush=True)
+    print(f"http://127.0.0.1:{p.port}/ui/", flush=True)
     await responder(b)
 
 

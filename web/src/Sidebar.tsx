@@ -17,7 +17,6 @@ interface Props {
   theme: string;
   toggleTheme: () => void;
   onPause: () => void;
-  onSignOut: () => void;
   onNewTicket: () => void;
   presence: PresenceState;
   needs: number;
@@ -40,7 +39,7 @@ function Indicator({ t }: { t: Task }) {
   return <svg className="ind done" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" opacity=".35" /><path d="m6.2 9.2 2 2 3.8-4" strokeLinecap="round" strokeLinejoin="round" /></svg>;
 }
 
-export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleTheme, onPause, onSignOut, onNewTicket, presence, needs, working }: Props) {
+export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleTheme, onPause, onNewTicket, presence, needs, working }: Props) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(load);
   const nav = useRef<HTMLElement>(null);
@@ -124,7 +123,6 @@ export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleThem
         <div className="conn" title={live ? "Connected" : "Reconnecting…"}><i className={live ? "on" : "off"} />{live ? "connected" : "reconnecting…"}{bot && <span className="spend">· ${bot.spend_today.toFixed(2)} today</span>}</div>
         <button type="button" className="ibtn" onClick={onPause} title={bot?.paused ? "Resume me" : "Pause me (nothing new starts)"} aria-label={bot?.paused ? "Resume the bot" : "Pause the bot"}><Icon name={bot?.paused ? "play" : "pause"} size={15} /></button>
         <button type="button" className="ibtn" onClick={toggleTheme} title="Toggle theme (T)" aria-label="Toggle theme"><Icon name={theme === "dark" ? "sun" : "moon"} size={16} /></button>
-        <button type="button" className="ibtn signout" onClick={onSignOut} title="Sign out" aria-label="Sign out"><Icon name="user" size={15} /></button>
       </footer>
     </aside>
   );

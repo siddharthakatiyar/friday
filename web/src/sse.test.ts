@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { clearToken, setToken, tokenGen } from "./session";
 import { SseParser, startStream, type SseEvent } from "./sse";
 
 const frame = (id: string | null, event: string, data: unknown) => `${id ? `id: ${id}\n` : ""}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -28,54 +27,40 @@ const res = (status: number, chunks: string[] = []) => new Response(status === 2
 const tick = () => new Promise((r) => setTimeout(r, 5));
 
 describe("startStream", () => {
-  it("sends the bearer token, asks since() before every connect (?since_rev=), and stops on signout", async () => {
-    const calls: { url: string; headers: Record<string, string> }[] = [];
+  it("sends X-Friday and no credentials, and asks since() before every connect (?since_rev=)", async () => {
+    const calls: { url: string; init: RequestInit }[] = [];
     const seen: string[] = [];
-    let authLost = 0;
     let cursor: number | undefined = undefined;
     const replies = [
       res(200, [frame("6", "message", { id: 6 })]),
-      res(200, [frame("7", "message", { id: 7 }), frame(null, "signout", {})]),
+      res(200, [frame("7", "message", { id: 7 })]),
     ];
-    startStream({
-      url: "/api/web/events", token: () => "tok", since: () => cursor, retryMs: 1,
-      onEvent: (e) => { seen.push(e.id ?? ""); cursor = Number(e.id); }, onAuthLost: () => { authLost++; },
-      fetchImpl: (async (u: string, init: RequestInit) => { calls.push({ url: u, headers: init.headers as Record<string, string> }); return replies.shift()!; }) as typeof fetch,
+    const s = startStream({
+      url: "/api/web/events", since: () => cursor, retryMs: 1,
+      onEvent: (e) => { seen.push(e.id ?? ""); cursor = Number(e.id); },
+      fetchImpl: (async (u: string, init: RequestInit) => { calls.push({ url: u, init }); return replies.shift() ?? new Response(bodyOf([], true), { status: 200 }); }) as typeof fetch,
     });
     await tick(); await tick(); await tick();
-    expect(calls[0]).toMatchObject({ url: "/api/web/events", headers: { Authorization: "Bearer tok" } });   // nothing to resume from yet
+    s.stop();
+    expect(calls[0].url).toBe("/api/web/events");                      // nothing to resume from yet
+    expect(calls[0].init.headers).toMatchObject({ "X-Friday": "1" });
+    expect(calls[0].init.headers).not.toHaveProperty("Authorization");
+    expect(calls[0].init.credentials).toBe("omit");
     expect(calls[1].url).toBe("/api/web/events?since_rev=6");          // asked again on the reconnect
     expect(seen).toEqual(["6", "7"]);
-    expect(authLost).toBe(1);
-    expect(calls).toHaveLength(2);                                     // signout ends it: no third attempt
   });
 
-  it("a 401 reports the token generation the stream connected under, so a late refusal cannot end a newer session", async () => {
-    let release!: (r: Response) => void;
-    const lost: number[] = [];
-    setToken("old");
-    const g = tokenGen();
-    startStream({ url: "/e", token: () => "old", retryMs: 1, onEvent: () => undefined, onAuthLost: (gen) => { lost.push(gen); },
-      fetchImpl: (() => new Promise<Response>((r) => { release = r; })) as typeof fetch });
-    await tick();
-    clearToken(); setToken("new");                                     // signed out and in again while the request was on its way
-    release(res(401));
-    await tick();
-    expect(lost).toEqual([g]);
-    expect(lost[0]).not.toBe(tokenGen());
-  });
-
-  it("a 401 ends the stream and reports the lost session instead of retrying", async () => {
-    let n = 0, lost = 0;
-    startStream({ url: "/e", token: () => "t", retryMs: 1, onEvent: () => undefined, onAuthLost: () => { lost++; },
-      fetchImpl: (async () => { n++; return res(401); }) as typeof fetch });
-    await tick(); await tick();
-    expect([n, lost]).toEqual([1, 1]);
+  it("a 403 (refused by the origin checks) ends the stream and reports it instead of retrying", async () => {
+    let n = 0, forbidden = 0;
+    startStream({ url: "/e", retryMs: 1, onEvent: () => undefined, onForbidden: () => { forbidden++; },
+      fetchImpl: (async () => { n++; return res(403); }) as typeof fetch });
+    await tick(); await tick(); await tick();
+    expect([n, forbidden]).toEqual([1, 1]);
   });
 
   it("stop() ends a connected stream", async () => {
     let calls = 0;
-    const s = startStream({ url: "/e", token: () => "t", retryMs: 1, onEvent: () => undefined, onAuthLost: () => undefined,
+    const s = startStream({ url: "/e", retryMs: 1, onEvent: () => undefined,
       fetchImpl: (async () => { calls++; return new Response(bodyOf([], true), { status: 200 }); }) as typeof fetch });
     await tick();
     s.stop();

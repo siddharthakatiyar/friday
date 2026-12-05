@@ -1,8 +1,6 @@
 """The browser UI of the `web` chat adapter, served by the portal on the same loopback port.
 
   GET  /ui/                     the app (React build in friday/web/static; no CDN, works offline)
-  POST /api/web/login           {ticket}    trade a one-time login link ticket for a session token (returned in the body, never a cookie)
-  POST /api/web/logout
   GET  /api/web/me              who am I + limits
   GET  /api/web/events?since_rev=N   Server-Sent Events: chat messages and edits (event id = their rev), typing, task changes
   GET  /api/web/state           tasks (light rows) and what needs the owner
@@ -16,16 +14,19 @@
   POST /api/web/create-ticket {confirm: true, fields, task?}   create the reviewed ticket in Jira (explicit confirm, audited, serialized, no double-clicks)
   POST /api/web/upload?name=&mime=&caption=&reply_to=   raw body = the file;  /api/web/audio?mime=   raw body = a voice note
 
-Why a header token and not a cookie: browsers scope cookies by host, not by port (RFC 6265 §8.5), so a session cookie set by
-http://127.0.0.1:47821 would be sent to every other service on 127.0.0.1 (dev servers, other tools). The session token lives in the page's
-`localStorage` instead, which is per origin (scheme, host AND port), and goes out only as `Authorization: Bearer <token>` on this origin's own
-requests. Nothing is attached automatically, so there is also no CSRF to defend against; a browser-sent `Origin` must still be this server.
-The event stream is a `fetch` stream (EventSource cannot send headers), so it authenticates the same way.
+THERE IS NO LOGIN. This is the single-user build: the listener is bound to 127.0.0.1 and any process on this Mac can reach it, so anything that
+can open a socket here can message the bot as the owner, create Jira tickets and upload files. Sign-in comes back with multi-user support
+(OIDC), as a replacement of `WebUI.authenticate`. What protects it today is what stops a *web page* (another tab, a dev server, an ad) from
+driving it through the owner's browser:
 
-Every /api/web/* call except login needs the bearer token. The Host check (DNS rebinding) is the portal's and runs first. A session is
-bound to the portal signing key generation (a fingerprint of state/portal.token): rotate the key and every session, ticket and open event
-stream stops working. Open streams are tied to their session and end on sign-out, expiry or revocation. Authentication lives in
-`WebUI.authenticate` and nowhere else, so a multi-user sign-in (OIDC) replaces that one function later.
+  * the portal's Host check (DNS rebinding) runs first, and the listener never binds anything but loopback;
+  * every /api/web/* request must come from this origin: `Origin`, when sent, must be exactly `http://<Host>`, and `Sec-Fetch-Site`, when sent,
+    must be `same-origin` or `none`;
+  * every POST and the event stream also need the custom header `X-Friday: 1`, which the UI always sends and which a cross-origin page cannot
+    add without a CORS preflight (this server never grants one); JSON bodies must be `Content-Type: application/json`, so they cannot be a
+    "simple" cross-site form post either.
+
+The event stream is a `fetch` stream (EventSource cannot send the header).
 
 History sync is server-authoritative (db.Store's chat_log section): every message has a durable `seq` (its id, the page key: before_seq) and
 the `rev` of its latest change; every change has a durable, gap-free `rev`. /history answers rows + `head_rev`, read before the rows, so the
@@ -41,13 +42,10 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
-import hashlib
-import hmac
 import json
 import logging
 import mimetypes
 import re
-import secrets
 import time
 from pathlib import Path
 from typing import Any
@@ -62,8 +60,6 @@ from friday.web.hub import hub_of
 
 log = logging.getLogger("workbot")
 
-SESSION_TTL = 30 * 86400
-TICKET_TTL = 300
 STATIC = Path(__file__).resolve().parent / "static"
 UPLOAD_PATHS = ("/api/web/upload", "/api/web/audio")
 STOP_GRACE = 1.0                  # on shutdown, how long open streams get to say goodbye before their connections are cut
@@ -72,9 +68,9 @@ STOP_POLL = 0.02
 REPLAY_MAX = 1000                   # a tab further behind than this many changes gets `resync` (one snapshot is cheaper than the replay)
 DRAIN_TIMEOUT = 10.0                # a client that cannot take what we write within this long is dropped (it reconnects and resumes)
 REPLAY_CHUNK = 50                   # events written per drain while replaying a backlog
-CHECK_EVERY = 5.0                   # an open stream re-checks its session this often (and on the sign-out signal)
+CHECK_EVERY = 5.0                   # an open stream wakes this often to notice a closed tab and to send a ping when idle
 PING_EVERY = 15.0
-SWEEP_EVERY = 3600.0                # orphan uploads, expired attachments, expired sessions
+SWEEP_EVERY = 3600.0                # orphan uploads, expired attachments
 WATCH_EVERY = 2.0                   # seconds between task-change checks while a tab is connected (server side; the tabs do not poll)
 SETTLED_DAYS = 30
 SETTLED_MAX = 80
@@ -83,6 +79,7 @@ AUDIT_MAX = 200                     # entries kept in the store's `web:audit` li
 DRAFT_TIMEOUT = 75.0
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; "
        "media-src 'self' blob:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+UI_HEADER = "x-friday"               # the custom request header every POST and the event stream must carry (value "1")
 HARDEN = f"Content-Security-Policy: {CSP}\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
 WEB_ADAPTER_API = ("feed_text", "feed_file", "feed_click", "stage_upload", "file_path", "sweep")     # what makes an adapter "the web one"
 INLINE_MIME = {"image/png", "image/jpeg", "image/gif", "image/webp", "audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav"}
@@ -90,46 +87,12 @@ CTYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".
           ".png": "image/png", ".ico": "image/x-icon", ".woff2": "font/woff2", ".txt": "text/plain"}
 
 
-# ───────────── login tickets (what `friday ui` prints) ─────────────
-
-def mint_ticket(portal_token: str, now: float | None = None, ttl: int = TICKET_TTL) -> str:
-    """`nonce.expiry.signature`, signed with the portal token (state/portal.token, mode 0600). Valid once, for `ttl` seconds."""
-    nonce, exp = secrets.token_hex(16), int((now or time.time()) + ttl)
-    return f"{nonce}.{exp}.{_sign(portal_token, nonce, exp)}"
-
-
-def _sign(portal_token: str, nonce: str, exp: int) -> str:
-    return hmac.new(portal_token.encode(), f"workbot-web-login-v1:{nonce}.{exp}".encode(), hashlib.sha256).hexdigest()
-
-
-def parse_ticket(portal_token: str, ticket: str, now: float | None = None) -> tuple[str, int] | None:
-    """(nonce, expiry) of a well-signed, unexpired ticket, else None."""
-    try:
-        nonce, exp_s, sig = (ticket or "").split(".")
-        exp = int(exp_s)
-    except ValueError:
-        return None
-    if not re.fullmatch(r"[0-9a-f]{32}", nonce) or not portal_token:
-        return None
-    if not hmac.compare_digest(sig, _sign(portal_token, nonce, exp)) or exp < (now or time.time()):
-        return None
-    return nonce, exp
-
-
-def keygen_of(portal_token: str) -> str:
-    """The signing-key generation: a fingerprint of the portal token. Sessions carry it, so replacing the key (delete state/portal.token, restart)
-    revokes every session. One-way, so the stored value reveals nothing about the key."""
-    return hashlib.sha256(b"workbot-web-keygen-v1:" + (portal_token or "").encode()).hexdigest()[:16]
-
-
 def cli(argv: list[str]) -> int:
-    """`friday ui [--open]`: print (and optionally open) a one-time login link for the running bot's web UI."""
+    """`friday ui [--open]`: print (and optionally open) the web UI's address. There is no login: the page opens directly."""
     import subprocess
     import sys
-    tok = portal.load_token(config.PORTAL_TOKEN_PATH)
-    url = f"http://127.0.0.1:{config.PORTAL_PORT}/ui/#t={mint_ticket(tok)}"
+    url = f"http://127.0.0.1:{config.PORTAL_PORT}/ui/"
     print(url)
-    print(f"One-time link, valid {TICKET_TTL // 60} minutes, for this Mac only. Open it in your browser; it signs this browser in for 30 days (until you sign out or rotate state/portal.token).", file=sys.stderr)
     if "--open" in argv:
         subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", url], check=False)
     return 0
@@ -236,10 +199,10 @@ def task_detail(bot: Any, row: Any) -> dict:
 # ───────────── the streaming response ─────────────
 
 class EventStream:
-    """An open Server-Sent Events response, bound to the session that opened it. Portal._client calls `stream` instead of writing a finished body."""
+    """An open Server-Sent Events response. Portal._client calls `stream` instead of writing a finished body."""
 
-    def __init__(self, ui: "WebUI", sub: Any, backlog: list[dict], first: dict, sid: str = "", rev: int | None = None) -> None:
-        self.ui, self.sub, self.backlog, self.first, self.sid = ui, sub, backlog, first, sid
+    def __init__(self, ui: "WebUI", sub: Any, backlog: list[dict], first: dict, rev: int | None = None) -> None:
+        self.ui, self.sub, self.backlog, self.first = ui, sub, backlog, first
         self.rev = rev                                        # the newest chat change this tab has been sent (live ones at or below it are duplicates)
         self.writer: Any = None
         self.done = asyncio.Event()                           # the handler has finished
@@ -252,7 +215,7 @@ class EventStream:
         return f"{head}event: {ev['event']}\ndata: {json.dumps(ev['data'], ensure_ascii=False)}\n\n".encode()
 
     def close(self) -> None:
-        """End the response (sign-out, revocation, or the portal stopping): wake the loop with a marker."""
+        """End the response (the portal stopping): wake the loop with a marker."""
         self.sub.dead = True
         try:
             self.sub.q.put_nowait(None)
@@ -301,20 +264,20 @@ class EventStream:
                           f"X-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: close\r\n{HARDEN}\r\nretry: 2000\n\n").encode())
             frames = [*self.backlog, self.first]
             for i in range(0, len(frames), REPLAY_CHUNK):       # chunked, so a long backlog never sits unsent in the write buffer
-                if gone.done() or self.sub.dead or not self.ui.session_ok(self.sid):
+                if gone.done() or self.sub.dead:
                     break
                 for ev in frames[i:i + REPLAY_CHUNK]:
-                    if self.sub.dead or not self.ui.session_ok(self.sid):     # re-checked per frame: the session may end mid-replay
+                    if self.sub.dead:     # re-checked per frame: the portal may be stopping mid-replay
                         break
                     writer.write(self.frame(ev))
                 await self._flush(writer)
             last = time.monotonic()
-            while not gone.done() and not self.sub.dead and self.ui.session_ok(self.sid):
+            while not gone.done() and not self.sub.dead:
                 getter = asyncio.ensure_future(self.sub.q.get())
                 done, _ = await asyncio.wait({getter, gone}, timeout=CHECK_EVERY, return_when=asyncio.FIRST_COMPLETED)
                 if getter in done:
                     ev = getter.result()
-                    if ev is None or self.sub.dead or not self.ui.session_ok(self.sid):     # the session may have ended while we waited
+                    if ev is None or self.sub.dead:     # closed while we waited
                         break
                     rev = ev.get("rev")
                     if rev is None or self.rev is None or rev > self.rev:                # a change the replay already carried is not sent twice
@@ -329,9 +292,6 @@ class EventStream:
                     if time.monotonic() - last >= PING_EVERY:
                         writer.write(b": ping\n\n")
                         last = time.monotonic()
-                await self._flush(writer)
-            if not gone.done() and not self.ui.session_ok(self.sid):     # signed out, expired or revoked: tell the tab, then end
-                writer.write(self.frame({"event": "signout", "data": {}}))
                 await self._flush(writer)
         except (ConnectionError, OSError, asyncio.TimeoutError):
             pass
@@ -350,7 +310,6 @@ class WebUI:
     def __init__(self, p: "portal.Portal") -> None:
         self.portal, self.bot = p, p.bot
         self.hub = hub_of(p.bot)
-        self._sessions: dict[str, dict] | None = None
         self._watch: asyncio.Task | None = None
         self._sweeper: asyncio.Task | None = None
         self._last = ""
@@ -360,85 +319,36 @@ class WebUI:
         self._create_lock = asyncio.Lock()
         self._recent_creates: dict[tuple[str, str], float] = {}
 
-    # ── auth: the one place that decides who the caller is ──
-    @property
-    def keygen(self) -> str:
-        return keygen_of(self.portal.token)
-
-    def _load(self) -> dict[str, dict]:
-        """Live sessions only: unexpired AND issued under the current signing key (a rotated key drops them all)."""
-        if self._sessions is None:
-            raw = self.bot.store.kv_json("web:sessions", {}) or {}
-            self._sessions = self._live(raw)
-            if len(self._sessions) != len(raw):
-                self._save()
-        return self._sessions
-
-    def _live(self, raw: dict) -> dict[str, dict]:
-        now, kg = time.time(), self.keygen
-        return {k: v for k, v in raw.items() if isinstance(v, dict) and v.get("exp", 0) > now and v.get("kg") == kg}
-
-    def _save(self) -> None:
-        self.bot.store.kv_set_json("web:sessions", self._load())
-
-    @staticmethod
-    def _bearer(headers: dict[str, str]) -> str:
-        scheme, _, tok = (headers.get("authorization") or "").partition(" ")
-        return tok.strip() if scheme.lower() == "bearer" else ""
-
-    def session_ok(self, sid: str) -> bool:
-        """Is session `sid` still valid right now (not signed out, not expired, still under the current key)? What open streams ask."""
-        s = self._load().get(sid)
-        return bool(s) and s["exp"] > time.time() and s.get("kg") == self.keygen
-
+    # ── who the caller is, and whether this request may be served at all ──
     def authenticate(self, headers: dict[str, str]) -> dict | None:
-        """The signed-in caller as {"user", "sid"}, or None. Today: a session token issued by a one-time login link and sent as
-        `Authorization: Bearer`, and the only user is the owner. Replace this function to sign in with OIDC or per-user accounts; everything
-        else asks only this."""
-        tok = self._bearer(headers)
-        if not tok:
-            return None
-        sid = hashlib.sha256(tok.encode()).hexdigest()
-        return {"user": "owner", "sid": sid} if self.session_ok(sid) else None
+        """The caller as {"user"}, or None for "not signed in". THIS IS THE SEAM: there is no sign-in on this single-user, loopback-only build, so
+        every request that got here (it passed `guard`: loopback Host, same origin, the custom header) is the owner. Multi-user sign-in (OIDC)
+        replaces this one function later; everything else asks only this."""
+        return {"user": "owner"}
 
     @staticmethod
     def origin_ok(headers: dict[str, str]) -> bool:
-        """Belt and braces for a state-changing call: a browser-sent Origin must be this server, and never a cross-site fetch."""
+        """The request comes from this origin: a browser-sent `Origin` must be exactly this server (http://<Host>), and `Sec-Fetch-Site`, when the
+        browser sends it, must be same-origin (or none: the owner typed the address). Other tabs, other sites and a rebinding page fail here."""
         origin = headers.get("origin")
-        if origin and urlsplit(origin).netloc != headers.get("host", ""):
+        if origin is not None and origin != f"http://{headers.get('host', '')}":
             return False
         return headers.get("sec-fetch-site") in (None, "same-origin", "none")
 
-    def login(self, ticket: str) -> str | None:
-        """Redeem a login ticket (once, durably, atomically): the new session token, or None."""
-        got = parse_ticket(self.portal.token, ticket)
-        now = time.time()
-        if not got or not self.bot.store.web_ticket_redeem(got[0], got[1], now):
-            return None
-        tok = secrets.token_urlsafe(32)
-        sessions = self._load()
-        for k in [k for k, v in sessions.items() if v["exp"] < now]:
-            del sessions[k]
-        sessions[hashlib.sha256(tok.encode()).hexdigest()] = {"exp": now + SESSION_TTL, "kg": self.keygen}
-        self._save()
-        return tok
-
-    def revoke(self, sid: str) -> None:
-        """End one session: forget it and close its open event streams at once."""
-        if self._load().pop(sid, None) is not None:
-            self._save()
-        for st in [x for x in self.streams if x.sid == sid]:
-            st.close()
-
-    def precheck(self, method: str, path: str, headers: dict[str, str]) -> bytes | None:
-        """Called before a large upload body is read: refuse the unauthenticated or cross-site ones without buffering anything."""
+    def guard(self, method: str, path: str, headers: dict[str, str]) -> bytes | None:
+        """The safety checks that replace a login, for every /api/web/* request; the refusal, or None. Loopback Host first (DNS rebinding), then
+        same origin, then, for anything that changes state (POST) and for the event stream, the custom header the UI always sends."""
         if not self.portal.host_ok(headers):
             return self.portal._json(403, {"error": "forbidden host"})
-        if self.authenticate(headers) is None:
-            return self.portal._json(401, {"error": "sign in first (run `friday ui`)"})
         if not self.origin_ok(headers):
             return self.portal._json(403, {"error": "cross-site request refused"})
+        if (method == "POST" or path == "/api/web/events") and headers.get(UI_HEADER) != "1":
+            return self.portal._json(403, {"error": "missing X-Friday header"})
         return None
+
+    def precheck(self, method: str, path: str, headers: dict[str, str]) -> bytes | None:
+        """Called before a large upload body is read: refuse the foreign ones without buffering anything."""
+        return self.guard(method, path, headers)
 
     # ── plumbing ──
     @property
@@ -494,22 +404,15 @@ class WebUI:
             if path == "/ui":
                 return self.portal._resp(302, b"", "text/plain", extra="Location: /ui/\r\n")
             return self._static(path)
-        if path == "/api/web/login" and method == "POST":
-            if not self.origin_ok(headers):
-                return self._json(403, {"error": "cross-site request refused"})
-            tok = self.login(str((self._data(body) or {}).get("ticket") or ""))
-            if not tok:
-                return self._json(401, {"error": "this login link is invalid, expired or already used: run `friday ui` again"})
-            return self._json(200, {"ok": True, "token": tok})
+        if (err := self.guard(method, path, headers)) is not None:
+            return err
         sess = self.authenticate(headers)
         if sess is None:
-            return self._json(401, {"error": "sign in first (run `friday ui`)"})
-        if method == "POST" and not self.origin_ok(headers):
-            return self._json(403, {"error": "cross-site request refused"})
+            return self._json(401, {"error": "not allowed"})
         if method == "GET":
             return await self._get(path, q, headers, sess)
         if method == "POST":
-            return await self._post(path, q, body, sess)
+            return await self._post(path, q, body, headers, sess)
         return self._json(405, {"error": "method not allowed"})
 
     @staticmethod
@@ -552,7 +455,7 @@ class WebUI:
                 return self._json(503, {"error": "shutting down"})
             sub, backlog, rev = self.subscribe(arg("since_rev") or headers.get("last-event-id") or "")
             self.ensure_watcher()
-            return EventStream(self, sub, backlog, {"event": "tasks", "data": web_state(bot)}, sess["sid"], rev)
+            return EventStream(self, sub, backlog, {"event": "tasks", "data": web_state(bot)}, rev)
         return self._json(404, {"error": "not found"})
 
     def subscribe(self, raw_since: str) -> tuple[Any, list[dict], int | None]:
@@ -574,13 +477,12 @@ class WebUI:
         return sub, [hello, *({"id": str(c["rev"]), "rev": c["rev"], "event": c["kind"], "data": c["row"]} for c in changes)], head
 
     # ── POST ──
-    async def _post(self, path: str, q: dict, body: bytes, sess: dict) -> bytes:
+    async def _post(self, path: str, q: dict, body: bytes, headers: dict[str, str], sess: dict) -> bytes:
         bot = self.bot
         if path in UPLOAD_PATHS:
             return await self._upload(path, q, body)
-        if path == "/api/web/logout":
-            self.revoke(sess["sid"])
-            return self._json(200, {"ok": True})
+        if (headers.get("content-type") or "").split(";")[0].strip().lower() != "application/json":
+            return self._json(415, {"error": "send JSON (Content-Type: application/json)"})
         data = self._data(body)
         if data is None:
             return self._json(400, {"error": "bad json"})
@@ -772,18 +674,12 @@ class WebUI:
             self._sweeper = asyncio.get_running_loop().create_task(self._sweep_loop())
 
     def sweep_once(self, now: float | None = None) -> int:
-        """Delete uploads nobody used and attachments past their retention, forget expired sessions. Returns the number of files deleted."""
+        """Delete uploads nobody used and attachments past their retention. Returns the number of files deleted."""
         n = 0
         chat = self.chat
         if chat is not None:
             n = chat.sweep(now)
         self.bot.store.chat_prune_changes()
-        sessions = self._load()
-        stale = [k for k, v in sessions.items() if v["exp"] <= (now or time.time())]
-        for k in stale:
-            del sessions[k]
-        if stale:
-            self._save()
         return n
 
     async def _sweep_loop(self) -> None:

@@ -509,7 +509,7 @@ select.in { appearance: none; background-image: linear-gradient(45deg, transpare
 .result .quiet { margin-top: 8px; }
 .result .btns { margin-top: 22px; }
 
-/* ───────── palette, toasts, login ───────── */
+/* ───────── palette, toasts ───────── */
 .pwrap { position: fixed; inset: 0; z-index: 50; display: flex; justify-content: center; align-items: flex-start; padding-top: 13vh; background: var(--scrim); animation: fade-in .18s; }
 .pal { width: min(600px, calc(100vw - 40px)); background: var(--bg-1); border: 1px solid var(--line-3); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; animation: rise .25s cubic-bezier(.2, .8, .2, 1); }
 .pal .pi { display: flex; align-items: center; gap: 11px; padding: 0 16px; height: 52px; border-bottom: 1px solid var(--line); color: var(--text-3); }
@@ -525,20 +525,6 @@ select.in { appearance: none; background-image: linear-gradient(45deg, transpare
 .toast { padding: 11px 18px; border: 1px solid var(--line-3); border-radius: 10px; background: var(--bg-2); box-shadow: var(--shadow); font: italic 400 16px var(--serif); max-width: min(560px, 90vw); animation: rise .3s; }
 .toast.error { border-color: color-mix(in srgb, var(--err) 55%, var(--line)); color: var(--err); }
 
-.login { max-width: 560px; margin: 12vh auto 0; padding: 0 28px; overflow: auto; }
-.login h1 { font: 500 14px var(--mono); letter-spacing: .34em; margin-bottom: 22px; }
-.login p { font: 400 18px/1.55 var(--serif); color: var(--text-2); margin: 0 0 12px; }
-.login p.muted { font-size: 15px; color: var(--text-3); }
-.login label { display: block; margin: 22px 0 8px; font: 500 10px var(--mono); letter-spacing: .2em; text-transform: uppercase; color: var(--text-3); }
-.login pre { margin: 8px 0 14px; padding: 11px 14px; background: var(--code-bg); border-left: 1px solid var(--line-3); border-radius: 0 6px 6px 0; font: 13px var(--mono); }
-.login code { font: 400 .85em var(--mono); background: var(--code-bg); border-radius: 4px; padding: 1px 5px; color: var(--code-ink); }
-.login pre code { background: none; padding: 0; }
-.login .row { display: flex; gap: 8px; }
-.login input { flex: 1; min-width: 0; background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 7px; padding: 9px 12px; font: 13px var(--mono); outline: 0; }
-.login input:focus { border-color: var(--line-3); }
-.login button.primary { height: 38px; padding: 0 16px; border-radius: 6px; background: var(--accent); color: var(--on-accent); font-weight: 500; box-shadow: var(--glow); }
-.login button.primary:disabled { opacity: .45; box-shadow: none; }
-.login .error { color: var(--err); font: italic 400 16px var(--serif); margin-top: 14px; }
 .ghost { color: var(--text-2); }
 
 /* ───────── narrower windows ───────── */
