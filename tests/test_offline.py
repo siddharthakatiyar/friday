@@ -6175,6 +6175,90 @@ def test_chat_slack_enabled_defaults_to_the_adapter():
     assert _load('[chat]\nadapter = "web"\n[chat.slack]\nenabled = true\n').chat.slack.enabled is True
 
 
+def _migrate_env(dotenv: dict, **extra):
+    """A clean environment for the migrate CLI: the tests' env minus everything WORKBOT_*/secret-ish, plus a temp .env."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("WORKBOT_") and k not in ("FRIDAY_CONFIG", "WORKBOT_ENV_FILE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+                                                         "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "HOME_GATEWAY_MACS")}
+    dd = Path(tempfile.mkdtemp(prefix="migrate-"))
+    (dd / ".env").write_text("".join(f"{k}={v}\n" for k, v in dotenv.items()))
+    env.update({"WORKBOT_ENV_FILE": str(dd / ".env"), "FRIDAY_CONFIG": "off"}, **extra)
+    return dd, env
+
+
+@test
+def test_config_migrate_env_derived_excludes_secrets_and_types_values():
+    from friday import config_migrate
+    items = config_migrate.env_derived({
+        "WORKBOT_OWNER_NAME": "Alex", "WORKBOT_QUIT_HOUR": "18", "WORKBOT_PARALLEL": "2",
+        "WORKBOT_SLACK_BOT_TOKEN": "xoxb-secret", "WORKBOT_SLACK_APP_TOKEN": "xapp-secret",
+        "ANTHROPIC_API_KEY": "sk-ant-secret", "DEEPSEEK_API_KEY": "sk-secret",
+        "WORKBOT_GH_ACCOUNTS": "a,b", "WORKBOT_CHAT": "slack", "WORKBOT_SLACK_OWNER": "U1",
+        "WORKBOT_SLACK_CUSTOM_NAME": "0", "WORKBOT_MENTION_BACKFILL_HOURS": "1.5",
+    })
+    got = {k: (src, v) for k, src, v in items}
+    srcs = [src for _, src, _ in items]
+    for secret in ("WORKBOT_SLACK_BOT_TOKEN", "WORKBOT_SLACK_APP_TOKEN", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY"):
+        assert secret not in srcs
+    assert got["owner.name"] == ("WORKBOT_OWNER_NAME", "Alex")
+    assert got["runtime.quit_hour"] == ("WORKBOT_QUIT_HOUR", 18)
+    assert got["runtime.parallel"] == ("WORKBOT_PARALLEL", 2)
+    assert got["github.accounts"] == ("WORKBOT_GH_ACCOUNTS", ("a", "b"))
+    assert got["chat.adapter"] == ("WORKBOT_CHAT", "slack")
+    assert got["chat.slack.owner_id"] == ("WORKBOT_SLACK_OWNER", "U1")
+    assert got["chat.slack.custom_name"] == ("WORKBOT_SLACK_CUSTOM_NAME", False)
+    assert got["chat.slack.mention_backfill_hours"] == ("WORKBOT_MENTION_BACKFILL_HOURS", 1.5)
+
+
+@test
+def test_config_migrate_to_toml_round_trips_through_the_loader():
+    from friday import config_migrate
+    text = config_migrate.to_toml({"owner": {"name": "Alex"}, "runtime": {"quit_hour": 18},
+                                   "github": {"accounts": ["a", "b"]}, "chat": {"adapter": "web"}})
+    s = _load(text)
+    assert s.owner.name == "Alex" and s.runtime.quit_hour == 18 and s.github.accounts == ("a", "b") and s.chat.adapter == "web"
+
+
+@test
+def test_config_migrate_cli_dry_run_prints_names_not_values():
+    import subprocess
+    dd, env = _migrate_env({"WORKBOT_OWNER_NAME": "SecretAlex", "WORKBOT_QUIT_HOUR": "18",
+                            "WORKBOT_SLACK_BOT_TOKEN": "xoxb-secret", "WORKBOT_GH_ACCOUNTS": "a,b"})
+    target = dd / "friday.toml"
+    out = subprocess.run([sys.executable, "-m", "friday", "config", "migrate", "--path", str(target)],
+                         cwd=str(botmod.HOME), env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, (out.stdout, out.stderr)
+    assert "owner.name <- WORKBOT_OWNER_NAME" in out.stdout
+    assert "runtime.quit_hour <- WORKBOT_QUIT_HOUR" in out.stdout
+    assert "github.accounts <- WORKBOT_GH_ACCOUNTS" in out.stdout
+    assert "SecretAlex" not in out.stdout and "xoxb-secret" not in out.stdout
+    assert "WORKBOT_SLACK_BOT_TOKEN" not in out.stdout          # secret never migrated or printed
+    assert not target.exists()                                   # dry-run writes nothing
+
+
+@test
+def test_config_migrate_cli_write_merges_existing_backs_up_and_validates():
+    import subprocess
+    from friday import settings as fsettings
+    dd, env = _migrate_env({"WORKBOT_OWNER_NAME": "SecretAlex", "WORKBOT_QUIT_HOUR": "18",
+                            "WORKBOT_SLACK_BOT_TOKEN": "xoxb-secret", "WORKBOT_GH_ACCOUNTS": "a,b"})
+    target = dd / "friday.toml"
+    target.write_text('[owner]\nname = "Existing"\n')           # existing key wins over the env var
+    out = subprocess.run([sys.executable, "-m", "friday", "config", "migrate", "--path", str(target), "--write"],
+                         cwd=str(botmod.HOME), env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, (out.stdout, out.stderr)
+    text = target.read_text()
+    assert 'name = "Existing"' in text and 'quit_hour = 18' in text
+    assert "SecretAlex" not in text and "xoxb-secret" not in text
+    assert oct(target.stat().st_mode & 0o777) == "0o600"
+    backups = [p for p in dd.iterdir() if p.name.startswith("friday.toml.bak-")]
+    assert len(backups) == 1 and backups[0].read_text() == '[owner]\nname = "Existing"\n'
+    # load_settings accepts the written file and equals the env-derived values (secrets excluded)
+    s = fsettings.load_settings({"FRIDAY_CONFIG": str(target)}, dd)
+    assert s.source.startswith("friday.toml: ") and s.owner.name == "Existing" and s.runtime.quit_hour == 18
+    assert s.github.accounts == ("a", "b")
+
+
 @test
 async def test_slack_loops_noop_quietly_when_disabled():
     from friday import handoff

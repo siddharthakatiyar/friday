@@ -166,7 +166,10 @@ directories files may be sent from; both default to empty, which keeps today's b
 
 **Migrating.** With no `friday.toml` everything works as before from the `WORKBOT_*` variables below, and the bot logs one
 deprecation note per variable that is set. With a `friday.toml`, a key it sets wins (the matching variable is reported as
-ignored), and a key it leaves out still falls back to its variable, so you can move over one key at a time.
+ignored), and a key it leaves out still falls back to its variable, so you can move over one key at a time. `python -m friday
+config migrate [--write] [--path friday.toml]` builds a friday.toml from the legacy variables currently in effect (merging with
+an existing file, whose keys win, and leaving secrets in `.env`); it is a dry-run by default (prints only the dotted key names
+and their source variable, never values), and `--write` backs up an existing file and validates the result before replacing it.
 
 **Chat adapters.** The owner chat is an adapter behind the small `ChatAdapter` interface (`friday/chat/base.py`), chosen by
 `chat.adapter` through `friday/chat/registry.py`. Slack and the browser (`web`) ship; another surface is a class with the same methods plus

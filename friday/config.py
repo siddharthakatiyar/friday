@@ -18,19 +18,7 @@ LOG_DIR = HOME / "logs"
 STATE_DIR.mkdir(exist_ok=True)
 LOG_DIR.mkdir(exist_ok=True)
 
-
-def load_env() -> None:
-    """Read .env (or WORKBOT_ENV_FILE) into os.environ without overriding values that are already set."""
-    env_file = Path(os.environ.get("WORKBOT_ENV_FILE") or HOME / ".env").expanduser()
-    if env_file.is_file():
-        for line in env_file.read_text().splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
-
-
-load_env()
+_settings.load_env()
 
 # Policy (who, where, what is allowed) comes from friday.toml, falling back to the legacy WORKBOT_* variables; .env keeps secrets.
 try:

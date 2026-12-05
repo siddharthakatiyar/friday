@@ -22,7 +22,7 @@ import re
 import tomllib
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, MutableMapping
 
 from friday.chat import registry as chat_registry
 from friday.executors import KNOWN_EXECUTORS
@@ -420,6 +420,19 @@ def _from_legacy(f: _F, raw: str) -> Any:
 
 
 # ───────────────────────────── the loader ─────────────────────────────
+
+def load_env(environ: MutableMapping[str, str] | None = None, home: Path | None = None) -> None:
+    """Read `.env` (or `WORKBOT_ENV_FILE`) into `environ` (default os.environ) without overriding values already set."""
+    environ = os.environ if environ is None else environ
+    home = home or Path(__file__).resolve().parent.parent
+    env_file = Path(environ.get("WORKBOT_ENV_FILE") or home / ".env").expanduser()
+    if env_file.is_file():
+        for line in env_file.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                environ.setdefault(k.strip(), v.strip())
+
 
 def find_config(environ: Mapping[str, str], home: Path) -> Path | None:
     """The friday.toml to read, or None. `FRIDAY_CONFIG=off` disables the lookup; an explicit path must exist."""
