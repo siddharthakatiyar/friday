@@ -3813,6 +3813,9 @@ class Bot:
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["ui"]:    # `friday ui [--open]`: a one-time login link for the web UI (friday/web/webui.py)
+        from friday.web import webui
+        sys.exit(webui.cli(sys.argv[2:]))
     if "--selftest" in sys.argv:   # live end-to-end test with a fake Telegram and throwaway repos
         from friday import selftest
         selftest.main()

@@ -18,6 +18,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Browser web UI and the `web` chat adapter (`chat.adapter = "web"`). `friday/chat/webchat.py` implements `ChatAdapter` like `slackchat.py`: Telegram-shaped
+  `message` / `callback_query` updates, int message ids (`CHAT_ID_BASE` + the row), edits that drop buttons, typing, `answer_callback` toasts, files in
+  both directions (uploads are staged under generated names and fetched by `download_file`, so `on_photo` / `on_document` work unchanged; `send_photo` /
+  `send_file` land in the history), history persisted in a new `chat_log` table. The portal serves a React/Vite/TypeScript app at `/ui/` (source in `web/`,
+  build committed in `friday/web/static/`, no CDN): the central chat pinned above the tasks grouped as Needs you / In progress / Queued / Settled, a task
+  view (header with repo, branch, PR, CI and review state; timeline of events, the bot's messages and the redacted agent transcript; the `/api/act`
+  actions; a reply box that routes to the task), safe markdown, buttons, drag/drop/paste files, voice-note recording, light and dark themes. One
+  Server-Sent Events stream (`/api/web/events`, resumable from a durable change counter: `?since_rev=` replays missed chat changes from the database, also across restarts) replaces polling. Auth: `friday ui [--open]` prints a one-time login
+  link that trades for a session token the page keeps in `localStorage` and sends as `Authorization: Bearer` (not a cookie: cookies are shared by every
+  port on 127.0.0.1), bound to the signing-key generation so rotating `state/portal.token` revokes every session; login-ticket redemptions are
+  persisted (`web_tickets`); open event streams end on sign-out, expiry or rotation and drop a client that stops reading; the history load merges
+  live events by id; voice uploads are checked by magic bytes; orphan uploads are swept hourly and history attachments expire after
+  `[chat.web] attachment_retention_days` (90); `WebUI.chat` sees through the SOC2 `Guarded` wrapper. A browser-sent `Origin` must be this server,
+  uploads are authenticated before the body is read and capped by `FRIDAY_MAX_DOC_MB`; the Host check stays; sign-in lives in one function
+  (`WebUI.authenticate`) for a later OIDC swap. The old dashboard and the bearer-token API are unchanged; Telegram and Slack stay. Not included: voice notes
+  are recorded and delivered as `voice` updates, but the bot has no transcription path yet. Run it: README "Web UI".
 - Slack conversation experience. "Working on it" signals: `assistant.threads.setStatus` ("is thinking…", `assistant:write`) in the owner's DM / assistant
   thread, cleared when the reply posts or the turn ends, and a 👀 reaction (`reactions:write`) on the triggering message in channel threads, removed
   after the reply or on failure (all failures silent and logged, never blocking a reply). Never leave anyone hanging: a turn that errors, times out,
