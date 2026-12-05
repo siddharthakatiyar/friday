@@ -1,7 +1,7 @@
-"""Slack as the owner's chat: the same small interface the bot uses on Telegram (send, send_ids, send_photo, send_file, edit, typing,
+"""Slack as the owner's chat: the same small interface the bot uses on the web UI (send, send_ids, send_photo, send_file, edit, typing,
 answer_callback, download_file, updates), so bot.py does not care which one it talks to. Private by construction: the only conversation
 is the bot's DM with the owner (conversations.open); there is no channel option. Inbound events arrive over the existing Socket Mode
-connection (slackio.SlackIO) and are fed in as Telegram-shaped updates, after SlackIO has checked that the sender is the owner."""
+connection (slackio.SlackIO) and are fed in as the shared update shape, after SlackIO has checked that the sender is the owner."""
 from __future__ import annotations
 
 import asyncio
@@ -220,7 +220,7 @@ class SlackChat:
             log.warning("slack chat %s failed: %s", method, str(e)[:100])
             return None
 
-    # ── output (the Telegram interface) ──
+    # ── output (the shared chat interface) ──
     def part_count(self, text: str) -> int:
         """How many messages send_ids(text) posts (the teammate settles a queue entry only when all of them went out)."""
         return len(chunks(to_mrkdwn(text)))
@@ -332,7 +332,7 @@ class SlackChat:
             if not got:
                 dest.unlink(missing_ok=True)   # a refused or oversize download must not leave a partial file
 
-    # ── input: SlackIO feeds owner-checked events, the bot polls them like Telegram updates ──
+    # ── input: SlackIO feeds owner-checked events, the bot polls them like updates ──
     def _next(self) -> int:
         self.uid += 1
         return self.uid

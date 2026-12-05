@@ -12,7 +12,7 @@
 
 ## Repository layout
 
-- `friday/` — bot package (`bot.py`, `config.py`, `db.py`, `teammate.py`, `prompts.py`, `handoff.py`, `jira.py`, `prs.py`, …), with subpackages `friday/chat/` (Telegram/Slack I/O), `friday/safety/` (approval gate, dev policy, deploy targets, guards) and `friday/web/` (local portal and its HTML templates).
+- `friday/` — bot package (`bot.py`, `config.py`, `db.py`, `teammate.py`, `prompts.py`, `handoff.py`, `jira.py`, `prs.py`, …), with subpackages `friday/chat/` (Slack/web I/O), `friday/safety/` (approval gate, dev policy, deploy targets, guards) and `friday/web/` (local portal and its HTML templates).
 - `scripts/` — shell entry points (`run.sh`, `wakeup.sh`, `deploy_guard.sh`), with compatibility shims at the repo root.
 - `launchd/` — macOS launchd plist templates (`__FRIDAY_DIR__` placeholder).
 - `tests/` — offline test suite (`tests/test_offline.py`).

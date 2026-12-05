@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 import shlex
 
-# Outward-facing actions that always need a tap on Telegram, regardless of permission mode/allow rules.
+# Outward-facing actions that always need the owner's tap, regardless of permission mode/allow rules.
 GATED_BASH = re.compile(
     r"""(?:^|[\s;&|(`$])(?:
         gh\s+pr\s+(?:create|merge|close|comment|review)\b

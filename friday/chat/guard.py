@@ -10,7 +10,7 @@
 
 The wrapped adapter is `.inner`.
 
-Generic on purpose: it knows only the ChatAdapter interface, so any adapter (telegram, slack, web, ...) is covered without its own code.
+Generic on purpose: it knows only the ChatAdapter interface, so any adapter (slack, web, or one registered later) is covered without its own code.
 Attribute reads and everything else (typing, updates, download_file, ...) pass straight through."""
 from __future__ import annotations
 

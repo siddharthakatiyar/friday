@@ -1,8 +1,8 @@
-"""Slack mentions of the owner -> triaged Telegram nudges.
+"""Slack mentions of the owner -> triaged chat nudges.
 
 Every WORKBOT_MENTION_POLL seconds (default 300, 0 = off) it reads the channels the bot is a member of (it never joins one itself;
 the owner adds it where they want it), picks out messages that mention the owner, has a tool-less model sort them into
-`action` / `fyi` / `tracked` (already a Jira ticket or one of their tasks) and nudges them on Telegram:
+`action` / `fyi` / `tracked` (already a Jira ticket or one of their tasks) and nudges them in the chat:
 
   action  -> one card per item: summary, the ask, link, buttons  ▶️ Start · 🕓 Later · 🙈 Ignore
   fyi / tracked -> one compact digest line each, no buttons
@@ -27,7 +27,7 @@ log = logging.getLogger("workbot")
 
 _TICKET = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d+)\b")
 SNOOZE_SECONDS = 3 * 3600
-MAX_PER_PASS = 25          # never flood Telegram: the rest wait for the next pass
+MAX_PER_PASS = 25          # never flood the chat: the rest wait for the next pass
 SCHEMA = {
     "type": "object",
     "properties": {"items": {"type": "array", "items": {
@@ -251,7 +251,7 @@ class MentionWatcher:
 
     # ── loop ──
     async def run(self) -> None:
-        if not config.SLACK_BOT_TOKEN or config.MENTION_POLL_SECONDS <= 0:
+        if not config.SLACK_ENABLED or not config.SLACK_BOT_TOKEN or config.MENTION_POLL_SECONDS <= 0:
             return
         await asyncio.sleep(60)
         while not self.stop:
@@ -287,6 +287,8 @@ class MentionWatcher:
 
     # ── one pass ──
     async def poll_once(self) -> dict:
+        if not config.SLACK_ENABLED:
+            return {"channels": 0, "new": 0}
         owner = await self.bot.slackio.owner_id()
         if not owner:
             if not self.warned_owner:

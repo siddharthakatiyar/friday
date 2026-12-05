@@ -103,7 +103,7 @@ _TOKENS = [re.compile(p) for p in (
     r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA)[0-9A-Z]{16}\b",                                                 # AWS access key ids (bounded)
     r"AIza[0-9A-Za-z_-]{35,}",                                                                        # Google API keys, any length
     r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",                  # JWT (shape b: starts at a run start)
-    r"(?<![0-9])[0-9]{8,12}:[A-Za-z0-9_-]{30,}",                                                     # Telegram bot token (shape b)
+    r"(?<![0-9])[0-9]{8,12}:[A-Za-z0-9_-]{30,}",                                                     # bot token, Telegram-style (shape b; kept for legacy logs)
 )]
 # Bearer <token> / Basic <base64>. The run is possessive (`{16,}+`: the engine never gives characters back), then at most
 # two `=` of padding. `_schemed_token` leaves a run alone when it is really a secret name followed by its separator, with or
@@ -839,7 +839,7 @@ ICON = {"say": "💬", "think": "🧠", "tool": "🔧", "result": "↳", "you": 
 
 
 def render_text(events: list[dict], width: int = 300) -> str:
-    """Compact plain text for Telegram: one line per event."""
+    """Compact plain text for chat: one line per event."""
     lines = []
     for e in events:
         txt = " ".join((e["text"] or "").split())

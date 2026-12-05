@@ -11,7 +11,7 @@ session per task, keeps state in SQLite, and remembers lessons in `state/notes`.
 
 | Layer | Project | Planned responsibility |
 |---|---|---|
-| Coordinator | **F.R.I.D.A.Y.** (this repo) | The conversation with you (Telegram, Slack), intake from Jira and chat, triage, planning, approvals, deploy locks, hand-off, the portal. Decides *what* should happen and *who may approve it*. |
+| Coordinator | **F.R.I.D.A.Y.** (this repo) | The conversation with you (web UI, Slack), intake from Jira and chat, triage, planning, approvals, deploy locks, hand-off, the portal. Decides *what* should happen and *who may approve it*. |
 | Execution engine | **Orchid** ([github.com/siddharthakatiyar/orchid](https://github.com/siddharthakatiyar/orchid)) | Runs the agent work itself: sessions, worktrees, builds, tests, deploys to dev, background jobs, resumable runs. Reports progress and results back. |
 | Knowledge layer | **ContextOS** ([github.com/siddharthakatiyar/ContextOS](https://github.com/siddharthakatiyar/ContextOS)) | Durable engineering knowledge across repos and branches: code context retrieval, verified relationships between projects, decisions and lessons. Replaces the local `state/notes` lessons and feeds context to both the coordinator and the engine. |
 

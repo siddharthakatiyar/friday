@@ -6,7 +6,7 @@ that too, but needs root, so the owner installs a sudoers rule allowing exactly 
     <your macOS user> ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 1, /usr/bin/pmset -a disablesleep 0
 
 On AC it always keeps it awake. On battery it keeps it awake only while that is useful and safe: the bot is online
-(Telegram answered recently), the battery is above LID_AWAKE_MIN_BATTERY, and macOS reports no thermal pressure. A laptop
+(the chat answered recently), the battery is above LID_AWAKE_MIN_BATTERY, and macOS reports no thermal pressure. A laptop
 in a bag with no network is hot and can do nothing, so it is let sleep. Turned back off when the bot stops.
 """
 from __future__ import annotations

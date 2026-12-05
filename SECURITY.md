@@ -28,19 +28,19 @@ Please read this before running the bot; several protections are intentionally n
   instruction to the agent plus the absence of production from the allow-list, not a sandbox. Do not keep production
   credentials, ssh keys or VPN access on the machine that runs the bot.
 - **Chat content flows through third parties.** Everything the bot tells you (task titles, summaries, questions,
-  screenshots, files you ask for) and everything you tell it travels through Telegram or Slack. Agents are instructed never
+  screenshots, files you ask for) and everything you tell it travels through Slack (or stays local in the web UI). Agents are instructed never
   to send code, diffs, secrets or customer data. Every outbound message, caption and Slack post passes through one redaction step
   (token formats, private keys, `password=`/`token=` assignments; `friday/chat/guard.py`, `friday/handoff.py`), and `send_file` /
   `send_photo` only read from the outbox or the bot's inbox. Redaction is pattern based, not a content classifier, and file contents
   are not scanned. See [docs/SECURITY_CONTROLS.md](docs/SECURITY_CONTROLS.md). Jira ticket text, PR comments and Slack messages from other people are treated as data, but
   prompt injection through them is possible.
-- **Access control.** Only the configured Telegram chat id (or the resolved Slack owner) can steer the bot; others get
+- **Access control.** Only the resolved Slack owner can steer the bot; others get
   read-only `status` / `help` at most. The local portal binds to 127.0.0.1, checks the `Host` header and serves only the web UI
   (`/ui/`, `/api/web/*`). **The web UI has no login** (single-user build): any process on the Mac can reach it and act as you. What
   protects it is the loopback bind, the Host check and, for every `/api/web/*` call, a same-origin check plus a custom `X-Friday` header on POSTs and the
   event stream, so a web page in your browser cannot drive it. Sign-in returns with multi-user support. The conversational teammate is read-only (a Bash allow-list of read-only commands).
 - **Secrets.** Tokens live in `.env` (mode 600, git-ignored) and in the `gh` / `twg` / Claude credential stores. The bot
-  never logs tokens; HTTP client logging is silenced because request URLs can contain the Telegram token.
+  never logs tokens; HTTP client logging is silenced because request URLs can contain tokens.
 
 Reports that show a way to bypass the approval gate, the chat allowlist, the teammate's read-only guard, the portal's
 same-origin protections or the outbound path checks are especially welcome.

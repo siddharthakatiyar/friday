@@ -1,1 +1,1 @@
-"""Chat transports (Telegram, Slack Socket Mode, Slack mentions)."""
+"""Chat transports (Slack Socket Mode, Slack mentions, the browser web UI)."""

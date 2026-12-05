@@ -75,7 +75,7 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
   says **"Scope not determined"**. Paths outside the owned set are ignored and listed. No acceptance criteria in the ticket is flagged too, and the base
   commit is left for Orchid to pick (`base_sha` is not guessed).
 * **Card.** Start (the triage Start button, `/work`, or any work turn for a rule-routed task) posts the compiled summary instead of queueing it, in Slack
-  (through `to_mrkdwn`) and Telegram, with **Start on Orchid**, **Edit scope** and **Keep local**:
+  (through `to_mrkdwn`) and the web UI, with **Start on Orchid**, **Edit scope** and **Keep local**:
   * *Start on Orchid* stores the confirmed contract and queues the task; the work turn then submits exactly that document (a new `revision` on a
     Resume, no new card). A card whose digest no longer matches what would be sent (the ticket or an amendment changed) is refused and re-shown.
     The button is absent while the card has a blocker (for example `require_narrow_scope` with an un-narrowed scope).

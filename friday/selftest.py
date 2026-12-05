@@ -1,6 +1,6 @@
 """`uv run python -m friday --selftest`: a LIVE end-to-end check with real agent turns against throwaway git repos.
 
-A fake Telegram auto-answers (first choice / "yes" for ask_human, Allow for approvals, Go for plans), except that a
+A fake chat auto-answers (first choice / "yes" for ask_human, Allow for approvals, Go for plans), except that a
 `git push` approval is answered Deny. Everything runs in a temp dir with setting_sources=[] (no workspace hooks),
 its own temp DB, and effort=low to keep the cost down (~$0.5). Exercises: propose_plan, an edit + commit in a repo,
 the WORKBOT trailer, the gate on `git push`, and the multi-repo approval card for a second repo.
@@ -24,7 +24,7 @@ TIMEOUT = 900
 
 
 class AutoTG:
-    """Fake Telegram: records everything, answers cards automatically."""
+    """Fake chat: records everything, answers cards automatically."""
 
     def __init__(self) -> None:
         self.bot: Any = None
@@ -244,7 +244,7 @@ TEAM_COST_CAP = 0.9
 
 
 class TeamTG:
-    """Fake Telegram for the teammate selftest: records messages, typing pings and edits; answers nothing by itself."""
+    """Fake chat for the teammate selftest: records messages, typing pings and edits; answers nothing by itself."""
 
     def __init__(self) -> None:
         self.sent: list[dict] = []
@@ -271,7 +271,7 @@ class TeamTG:
 
 
 async def run_team() -> int:
-    """A REAL teammate session (temp DB, temp cwd, setting_sources=[], effort low, fake Telegram) with two fake tasks and
+    """A REAL teammate session (temp DB, temp cwd, setting_sources=[], effort low, fake chat) with two fake tasks and
     one pending question; five natural messages; asserts on the tool calls it makes. No task agent is ever started
     (the scheduler is not running), so queued work only sits in the queue."""
     import logging
