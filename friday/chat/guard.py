@@ -115,13 +115,13 @@ class Guarded:
             if d_.is_dir() and not d_.is_symlink():
                 os.chmod(d_, 0o700)
         with tempfile.TemporaryDirectory(prefix="send-", dir=stage) as d:       # 0700; the adapter reads this copy, not the original path
-            copy = Path(d) / p.name
+            copy = Path(d) / _safe_name(p.name)     # staged under the redacted name: the adapter uploads this name and the audit records it
             fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
             with audit.in_adapter():
                 mid = await getattr(self._inner, method)(copy, cap)
-        audit.file_sent(self._name, self._dest(), p, len(cap), ok=bool(mid), data=data)
+        audit.file_sent(self._name, self._dest(), copy, len(cap), ok=bool(mid), data=data)
         if cap:
             audit.message(self._name, self._dest(), caption, cap, what="caption")
         return mid
@@ -131,6 +131,16 @@ class Guarded:
 
     async def send_file(self, path: Path, caption: str = "") -> int | None:
         return await self._file("send_file", path, caption)
+
+
+def _safe_name(name: str) -> str:
+    """The file name as it leaves the machine: redacted like any other text (a token in a file name is still a token)."""
+    out = redact(name).replace("/", "_").replace("\\", "_").replace("\0", "_")
+    if len(out.encode()) > 200:                     # stay well under the 255-byte file name limit; keep the extension
+        stem, dot, ext = out.rpartition(".")
+        ext = ext[:16] if dot and stem else ""
+        out = out.encode()[:180].decode(errors="ignore") + ("." + ext if ext else "")
+    return out if out not in ("", ".", "..") else "file"
 
 
 def wrap(adapter: Any, name: str, bot: Any = None) -> Any:

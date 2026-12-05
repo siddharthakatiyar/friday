@@ -552,8 +552,8 @@ class Bot:
             {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
         )
         async def claim_deploy(args: dict) -> dict:
-            audit.set_actor("model")
-            return {"content": [{"type": "text", "text": bot.claim_deploy(args.get("target", ""), sess.tid)}]}
+            with audit.as_actor("model"):           # scoped: the actor must not leak into whatever runs next in this context
+                return {"content": [{"type": "text", "text": bot.claim_deploy(args.get("target", ""), sess.tid)}]}
 
         @tool(
             "release_deploy",
@@ -562,8 +562,8 @@ class Bot:
             {"type": "object", "properties": {"target": {"type": "string"}}},
         )
         async def release_deploy(args: dict) -> dict:
-            audit.set_actor("model")
-            return {"content": [{"type": "text", "text": await bot.release_own(sess.tid, args.get("target", ""))}]}
+            with audit.as_actor("model"):
+                return {"content": [{"type": "text", "text": await bot.release_own(sess.tid, args.get("target", ""))}]}
 
         @tool("deploy_status", "List the current deploy locks (target, holder task, since) and who is waiting.", {})
         async def deploy_status(args: dict) -> dict:
@@ -587,8 +587,8 @@ class Bot:
             },
         )
         async def propose_plan(args: dict) -> dict:
-            audit.set_actor("model")
-            text = await bot.propose_plan(sess, args.get("repos") or [], args.get("summary", ""))
+            with audit.as_actor("model"):
+                text = await bot.propose_plan(sess, args.get("repos") or [], args.get("summary", ""))
             return {"content": [{"type": "text", "text": text}]}
 
         @tool(
@@ -1922,7 +1922,7 @@ class Bot:
         t = Turn(tid, kind, prompt, priority, next(self.seq), not_before)
         if kind in ("work", "fix"):
             self.store.set_status(tid, "queued", priority=priority)
-            self.store.kv_set_json(f"pending:{tid}", {"kind": kind, "prompt": prompt})
+            self.store.kv_set_json(f"pending:{tid}", {"kind": kind, "prompt": prompt, "by": t.by})
         elif kind == "ship":
             self.store.set_status(tid, "shipping", priority=priority)
         if not_before and tid != "chat":
@@ -1930,7 +1930,7 @@ class Bot:
             if kind not in ("work", "fix"):
                 # a parked chat/ship turn (rate limit, network) has no `queued` row; persist it so a restart keeps it
                 self.store.kv_set_json(f"parked:{tid}", {"kind": kind, "prompt": prompt, "priority": priority,
-                                                          "not_before": not_before})
+                                                          "not_before": not_before, "by": t.by})
         self.turns.append(t)
         if kind != "chat":
             audit.action("task_queued", tid, turn=kind)
@@ -1943,7 +1943,7 @@ class Bot:
         for r in self.store.queue():
             p = self.store.kv_json(f"pending:{r['id']}", {}) or {}
             nb = float(self.store.kv_get(f"not_before:{r['id']}", "0") or 0)
-            self.turns.append(Turn(r["id"], p.get("kind", "work"), p.get("prompt"), r["priority"], next(self.seq), nb))
+            self.turns.append(self._restored_by(Turn(r["id"], p.get("kind", "work"), p.get("prompt"), r["priority"], next(self.seq), nb), p))
         have = {t.task_id for t in self.turns}
         for k, v in self.store.db.execute("SELECT k, v FROM kv WHERE k LIKE 'parked:%'").fetchall():
             tid = k.split(":", 1)[1]
@@ -1953,10 +1953,17 @@ class Bot:
                 p = {}
             if tid in have or not p.get("kind") or not self.store.get(tid):
                 continue
-            self.turns.append(Turn(tid, p["kind"], p.get("prompt"), int(p.get("priority") or 0), next(self.seq),
-                                   float(p.get("not_before") or 0)))
+            self.turns.append(self._restored_by(Turn(tid, p["kind"], p.get("prompt"), int(p.get("priority") or 0), next(self.seq),
+                                                     float(p.get("not_before") or 0)), p))
         self.wake.set()
         return len(self.store.queue())
+
+    @staticmethod
+    def _restored_by(t: Turn, p: dict) -> Turn:
+        """A restored turn keeps who queued it; entries written before `by` was stored keep the default (the current actor)."""
+        if p.get("by") in audit.ACTORS:
+            t.by = p["by"]
+        return t
 
     def ordered_turns(self) -> list[Turn]:
         return sorted(self.turns, key=lambda t: (-t.priority, t.seq))
@@ -2108,19 +2115,26 @@ class Bot:
 
     async def run_slot(self, sess: "Session", turn: Turn | None) -> None:
         cut = "the session was closed after its turn"
+        first = True
         try:
             while turn is not None and not self.stop_event.is_set():
-                if sess.client and sess.epoch != self.account_epoch:
-                    await self.close_session(sess)       # the Claude login was switched: reconnect (resume) on the new one
-                live = await self.live_start(sess, turn)
-                try:
-                    with audit.as_actor(turn.by):       # a later turn picked up in this loop has its own actor
+                # Everything this turn causes runs as the actor who queued it: the turn itself, the wait for its background
+                # agents and the follow-up turns the CLI runs when they finish. A later turn picked up here gets its own binding.
+                with audit.as_actor(turn.by):
+                    if not first and turn.kind != "chat":
+                        audit.action("task_start", turn.task_id, actor=turn.by, turn=turn.kind)   # start_turn records the first one
+                    first = False
+                    if sess.client and sess.epoch != self.account_epoch:
+                        await self.close_session(sess)       # the Claude login was switched: reconnect (resume) on the new one
+                    live = await self.live_start(sess, turn)
+                    try:
                         await self.execute(sess, turn)
-                    turn = self.next_turn_for(sess.tid)
-                    if turn is None and sess.blocking_bg() and not sess.stop_requested:
-                        turn, cut = await self.wait_background(sess)     # keep the session (and the slot) open for background agents
-                finally:
-                    await self.live_stop(live)
+                        nxt = self.next_turn_for(sess.tid)
+                        if nxt is None and sess.blocking_bg() and not sess.stop_requested:
+                            nxt, cut = await self.wait_background(sess)     # keep the session (and the slot) open for background agents
+                    finally:
+                        await self.live_stop(live)
+                turn = nxt
                 if turn is not None and await self.terminal_hold_check(turn):
                     self.turns.append(turn)                  # the owner opened it in a terminal meanwhile: hold, free the slot
                     turn = None

@@ -104,7 +104,7 @@ def message(adapter: str, dest: Any, original: str, redacted: str, *, task: str 
 
 def file_sent(adapter: str, dest: Any, p: Path | str, caption_len: int, ok: bool | None = None, data: bytes | None = None) -> None:
     """A file went to a chat. `data` is the exact bytes that were sent (the size and hash are of these); without it the file is read once."""
-    name = Path(p).name
+    name = _redact(Path(p).name)
     if data is None:
         try:
             data = Path(p).read_bytes()
@@ -115,7 +115,12 @@ def file_sent(adapter: str, dest: Any, p: Path | str, caption_len: int, ok: bool
 
 
 def file_refused(adapter: str, dest: Any, raw: str, why: str) -> None:
-    write("file_refused", adapter=adapter, dest=str(dest), name=Path(raw or "").name[:120], why=why[:200])
+    write("file_refused", adapter=adapter, dest=str(dest), name=_redact(Path(raw or "").name)[:120], why=why[:200])
+
+
+def _redact(name: str) -> str:
+    from friday.claudetrace import redact     # late import: claudetrace is a leaf module, this only avoids an import cycle at startup
+    return redact(name)
 
 
 def action(what: str, task: str | None = None, actor: str | None = None, **detail: Any) -> None:
