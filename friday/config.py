@@ -45,6 +45,11 @@ def _env(name: str, default: str) -> str:
 
 
 
+try:
+    MAX_DOC_BYTES = max(1, int(float(_env("FRIDAY_MAX_DOC_MB", "25")) * 1024 * 1024))   # largest file he can attach (non-image documents)
+except ValueError:
+    MAX_DOC_BYTES = 25 * 1024 * 1024
+
 CHAT = _S.chat.adapter                               # where the owner talks to the bot: a name in friday.chat.registry ("telegram" | "slack")
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")      # a secret: stays in .env
 CHAT_ID = _S.chat.telegram.chat_id

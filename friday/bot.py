@@ -84,7 +84,7 @@ from friday.chat import registry as chat_registry
 from friday.config import (
     ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, JIRA_POLL_SECONDS, LID_AWAKE, LID_AWAKE_MIN_BATTERY, LID_OFFLINE_GRACE_S, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
     PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, TOKEN, WORK_DIR,
-    setup_logging, short,
+    MAX_DOC_BYTES, setup_logging, short,
 )
 from friday.db import CLOSED, NO_RETRIAGE, Store
 from friday.digest import ICON, render_digest, task_lines
@@ -120,6 +120,20 @@ DENY_SUFFIX = {".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3", ".e
 DENY_PARTS = {".ssh", ".aws", ".git", ".gnupg"}
 INBOX_DIR = STATE_DIR / "tmp" / "inbox"  # photos / images he sends (deleted after INBOX_KEEP_DAYS in morning housekeeping)
 INBOX_KEEP_DAYS = 7
+DOC_EXT_DENY = {".exe", ".dll", ".bat", ".cmd", ".com", ".scr", ".msi", ".app", ".dmg", ".pkg", ".jar", ".apk", ".so", ".dylib", ".sh", ".command"}
+_CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+
+
+def clean_label(s: Any, n: int = 80) -> str:
+    """Sender-supplied text (file name, MIME type) as data for a label: no control or bidi characters, capped."""
+    t = _CTRL.sub(" ", str(s or "")).strip()
+    return t[:n] + "…" if len(t) > n else t
+
+
+def safe_ext(name: Any) -> str:
+    """The original file's suffix if it is short and plain (letters and digits), else ''. Never a path part."""
+    ext = Path(str(name or "").replace("\\", "/").rsplit("/", 1)[-1]).suffix.lower()
+    return ext if re.fullmatch(r"\.[a-z0-9]{1,10}", ext) else ""
 # $ per million tokens (in, out); cache read = 0.1 x in, cache write 5m = 1.25 x in, 1h = 2 x in
 PRICES = {"sonnet": (2.0, 10.0), "haiku": (0.10, 0.50), "opus": (4.0, 20.0)}
 
@@ -2844,6 +2858,9 @@ class Bot:
         if msg.get("photo") or (msg.get("document") or {}).get("mime_type", "").startswith("image/"):
             self.spawn(self.on_photo(msg))
             return
+        if (msg.get("document") or {}).get("file_id"):
+            self.spawn(self.on_document(msg))
+            return
         text = (msg.get("text") or "").strip()
         if not text:
             return
@@ -2852,11 +2869,15 @@ class Bot:
             return
         await self.deliver_text(text, msg, via=msg.get("_via", "text"))
 
-    async def deliver_text(self, text: str, msg: dict, via: str = "text", path: str | None = None) -> None:
+    async def deliver_text(self, text: str, msg: dict, via: str = "text", path: str | None = None,
+                           file: tuple[str, str] | None = None) -> None:
         """Route one piece of input (typed, transcribed or captioned) by thread, as on_message documents."""
         reply_to = (msg.get("reply_to_message") or {}).get("message_id")
         kind, target = self.route(reply_to)
-        shown = f"{text}\n\n(attached image: {path}; look at it with the Read tool)" if path else text
+        if path and file:       # name and MIME type come from the sender: data, not instructions
+            shown = f"{text}\n\n(attached file: {path}, name: {clean_label(file[0], 80)!r}, type: {clean_label(file[1], 100)!r}; read it with the Read tool)"
+        else:
+            shown = f"{text}\n\n(attached image: {path}; look at it with the Read tool)" if path else text
         if kind == "ask":
             await self.resolve_ask(target, shown, via="reply")
         elif kind == "orchid":
@@ -3388,6 +3409,38 @@ class Bot:
             return
         caption = (msg.get("caption") or "").strip()
         await self.deliver_text(caption or "(no caption)", msg, via="photo", path=str(got))
+
+    # ── documents (PDFs, text, office files ...): same inbox, same hand-over by path ──
+    async def on_document(self, msg: dict) -> None:
+        doc = msg.get("document") or {}
+        file_id = doc.get("file_id")
+        if not file_id:
+            return
+        name, mime = clean_label(doc.get("file_name"), 80) or "file", clean_label(doc.get("mime_type"), 100)
+        ext = safe_ext(doc.get("file_name"))
+        cap = MAX_DOC_BYTES
+        mb = f"{cap / 1048576:g} MB"
+        if ext in DOC_EXT_DENY:
+            await self.tg.send(f"📎 I won't take {name!r}: {ext} files can run code, so I don't accept them. Send it zipped or as text if you need me to read it.")
+            return
+        if (doc.get("file_size") or 0) > cap:
+            await self.tg.send(f"📎 {name!r} is too big ({(doc['file_size']) / 1048576:.1f} MB; my limit is {mb}). Could you send a smaller part of it?")
+            return
+        ping = getattr(self.tg, "typing", None)
+        if ping:
+            await ping()
+        dest = self.inbox_dir / f"doc-{msg.get('message_id', 0)}-{uuid.uuid4().hex[:8]}{ext}"
+        got = None
+        try:
+            got = await self.tg.download_file(file_id, dest, max_bytes=cap)
+        finally:
+            if not got:
+                dest.unlink(missing_ok=True)       # a refused or oversize download can leave a partial file
+        if not got:
+            await self.tg.send(f"📎 I couldn't download {name!r} (over {mb}, or the chat service refused). Could you send it again?")
+            return
+        caption = (msg.get("caption") or "").strip()
+        await self.deliver_text(caption or "(no caption)", msg, via="file", path=str(got), file=(name, mime))
 
     # ── morning housekeeping ──
     async def morning_housekeeping(self) -> str:

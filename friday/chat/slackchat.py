@@ -206,17 +206,29 @@ class SlackChat:
         m: dict[str, Any] = {"message_id": ts_to_id(ev.get("ts") or ""), "chat": {"id": self.chat_id}, "from": {"id": self.chat_id}, "text": text}
         if ev.get("thread_ts") and ev["thread_ts"] != ev.get("ts"):
             m["reply_to_message"] = {"message_id": ts_to_id(ev["thread_ts"]), **({"text": ev["_quote"]} if ev.get("_quote") else {})}
+        extra: list[dict[str, Any]] = []
         for f in ev.get("files") or []:
             url = f.get("url_private_download") or f.get("url_private") or ""
-            if (f.get("mimetype") or "").startswith("image/"):
+            mime = f.get("mimetype") or ""
+            doc = {"file_id": url, "file_name": f.get("name") or "", "mime_type": mime, "file_size": f.get("size", 0)}
+            if "photo" in m or "document" in m or "audio" in m:
+                if not mime.startswith("audio/"):
+                    extra.append(doc)             # a further file in the same message: its own update, same thread
+                continue
+            if mime.startswith("image/"):
                 m["photo"] = [{"file_id": url, "file_size": f.get("size", 0)}]
-                m["document"] = {"file_id": url, "file_name": f.get("name") or "", "mime_type": f.get("mimetype")}
+                m["document"] = {k: doc[k] for k in ("file_id", "file_name", "mime_type")}
                 m["caption"], m["text"] = text, ""
-                break
-            if (f.get("mimetype") or "").startswith("audio/"):
+            elif mime.startswith("audio/"):
                 m["audio"] = {"file_id": url}
-                break
+            elif url:
+                m["document"] = doc
+                m["caption"], m["text"] = text, ""
         self.q.put_nowait({"update_id": self._next(), "message": m})
+        for doc in extra:
+            if doc["file_id"]:
+                more = {k: m[k] for k in ("message_id", "chat", "from", "reply_to_message") if k in m}
+                self.q.put_nowait({"update_id": self._next(), "message": {**more, "text": "", "document": doc}})
 
     def feed_text(self, text: str) -> None:
         """Free text as the owner (the /workbot slash command): the same as typing it in the DM."""
