@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Files other than images (a PDF in a Slack DM, a Telegram document) are no longer silently dropped. `SlackChat.feed_message` passes them on as a `document`
+  (every file of a multi-file message, each as its own update in the same thread); `Bot.on_document` downloads each into the inbox (cap 25 MB, `FRIDAY_MAX_DOC_MB`)
+  under a generated name plus the original plain suffix (no path traversal), and hands it over like a photo, so routing by reply thread is unchanged.
+  Too big, refused downloads (partial file removed) and executable types are reported to the owner. The label is now
+  "(attached file: PATH, name: ..., type: ...; read it with the Read tool)", with the sender's name and MIME type length-capped and control characters
+  removed. Images behave exactly as before.
+
 ### Added
 
 - Slack conversation experience. "Working on it" signals: `assistant.threads.setStatus` ("is thinking…", `assistant:write`) in the owner's DM / assistant

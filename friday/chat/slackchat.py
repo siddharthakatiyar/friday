@@ -201,6 +201,7 @@ class SlackChat:
         """`file_id` is a Slack private download URL. Only files.slack.com, with the bot token."""
         if not file_id.startswith(FILE_HOST):
             return None
+        got = False
         try:
             async with httpx.AsyncClient(timeout=60, follow_redirects=False) as c:
                 async with c.stream("GET", file_id, headers={"Authorization": f"Bearer {config.SLACK_BOT_TOKEN}"}) as r:
@@ -214,10 +215,14 @@ class SlackChat:
                             if n > max_bytes:
                                 return None
                             fh.write(chunk)
+            got = True
             return dest
         except (httpx.HTTPError, OSError) as e:
             log.warning("slack chat download: %s", type(e).__name__)
             return None
+        finally:
+            if not got:
+                dest.unlink(missing_ok=True)   # a refused or oversize download must not leave a partial file
 
     # ── input: SlackIO feeds owner-checked events, the bot polls them like Telegram updates ──
     def _next(self) -> int:
@@ -232,17 +237,31 @@ class SlackChat:
             m["_slack_origin"] = {"channel": ev["channel"], "thread_ts": ev.get("thread_ts"), "ts": ev["ts"], "dm": True}
         if ev.get("thread_ts") and ev["thread_ts"] != ev.get("ts"):
             m["reply_to_message"] = {"message_id": ts_to_id(ev["thread_ts"]), **({"text": ev["_quote"]} if ev.get("_quote") else {})}
+        extra: list[dict[str, Any]] = []
         for f in ev.get("files") or []:
             url = f.get("url_private_download") or f.get("url_private") or ""
-            if (f.get("mimetype") or "").startswith("image/"):
+            mime = f.get("mimetype") or ""
+            doc = {"file_id": url, "file_name": f.get("name") or "", "mime_type": mime, "file_size": f.get("size", 0)}
+            if "photo" in m or "document" in m or "audio" in m:
+                if not mime.startswith("audio/"):
+                    extra.append(doc)             # a further file in the same message: its own update, same thread
+                continue
+            if mime.startswith("image/"):
+                if not url:
+                    continue                # an image entry with no download URL: leave the text alone
                 m["photo"] = [{"file_id": url, "file_size": f.get("size", 0)}]
-                m["document"] = {"file_id": url, "file_name": f.get("name") or "", "mime_type": f.get("mimetype")}
+                m["document"] = {k: doc[k] for k in ("file_id", "file_name", "mime_type")}
                 m["caption"], m["text"] = text, ""
-                break
-            if (f.get("mimetype") or "").startswith("audio/"):
+            elif mime.startswith("audio/"):
                 m["audio"] = {"file_id": url}
-                break
+            elif url:
+                m["document"] = doc
+                m["caption"], m["text"] = text, ""
         self.q.put_nowait({"update_id": self._next(), "message": m})
+        for doc in extra:
+            if doc["file_id"]:
+                more = {k: m[k] for k in ("message_id", "chat", "from", "reply_to_message", "_slack_origin") if k in m}
+                self.q.put_nowait({"update_id": self._next(), "message": {**more, "text": "", "document": doc}})
 
     def feed_text(self, text: str) -> None:
         """Free text as the owner (the /workbot slash command): the same as typing it in the DM."""

@@ -119,8 +119,9 @@ class Telegram:
         info = await self.call("getFile", file_id=file_id)
         if not info or not info.get("file_path"):
             return None
-        if info.get("file_size", 0) > max_bytes:
+        if (info.get("file_size") or 0) > max_bytes:
             return None
+        got = False
         try:
             async with self.http.stream("GET", f"https://api.telegram.org/file/bot{self.base.rsplit('/bot', 1)[1]}/{info['file_path']}") as r:
                 if r.status_code != 200:
@@ -133,10 +134,14 @@ class Telegram:
                         if n > max_bytes:
                             return None
                         fh.write(chunk)
+            got = True
             return dest
         except (httpx.HTTPError, OSError) as e:
             log.warning("telegram download error: %s", type(e).__name__)   # never str(e): may embed the URL
             return None
+        finally:
+            if not got:
+                dest.unlink(missing_ok=True)   # a refused or oversize download must not leave a partial file
 
     async def typing(self) -> None:
         """Show "typing…" in the chat (Telegram keeps it for ~5 s; callers refresh it every ~4 s)."""
