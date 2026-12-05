@@ -4041,8 +4041,9 @@ async def test_portal_jira_board_view_joins_tasks_caches_and_validates_key():
 def test_slackchat_text_ids_and_blocks():
     from friday.chat import slackchat as sc
     assert sc.id_to_ts(sc.ts_to_id("1733150000.123456")) == "1733150000.123456" and sc.ts_to_id("1733150000.5") == 1733150000500000
-    assert sc.to_mrkdwn("**Done** - see [PR](https://x.io/p) & `a<b`\n- one\n# Head") == "*Done* - see <https://x.io/p|PR> &amp; `a<b`\n• one\n*Head*"
-    assert sc.to_mrkdwn("```\n**x** <y>\n```") == "```\n**x** <y>\n```"                  # code is left alone
+    assert sc.to_mrkdwn("**Done** - see [PR](https://x.io/p) & `a<b`\n- one\n# Head") == "*Done* - see <https://x.io/p|PR> &amp; `a&lt;b`\n• one\n*Head*"
+    assert sc.to_mrkdwn("```\n**x** <y>\n```") == "```\n**x** &lt;y&gt;\n```"            # code keeps its markdown; only &<> escaped
+    assert sc.to_mrkdwn("see `<!channel>` and `<@U123>`") == "see `&lt;!channel&gt;` and `&lt;@U123&gt;`"   # no broadcast from code
     assert sc.from_slack("<@U1> !status &amp; <https://a.b|a.b>") == "/status & https://a.b"
     assert sc.from_slack("hello <@U1>") == "hello"
     parts = sc.chunks("\n".join("line %d" % i for i in range(1000)))

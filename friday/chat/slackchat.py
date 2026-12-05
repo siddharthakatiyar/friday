@@ -42,8 +42,10 @@ def to_mrkdwn(text: str) -> str:
     def stash(m: re.Match) -> str:
         keep.append(m.group(0))
         return f"\x00{len(keep) - 1}\x00"
-    t = _INLINE.sub(stash, _FENCE.sub(stash, text or ""))
-    t = t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    # Slack needs &, < and > escaped everywhere, code included (it shows &lt; as < inside code). Escaping before the code is
+    # set aside also keeps `<!channel>`, `<@U…>` or `<url|x>` inside backticks from being parsed as a broadcast, mention or link.
+    t = (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    t = _INLINE.sub(stash, _FENCE.sub(stash, t))
     t = re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r"<\2|\1>", t)
     t = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"*\1*", t)
     t = re.sub(r"\*\*(.+?)\*\*", r"*\1*", t)
