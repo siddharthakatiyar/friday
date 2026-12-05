@@ -1,0 +1,26 @@
+export interface Button { 0: string; 1: string }          // [label, callback data]
+export interface Attach { kind: "image" | "file" | "audio"; name: string; file: string; size: number; mime: string }
+export interface ChatMessage {
+  id: number; ts: string; role: "bot" | "user"; text: string;
+  buttons: [string, string][][] | null; attach: Attach | null; reply_to: number | null; edited: boolean;
+}
+export interface Task {
+  id: string; title: string; status: string; source: string; running: boolean; needs: boolean; ready: boolean | null;
+  percent: number | null; repo: string; branch: string; updated: string; prs: number; rev: number; handed_off: boolean;
+}
+export interface Need { task: string; kind: string; text: string }
+export interface BotInfo { state: string; paused: boolean; spend_today: number; slots_used: number; slots_total: number | null; teammate: string }
+export interface State { tasks: Task[]; needs: Need[]; bot: BotInfo }
+export interface PrHeader { url: string; more: string[]; state: string; ci: string; failing: string[]; review: string }
+export interface TaskEvent { t: number; kind: string; text: string }
+export interface TaskMessage extends ChatMessage { t: number }
+export interface Step { title: string; ts: string; state: string; result: string }
+export interface TaskDetail {
+  id: string; title: string; status: string; running: boolean; source: string; repo: string; branch: string; pr: PrHeader | null; prs: string[];
+  percent: number | null; note: string; why_waiting: string | null; spent: string; cost: number; summary: string; steps: Step[];
+  handed_off: boolean; actions: string[]; events: TaskEvent[]; messages: TaskMessage[]; session: boolean;
+}
+export interface TraceEvent { n: number; ts: string; kind: "say" | "think" | "tool" | "result" | "you"; text: string; tool?: string; ok?: boolean }
+export interface Trace { id: string; status: string; running: boolean; session: boolean; events: TraceEvent[]; next: number; total: number; error?: string }
+export interface Me { user: string; csrf: string; chat: boolean; max_upload: number; owner: string; adapter: string }
+export type Route = { kind: "chat" } | { kind: "task"; id: string };

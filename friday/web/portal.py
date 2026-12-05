@@ -9,6 +9,7 @@
                          bearer token OR as a same-origin click from the dashboard page (see Portal.ui_authed)
   POST /api/say          {task, text}          post about a task through the bot (replies route to that task) -> {ref}
   POST /api/text         {text, task?}         send text as the owner: to a task (queue_chat), a "/command", or the teammate
+  GET  /ui/  and  /api/web/*   the browser app of the `web` chat adapter (friday/web/webui.py): cookie session, CSRF token, SSE stream
 POST needs `Authorization: Bearer <state/portal.token>`. The token is created on first start (mode 0600).
 Plain asyncio streams with a tiny HTTP/1.1 handler: no dependencies, loopback only, Host header checked (DNS rebinding)."""
 from __future__ import annotations
@@ -36,6 +37,7 @@ log = logging.getLogger("workbot")
 
 MAX_BODY = 64 * 1024
 REQ_TIMEOUT = 10.0
+UPLOAD_TIMEOUT = 120.0          # a whole file upload (loopback, so this is generous)
 _PR_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 
 
@@ -255,6 +257,8 @@ class Portal:
         self.token = ""
         self.server: asyncio.AbstractServer | None = None
         self.port = 0
+        from friday.web import webui              # late: webui imports this module
+        self.webui = webui.WebUI(self)
 
     async def start(self) -> None:
         self.token = load_token(self.token_path)
@@ -268,6 +272,7 @@ class Portal:
         log.info("portal listening on http://%s:%d/", self.host, self.port)
 
     async def stop(self) -> None:
+        await self.webui.stop()
         if self.server:
             self.server.close()
             await self.server.wait_closed()
@@ -277,8 +282,11 @@ class Portal:
     @staticmethod
     def _resp(status: int, body: bytes, ctype: str = "application/json", extra: str = "") -> bytes:
         reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
-                  405: "Method Not Allowed", 413: "Payload Too Large", 500: "Internal Server Error"}.get(status, "OK")
-        head = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}; charset=utf-8\r\nContent-Length: {len(body)}\r\n"
+                  405: "Method Not Allowed", 409: "Conflict", 413: "Payload Too Large", 500: "Internal Server Error", 503: "Service Unavailable",
+                  302: "Found"}.get(status, "OK")
+        if ctype.startswith("text/") or ctype in ("application/json", "image/svg+xml", "text/javascript"):
+            ctype += "; charset=utf-8"
+        head = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n"
                 f"Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n{extra}\r\n")
         return head.encode() + body
 
@@ -287,13 +295,16 @@ class Portal:
 
     async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            out = await asyncio.wait_for(self._serve(reader), REQ_TIMEOUT + 5)
+            out = await asyncio.wait_for(self._serve(reader), UPLOAD_TIMEOUT)
         except Exception as e:      # never echo exception text (could carry anything)
             log.warning("portal request failed: %s", type(e).__name__)
             out = self._json(500, {"error": "internal error"})
         try:
-            writer.write(out)
-            await writer.drain()
+            if isinstance(out, bytes):
+                writer.write(out)
+                await writer.drain()
+            else:
+                await out.stream(reader, writer)      # an open response (the SSE stream) writes itself until the tab goes away
         except Exception:
             pass
         finally:
@@ -318,12 +329,49 @@ class Portal:
                 k, _, v = h.decode("latin-1").partition(":")
                 headers[k.strip().lower()] = v.strip()
             n = int(headers.get("content-length") or 0)
-            if n > MAX_BODY or n < 0:
+            big = method == "POST" and urlsplit(target).path in self.webui_uploads
+            if big:                       # a file: only for a signed-in tab, checked before a byte of the body is buffered
+                early = self.webui.precheck(method, urlsplit(target).path, headers)
+                if early:
+                    return early
+            limit = config.MAX_DOC_BYTES if big else MAX_BODY
+            if n > limit or n < 0:
+                if big and 0 < n <= 8 * limit:
+                    await self._drain(reader, n)      # let the browser finish sending, so it reads our 413 instead of a reset
                 return self._json(413, {"error": "body too large"})
-            body = await asyncio.wait_for(reader.readexactly(n), REQ_TIMEOUT) if n else b""
+            body = await self._read_body(reader, n)
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError, UnicodeDecodeError):
             return self._json(400, {"error": "bad request"})
         return await self.route(method, target, headers, body)
+
+    @property
+    def webui_uploads(self) -> tuple[str, ...]:
+        from friday.web.webui import UPLOAD_PATHS
+        return UPLOAD_PATHS
+
+    @staticmethod
+    async def _read_body(reader: asyncio.StreamReader, n: int) -> bytes:
+        chunks: list[bytes] = []
+        left = n
+        while left > 0:
+            c = await asyncio.wait_for(reader.read(min(left, 1 << 16)), REQ_TIMEOUT)
+            if not c:
+                raise asyncio.IncompleteReadError(b"", left)
+            chunks.append(c)
+            left -= len(c)
+        return b"".join(chunks)
+
+    @staticmethod
+    async def _drain(reader: asyncio.StreamReader, n: int) -> None:
+        left = n
+        try:
+            while left > 0:
+                c = await asyncio.wait_for(reader.read(min(left, 1 << 16)), REQ_TIMEOUT)
+                if not c:
+                    return
+                left -= len(c)
+        except asyncio.TimeoutError:
+            pass
 
     def host_ok(self, headers: dict[str, str]) -> bool:
         host = (headers.get("host") or "").rsplit(":", 1)[0].strip("[]").lower()
@@ -358,6 +406,8 @@ class Portal:
             return self._json(403, {"error": "forbidden host"})
         u = urlsplit(target)
         path, q = u.path, parse_qs(u.query)
+        if path == "/ui" or path.startswith(("/ui/", "/api/web/")):
+            return await self.webui.handle(method, path, q, headers, body)
         if method == "GET":
             if path in ("/", "/index.html"):
                 return self._resp(200, page_html().encode(), "text/html")
@@ -503,7 +553,7 @@ class Portal:
             return {"ok": True, "message": f"{tid} skipped"}
         if action == "handoff":
             r = bot.start_handoff(tid)
-            return {"ok": r == "started", "message": "hand-off started: the result comes on Telegram" if r == "started" else r}
+            return {"ok": r == "started", "message": "hand-off started: the result comes in the chat" if r == "started" else r}
         if action == "start":
             if running:
                 return {"ok": False, "message": f"{tid} is already {row['status']}"}

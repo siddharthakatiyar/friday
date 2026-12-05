@@ -10,3 +10,4 @@ FORCE_OFF
 .DS_Store
 
 friday.toml
+web/node_modules/

@@ -26,3 +26,25 @@ jobs:
         run: uv sync --frozen
       - name: Run the offline test suite
         run: uv run --frozen python tests/test_offline.py
+
+  web-ui:
+    name: Web UI (tests, type-check, committed build is current)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install
+        run: npm ci
+        working-directory: web
+      - name: Unit tests
+        run: npm test
+        working-directory: web
+      - name: Build
+        run: npm run build
+        working-directory: web
+      - name: The committed build must match the source
+        run: git diff --exit-code -- friday/web/static

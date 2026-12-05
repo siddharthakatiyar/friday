@@ -10039,6 +10039,513 @@ async def test_orchid_bridge_a_crash_right_after_the_jira_write_does_not_comment
             fake.stop()
 
 
+# ───────────────────────── web chat adapter + browser UI ─────────────────────────
+
+PNG_1PX = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cfc0f01f0005000201a5f645400000000049454e44ae426082")
+
+
+def web_bot(tmp: Path):
+    from friday.chat.webchat import WebChat
+    b = new_bot(tmp)
+    b.tg = WebChat(b)
+    b.tg.files_dir = tmp / "web-files"
+    return b
+
+
+async def whttp(port, method, path, *, cookie=None, csrf=None, origin=None, body=None, host=None, headers=None, raw=None):
+    """One request with a cookie jar of one: returns (status, response headers (lowercase), body)."""
+    r, w = await asyncio.open_connection("127.0.0.1", port)
+    data = raw if raw is not None else (json.dumps(body).encode() if body is not None else b"")
+    head = f"{method} {path} HTTP/1.1\r\nHost: {host or '127.0.0.1:%d' % port}\r\nContent-Length: {len(data)}\r\n"
+    if cookie:
+        head += f"Cookie: friday_session={cookie}\r\n"
+    if csrf:
+        head += f"X-CSRF-Token: {csrf}\r\n"
+    if origin:
+        head += f"Origin: {origin}\r\n"
+    for k, v in (headers or {}).items():
+        head += f"{k}: {v}\r\n"
+    w.write(head.encode() + b"\r\n" + data)
+    await w.drain()
+    out = await r.read()
+    w.close()
+    hd, _, payload = out.partition(b"\r\n\r\n")
+    lines = hd.decode("latin-1").split("\r\n")
+    return int(lines[0].split()[1]), {k.lower(): v for k, _, v in (ln.partition(": ") for ln in lines[1:])}, payload
+
+
+async def web_signin(p):
+    """Redeem a fresh login ticket: (session cookie, csrf token)."""
+    from friday.web import webui
+    code, hd, body = await whttp(p.port, "POST", "/api/web/login", body={"ticket": webui.mint_ticket(p.token)})
+    assert code == 200, body
+    return hd["set-cookie"].split(";")[0].split("=", 1)[1], json.loads(body)["csrf"]
+
+
+async def sse_open(port, cookie, last=None):
+    r, w = await asyncio.open_connection("127.0.0.1", port)
+    w.write((f"GET /api/web/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: friday_session={cookie}\r\n"
+             + (f"Last-Event-ID: {last}\r\n" if last else "") + "\r\n").encode())
+    await w.drain()
+    head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 3)
+    return r, w, head.decode()
+
+
+async def sse_events(r, n, timeout=3.0):
+    """The next `n` real events (comments and the retry line skipped)."""
+    out, buf = [], b""
+    end = time.monotonic() + timeout
+    while len(out) < n:
+        while b"\n\n" not in buf:
+            buf += await asyncio.wait_for(r.read(65536), max(0.05, end - time.monotonic()))
+        frame, _, buf = buf.partition(b"\n\n")
+        ev = {}
+        for ln in frame.decode().split("\n"):
+            k, _, v = ln.partition(": ")
+            if k in ("id", "event", "data"):
+                ev[k] = v
+        if "event" in ev:
+            ev["data"] = json.loads(ev["data"])
+            out.append(ev)
+    return out
+
+
+@test
+def test_web_adapter_is_registered_selectable_and_implements_the_protocol():
+    from friday import settings
+    from friday.chat import registry
+    from friday.chat.base import ChatAdapter
+    from friday.chat.webchat import WebChat
+    assert "web" in registry.names() and registry.names()[:2] == ("telegram", "slack")
+    assert settings.load_settings({"WORKBOT_CHAT": "web"}, Path(tempfile.gettempdir())).chat.adapter == "web"
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        a = registry.build("web", b)
+        assert isinstance(a, WebChat) and isinstance(a, ChatAdapter)
+        assert isinstance(a.last_ok, float) and a.chat_id == (config.CHAT_ID or 1)
+        assert not hasattr(a, "feed_message")          # the teammate's typing loop treats feed_message as "Slack" and pings only with an origin
+
+
+@test
+async def test_web_adapter_send_edit_buttons_persist_and_publish():
+    from friday.chat.webchat import WebChat
+    from friday.db import CHAT_ID_BASE
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        chat = b.tg
+        sub, _ = chat.hub.subscribe()
+        ids = await chat.send_ids("**hi** <b>there</b>", [[("Start", "t:J-1:go"), ("Skip", "t:J-1:skip")]])
+        assert len(ids) == 1 and ids[0] > CHAT_ID_BASE and await chat.send("again") == ids[0] + 1
+        row = b.store.chat_get(ids[0])
+        assert row["role"] == "bot" and row["text"] == "**hi** <b>there</b>" and row["buttons"] == [[["Start", "t:J-1:go"], ["Skip", "t:J-1:skip"]]]
+        await chat.edit(ids[0], "done: Start")
+        row = b.store.chat_get(ids[0])
+        assert row["text"] == "done: Start" and row["buttons"] is None and row["edited"] is True      # an edit drops the buttons, like Slack
+        await chat.edit(CHAT_ID_BASE + 9999, "nobody")                                                  # unknown id: no event, no error
+        await chat.typing()
+        await chat.answer_callback("cb1", "expired")
+        got = [sub.q.get_nowait() for _ in range(sub.q.qsize())]
+        assert [(e["event"]) for e in got] == ["message", "message", "edit", "typing", "toast"]
+        assert got[0]["data"]["buttons"] == [[["Start", "t:J-1:go"], ["Skip", "t:J-1:skip"]]] and got[2]["data"] == {"id": ids[0], "text": "done: Start", "buttons": None}
+        assert got[4]["data"]["text"] == "expired"
+        # persistence: a new Store on the same file (a restart) still has the history, newest last, and paging works
+        for i in range(5):
+            await chat.send(f"m{i}")
+        b.store.db.close()
+        st2 = Store(dd / "t.db")
+        hist = st2.chat_history(limit=4)
+        assert [m["text"] for m in hist] == ["m1", "m2", "m3", "m4"]
+        assert [m["text"] for m in st2.chat_history(before=hist[0]["id"], limit=2)] == ["again", "m0"]      # paging back from the oldest shown
+        assert st2.chat_get(ids[0])["text"] == "done: Start"
+        assert isinstance(chat, WebChat)
+
+
+@test
+async def test_web_adapter_message_ids_map_to_tasks_for_replies_and_timelines():
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        b.store.create_task("T-1", "adhoc", "one", status="review")
+        ref = await b.say("T-1", "PR is up", [[("Done", "k:T-1:done")]], kind="pr")
+        await b.tg.send("unrelated")
+        assert b.store.msg_task(ref) == ("T-1", "pr")
+        assert [m["text"] for m in b.store.chat_for_task("T-1")] == ["PR is up\n— T-1"]
+        chat = b.tg
+        mid = chat.feed_text("also add tests", reply_to=ref)
+        (u,) = await chat.updates(None, timeout=1)
+        m = u["message"]
+        assert m["message_id"] == mid and m["chat"]["id"] == chat.chat_id == m["from"]["id"] and m["text"] == "also add tests"
+        assert m["reply_to_message"]["message_id"] == ref and "PR is up" in m["reply_to_message"]["text"]
+        b.turns.clear()
+        await b.on_message(m)                                  # the bot routes it exactly as it would a Telegram reply
+        assert (b.turns[-1].task_id, b.turns[-1].kind, b.turns[-1].prompt) == ("T-1", "chat", "also add tests")
+        # a plain message goes to the teammate; a "/command" to on_command; an unknown reply target is dropped, not trusted
+        chat.feed_text("what is up?", reply_to=424242)
+        chat.feed_text("/status")
+        ups = await chat.updates(None, timeout=1)
+        assert "reply_to_message" not in ups[0]["message"]
+        for x in ups:
+            await b.on_message(x["message"])
+        assert b.team.pending[-1]["text"] == "what is up?" and "running (" in b.store.chat_history(limit=1)[-1]["text"]
+
+
+@test
+async def test_web_adapter_buttons_callbacks_and_attachments_flow_through_the_bot_unchanged():
+    from friday.db import CHAT_ID_BASE
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        chat = b.tg
+        b.store.create_task("T-1", "adhoc", "one", status="review")
+        card = (await chat.send_ids("Skip it?", [[("Skip", "k:T-1:skip")]]))[0]
+        assert not chat.feed_click(card, "k:T-1:done") and not chat.feed_click(CHAT_ID_BASE + 777, "k:T-1:skip")      # only offered data, only real messages
+        assert chat.feed_click(card, "k:T-1:skip")
+        (u,) = await chat.updates(None, timeout=1)
+        cb = u["callback_query"]
+        assert cb["data"] == "k:T-1:skip" and cb["from"]["id"] == chat.chat_id and cb["message"]["message_id"] == card and cb["message"]["text"] == "Skip it?"
+        await b.on_callback(cb)
+        assert b.store.get("T-1")["status"] == "skipped"
+        shown = b.store.chat_get(card)
+        assert shown["buttons"] is None and "skipped" in shown["text"]
+        # a document: staged under a token, the bot's on_document downloads it into the inbox with a generated name
+        tok = chat.stage_upload(b"hello notes")
+        mid = chat.feed_file(tok, "../../etc/notes.txt", "text/plain", "see this")
+        assert mid and b.store.chat_get(mid)["attach"]["name"] == "notes.txt"
+        (u,) = await chat.updates(None, timeout=1)
+        m = u["message"]
+        assert m["document"]["file_id"] == tok and m["caption"] == "see this" and m["text"] == "" and "photo" not in m
+        await b.on_document(m)
+        sub = b.team.pending[-1]
+        assert sub["text"] == "see this" and Path(sub["path"]).parent == b.inbox_dir and Path(sub["path"]).read_bytes() == b"hello notes"
+        assert Path(sub["path"]).name.startswith("doc-") and Path(sub["path"]).suffix == ".txt" and ".." not in sub["path"]
+        # an image: the type is sniffed from the bytes, whatever the browser said
+        tok = chat.stage_upload(PNG_1PX)
+        chat.feed_file(tok, "shot", "application/octet-stream", "")
+        (u,) = await chat.updates(None, timeout=1)
+        assert u["message"]["photo"][0]["file_id"] == tok and u["message"]["document"]["mime_type"] == "image/png"
+        await b.on_photo(u["message"])
+        assert Path(b.team.pending[-1]["path"]).name.startswith("img-") and b.team.pending[-1]["text"] == "(no caption)"
+        tok = chat.stage_upload(b"<html><script>alert(1)</script>")
+        chat.feed_file(tok, "x.png", "image/png", "")                      # claims to be an image, is not: a plain document
+        (u,) = await chat.updates(None, timeout=1)
+        assert "photo" not in u["message"] and u["message"]["document"]["mime_type"] == "application/octet-stream" and b.store.chat_history(limit=1)[-1]["attach"]["kind"] == "file"
+        # a voice note reaches the bot as `voice`, which today it declines in on_message (no transcription path exists yet)
+        tok = chat.stage_upload(b"OggS....")
+        chat.feed_file(tok, "voice-note", "audio/ogg", voice=True)
+        (u,) = await chat.updates(None, timeout=1)
+        assert u["message"]["voice"]["file_id"] == tok and b.store.chat_history(limit=1)[-1]["attach"]["kind"] == "audio"
+        await b.on_message(u["message"])
+        assert "Voice notes aren't supported" in b.store.chat_history(limit=1)[-1]["text"]
+        # download_file: cap, unknown token and path tricks
+        assert await chat.download_file(tok, dd / "x", max_bytes=3) is None and not (dd / "x").exists()
+        assert await chat.download_file("../../t.db", dd / "y") is None and await chat.download_file("0" * 32, dd / "y") is None
+        # outbound files: the agent's send_photo / send_file land in the history with a generated stored name
+        src = dd / "report.pdf"
+        src.write_bytes(b"%PDF-1.4 x")
+        fid = await chat.send_file(src, "the report")
+        a = b.store.chat_get(fid)["attach"]
+        assert a["kind"] == "file" and a["name"] == "report.pdf" and chat.file_path(a["file"]).read_bytes() == b"%PDF-1.4 x" and a["file"] != "report.pdf"
+        pic = dd / "p.png"
+        pic.write_bytes(PNG_1PX)
+        assert b.store.chat_get(await chat.send_photo(pic, ""))["attach"]["kind"] == "image"
+        assert await chat.send_file(dd / "missing.bin") is None
+
+
+@test
+async def test_web_ui_requires_login_and_checks_host_csrf_and_origin():
+    from friday.web import portal, webui
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        await p.start()
+        try:
+            port = p.port
+            code, hd, body = await whttp(port, "GET", "/ui/")
+            assert code == 200 and b"<div id=\"root\">" in body and "default-src 'none'" in hd["content-security-policy"] and "script-src 'self'" in hd["content-security-policy"]
+            assert hd["x-frame-options"] == "DENY" and b"cdn" not in body.lower() and (await whttp(port, "GET", "/ui"))[0] == 302
+            assert (await whttp(port, "GET", "/ui/assets/../portal.py"))[0] == 404 and (await whttp(port, "GET", "/ui/..%2fportal.py"))[0] == 404
+            for path in ("/api/web/me", "/api/web/state", "/api/web/history", "/api/web/events", "/api/web/task?id=T-1", "/api/web/trace?id=T-1", "/api/web/file?id=1"):
+                assert (await whttp(port, "GET", path))[0] == 401, path
+            for path in ("/api/web/send", "/api/web/act", "/api/web/reply", "/api/web/click", "/api/web/upload", "/api/web/audio"):
+                assert (await whttp(port, "POST", path, body={"text": "x"}))[0] == 401, path
+            assert (await whttp(port, "GET", "/api/web/me", cookie="forged"))[0] == 401
+            assert len(b.tg.q._queue) == 0                               # nothing reached the bot
+            # login: a ticket works once; tampered, expired and foreign ones never
+            tok = p.token
+            good = webui.mint_ticket(tok)
+            assert (await whttp(port, "POST", "/api/web/login", body={"ticket": good[:-1] + ("0" if good[-1] != "0" else "1")}))[0] == 401
+            assert (await whttp(port, "POST", "/api/web/login", body={"ticket": webui.mint_ticket(tok, now=time.time() - 400)}))[0] == 401
+            assert (await whttp(port, "POST", "/api/web/login", body={"ticket": webui.mint_ticket("other-token")}))[0] == 401
+            assert (await whttp(port, "POST", "/api/web/login", body={"ticket": good}, origin="http://evil.example"))[0] == 403
+            assert (await whttp(port, "POST", "/api/web/login", body={"ticket": good}, host="evil.example"))[0] == 403
+            code, hd, body = await whttp(port, "POST", "/api/web/login", body={"ticket": good})
+            assert code == 200 and (await whttp(port, "POST", "/api/web/login", body={"ticket": good}))[0] == 401          # single use
+            cookie_hdr = hd["set-cookie"]
+            assert cookie_hdr.startswith("friday_session=") and "HttpOnly" in cookie_hdr and "SameSite=Strict" in cookie_hdr and "Path=/" in cookie_hdr
+            cookie, csrf = cookie_hdr.split(";")[0].split("=", 1)[1], json.loads(body)["csrf"]
+            assert b.store.kv_get("web:sessions") and cookie not in b.store.kv_get("web:sessions")          # only a hash of the cookie is stored
+            code, _, body = await whttp(port, "GET", "/api/web/me", cookie=cookie)
+            me = json.loads(body)
+            assert code == 200 and me["csrf"] == csrf and me["chat"] is True and me["max_upload"] == config.MAX_DOC_BYTES
+            # DNS rebinding: the right cookie on a wrong Host is refused; so are state-changing calls without the CSRF token or from another origin
+            assert (await whttp(port, "GET", "/api/web/me", cookie=cookie, host="evil.example"))[0] == 403
+            send = lambda **kw: whttp(port, "POST", "/api/web/send", cookie=cookie, body={"text": "hello"}, **kw)
+            assert (await send())[0] == 403 and (await send(csrf="wrong"))[0] == 403
+            assert (await send(csrf=csrf, origin="http://evil.example"))[0] == 403
+            assert (await send(csrf=csrf, origin=f"http://127.0.0.1:{port}", headers={"Sec-Fetch-Site": "cross-site"}))[0] == 403
+            assert len(b.tg.q._queue) == 0
+            code, _, body = await send(csrf=csrf, origin=f"http://127.0.0.1:{port}")
+            assert code == 200 and json.loads(body)["id"] > 0 and (await b.tg.updates(None, timeout=1))[0]["message"]["text"] == "hello"
+            assert (await whttp(port, "POST", "/api/web/send", cookie=cookie, csrf=csrf, body={"text": "  "}))[0] == 400
+            # a restart keeps the session (stored in the DB); logout ends it
+            p2 = portal.Portal(b, port=0, token_path=dd / "portal.token")
+            assert p2.webui.authenticate({"cookie": f"friday_session={cookie}"})["user"] == "owner"
+            assert (await whttp(port, "POST", "/api/web/logout", cookie=cookie, csrf=csrf))[0] == 200
+            assert (await whttp(port, "GET", "/api/web/me", cookie=cookie))[0] == 401
+            # the old dashboard and its bearer-token API are untouched
+            assert b"<title>workbot</title>" in (await whttp(port, "GET", "/"))[2] and (await whttp(port, "GET", "/api/state"))[0] == 200
+            assert (await whttp(port, "POST", "/api/text", body={"text": "hi"}))[0] == 401
+        finally:
+            await p.stop()
+
+
+@test
+async def test_web_ui_chat_is_refused_when_another_adapter_is_configured():
+    from friday.web import portal
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = new_bot(dd)                          # FakeTG: not the web adapter
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        await p.start()
+        try:
+            cookie, csrf = await web_signin(p)
+            assert json.loads((await whttp(p.port, "GET", "/api/web/me", cookie=cookie))[2])["chat"] is False
+            for path, kw in (("/api/web/send", {"body": {"text": "x"}}), ("/api/web/upload", {"raw": b"x"})):
+                assert (await whttp(p.port, "POST", path, cookie=cookie, csrf=csrf, **kw))[0] == 409
+            assert (await whttp(p.port, "GET", "/api/web/state", cookie=cookie))[0] == 200            # tasks still work
+        finally:
+            await p.stop()
+
+
+@test
+async def test_web_ui_uploads_are_capped_authenticated_and_served_safely():
+    from friday.web import portal
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        await p.start()
+        old = config.MAX_DOC_BYTES
+        try:
+            cookie, csrf = await web_signin(p)
+            port, ok = p.port, {"cookie": cookie, "csrf": csrf, "origin": f"http://127.0.0.1:{p.port}"}
+            config.MAX_DOC_BYTES = b.tg.max_upload = 1000
+            # no cookie / no csrf: refused before the body is read
+            assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", raw=b"x" * 10))[0] == 401
+            assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", cookie=cookie, raw=b"x" * 10))[0] == 403
+            assert (await whttp(port, "POST", "/api/web/upload?name=a.txt", raw=b"x" * 10, host="evil.example", cookie=cookie, csrf=csrf))[0] == 403
+            assert not list((dd / "web-files").glob("*")) if (dd / "web-files").exists() else True
+            # the cap: at the limit is fine, one byte more is 413 and nothing is stored
+            code, _, body = await whttp(port, "POST", "/api/web/upload?name=a.txt&mime=text/plain&caption=cap", raw=b"x" * 1000, **ok)
+            assert code == 200 and json.loads(body)["ok"]
+            n_files = len(list((dd / "web-files").glob("*")))
+            assert (await whttp(port, "POST", "/api/web/upload?name=big.bin", raw=b"x" * 1001, **ok))[0] == 413
+            assert (await whttp(port, "POST", "/api/web/upload?name=big.bin", raw=b"", **ok))[0] == 400
+            assert len(list((dd / "web-files").glob("*"))) == n_files
+            # JSON bodies keep the old 64 KB cap
+            assert (await whttp(port, "POST", "/api/web/send", raw=b"x" * (portal.MAX_BODY + 1), **ok))[0] == 413
+            (u,) = await b.tg.updates(None, timeout=1)
+            assert u["message"]["document"]["file_name"] == "a.txt" and u["message"]["caption"] == "cap"
+            mid = u["message"]["message_id"]
+            # served back: a document is a download, never rendered; an image is inline; HTML posing as an image is a download
+            code, hd, body = await whttp(port, "GET", f"/api/web/file?id={mid}", cookie=cookie)
+            assert code == 200 and body == b"x" * 1000 and hd["content-disposition"].startswith("attachment") and hd["content-type"].startswith("application/octet-stream")
+            assert hd["x-content-type-options"] == "nosniff" and hd["content-security-policy"] == "sandbox"
+            code, _, _ = await whttp(port, "POST", "/api/web/upload?name=p.png&mime=image/png", raw=PNG_1PX, **ok)
+            (u,) = await b.tg.updates(None, timeout=1)
+            code, hd, body = await whttp(port, "GET", f"/api/web/file?id={u['message']['message_id']}", cookie=cookie)
+            assert code == 200 and body == PNG_1PX and hd["content-type"] == "image/png" and hd["content-disposition"] == "inline"
+            await whttp(port, "POST", "/api/web/upload?name=e.png&mime=image/png", raw=b"<script>1</script>", **ok)
+            (u,) = await b.tg.updates(None, timeout=1)
+            hd = (await whttp(port, "GET", f"/api/web/file?id={u['message']['message_id']}", cookie=cookie))[1]
+            assert hd["content-disposition"].startswith("attachment") and hd["content-type"].startswith("application/octet-stream")
+            assert (await whttp(port, "GET", "/api/web/file?id=999", cookie=cookie))[0] == 404
+            # a voice note
+            code, _, body = await whttp(port, "POST", "/api/web/audio?mime=audio/webm", raw=b"\x1aE\xdf\xa3 webm", **ok)
+            (u,) = await b.tg.updates(None, timeout=1)
+            assert code == 200 and u["message"]["voice"]["mime_type"] == "audio/webm"
+            # staged files nobody refers to are purged after a while; referenced ones are kept
+            orphan = b.tg.files_dir / ("f" * 32)
+            orphan.write_bytes(b"x")
+            assert b.tg.purge_files(now=time.time() + 7 * 3600) == 1 and not orphan.exists() and len(list(b.tg.files_dir.glob("*"))) == n_files + 3
+        finally:
+            config.MAX_DOC_BYTES = old
+            await p.stop()
+
+
+@test
+def test_web_hub_resume_ring_and_slow_subscriber():
+    from friday.web.hub import Hub, QUEUE
+    h = Hub(ring=3)
+    a = h.publish("message", {"n": 1})
+    h.publish("message", {"n": 2})
+    sub, back = h.subscribe()
+    assert back == [] and h.watching == 1
+    h.publish("typing", {})
+    assert [sub.q.get_nowait()["event"]] == ["typing"]
+    _, back = h.subscribe(a)                                        # missed everything after the first event, which is all still in the ring
+    assert [e["data"] for e in back if e["event"] == "message"] == [{"n": 2}]
+    h.publish("message", {"n": 3})
+    h.publish("message", {"n": 4})                                  # the ring (3) no longer reaches back to `a`
+    assert [e["event"] for e in h.subscribe(a)[1]] == ["resync"]
+    assert [e["event"] for e in h.subscribe("zzzzzz:1")[1]] == ["resync"] and [e["event"] for e in h.subscribe(f"{h.epoch}:9999")[1]] == ["resync"]
+    assert h.subscribe(f"{h.epoch}:{h.seq}")[1] == []               # nothing missed
+    slow, _ = h.subscribe()
+    for i in range(QUEUE + 5):
+        h.publish("typing", {})
+    assert slow.dead and slow not in h.subs                         # a tab that falls too far behind is dropped; it reconnects and resumes
+
+
+@test
+async def test_web_ui_event_stream_pushes_messages_state_and_resumes():
+    from friday.web import portal, webui
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        b.store.create_task("T-1", "adhoc", "one", status="working")
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        await p.start()
+        old = webui.WATCH_EVERY
+        webui.WATCH_EVERY = 0.05
+        try:
+            cookie, csrf = await web_signin(p)
+            r, w, head = await sse_open(p.port, cookie)
+            assert "200 OK" in head and "text/event-stream" in head and "no-store" in head
+            (first,) = await sse_events(r, 1)
+            assert first["event"] == "tasks" and "id" not in first and [t["id"] for t in first["data"]["tasks"]] == ["T-1"]
+            await b.tg.send("hello **there**", [[("Ok", "x:1")]])
+            await b.tg.typing()
+            msg, typing = await sse_events(r, 2)
+            assert msg["event"] == "message" and msg["data"]["text"] == "hello **there**" and msg["data"]["buttons"] == [[["Ok", "x:1"]]] and typing["event"] == "typing"
+            eid = typing["id"]
+            # a task change is pushed by the server, nobody polls
+            b.store.set_status("T-1", "done")
+            (tasks,) = await sse_events(r, 1)
+            assert tasks["event"] == "tasks" and tasks["data"]["tasks"][0]["status"] == "done"
+            assert webui.web_state(b)["tasks"][0]["id"] == "T-1"
+            w.close()
+            # reconnect with Last-Event-ID: the tab gets what it missed (and the current state), not a replay of everything
+            mid = await b.tg.send("while you were away")
+            r2, w2, _ = await sse_open(p.port, cookie, last=eid)
+            evs = await sse_events(r2, 3)
+            seen = [e["event"] for e in evs]
+            assert seen[0] == "tasks" or "message" in seen
+            assert any(e["event"] == "message" and e["data"]["id"] == mid for e in evs) and not any(e["event"] == "resync" for e in evs)
+            assert not any(e["event"] == "message" and e["data"]["text"] == "hello **there**" for e in evs)
+            w2.close()
+            # an id from another process (a restart) or one that fell out of the ring: resync
+            r3, w3, _ = await sse_open(p.port, cookie, last="aaaaaa:1")
+            assert (await sse_events(r3, 1))[0]["event"] == "resync"
+            w3.close()
+            await asyncio.sleep(0.2)
+            assert b.tg.hub.watching == 0                    # closed tabs are dropped
+        finally:
+            webui.WATCH_EVERY = old
+            await p.stop()
+
+
+@test
+async def test_web_ui_task_detail_trace_actions_and_replies():
+    from friday import attach
+    from friday.web import portal
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        b.projects_root = dd / "projects"
+        b.store.create_task("ABC-7", "jira", "Seven", status="working")
+        fp = {"state": "OPEN", "failing": ["lint"], "pending": [], "green": False, "decision": "CHANGES_REQUESTED"}
+        b.store.update("ABC-7", repo="acme-backend", branch="feat/seven", session_id="s7", pr_url="https://github.com/o/r/pull/7", pr_state_json=json.dumps(fp))
+        b.store.add_event("ABC-7", "note", "started with token=abcdef1234567890abcdef")
+        b.store.add_event("ABC-7", "answer", "(chat) go on")
+        f = attach.session_file(b.work_dir, "s7", b.projects_root)
+        f.parent.mkdir(parents=True)
+        secret = "ghp_" + "a" * 36
+        f.write_text("\n".join(json.dumps(x) for x in [
+            {"type": "assistant", "timestamp": "2026-12-05T09:00:00Z", "message": {"content": [{"type": "text", "text": "reading"}]}},
+            {"type": "assistant", "timestamp": "2026-12-05T09:00:01Z", "message": {"content": [{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": f"echo {secret}"}}]}},
+            {"type": "user", "timestamp": "2026-12-05T09:00:02Z", "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": f"password=hunter2hunter2 {secret}"}]}}]) + "\n")
+        ref = await b.say("ABC-7", "CI is red on lint", kind="pr")
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        await p.start()
+        try:
+            cookie, csrf = await web_signin(p)
+            ok = {"cookie": cookie, "csrf": csrf, "origin": f"http://127.0.0.1:{p.port}"}
+            code, _, body = await whttp(p.port, "GET", "/api/web/task?id=abc-7", cookie=cookie)
+            t = json.loads(body)
+            assert code == 200 and t["id"] == "ABC-7" and t["repo"] == "acme-backend" and t["branch"] == "feat/seven" and t["status"] == "working"
+            assert t["pr"] == {"url": "https://github.com/o/r/pull/7", "more": [], "state": "open", "ci": "failing", "failing": ["lint"], "review": "changes requested"}
+            assert t["actions"] == ["start", "done", "skip", "handoff"] and "abcdef1234567890abcdef" not in json.dumps(t)
+            assert [e["kind"] for e in t["events"]] == ["note", "answer"] and any("CI is red" in m["text"] for m in t["messages"]) and t["messages"][0]["id"] == ref
+            assert (await whttp(p.port, "GET", "/api/web/task?id=nope", cookie=cookie))[0] == 404
+            # the transcript is redacted; since= pages it
+            code, _, body = await whttp(p.port, "GET", "/api/web/trace?id=ABC-7", cookie=cookie)
+            tr = json.loads(body)
+            assert code == 200 and [e["kind"] for e in tr["events"]] == ["say", "tool", "result"] and secret not in body.decode() and "hunter2" not in body.decode()
+            assert json.loads((await whttp(p.port, "GET", f"/api/web/trace?id=ABC-7&since={tr['next']}", cookie=cookie))[2])["events"] == []
+            # actions go through the same code as /api/act
+            code, _, body = await whttp(p.port, "POST", "/api/web/act", body={"task": "ABC-7", "action": "skip"}, **ok)
+            assert code == 200 and json.loads(body)["ok"] and b.store.get("ABC-7")["status"] == "skipped"
+            t = json.loads((await whttp(p.port, "GET", "/api/web/task?id=ABC-7", cookie=cookie))[2])
+            assert t["actions"] == ["reopen"]
+            assert json.loads((await whttp(p.port, "POST", "/api/web/act", body={"task": "ABC-7", "action": "explode"}, **ok))[2])["ok"] is False
+            assert json.loads((await whttp(p.port, "POST", "/api/web/act", body={"action": "pause"}, **ok))[2])["ok"] and b.paused
+            # the reply box routes to the task, like /api/text with a task
+            b.turns.clear()
+            code, _, body = await whttp(p.port, "POST", "/api/web/reply", body={"task": "abc-7", "text": "please retry"}, **ok)
+            assert code == 200 and json.loads(body)["routed"] == "task ABC-7" and (b.turns[-1].task_id, b.turns[-1].prompt) == ("ABC-7", "please retry")
+            assert (await whttp(p.port, "POST", "/api/web/reply", body={"task": "nope", "text": "x"}, **ok))[0] == 400
+            assert (await whttp(p.port, "POST", "/api/web/reply", body={"text": "x"}, **ok))[0] == 400
+            # state rows: the sidebar's inputs
+            st = json.loads((await whttp(p.port, "GET", "/api/web/state", cookie=cookie))[2])
+            row = next(x for x in st["tasks"] if x["id"] == "ABC-7")
+            assert row["status"] == "skipped" and st["bot"]["paused"] is True and st["bot"]["slots_total"] == (b.parallel if b.parallel < 1000 else None)
+            h = json.loads((await whttp(p.port, "GET", "/api/web/history?limit=2", cookie=cookie))[2])
+            assert len(h["messages"]) == 1 and h["more"] is False and h["last"].count(":") == 1
+        finally:
+            await p.stop()
+
+
+@test
+def test_web_ui_login_ticket_and_friday_ui_command():
+    import contextlib
+    import io
+    from friday.web import portal, webui
+    tok = "t" * 64
+    now = 1_000_000.0
+    tk = webui.mint_ticket(tok, now=now)
+    nonce, exp = webui.parse_ticket(tok, tk, now=now + 10)
+    assert len(nonce) == 32 and exp == int(now) + webui.TICKET_TTL
+    assert webui.parse_ticket(tok, tk, now=now + webui.TICKET_TTL + 1) is None and webui.parse_ticket("x" * 64, tk, now=now + 10) is None
+    for bad in ("", "a.b.c", tk + "0", tk.replace(".", ":"), "g" * 32 + ".1.2"):
+        assert webui.parse_ticket(tok, bad, now=now + 10) is None
+    assert webui.mint_ticket(tok, now=now) != tk                    # a fresh nonce every time
+    with tempfile.TemporaryDirectory() as d:
+        old = config.PORTAL_TOKEN_PATH
+        config.PORTAL_TOKEN_PATH = Path(d) / "portal.token"
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                assert webui.cli([]) == 0
+        finally:
+            config.PORTAL_TOKEN_PATH = old
+        url = out.getvalue().strip()
+        assert url.startswith(f"http://127.0.0.1:{config.PORTAL_PORT}/ui/#t=")
+        assert webui.parse_ticket((Path(d) / "portal.token").read_text().strip(), url.split("#t=")[1]) is not None
+        assert (Path(d) / "portal.token").stat().st_mode & 0o777 == 0o600
+    assert portal.load_token  # the same token file the portal's bearer auth uses
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

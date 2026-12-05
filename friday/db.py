@@ -89,7 +89,22 @@ CREATE TABLE IF NOT EXISTS msg_map (
     task_id TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'msg'
 );
+CREATE TABLE IF NOT EXISTS chat_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    role TEXT NOT NULL,
+    text TEXT NOT NULL DEFAULT '',
+    buttons TEXT,
+    attach TEXT,
+    reply_to INTEGER,
+    edited_at TEXT
+);
 """
+
+# The web chat adapter's message ids are CHAT_ID_BASE + chat_log.id: far above Telegram's small ids and below Slack's ts-derived ones,
+# so msg_map rows written under another adapter never collide with them.
+CHAT_ID_BASE = 10**12
+CHAT_TEXT_MAX = 20000
 
 _FIELDS = {
     "source", "title", "details_json", "status", "priority", "session_id", "repo", "branch",
@@ -341,6 +356,49 @@ class Store:
             return None
         r = self.db.execute("SELECT task_id, kind FROM msg_map WHERE message_id=?", (message_id,)).fetchone()
         return (r["task_id"], r["kind"]) if r else None
+
+    # ── chat_log: the web chat's history (friday.chat.webchat) ──
+    @staticmethod
+    def _chat_row(r: sqlite3.Row) -> dict:
+        return {"id": CHAT_ID_BASE + r["id"], "ts": r["ts"], "role": r["role"], "text": r["text"],
+                "buttons": json.loads(r["buttons"]) if r["buttons"] else None,
+                "attach": json.loads(r["attach"]) if r["attach"] else None,
+                "reply_to": r["reply_to"], "edited": bool(r["edited_at"])}
+
+    def chat_add(self, role: str, text: str, buttons: list | None = None, attach: dict | None = None,
+                 reply_to: int | None = None) -> int:
+        """Append one message; returns its adapter message id (CHAT_ID_BASE + row id)."""
+        cur = self.db.execute(
+            "INSERT INTO chat_log(ts,role,text,buttons,attach,reply_to) VALUES(?,?,?,?,?,?)",
+            (now_str(), role, (text or "")[:CHAT_TEXT_MAX], json.dumps(buttons) if buttons else None,
+             json.dumps(attach) if attach else None, reply_to))
+        return CHAT_ID_BASE + int(cur.lastrowid)
+
+    def chat_edit(self, message_id: int, text: str) -> bool:
+        """Replace a message's text and drop its buttons (what an edit after a button tap means). False: no such message."""
+        cur = self.db.execute("UPDATE chat_log SET text=?, buttons=NULL, edited_at=? WHERE id=?",
+                              ((text or "")[:CHAT_TEXT_MAX], now_str(), message_id - CHAT_ID_BASE))
+        return cur.rowcount > 0
+
+    def chat_get(self, message_id: int) -> dict | None:
+        r = self.db.execute("SELECT * FROM chat_log WHERE id=?", (message_id - CHAT_ID_BASE,)).fetchone()
+        return self._chat_row(r) if r else None
+
+    def chat_history(self, before: int | None = None, limit: int = 100) -> list[dict]:
+        """The newest `limit` messages (older than message id `before` when given), oldest first."""
+        limit = max(1, min(int(limit), 500))
+        if before:
+            rows = self.db.execute("SELECT * FROM chat_log WHERE id < ? ORDER BY id DESC LIMIT ?", (before - CHAT_ID_BASE, limit)).fetchall()
+        else:
+            rows = self.db.execute("SELECT * FROM chat_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [self._chat_row(r) for r in reversed(rows)]
+
+    def chat_for_task(self, task_id: str, limit: int = 200) -> list[dict]:
+        """The bot's messages about one task (those msg_map ties to it), oldest first."""
+        rows = self.db.execute(
+            "SELECT c.* FROM chat_log c JOIN msg_map m ON m.message_id = c.id + ? WHERE m.task_id = ? ORDER BY c.id DESC LIMIT ?",
+            (CHAT_ID_BASE, task_id, limit)).fetchall()
+        return [self._chat_row(r) for r in reversed(rows)]
 
     # ── deploy locks ──
     def claim_lock(self, target: str, task_id: str) -> tuple[bool, str, str]:
