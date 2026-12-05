@@ -2525,7 +2525,7 @@ class Bot:
 
     def handed_off(self, tid: str) -> bool:
         steps = (self.store.kv_json(f"handoff:{tid}", None) or {}).get("steps", {})
-        if config.SLACK_PR_POST:
+        if config.SLACK_ENABLED and config.SLACK_PR_POST:
             return steps.get("slack", {}).get("status") in ("done", "already done")
         # no Slack message for PRs (the Jira comment is the hand-off): finished = every step ran and none failed
         return "ready" in steps and not any(v.get("status") == "failed" for v in steps.values())
@@ -2768,7 +2768,9 @@ class Bot:
             self.spawn(contextos.promote_on_merge(self, tid, urls))
 
     async def slack_sync(self) -> None:
-        """Hand-off posts on Slack: status suffix + thread note, reactions (handoff.sync_all). Off without a bot token."""
+        """Hand-off posts on Slack: status suffix + thread note, reactions (handoff.sync_all). Off without a bot token or when Slack is disabled."""
+        if not config.SLACK_ENABLED:
+            return
         try:
             await handoff.sync_all(self.store, lambda tid, text: self.say(tid, text, kind="pr"))
         except Exception as e:  # noqa: BLE001
@@ -3202,8 +3204,11 @@ class Bot:
         elif cmd == "/done" and arg:
             await self.done_task(arg.split()[0].upper())
         elif cmd == "/mentions":
-            r = await self.mentions.poll_once()
-            await self.tg.send(f"👀 Checked {r['channels']} Slack channel(s) the bot is in: {r['new']} new mention(s) of you.")
+            if not config.SLACK_ENABLED:
+                await self.tg.send("🔌 Slack is off (chat.slack.enabled = false), so I'm not watching for mentions.")
+            else:
+                r = await self.mentions.poll_once()
+                await self.tg.send(f"👀 Checked {r['channels']} Slack channel(s) the bot is in: {r['new']} new mention(s) of you.")
         elif cmd == "/trace":
             await self.show_trace(arg)
         elif cmd == "/notes":

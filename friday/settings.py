@@ -97,6 +97,7 @@ class Providers:
 
 @dataclass(frozen=True)
 class Slack:
+    enabled: bool = False                                 # run any Slack background loop / post at all (defaults to chat.adapter == "slack")
     owner_id: str = ""
     owner_name: str = ""
     reviewer_id: str = ""
@@ -291,6 +292,7 @@ _FIELDS: tuple[_F, ...] = (
     _F(("providers", "t3", "project_id"), "str"),
     _F(("providers", "t3", "routine_approvals"), "str", choices=("ask", "accept")),
     _F(("chat", "adapter"), "str", "WORKBOT_CHAT", lower=True),
+    _F(("chat", "slack", "enabled"), "bool"),
     _F(("chat", "slack", "owner_id"), "str", "WORKBOT_SLACK_OWNER"),
     _F(("chat", "slack", "owner_name"), "str", "WORKBOT_SLACK_OWNER_NAME", lower=True),
     _F(("chat", "slack", "reviewer_id"), "str", "WORKBOT_SLACK_REVIEWER"),
@@ -559,6 +561,9 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
         chat = Chat(adapter="web", slack=chat.slack, web=chat.web)
     elif chat.adapter not in chat_registry.names():
         raise SettingsError(f"{path}: chat.adapter must be one of {list(chat_registry.names())}, got {chat.adapter!r}")
+    # `chat.slack.enabled` defaults to true only when Slack is the chat; an explicit toml/env value wins.
+    if ("chat", "slack", "enabled") not in values:
+        chat = replace(chat, slack=replace(chat.slack, enabled=(chat.adapter == "slack")))
     s = Settings(owner=build(Owner, ("owner",)), workspace=build(Workspace, ("workspace",)), dev=build(Dev, ("dev",)),
                  runtime=build(Runtime, ("runtime",)), providers=build(Providers, ("providers",)), chat=chat,
                  jira=build(Jira, ("jira",)), github=build(Github, ("github",)), orchid=build(Orchid, ("orchid",)), contextos=build(ContextOS, ("contextos",)),

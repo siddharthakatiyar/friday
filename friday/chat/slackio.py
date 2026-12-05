@@ -135,6 +135,8 @@ class SlackIO:
                    on_post: Callable[[int, bool], None] | None = None) -> bool:
         """Channel and thread posts. The bot writes light markdown (**bold**, [x](url), # headings), which Slack does not
         render: convert it to mrkdwn as the DM path does, and split long text into several posts instead of truncating it."""
+        if not config.SLACK_ENABLED:
+            return False
         from friday.chat.slackchat import chunks, to_mrkdwn
         parts = chunks(to_mrkdwn(text))
         for count, part in enumerate(parts[sent_parts:], sent_parts + 1):
@@ -191,6 +193,8 @@ class SlackIO:
 
     async def restore_reactions(self) -> None:
         """Clear eyes left by a process that stopped after replying or mid-turn."""
+        if not config.SLACK_ENABLED:
+            return
         for channel, ts in self.bot.store.kv_json(EYES_KV, []):
             await self.done({"channel": channel, "ts": ts}, recover=True)
 
@@ -437,6 +441,8 @@ class SlackIO:
 
     # ── socket ──
     async def open_url(self) -> str:
+        if handoff.slack_auth_backed_off():
+            raise RuntimeError("apps.connections.open: auth-backoff")
         try:
             async with httpx.AsyncClient(timeout=20) as c:
                 d = (await c.post("https://slack.com/api/apps.connections.open",
@@ -444,11 +450,14 @@ class SlackIO:
         except Exception as e:  # noqa: BLE001  (type name only: the text can carry the token)
             raise RuntimeError(f"apps.connections.open: {type(e).__name__}") from None
         if not d.get("ok"):
-            raise RuntimeError(f"apps.connections.open: {d.get('error', 'unknown_error')}")
+            err = d.get("error", "unknown_error")
+            if err in handoff.AUTH_ERRORS:
+                handoff.note_slack_auth_error(err)
+            raise RuntimeError(f"apps.connections.open: {err}")
         return d["url"]
 
     async def run(self) -> None:
-        if not (config.SLACK_APP_TOKEN and config.SLACK_BOT_TOKEN):
+        if not config.SLACK_ENABLED or not (config.SLACK_APP_TOKEN and config.SLACK_BOT_TOKEN):
             return
         import websockets
         delay = 1.0

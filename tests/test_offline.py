@@ -72,6 +72,8 @@ from friday.db import Store  # noqa: E402
 from friday.digest import render_digest  # noqa: E402
 from friday.safety.gate import needs_gate  # noqa: E402
 from friday.trailer import find_pr_url, parse_trailer  # noqa: E402
+# The Slack tests exercise Slack paths directly, so Slack is on by default here; the gating tests flip it off explicitly.
+config.SLACK_ENABLED = True
 
 
 async def _no_merge_state(url):    # check_prs runs scan_conflicts: never let a test reach gh
@@ -3603,6 +3605,52 @@ def test_handoff_button_only_with_prs():
 
 
 @test
+async def test_slack_auth_failure_backs_off_for_an_hour_and_logs_once():
+    import logging
+
+    from friday import handoff
+    logs: list[str] = []
+
+    class H(logging.Handler):
+        def emit(self, rec): logs.append(rec.getMessage())
+    h = H()
+    handoff.log.addHandler(h)
+    calls = []
+
+    class Resp:
+        def json(self): return {"ok": False, "error": "account_inactive"}
+
+    class Client:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, *a, **k): calls.append("post"); return Resp()
+        async def get(self, *a, **k): calls.append("get"); return Resp()
+    old_async, old_until = handoff.httpx.AsyncClient, handoff._auth_down_until
+    handoff.httpx.AsyncClient = lambda **kw: Client()
+    handoff._auth_down_until = 0.0
+    try:
+        # the first auth failure logs once and arms the backoff
+        try:
+            await handoff.slack_call("conversations.open", {"users": "U"})
+            raise AssertionError("expected account_inactive")
+        except RuntimeError as e:
+            assert "account_inactive" in str(e)
+        assert handoff.slack_auth_backed_off()
+        assert len(logs) == 1 and "account_inactive" in logs[0] and "3600" in logs[0]
+        # while backed off: fail fast, no network, no further log
+        for _ in range(3):
+            try:
+                await handoff.slack_call("conversations.open", {"users": "U"})
+                raise AssertionError("expected auth-backoff")
+            except RuntimeError as e:
+                assert "auth-backoff" in str(e)
+        assert len(calls) == 1 and len(logs) == 1
+    finally:
+        handoff.httpx.AsyncClient, handoff._auth_down_until = old_async, old_until
+        handoff.log.removeHandler(h)
+
+
+@test
 async def test_handoff_idempotent_and_partial():
     from friday import handoff
     from friday import jira
@@ -6112,6 +6160,42 @@ def test_unknown_legacy_chat_value_means_web_with_a_note():
 @test
 def test_legacy_chat_value_telegram_fails_with_a_clear_error():
     _bad(None, "Telegram was removed", {"WORKBOT_CHAT": "telegram"})
+
+
+@test
+def test_chat_slack_enabled_defaults_to_the_adapter():
+    # no adapter -> web -> Slack off by default
+    assert _load(None).chat.slack.enabled is False
+    assert _load('[chat]\nadapter = "web"\n').chat.slack.enabled is False
+    # adapter = slack -> Slack on by default (owner set to satisfy the cross-check)
+    assert _load('[chat]\nadapter = "slack"\n[chat.slack]\nowner_id = "U1"\n').chat.slack.enabled is True
+    assert _load(None, {"WORKBOT_CHAT": "slack", "WORKBOT_SLACK_OWNER": "U1"}).chat.slack.enabled is True
+    # an explicit value always wins, whichever the adapter
+    assert _load('[chat]\nadapter = "slack"\n[chat.slack]\nowner_id = "U1"\nenabled = false\n').chat.slack.enabled is False
+    assert _load('[chat]\nadapter = "web"\n[chat.slack]\nenabled = true\n').chat.slack.enabled is True
+
+
+@test
+async def test_slack_loops_noop_quietly_when_disabled():
+    from friday import handoff
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(d)
+        with patched((config, "SLACK_ENABLED", False)):
+            # the socket and mention-watcher loops return at once, without needing tokens
+            await asyncio.wait_for(b.slackio.run(), 1)
+            await asyncio.wait_for(b.mentions.run(), 1)
+            # a manual mention poll no-ops with no Slack reads
+            assert await b.mentions.poll_once() == {"channels": 0, "new": 0}
+            # slack_sync no-ops and posts nothing
+            await b.slack_sync()
+            # the hand-off Slack step is skipped
+            b.store.create_task("ABC-77", "jira", "x", status="pr_open")
+            b.store.kv_set_json("prs:ABC-77", ["https://github.com/o/r/pull/7"])
+            with slack_env(FakeSlack()):
+                _, res = await handoff.run_handoff(b.store, "ABC-77")
+            assert res["slack"][0] == "skipped" and "disabled" in res["slack"][1]
+            # posting is refused without an API call
+            assert await b.slackio.post("C1", "hi") is False
 
 
 _FAKECHAT = object()

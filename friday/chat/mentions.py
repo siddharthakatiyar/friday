@@ -251,7 +251,7 @@ class MentionWatcher:
 
     # ── loop ──
     async def run(self) -> None:
-        if not config.SLACK_BOT_TOKEN or config.MENTION_POLL_SECONDS <= 0:
+        if not config.SLACK_ENABLED or not config.SLACK_BOT_TOKEN or config.MENTION_POLL_SECONDS <= 0:
             return
         await asyncio.sleep(60)
         while not self.stop:
@@ -287,6 +287,8 @@ class MentionWatcher:
 
     # ── one pass ──
     async def poll_once(self) -> dict:
+        if not config.SLACK_ENABLED:
+            return {"channels": 0, "new": 0}
         owner = await self.bot.slackio.owner_id()
         if not owner:
             if not self.warned_owner:

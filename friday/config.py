@@ -89,6 +89,7 @@ PR_POLL_SECONDS = 120
 DB_PATH = STATE_DIR / "workbot.db"
 PORTAL_PORT = _S.runtime.portal_port                                           # local web portal (127.0.0.1 only)
 SLACK_BOT_TOKEN = os.environ.get("WORKBOT_SLACK_BOT_TOKEN", "")                 # the Slack app's bot token; a secret, never logged
+SLACK_ENABLED = _S.chat.slack.enabled                                          # run Slack loops / posts at all (default: only when chat.adapter == "slack")
 SLACK_HANDOFF_CHANNEL = _S.chat.slack.handoff_channel                          # channel ID (C0123) or name (#dev-prs)
 SLACK_REVIEWER = _S.chat.slack.reviewer_id                                     # Slack user ID; unset = look up SLACK_REVIEWER_NAME
 SLACK_APP_TOKEN = os.environ.get("WORKBOT_SLACK_APP_TOKEN", "")                # xapp- token (connections:write) for Socket Mode; a secret, never logged
@@ -126,6 +127,8 @@ def setup_logging() -> None:
     log.info("settings: %s", SETTINGS.source)
     for note in SETTINGS.notes:        # one deprecation note per legacy variable in use
         log.warning("config: %s", note)
+    if not SLACK_ENABLED:
+        log.info("Slack is off (chat.slack.enabled = false): mention watcher, Slack socket, follow mode, Slack hand-off posts and test notes are all disabled")
 
 
 # Silence these even if something imports us without calling setup_logging().

@@ -37,9 +37,32 @@ def missing_links(text: str, links: list[str]) -> list[str]:
 
 # ── Slack (bot token, httpx) ──
 
+# A dead Slack workspace surfaces as account_inactive / invalid_auth / token_revoked on every call. Log that once and back
+# every Slack call off for a long time instead of retrying (and logging) every few seconds.
+AUTH_ERRORS = frozenset({"account_inactive", "invalid_auth", "token_revoked"})
+AUTH_BACKOFF_SECONDS = 3600
+_auth_down_until = 0.0
+
+
+def slack_auth_backed_off() -> bool:
+    """True while a Slack auth failure has us backed off (callers fail fast without touching the network)."""
+    return time.monotonic() < _auth_down_until
+
+
+def note_slack_auth_error(err: str) -> None:
+    """Record an auth error and log it once per backoff window."""
+    global _auth_down_until
+    now = time.monotonic()
+    if now >= _auth_down_until:                 # a fresh episode: the previous window expired
+        log.warning("slack auth failed: %s; backing off Slack calls for %ds", err, AUTH_BACKOFF_SECONDS)
+    _auth_down_until = now + AUTH_BACKOFF_SECONDS
+
+
 async def slack_call(method: str, params: dict | None = None, *, post: bool = False) -> dict:
     """One Slack Web API call. Raises RuntimeError(slack error code) when ok=false; transport errors surface as
-    their type name only."""
+    their type name only. While backed off after an auth failure, fails fast without a network call or a log."""
+    if slack_auth_backed_off():
+        raise RuntimeError(f"slack {method}: auth-backoff")
     hdr = {"Authorization": f"Bearer {config.SLACK_BOT_TOKEN}"}
     try:
         async with httpx.AsyncClient(timeout=20) as c:
@@ -49,7 +72,10 @@ async def slack_call(method: str, params: dict | None = None, *, post: bool = Fa
     except Exception as e:  # noqa: BLE001  (never str(e): httpx errors can embed the token)
         raise RuntimeError(f"slack {method}: {type(e).__name__}") from None
     if not d.get("ok"):
-        raise RuntimeError(f"slack {method}: {d.get('error', 'unknown_error')}")
+        err = d.get("error", "unknown_error")
+        if err in AUTH_ERRORS:
+            note_slack_auth_error(err)
+        raise RuntimeError(f"slack {method}: {err}")
     return d
 
 
@@ -266,7 +292,7 @@ async def upload_notes(store: Any, tid: str, rec: dict) -> bool:
     """Once per post: the testing notes as `<TID>-testing.md` into the post's thread (getUploadURLExternal -> POST bytes ->
     completeUploadExternal). No text, or already uploaded: nothing happens. Never raises.
     OFF unless WORKBOT_SLACK_TEST_NOTES=1: he doesn't want the file in the thread (2026-11-14)."""
-    if not config.SLACK_TEST_NOTES or rec.get("uploaded") or not rec.get("ts"):
+    if not config.SLACK_ENABLED or not config.SLACK_TEST_NOTES or rec.get("uploaded") or not rec.get("ts"):
         return False
     try:
         notes = pick_notes(store, tid)
@@ -313,7 +339,7 @@ async def sync_post(store: Any, tid: str, notify: Any = None) -> list[str]:
     feedback, ✅ when everything is merged, and notify(text) when the reviewer reacts. Returns what it did. Never raises."""
     rec = store.kv_json(f"slack_post:{tid}")
     done: list[str] = []
-    if not rec or not rec.get("ts") or not config.SLACK_BOT_TOKEN or rec.get("done"):
+    if not rec or not rec.get("ts") or not config.SLACK_ENABLED or not config.SLACK_BOT_TOKEN or rec.get("done"):
         return done
     rec.setdefault("states", {}); rec.setdefault("reacted", []); rec.setdefault("seen", [])
     try:
@@ -371,8 +397,8 @@ async def sync_post(store: Any, tid: str, notify: Any = None) -> list[str]:
 
 
 async def sync_all(store: Any, notify: Any = None) -> None:
-    """notify(tid, text). Off when there is no bot token."""
-    if not config.SLACK_BOT_TOKEN:
+    """notify(tid, text). Off when there is no bot token or Slack is disabled."""
+    if not config.SLACK_ENABLED or not config.SLACK_BOT_TOKEN:
         return
     for k in store.kv_keys("slack_post:"):
         tid = k.split(":", 1)[1]
@@ -432,6 +458,8 @@ async def step_ready(links: list[str]) -> tuple[str, str]:
 
 
 async def step_slack(store: Any, tid: str, links: list[str]) -> tuple[str, str]:
+    if not config.SLACK_ENABLED:
+        return SKIPPED, "Slack is disabled (chat.slack.enabled = false)"
     if not config.SLACK_PR_POST:
         return SKIPPED, "no Slack message for PRs (they are on the Jira ticket only)"
     dm = config.SLACK_TARGET == "dm"

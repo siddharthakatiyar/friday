@@ -110,6 +110,7 @@ api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x
 adapter = "web"               # web | slack (friday/chat/registry.py). web = the browser UI at http://127.0.0.1:<portal_port>/ui/ (`friday ui --open` opens it; no login, loopback only; `/` redirects to `/ui/`)
 
 [chat.slack]
+enabled = false               # run any Slack loop / post at all (defaults to true only when adapter = "slack")
 owner_id = "U00000000"        # your Slack user id, or owner_name to look it up
 owner_name = ""               # case-insensitive
 reviewer_id = ""

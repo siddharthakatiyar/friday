@@ -156,7 +156,7 @@ the bot at startup with the key named, and it never falls back to something loos
 | `[orchid]`, `[orchid.repos.<name>]` | optional, off by default ([docs/ORCHID.md](docs/ORCHID.md)): `enabled`, `url`, `token_file` (a path), `poll_seconds`, `retry_seconds`, `attempts`, `wall_clock_seconds`, `usd`; one table per repository allowed to go to Orchid | none. The token stays in a file, never in friday.toml |
 | `[contextos]` | optional, off by default ([docs/CONTEXTOS.md](docs/CONTEXTOS.md)): `promote_on_merge`, `propose_lessons`, `binary`, `timeout_seconds` | off. Runs `contextos task promote` after a merge and proposes recorded lessons with `contextos remember --proposed`, best effort |
 | `[chat]` | `adapter` (`web` or `slack`) | `WORKBOT_CHAT` |
-| `[chat.slack]` | `owner_id`, `owner_name`, `reviewer_id`, `reviewer_name`, `bot_name`, `custom_name`, `handoff_channel`, `handoff_target`, `pr_post`, `test_notes`, `mention_poll_seconds`, `mention_backfill_hours`, `engage_minutes` | `WORKBOT_SLACK_*`, `WORKBOT_MENTION_*` |
+| `[chat.slack]` | `enabled`, `owner_id`, `owner_name`, `reviewer_id`, `reviewer_name`, `bot_name`, `custom_name`, `handoff_channel`, `handoff_target`, `pr_post`, `test_notes`, `mention_poll_seconds`, `mention_backfill_hours`, `engage_minutes` | `WORKBOT_SLACK_*`, `WORKBOT_MENTION_*` |
 | `[chat.web]` | `attachment_retention_days` (default 90, 0 = keep) | `WORKBOT_WEB_ATTACHMENT_DAYS` |
 | `[jira]` | `project`, `jql`, `board_jql`, `site`, `board_column`, `poll_seconds`, `review_move`, `review_status`, `reviewer_id` | `WORKBOT_JQL`, `WORKBOT_JIRA_*` |
 | `[github]` | `accounts`, `alt_user`, `org` | `WORKBOT_GH_*` |
