@@ -31,6 +31,7 @@ _lock = threading.Lock()
 _actor: contextvars.ContextVar[str] = contextvars.ContextVar("audit_actor", default="system")
 _in_adapter: contextvars.ContextVar[bool] = contextvars.ContextVar("audit_in_adapter", default=False)
 ACTORS = ("owner", "model", "schedule", "system")
+KINDS = ("message", "file", "file_refused", "action")
 
 
 def path() -> Path:

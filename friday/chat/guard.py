@@ -110,7 +110,10 @@ class Guarded:
         p, data = got
         cap = redact(caption or "")
         stage = Path(config.SEND_STAGE_DIR)
-        stage.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for d_ in (stage.parent, stage):            # state/tmp and state/tmp/send: both 0700 (mkdir's mode only applies to what it creates, and is umasked)
+            d_.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if d_.is_dir() and not d_.is_symlink():
+                os.chmod(d_, 0o700)
         with tempfile.TemporaryDirectory(prefix="send-", dir=stage) as d:       # 0700; the adapter reads this copy, not the original path
             copy = Path(d) / p.name
             fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)

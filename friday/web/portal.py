@@ -387,8 +387,11 @@ class Portal:
                     n = int((q.get("n") or ["100"])[0])
                 except ValueError:
                     return self._json(400, {"error": "bad n"})
+                kind = (q.get("kind") or [None])[0]
+                if kind is not None and kind not in audit.KINDS:
+                    return self._json(400, {"error": "bad kind (message | file | file_refused | action)"})
                 try:
-                    return self._json(200, {"records": audit.read(n, (q.get("kind") or [None])[0], (q.get("since") or [None])[0])})
+                    return self._json(200, {"records": audit.read(n, kind, (q.get("since") or [None])[0])})
                 except ValueError:
                     return self._json(400, {"error": "bad since (an ISO time)"})
             return self._json(404, {"error": "not found"})

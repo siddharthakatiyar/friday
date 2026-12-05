@@ -15,12 +15,12 @@ MAX_TEXT = 4000          # per event, after redaction
 MAX_EVENTS = 400         # per request
 
 _SECRETS = [
-    re.compile(r"xox[a-z]-[A-Za-z0-9-]{10,}"), re.compile(r"xapp-[A-Za-z0-9-]{10,}"),                 # Slack bot / user / app tokens
+    re.compile(r"xoxe\.[A-Za-z0-9._-]{10,}"), re.compile(r"xox[a-z]-[A-Za-z0-9-]{10,}"), re.compile(r"xapp-[A-Za-z0-9-]{10,}"),                 # Slack bot / user / app tokens
     re.compile(r"https://hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9/_-]{10,}"),     # Slack webhook URLs
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),         # GitHub
     re.compile(r"sk-[A-Za-z0-9_-]{20,}"),                                                            # OpenAI / Anthropic style keys
     re.compile(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA)[0-9A-Z]{16}\b"),                                    # AWS access key ids
-    re.compile(r"AIza[0-9A-Za-z_-]{35}"),                                                            # Google API keys
+    re.compile(r"AIza[0-9A-Za-z_-]{35,}"),                                                            # Google API keys
     re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),                       # JWT
     re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"),                                                 # Telegram bot token
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"),                                           # Authorization: Bearer <token>
@@ -29,11 +29,24 @@ _SECRETS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S),
 ]
 # KEY=value / "key": "value" / KEY='value with spaces' for secret-looking names, including .env style (DB_PASSWORD=..., AWS_SECRET_ACCESS_KEY=...).
-# A quoted value is taken up to its closing quote (spaces allowed); an unquoted one up to the next space, quote, comma or semicolon.
-_WORDS = (r"password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization"
+# A quoted value runs to its real closing quote (a backslash escapes the next character, so \" does not end it); with no closing quote on the
+# line it runs to the end of the line. An unquoted one runs up to the next space, quote, comma or semicolon.
+_WORDS = (r"password|passwd|passphrase|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|session[_-]?id"
           r"|(?:signing|encryption|auth|license|session|master|webhook|client|service|ssh)[_-]?key")
-_ASSIGN = re.compile(r"(?i)((?:[A-Za-z0-9_.-]*(?:" + _WORDS + r")[A-Za-z0-9_.-]*)|(?:[A-Za-z0-9_.-]*[_-]key))"
-                     r"([\"']?\s*[:=]\s*)(?:([\"'])(?:(?!\3)[^\r\n]){3,}\3|[\"']?(?:Bearer\s+|Basic\s+)?[^\s\"',;]{6,})")
+_QBODY = r"(?:\\.|\\(?=[\r\n]|\Z)|(?!\3)[^\\\r\n])"
+# `pass` is too common in prose to be a plain secret word: it counts as a name only as the last part of a longer name (DB_PASS, db.pass) or
+# on its own (see _assignment, which wants `=` or a quoted key for the bare form).
+_ASSIGN = re.compile(r"(?i)((?:[A-Za-z0-9_.-]*(?:" + _WORDS + r")[A-Za-z0-9_.-]*)|(?:[A-Za-z0-9_.-]*[_-]key)"
+                     r"|(?:[A-Za-z0-9_.-]*[_.-]pass|(?<![A-Za-z0-9_.-])pass))"
+                     r"([\"']?\s*[:=]\s*)(?:([\"'])" + _QBODY + r"{3,}(?:\3|(?=[\r\n])|\Z)|[\"']?(?:Bearer\s+|Basic\s+)?[^\s\"',;]{6,})")
+# Authorization / Proxy-Authorization (also as a JSON key): an optional scheme word (Bearer, Basic, Token, HMAC, SSWS, ApiKey, ...), then the rest of
+# the value is the credential: through the real closing quote if the value is quoted, else to the end of the line. The scheme word is kept.
+_AUTH = re.compile(r"(?i)(?<![A-Za-z0-9])((?:[A-Za-z0-9_.-]*[_.-])?authorization[\"']?[ \t]*[:=][ \t]*)"
+                   r"(?:([\"'])(?:([A-Za-z][A-Za-z0-9_-]*)[ \t]+)?(?=\S)(?:\\.|\\(?=[\r\n]|\Z)|(?!\2)[^\\\r\n]){6,}(?:\2|(?=[\r\n])|\Z)"
+                   r"|(?:([A-Za-z][A-Za-z0-9_-]*)[ \t]+)?(?=\S)[^\r\n]{6,})")
+# Cookie / Set-Cookie header values (also as a JSON key): the whole value, which holds the session ids.
+_COOKIE = re.compile(r"(?i)(?<![A-Za-z0-9_.-])((?:Set-)?Cookie[\"']?[ \t]*:[ \t]*)"
+                     r"(?:([\"'])(?:\\.|\\(?=[\r\n]|\Z)|(?!\2)[^\\\r\n]){3,}(?:\2|(?=[\r\n])|\Z)|[^\r\n]{3,})")
 _STRONG = re.compile(r"(?i)" + _WORDS)
 # names that end in _key without being secrets (database / cache keys, public keys), and counters such as max_tokens=100000
 _BENIGN_KEY = re.compile(r"(?i)(?:^|[_.-])(?:primary|foreign|sort|partition|cache|public|row|index|shard|group|order|lookup|hash|join|unique|"
@@ -42,9 +55,24 @@ _COUNTER = re.compile(r"(?i)(?:tokens|token[_-]?(?:count|limit|budget|usage|used
 _NUMBER = re.compile(r"[\d_,.]+")
 
 
+def _auth(m: re.Match) -> str:
+    quote = m.group(2) or ""
+    scheme = m.group(3) or m.group(4)
+    return f"{m.group(1)}{quote}{scheme + ' ' if scheme else ''}[redacted]{quote}"
+
+
+def _cookie(m: re.Match) -> str:
+    quote = m.group(2) or ""
+    return f"{m.group(1)}{quote}[redacted]{quote}"
+
+
 def _assignment(m: re.Match) -> str:
     name, sep, quote = m.group(1), m.group(2), m.group(3) or ""
     value = m.group(0)[len(name) + len(sep):]
+    if name.lower().endswith("authorization"):       # `_AUTH` has already handled (or deliberately skipped) these
+        return m.group(0)
+    if name.lower() == "pass" and "=" not in sep and sep[:1] not in ("\"", "'"):     # prose such as "the tests pass: all green"
+        return m.group(0)
     if _BENIGN_KEY.search(name) and not _STRONG.search(name):
         return m.group(0)
     if _COUNTER.search(name) and _NUMBER.fullmatch(value.strip("\"'")):
@@ -55,6 +83,8 @@ def _assignment(m: re.Match) -> str:
 def redact(text: str) -> str:
     for rx in _SECRETS:
         text = rx.sub("[redacted]", text)
+    text = _AUTH.sub(_auth, text)
+    text = _COOKIE.sub(_cookie, text)
     return _ASSIGN.sub(_assignment, text)
 
 

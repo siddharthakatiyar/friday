@@ -2114,7 +2114,8 @@ class Bot:
                     await self.close_session(sess)       # the Claude login was switched: reconnect (resume) on the new one
                 live = await self.live_start(sess, turn)
                 try:
-                    await self.execute(sess, turn)
+                    with audit.as_actor(turn.by):       # a later turn picked up in this loop has its own actor
+                        await self.execute(sess, turn)
                     turn = self.next_turn_for(sess.tid)
                     if turn is None and sess.blocking_bg() and not sess.stop_requested:
                         turn, cut = await self.wait_background(sess)     # keep the session (and the slot) open for background agents
@@ -2223,7 +2224,8 @@ class Bot:
             audit.action("task_start", turn.task_id, actor=turn.by, turn=turn.kind)
         sess = self.make_session(turn.task_id)
         self.slots[turn.task_id] = sess
-        sess.task = asyncio.create_task(self.run_slot(sess, turn))
+        with audit.as_actor(turn.by):       # the slot task copies this context: actions inside the queued turn carry the turn's actor
+            sess.task = asyncio.create_task(self.run_slot(sess, turn))
         return sess
 
     async def worker(self) -> None:

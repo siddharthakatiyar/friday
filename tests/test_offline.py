@@ -10838,6 +10838,143 @@ def test_manifest_turns_mcp_off_and_the_controls_doc_matches_the_code():
     assert "answer_callback" in doc and "O_NOFOLLOW" in doc.replace("no-follow", "O_NOFOLLOW")
 
 
+@test
+def test_redaction_covers_unterminated_and_escaped_quotes():
+    from friday.claudetrace import redact
+    for text, leak in (('DB_PASSWORD="my secret pass', "secret pass"), ("DB_PASSWORD='a secret pass", "secret pass"),
+                       ('DB_PASSWORD="supersecret pass', "pass"), ('{"password": "my secret pass\n"host": "db"}', "secret pass"),
+                       ('{"password": "abc\\"defghijklmnop"}', "defghijklmnop")):
+        out = redact(text)
+        assert "[redacted]" in out and leak not in out.replace("DB_PASSWORD", "").replace('"password"', ""), (text, out)
+        assert redact(out) == out, (text, out)                                          # idempotent
+    assert redact('DB_PASSWORD="supersecret pass') == 'DB_PASSWORD="[redacted]"'      # nothing of the value is left, including the tail after the space
+    assert redact('{"password": "abc\\"defghijklmnop"}') == '{"password": "[redacted]"}'                  # a backslash-escaped quote does not end the value
+    assert redact('{"password": "my secret pass\n"host": "db"}').endswith('\n"host": "db"}')          # an unterminated value stops at the end of its line
+    assert redact('password="a b c" user=bob') == 'password="[redacted]" user=bob'                    # a terminated one still stops at its quote
+    assert redact('token: "abcd\\\\" and then') == 'token: "[redacted]" and then'                          # an escaped backslash before the quote does close it
+
+
+@test
+def test_redaction_of_authorization_headers_with_any_scheme():
+    from friday.claudetrace import redact
+    secret = "9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b"
+    for text in (f"Authorization: Token {secret}", f'Authorization: Token "{secret}"', "Authorization: HMAC abcdef1234567890", "Authorization: OAuth abcdef1234567890",
+                 "Authorization: SSWS 00abcdef1234567890", "Authorization: ApiKey mysecret123456", "Proxy-Authorization: Negotiate abcdefghijklmnop",
+                 "Authorization: Bearer abc12345", "Authorization: Basic dXNlcjpwYXNz", f'{{"Authorization": "Token {secret}", "Host": "x"}}',
+                 "Authorization: abcdef1234567890"):
+        out = redact(text)
+        for tail in (secret, "abcdef1234567890", "00abcdef", "mysecret123456", "abcdefghijklmnop", "abc12345", "dXNlcjpwYXNz"):
+            assert tail not in out, (text, out)
+        assert "[redacted]" in out and redact(out) == out, (text, out)
+    assert redact("Authorization: ApiKey mysecret123456") == "Authorization: ApiKey [redacted]"             # the scheme word may stay
+    assert redact(f'{{"Authorization": "Token {secret}", "Host": "x"}}') == '{"Authorization": "Token [redacted]", "Host": "x"}'
+    assert redact("Authorization: Bearer abcdef0123456789abcdef") == "Authorization: [redacted]"           # Bearer / Basic keep working
+    assert redact("Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ1Ng==") == "Authorization: [redacted]"
+
+
+@test
+def test_redaction_of_cookies_session_ids_and_pass_keys_without_prose_false_positives():
+    from friday.claudetrace import redact
+    assert redact("Cookie: sid=abc123; theme=dark\nHost: x") == "Cookie: [redacted]\nHost: x"
+    assert redact("Set-Cookie: session=abcdef123; HttpOnly; Secure") == "Set-Cookie: [redacted]"
+    assert redact('{"Cookie": "a=b; c=d", "X": "y"}') == '{"Cookie": "[redacted]", "X": "y"}'
+    assert redact("session_id=abcdef123456") == "session_id=[redacted]" and redact('"sessionId": "abcdef123456"') == '"sessionId": "[redacted]"'
+    assert redact("DB_PASS=hunter2hunter2") == "DB_PASS=[redacted]" and redact("db.pass = hunter2hunter2") == "db.pass = [redacted]"
+    assert redact('{"pass": "hunter2hunter2"}') == '{"pass": "[redacted]"}' and redact("pass=hunter2hunter2") == "pass=[redacted]"
+    for plain in ("the tests pass: everything is green", "we need to pass the review before we bypass the check", "build passed=12345678 compass=northeast",
+                  "the cookie jar is full and Cookies are tasty", "the session id is shown in the footer", "say \"hi\" and pass it on", "max_tokens=100000",
+                  "pass: hunter2hunter2 is a prose-looking line and is left alone", "Authorization: ok", "Authorization header missing"):
+        assert redact(plain) == plain, plain
+
+
+@test
+def test_redaction_of_long_google_keys_and_rotating_slack_tokens():
+    from friday.claudetrace import redact
+    assert redact("key AIza" + "A" * 39 + " end") == "key [redacted] end"
+    assert redact("key AIza" + "Ab3_-" * 12 + " end") == "key [redacted] end"                    # longer than the usual 39 characters: no tail
+    _X = "xo" + "x"                                                  # built at run time so the fixtures are not literal token-looking strings (push protection)
+    for tok in (_X + "e.xoxp-1-Mi0yNDk4NzY1NDMyMTA5ODc2NTQzMjE", _X + "e.xoxb-1-AbCdEfGhIjKlMnOpQrStUv", _X + "e-1-abcdefghijklmnopqrstuvwxyz", _X + "e.abcdefghij-klmnopqrst_uvwxyz"):
+        assert redact(f"token {tok} done") == "token [redacted] done", tok
+
+
+@test
+async def test_send_stage_parent_directory_is_private_too():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        outb = Path(d) / "outbox"
+        outb.mkdir()
+        f = outb / "r.txt"
+        f.write_bytes(b"x")
+        old = (config.OUTBOX_DIR, config.SEND_STAGE_DIR)
+        config.OUTBOX_DIR, config.SEND_STAGE_DIR = outb, Path(d) / "state" / "tmp" / "send"
+        old_mask = os.umask(0o022)
+        try:
+            g = _guard.wrap(_RecAdapter(), "rec", types.SimpleNamespace(inbox_dir=Path(d) / "inbox"))
+            assert await g.send_file(f, "") == 4
+        finally:
+            os.umask(old_mask)
+            config.OUTBOX_DIR, config.SEND_STAGE_DIR = old
+        assert (Path(d) / "state" / "tmp" / "send").stat().st_mode & 0o777 == 0o700
+        assert (Path(d) / "state" / "tmp").stat().st_mode & 0o777 == 0o700
+
+
+@test
+async def test_a_queued_turn_runs_with_its_own_audit_actor():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        seen = []
+
+        async def fake_slot(sess, turn):
+            seen.append(_audit.current_actor())
+        b.run_slot = fake_slot  # type: ignore[assignment]
+        with _audit.as_actor("schedule"):
+            b.enqueue_turn("A-1", "work", None, 0)
+        turn = [t for t in b.turns if t.task_id == "A-1"][0]
+        assert turn.by == "schedule" and _audit.current_actor() == "system"
+        sess = b.start_turn(turn)
+        await sess.task
+        assert seen == ["schedule"] and _audit.current_actor() == "system", seen
+
+
+@test
+async def test_slack_chat_upload_redacts_the_filename_sent_to_get_upload_url():
+    from friday import handoff
+    from friday.chat import slackchat as sc
+    calls = []
+
+    async def fake(method, params=None, *, post=False):
+        calls.append((method, dict(params or {})))
+        return {"ok": True, "upload_url": "https://up.example/x", "file_id": "F1"}
+
+    async def fake_up(url, data):
+        return None
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / ("ghp_" + "x" * 36 + ".txt")
+        f.write_bytes(b"hello")
+        chat = sc.SlackChat(types.SimpleNamespace(store=None, slackio=None))
+        chat._dm = "D1"
+        with patched((handoff, "slack_call", fake), (handoff, "_upload_bytes", fake_up)):
+            assert await chat._upload(f, "cap") is not None
+    names = [p["filename"] for m, p in calls if m == "files.getUploadURLExternal"]
+    assert names == ["[redacted].txt"], names
+
+
+@test
+async def test_audit_api_rejects_an_unknown_kind():
+    from friday.web import portal
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        _audit.write("action", what="task_skip", task="ABC-1", actor="owner")
+        p = portal.Portal(b, port=0, token_path=Path(d) / "portal.token")
+        await p.start()
+        try:
+            tok = (Path(d) / "portal.token").read_text().strip()
+            assert (await http(p.port, "GET", "/api/audit?kind=bogus", token=tok))[0] == 400
+            for k in ("message", "file", "file_refused", "action"):
+                assert (await http(p.port, "GET", f"/api/audit?kind={k}", token=tok))[0] == 200, k
+        finally:
+            await p.stop()
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

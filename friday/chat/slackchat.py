@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from friday import config, handoff
+from friday.claudetrace import redact
 
 log = logging.getLogger("workbot")
 
@@ -143,7 +144,7 @@ class SlackChat:
         try:
             data = path.read_bytes()
             ch = await self.dm()
-            d = await handoff.slack_call("files.getUploadURLExternal", {"filename": path.name, "length": len(data)}, post=False)
+            d = await handoff.slack_call("files.getUploadURLExternal", {"filename": redact(path.name), "length": len(data)}, post=False)
             await handoff._upload_bytes(d["upload_url"], data)
             await handoff.slack_call("files.completeUploadExternal", {"files": [{"id": d["file_id"], "title": path.name}], "channel_id": ch,
                                                                       "initial_comment": to_mrkdwn(caption)[:1000]}, post=True)
