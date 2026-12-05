@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the web UI against a throwaway bot with seeded tasks and a toy responder (no Claude, no Telegram, no Slack, nothing real touched):
+"""Run the web UI against a throwaway bot with seeded tasks and a toy responder (no Claude, no Slack, nothing real touched):
 
     uv run python scripts/web_demo.py [--port 47900]
 
@@ -23,8 +23,7 @@ import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-os.environ.update({"WORKBOT_ENV_FILE": os.devnull, "FRIDAY_CONFIG": "off", "WORKBOT_OWNER_NAME": "Sid", "TELEGRAM_CHAT_ID": "1",
-                   "TELEGRAM_BOT_TOKEN": "demo"})
+os.environ.update({"WORKBOT_ENV_FILE": os.devnull, "FRIDAY_CONFIG": "off", "WORKBOT_OWNER_NAME": "Sid"})
 
 from friday import bot as botmod  # noqa: E402
 from friday import config, jira  # noqa: E402

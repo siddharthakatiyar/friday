@@ -2,7 +2,7 @@
 
 A personal, chat-steered coding bot. It runs on your own Mac, picks up Jira tickets and ad-hoc tasks, works them with the
 [Claude Agent SDK](https://docs.claude.com) in your own repositories, deploys to **dev** and tests there, opens **draft** pull
-requests, and talks to you over Telegram or a private Slack DM. A local web UI (browser, loopback only) shows every task's progress, time
+requests, and talks to you over the browser web UI or a private Slack DM. A local web UI (browser, loopback only) shows every task's progress, time
 spent and ETA.
 
 **It never posts anywhere as you**: anything that could be mistaken for you (PR comments and reviews, merges, Jira writes,
@@ -38,7 +38,7 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
   every task grouped (Needs you, In progress, Queued, Settled), a task view with its timeline, live agent transcript, actions and a reply box,
   files, pasted images and voice-note recording, live updates over one event stream. Served by the portal at `/ui/`; see [Web UI](#web-ui).
 - **Slack.** `WORKBOT_CHAT=slack` moves the owner chat to a private DM with your Slack app (`friday/chat/slackchat.py`, same interface as
-  `friday/chat/tgapi.py`; buttons are Block Kit; type `!status` because Slack eats a typed `/`, or use `/workbot status`). Others may only ask
+  `friday/chat/webchat.py`; buttons are Block Kit; type `!status` because Slack eats a typed `/`, or use `/workbot status`). Others may only ask
   `status <ticket>` and `help`. A mention watcher turns Slack messages that mention you into triaged nudges. When *you* tag the bot in a
   channel it reads the thread, or the last few messages before a top-level mention (alerts from bots included), and treats that as quoted
   data. That needs the `channels:history` scope (public channels) and `groups:history` (private channels), plus `im:history` for DM
@@ -69,7 +69,7 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
 ## Architecture
 
 ```
-Telegram (long poll) or Slack (Socket Mode) -> friday/bot.py (`python -m friday`)
+Web UI (browser) or Slack (Socket Mode) -> friday/bot.py (`python -m friday`)
    |-- friday/db.py              SQLite (WAL): tasks, events, kv, msg_map, deploy_locks
    |-- friday/teammate.py        the conversational teammate: snapshot + `team` MCP tools + read-only guard
    |-- friday/availability.py    per provider/account limit records, signal parsers, polling policy
@@ -83,7 +83,7 @@ Telegram (long poll) or Slack (Socket Mode) -> friday/bot.py (`python -m friday`
    |-- friday/web/               portal.py (the 127.0.0.1 HTTP server); webui.py + hub.py + static/ (the browser UI)
    |-- web/                      React + Vite + TypeScript source of the browser UI; `npm run build` writes friday/web/static/ (committed)
    |-- friday/settings.py        friday.toml: typed schema, loader, legacy-env fallback (config.py reads it)
-   |-- friday/chat/              base.py (ChatAdapter), registry.py, tgapi.py, tgformat.py, slackio.py, slackchat.py, webchat.py, mentions.py
+   |-- friday/chat/              base.py (ChatAdapter), registry.py, slackio.py, slackchat.py, webchat.py, mentions.py
    |-- friday/                   morning.py, digest.py, learn.py, prompts.py, trailer.py, config.py, ...
 ```
 
@@ -100,12 +100,11 @@ task's session; everything else goes to the teammate. Each agent turn ends with 
 
 1. **Python/uv**: Python 3.13 and [uv](https://docs.astral.sh/uv/). Clone, then `uv sync`.
 2. **Claude**: the Claude Agent SDK uses your Claude Code login (`claude` must work in a terminal).
-3. **Telegram bot** (default chat): talk to **@BotFather**, `/newbot`, copy the token. Send your bot any message, then find your
-   numeric user id (e.g. via @userinfobot). Only that chat id is ever served. For Slack instead, create the app from
+3. **Web UI** (default chat): the browser at `/ui/` is the owner chat, no setup needed. For Slack instead, create the app from
    [docs/slack-app-manifest.yml](docs/slack-app-manifest.yml) and set the Slack keys below.
 4. **`.env` and `friday.toml`**: `cp .env.example .env && chmod 600 .env` for the secrets, and `cp friday.example.toml friday.toml` for
-   your policy (see [`friday.toml`](#fridaytoml); the `WORKBOT_*` table below is the deprecated way). At minimum `TELEGRAM_BOT_TOKEN`,
-   `TELEGRAM_CHAT_ID` and `HOME_GATEWAY_MACS` (or create an empty `FORCE_ON` file in the checkout to skip the home-network gate).
+   your policy (see [`friday.toml`](#fridaytoml); the `WORKBOT_*` table below is the deprecated way). At minimum `HOME_GATEWAY_MACS`
+   (or create an empty `FORCE_ON` file in the checkout to skip the home-network gate).
 5. **Workspace**: put the repos the agents may work on under one directory and set `WORKBOT_CWD` (default `~/code`). The agents
    follow that workspace's `CLAUDE.md`, skills and memory like an interactive Claude Code session would.
 6. **Jira** (optional): install and authenticate the Atlassian `twg` CLI (`twg auth login`); set `WORKBOT_JQL` and the other
@@ -141,7 +140,7 @@ To keep the Mac awake with the lid closed (`WORKBOT_LID_AWAKE=1`, default) add a
 ### `friday.toml`
 
 Policy (who you are, which repos and paths are allowed, the dev policy, provider defaults, chat adapters) lives in
-`friday.toml`; `.env` is for secrets only (`TELEGRAM_BOT_TOKEN`, `WORKBOT_SLACK_BOT_TOKEN`, `WORKBOT_SLACK_APP_TOKEN`).
+`friday.toml`; `.env` is for secrets only (`WORKBOT_SLACK_BOT_TOKEN`, `WORKBOT_SLACK_APP_TOKEN`).
 `cp friday.example.toml friday.toml` and edit it (it is git-ignored; the example holds placeholders only). The file is read from
 the checkout, or from `FRIDAY_CONFIG=<path>`; `FRIDAY_CONFIG=off` never reads a file. Every key is optional and the example shows
 its default. The schema is typed and strict (`friday/settings.py`): an unknown key, a wrong type or an out-of-range value stops
@@ -156,9 +155,8 @@ the bot at startup with the key named, and it never falls back to something loos
 | `[providers]`, `[providers.t3]` | `executor` (`local_claude`, or the optional `t3`, see [docs/T3.md](docs/T3.md)), `model`, `effort`; `api_calls`, `api_provider`, `api_anthropic_model`, `api_deepseek_model`, `api_cache_ttl`; `t3`: `instance`, `project_id`, `routine_approvals` | `WORKBOT_EXECUTOR`; model and effort were constants. Pinned on a task when it starts. The `api_*` keys are the small direct API calls below (off by default) |
 | `[orchid]`, `[orchid.repos.<name>]` | optional, off by default ([docs/ORCHID.md](docs/ORCHID.md)): `enabled`, `url`, `token_file` (a path), `poll_seconds`, `retry_seconds`, `attempts`, `wall_clock_seconds`, `usd`; one table per repository allowed to go to Orchid | none. The token stays in a file, never in friday.toml |
 | `[contextos]` | optional, off by default ([docs/CONTEXTOS.md](docs/CONTEXTOS.md)): `promote_on_merge`, `propose_lessons`, `binary`, `timeout_seconds` | off. Runs `contextos task promote` after a merge and proposes recorded lessons with `contextos remember --proposed`, best effort |
-| `[chat]` | `adapter` (`telegram`, `slack` or `web`) | `WORKBOT_CHAT` |
-| `[chat.telegram]` | `chat_id` | `TELEGRAM_CHAT_ID` |
-| `[chat.slack]` | `owner_id`, `owner_name`, `reviewer_id`, `reviewer_name`, `bot_name`, `custom_name`, `handoff_channel`, `handoff_target`, `pr_post`, `test_notes`, `mention_poll_seconds`, `mention_backfill_hours`, `engage_minutes` | `WORKBOT_SLACK_*`, `WORKBOT_MENTION_*` |
+| `[chat]` | `adapter` (`web` or `slack`) | `WORKBOT_CHAT` |
+| `[chat.slack]` | `enabled`, `owner_id`, `owner_name`, `reviewer_id`, `reviewer_name`, `bot_name`, `custom_name`, `handoff_channel`, `handoff_target`, `pr_post`, `test_notes`, `mention_poll_seconds`, `mention_backfill_hours`, `engage_minutes` | `WORKBOT_SLACK_*`, `WORKBOT_MENTION_*` |
 | `[chat.web]` | `attachment_retention_days` (default 90, 0 = keep) | `WORKBOT_WEB_ATTACHMENT_DAYS` |
 | `[jira]` | `project`, `jql`, `board_jql`, `site`, `board_column`, `poll_seconds`, `review_move`, `review_status`, `reviewer_id` | `WORKBOT_JQL`, `WORKBOT_JIRA_*` |
 | `[github]` | `accounts`, `alt_user`, `org` | `WORKBOT_GH_*` |
@@ -168,10 +166,13 @@ directories files may be sent from; both default to empty, which keeps today's b
 
 **Migrating.** With no `friday.toml` everything works as before from the `WORKBOT_*` variables below, and the bot logs one
 deprecation note per variable that is set. With a `friday.toml`, a key it sets wins (the matching variable is reported as
-ignored), and a key it leaves out still falls back to its variable, so you can move over one key at a time.
+ignored), and a key it leaves out still falls back to its variable, so you can move over one key at a time. `python -m friday
+config migrate [--write] [--path friday.toml]` builds a friday.toml from the legacy variables currently in effect (merging with
+an existing file, whose keys win, and leaving secrets in `.env`); it is a dry-run by default (prints only the dotted key names
+and their source variable, never values), and `--write` backs up an existing file and validates the result before replacing it.
 
 **Chat adapters.** The owner chat is an adapter behind the small `ChatAdapter` interface (`friday/chat/base.py`), chosen by
-`chat.adapter` through `friday/chat/registry.py`. Telegram, Slack and the browser (`web`) ship; another surface is a class with the same methods plus
+`chat.adapter` through `friday/chat/registry.py`. Slack and the browser (`web`) ship; another surface is a class with the same methods plus
 `registry.register("name", "package.module:factory")`.
 
 #### Legacy environment variables
@@ -184,10 +185,8 @@ settings (everything except the tokens and `HOME_GATEWAY_MACS`). Nothing that na
 |---|---|---|
 | `ANTHROPIC_API_KEY` | (optional) | key for small direct API calls to Anthropic; used only with `[providers] api_calls = true` and `api_provider = "anthropic"` |
 | `DEEPSEEK_API_KEY` | (optional) | the same for DeepSeek (`api_provider = "deepseek"`) |
-| `TELEGRAM_BOT_TOKEN` | (required for Telegram) | token from BotFather |
-| `TELEGRAM_CHAT_ID` | (required for Telegram) | your numeric Telegram user id (the chat allowlist) |
 | `HOME_GATEWAY_MACS` | (required unless `FORCE_ON`) | MAC(s) of your home router; the WFH gate (`python -m friday --gate`) |
-| `WORKBOT_CHAT` | `telegram` | `telegram`, `slack` (private DM with the Slack app) or `web` (the browser UI at `/ui/`) |
+| `WORKBOT_CHAT` | `web` | `web` (the browser UI at `/ui/`) or `slack` (private DM with the Slack app) |
 | `WORKBOT_CWD` | `~/code` | workspace root: every repo the agents work in, and their cwd |
 | `WORKBOT_PORTAL_PORT` | `47821` | local portal port (127.0.0.1 only) |
 | `WORKBOT_ALWAYS_ON` | `1` | runs 24x7, never signs off, any turn starts at any hour; triage still at 09:00 and the digest at 17:00 on weekdays. `0`: 09:00-17:00 hours, digest-and-quit at 17:00 |
@@ -288,7 +287,7 @@ toggles the theme, `Esc` closes whatever is open.
   clickable, a "thinking…" indicator while it works, reply to any message (a reply to a task's message goes to that task), drop, paste or pick
   files (images and documents take the same path as Slack attachments, size cap `FRIDAY_MAX_DOC_MB`), and a microphone button that records a
   voice note in the browser (MediaRecorder). **Voice caveat:** the bot has no transcription path yet (its `on_message` still answers
-  "Voice notes aren't supported"), so a voice note is uploaded, stored and handed to the bot as a Telegram-style `voice` update; it starts to
+  "Voice notes aren't supported"), so a voice note is uploaded, stored and handed to the bot as a `voice` update; it starts to
   work in the UI the moment `on_message` learns to transcribe it.
 - **Task view.** Key, title, status, repo and branch, PR with CI and review state, progress; actions (start, stop, done, reopen, skip, hand
   off; pause or resume the whole bot); a timeline merging the task's events, the bot's messages about it and the redacted transcript of what the
@@ -310,7 +309,7 @@ toggles the theme, `Esc` closes whatever is open.
 ![A new ticket, drafted by F.R.I.D.A.Y. from the conversation](docs/screenshots/web-ui-create-ticket-dark.png)
 
 **Turn it on.** In `friday.toml` set `[chat] adapter = "web"` (or `WORKBOT_CHAT=web`) and restart. History is kept in the bot's SQLite
-database (`chat_log`), so it survives reloads and restarts. Telegram and Slack are unchanged and stay selectable; with another adapter `/ui/` still shows
+database (`chat_log`), so it survives reloads and restarts. Slack is unchanged and stays selectable; with another adapter `/ui/` still shows
 and controls tasks, the chat is simply not served.
 
 **Open it.** Go to `http://127.0.0.1:47821/ui/` (your `WORKBOT_PORTAL_PORT`; `GET /` redirects there), or run
@@ -363,9 +362,9 @@ Be clear about what this does and does not protect against:
   under bypass mode, commands not on the list still run. "No prod access" is an instruction to the agent plus the absence of prod
   from the allow-list, not a sandbox. Keep prod credentials off the machine.
 - **Chat goes through third parties.** Messages, ticket titles, summaries, screenshots and files you ask for travel through
-  Telegram or Slack. Agents are told never to send code, diffs, secrets or customer data, and `send_file` refuses secret-like
+  Slack. Agents are told never to send code, diffs, secrets or customer data, and `send_file` refuses secret-like
   paths, but there is no outbound content scanner.
-- **Chat allowlist**: only `TELEGRAM_CHAT_ID` (messages and button taps), or in Slack only the resolved owner; others get
+- **Chat allowlist**: only the resolved owner (messages and button taps); others get
   `status` / `help` at most. Tokens are never logged.
 - **The teammate is read-only**: Read/Grep/Glob and a Bash guard allowing only read-only git/gh, curl to dev APIs, ssh to dev
   hosts for logs and plain readers. Code changes only happen in task sessions.

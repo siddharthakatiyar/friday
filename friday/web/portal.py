@@ -314,7 +314,7 @@ class Portal:
 
     async def act(self, data: dict) -> dict:
         """Dashboard buttons. start = queue or resume work; stop = interrupt the running turn; done / reopen / skip change the task's
-        status; handoff = the Jira + PRs ready + Slack step (same as the Telegram button); pause / unpause = the whole bot."""
+        status; handoff = the Jira + PRs ready + Slack step (same as the chat button); pause / unpause = the whole bot."""
         action = str(data.get("action") or "")
         bot = self.bot
         if action not in self.ACTIONS:

@@ -18,19 +18,7 @@ LOG_DIR = HOME / "logs"
 STATE_DIR.mkdir(exist_ok=True)
 LOG_DIR.mkdir(exist_ok=True)
 
-
-def load_env() -> None:
-    """Read .env (or WORKBOT_ENV_FILE) into os.environ without overriding values that are already set."""
-    env_file = Path(os.environ.get("WORKBOT_ENV_FILE") or HOME / ".env").expanduser()
-    if env_file.is_file():
-        for line in env_file.read_text().splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
-
-
-load_env()
+_settings.load_env()
 
 # Policy (who, where, what is allowed) comes from friday.toml, falling back to the legacy WORKBOT_* variables; .env keeps secrets.
 try:
@@ -58,9 +46,8 @@ def _max_doc_bytes(value: str) -> int:
 
 MAX_DOC_BYTES = _max_doc_bytes(_env("FRIDAY_MAX_DOC_MB", "25"))   # largest file he can attach (non-image documents)
 
-CHAT = _S.chat.adapter                               # where the owner talks to the bot: a name in friday.chat.registry ("telegram" | "slack")
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")      # a secret: stays in .env
-CHAT_ID = _S.chat.telegram.chat_id
+CHAT = _S.chat.adapter                               # where the owner talks to the bot: a name in friday.chat.registry ("web" | "slack")
+CHAT_ID = 1                                          # placeholder "chat id" every adapter-fed update carries; Bot.poll compares it against self.tg.chat_id
 WORK_DIR = Path(_S.workspace.dir).expanduser()        # workspace root: every repo the agents work in
 ALLOWED_REPOS = frozenset(_S.workspace.allowed_repos)  # repo dir names a plan may touch; empty = any repo under WORK_DIR
 ALLOWED_PATHS = tuple(Path(p).expanduser() for p in _S.workspace.allowed_paths)   # extra roots files may be sent from
@@ -90,6 +77,7 @@ PR_POLL_SECONDS = 120
 DB_PATH = STATE_DIR / "workbot.db"
 PORTAL_PORT = _S.runtime.portal_port                                           # local web portal (127.0.0.1 only)
 SLACK_BOT_TOKEN = os.environ.get("WORKBOT_SLACK_BOT_TOKEN", "")                 # the Slack app's bot token; a secret, never logged
+SLACK_ENABLED = _S.chat.slack.enabled                                          # run Slack loops / posts at all (default: only when chat.adapter == "slack")
 SLACK_HANDOFF_CHANNEL = _S.chat.slack.handoff_channel                          # channel ID (C0123) or name (#dev-prs)
 SLACK_REVIEWER = _S.chat.slack.reviewer_id                                     # Slack user ID; unset = look up SLACK_REVIEWER_NAME
 SLACK_APP_TOKEN = os.environ.get("WORKBOT_SLACK_APP_TOKEN", "")                # xapp- token (connections:write) for Socket Mode; a secret, never logged
@@ -127,6 +115,8 @@ def setup_logging() -> None:
     log.info("settings: %s", SETTINGS.source)
     for note in SETTINGS.notes:        # one deprecation note per legacy variable in use
         log.warning("config: %s", note)
+    if not SLACK_ENABLED:
+        log.info("Slack is off (chat.slack.enabled = false): mention watcher, Slack socket, follow mode, Slack hand-off posts and test notes are all disabled")
 
 
 # Silence these even if something imports us without calling setup_logging().
@@ -149,7 +139,7 @@ JIRA_REVIEWER_ID = _S.jira.reviewer_id                         # Atlassian accou
 JIRA_POLL_SECONDS = _S.jira.poll_seconds                       # board check every 5 min
 LID_AWAKE = os.environ.get("WORKBOT_LID_AWAKE", "1") != "0"                      # keep awake with the lid closed (power.py)
 LID_AWAKE_MIN_BATTERY = int(os.environ.get("WORKBOT_LID_AWAKE_MIN_BATTERY", "25") or 25)  # on battery at/below this %, allow sleep
-LID_OFFLINE_GRACE_S = int(os.environ.get("WORKBOT_LID_OFFLINE_GRACE_S", "600") or 600)    # no Telegram answer this long = offline
+LID_OFFLINE_GRACE_S = int(os.environ.get("WORKBOT_LID_OFFLINE_GRACE_S", "600") or 600)    # no chat answer this long = offline
 SLACK_TEST_NOTES = _S.chat.slack.test_notes                                          # attach <TID>-testing.md in the hand-off thread
 LEARN = _S.runtime.learn                                                             # write lessons to state/notes after tasks
 
