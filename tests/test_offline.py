@@ -4072,6 +4072,87 @@ def test_slackchat_text_ids_and_blocks():
     assert [x["type"] for x in b] == ["section", "actions", "actions"] and b[1]["elements"][0]["value"] == "t:J-1:go" and len(b[1]["elements"]) == 2
 
 
+def _mrkdwn_content(s):
+    import re
+    return re.sub(r"[`\s]", "", s)
+
+
+@test
+def test_slackchat_chunks_reviewer_repros():
+    from friday.chat import slackchat as sc
+    import re
+    F, T = "```", "`"
+    # 1. a cut must never split a ``` delimiter
+    for src in ["x" * 2794 + F + "\ny\n" + F, F + "\n" + "x" * 2791 + F + " tail"]:
+        parts = sc.chunks(sc.to_mrkdwn(src))
+        assert all(p.count(F) % 2 == 0 for p in parts), src[:16]
+        assert all(len(p) <= sc.CHUNK and p.strip() for p in parts)
+    assert sc.chunks(F + "\n" + "x" * 2791 + F + " tail")[-1] == " tail"      # the closer stays whole in the first part
+    # 2. no empty-fence continuation, and blank lines are not all dropped
+    parts = sc.chunks(F + "\n" + "x" * 2791 + "\n" * 4 + F)
+    assert all(any(c not in " \t\n\r`" for c in p) for p in parts)            # no part of only fences/newlines
+    parts = sc.chunks(F + "\n" + "x" * 2000 + "\n\n\n" + "y" * 900 + "\n" + F)
+    assert _mrkdwn_content("".join(parts)) == "x" * 2000 + "y" * 900
+    assert ("x" * 2000 + "\n\n") in parts[0]                                  # drop at most the one cut newline
+    # 3. small limits: every part <= n, never empty
+    assert all(len(p) <= 4 and p for p in sc.chunks("&amp;", 4))
+    assert all(len(p) <= 4 and p.strip() for p in sc.chunks(" ", 4))          # not the 7-char "(empty)"
+    assert all(p.count(T) % 2 == 0 for p in sc.chunks(T + "x" * 32 + T, 32))  # span balanced at n=32
+    assert not any(re.search(r"&(amp|lt|gt)?$", p) or re.match(r"^(amp|lt|gt);", p) for p in sc.chunks("&amp; " * 40))
+    # 4. clip never emits a partial fence, and an empty caption is ""
+    assert sc.clip("", 1000) == "" and sc.clip("   \n", 1000) == ""
+    cap = sc.clip(sc.to_mrkdwn("```\n" + "x" * 2000 + "\n```"), 1000)
+    assert cap.count("```") % 2 == 0 and len(cap) <= 1000
+
+
+@test
+def test_slackchat_chunks_fuzz():
+    from friday.chat import slackchat as sc
+    import random
+    rng = random.Random(0xC0DEC0DE)
+    PARTIAL = ("&amp", "&lt", "&gt", "&am", "&l", "&g", "&a", "&")
+    REM = ("amp;", "mp;", "p;", "lt;", "t;", "gt;", ";")
+
+    def word(maxlen=12):
+        out = [rng.choice("abcdefghij")]                                        # at least one letter, so a case is never blank
+        out += [rng.choice("abcdefghij 0123456789") for _ in range(rng.randint(0, maxlen - 1))]
+        return "".join(out)
+
+    def inline():
+        body = word(30).replace("`", "x")
+        return "`" + body + ("&amp;`" if rng.random() < 0.5 else "`")
+
+    def fence(body):
+        return "```\n" + body + "\n```"
+
+    def body():
+        out = []
+        for _ in range(rng.randint(1, 6)):
+            r = rng.random()
+            if r < 0.25:
+                out.append(fence(word(rng.randint(1, 40))))
+            elif r < 0.5:
+                out.append(inline())
+            else:
+                out.append(word(rng.randint(1, 40)))
+        return "\n".join(out)
+
+    cases = [body() for _ in range(3000)]
+    limits = [2800, 1000, 64, 32, 16, 8, 4]
+    for n in limits:
+        for src in cases:
+            parts = sc.chunks(src, n)
+            assert parts, (n, src[:20])                                        # non-empty list
+            assert all(len(p) <= n for p in parts), (n, src[:20])
+            assert all(p.strip() for p in parts), (n, src[:20])
+            assert _mrkdwn_content("".join(parts)) == _mrkdwn_content(src), (n, src[:20])  # no content lost/duplicated
+            if n >= 64:                                                        # balanced markers required
+                assert all(p.count("```") % 2 == 0 and p.replace("```", "").count("`") % 2 == 0 for p in parts), (n, src[:20])
+            if n >= 5:                                                         # entities fit: never split one
+                assert all(not p.endswith(x) for p in parts for x in PARTIAL), (n, src[:20])
+                assert all(not p.startswith(x) for p in parts[1:] for x in REM), (n, src[:20])
+
+
 @test
 async def test_handed_off_without_slack_post_means_all_steps_ran_and_none_failed():
     from friday import config as _cfg

@@ -62,6 +62,9 @@ def from_slack(text: str) -> str:
     return "/" + t[1:] if re.match(r"^!\w", t) else t
 
 
+EMPTY = "(empty)"                                       # normal-message fallback; clip() sends "" instead
+
+
 def safe_cut(text: str, cut: int) -> int:
     """`cut`, moved back so it never splits an &amp;/&lt;/&gt; entity (an entity is at most 5 chars)."""
     amp = text.rfind("&", max(0, cut - 4), cut)
@@ -85,17 +88,44 @@ def _open_code(s: str) -> tuple[str | None, int]:
     return state, at
 
 
+def _fence_atomic_cut(text: str, cut: int, limit: int) -> int:
+    """Move `cut` so it never splits a ``` run: past a closing delimiter that fits whole, before an opening one, so a
+    fence delimiter is never cut in two."""
+    if cut <= 0 or cut >= len(text) or text[cut - 1] != "`" or text[cut] != "`":
+        return cut
+    a = cut
+    while a > 0 and text[a - 1] == "`":
+        a -= 1
+    b = cut
+    while b < len(text) and text[b] == "`":
+        b += 1
+    if b - a == 3 and _open_code(text[:a])[0] == "fence" and b <= limit:
+        return b                                        # a closing fence: keep it whole in this part
+    return a if a > 0 else min(b, limit)
+
+
+def _has_content(s: str) -> bool:
+    """A part is worth sending only if it holds more than whitespace and fence/backtick markers."""
+    return any(ch not in " \t\n\r`" for ch in s)
+
+
+def _empty(n: int) -> str:
+    return EMPTY if len(EMPTY) <= n else EMPTY[:max(n, 1)]
+
+
 def chunks(text: str, n: int = CHUNK) -> list[str]:
-    """Split mrkdwn into messages of at most `n` chars: on a line break when one is near, never inside an entity, and
-    never leaving a code span or fence open: one that must be split is closed at the cut and reopened in the next part."""
-    text = (text or "(empty)").rstrip()
-    room = n - 4 if n >= 64 else n                       # leave space to close a code span or fence
+    """Split mrkdwn into messages of at most `n` chars: on a line break when one is near, never inside an entity or a
+    ``` delimiter, and never leaving a code span or fence open: one that must be split is closed at the cut and
+    reopened in the next part."""
+    text = (text or "").rstrip()
+    room = n - 4 if n >= 16 else n                       # leave space to close a fence; below that just hard-cut
     out: list[str] = []
     while len(text) > n:
         cut = text.rfind("\n", 0, room)
         if cut <= room // 2:
             cut = safe_cut(text, room)
         cut = max(cut, 1)
+        cut = _fence_atomic_cut(text, cut, n)
         head, rest = text[:cut], text[cut:]
         state, at = _open_code(head) if room < n else (None, -1)
         if state == "inline":                             # a stray backtick, not a span, unless it closes on this line
@@ -106,17 +136,22 @@ def chunks(text: str, n: int = CHUNK) -> list[str]:
         elif state == "inline":                           # too long to move: close it here, reopen it there
             head, rest = head + "`", "`" + rest.removeprefix("\n")
         elif state == "fence":
-            head, rest = head.rstrip("\n") + "\n```", "```\n" + rest.removeprefix("\n")
+            head, rest = head + "\n```", "```\n" + rest.removeprefix("\n")
         else:
             rest = rest.removeprefix("\n")               # the line break we cut at
-        if head.strip():
+        if len(rest) >= len(text):                       # no progress (tiny n): a plain, entity-safe hard cut
+            cut = max(safe_cut(text, n), 1)
+            head, rest = text[:cut], text[cut:]
+        if _has_content(head):
             out.append(head)
         text = rest
-    return [*out, text] if text.strip() else out or ["(empty)"]
+    return [*out, text] if _has_content(text) else out or [_empty(n)]
 
 
 def clip(text: str, n: int) -> str:
-    """The first `n` chars of mrkdwn, cut the same safe way as `chunks`."""
+    """The first `n` chars of mrkdwn, cut the same safe way as `chunks`; an empty caption stays empty."""
+    if not _has_content((text or "").rstrip()):
+        return ""
     return chunks(text, n)[0]
 
 
