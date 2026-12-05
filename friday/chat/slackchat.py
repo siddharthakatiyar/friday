@@ -105,8 +105,22 @@ def _fence_atomic_cut(text: str, cut: int, limit: int) -> int:
 
 
 def _has_content(s: str) -> bool:
-    """A part is worth sending only if it holds more than whitespace and fence/backtick markers."""
-    return any(ch not in " \t\n\r`" for ch in s)
+    """A part is worth sending only if it holds more than whitespace and the ``` / ` delimiters the code adds itself.
+    A backtick inside a ``` fence is real content and counts; Unicode whitespace (NBSP, …) does not."""
+    state, i = None, 0
+    while i < len(s):
+        if state != "inline" and s.startswith("```", i):
+            state, i = (None if state == "fence" else "fence"), i + 3
+            continue
+        c = s[i]
+        if c == "`" and state != "fence":
+            state = None if state == "inline" else "inline"
+        elif c == "\n":
+            state = None if state == "inline" else state
+        elif not c.isspace():
+            return True
+        i += 1
+    return False
 
 
 def _empty(n: int) -> str:
@@ -116,7 +130,8 @@ def _empty(n: int) -> str:
 def chunks(text: str, n: int = CHUNK) -> list[str]:
     """Split mrkdwn into messages of at most `n` chars: on a line break when one is near, never inside an entity or a
     ``` delimiter, and never leaving a code span or fence open: one that must be split is closed at the cut and
-    reopened in the next part."""
+    reopened in the next part. An entity (&amp;/&lt;/&gt;, at most 5 chars) is never split only while n >= 5; below
+    that a part can end mid-entity because the entity is longer than the limit."""
     text = (text or "").rstrip()
     room = n - 4 if n >= 16 else n                       # leave space to close a fence; below that just hard-cut
     out: list[str] = []
@@ -134,7 +149,11 @@ def chunks(text: str, n: int = CHUNK) -> list[str]:
         if state == "inline" and at > room // 4:          # the span fits in the next part: cut before it
             head, rest = text[:at], text[at:]
         elif state == "inline":                           # too long to move: close it here, reopen it there
-            head, rest = head + "`", "`" + rest.removeprefix("\n")
+            head = head + "`"                             # close the span in this part
+            if rest.startswith("`"):                      # the span's closer sits right at the cut: it already closes the
+                rest = rest[1:]                           # span, so never prepend a backtick that would merge into a ```
+            else:
+                rest = "`" + rest.removeprefix("\n")      # otherwise reopen it in the next part
         elif state == "fence":
             head, rest = head + "\n```", "```\n" + rest.removeprefix("\n")
         else:
