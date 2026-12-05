@@ -8691,6 +8691,432 @@ async def test_orchid_without_routing_table_behaves_as_before_and_submit_needs_t
             fake.stop()
 
 
+# ───────────────────────── Orchid event bridge ([orchid.bridge]): fake Orchid + fake Jira ─────────────────────────
+
+import dataclasses as _dc  # noqa: E402
+from friday import jira as _jira  # noqa: E402
+from friday.chat.slackchat import to_mrkdwn as _to_mrkdwn  # noqa: E402
+from friday.settings import OrchidBridgeCfg  # noqa: E402
+from friday.web import portal as _portal  # noqa: E402
+
+SHA = "7a1b2c3d4e5f60718293a4b5c6d7e8f901234567"
+PR_URL = "https://github.com/acme/api/pull/812"
+
+
+class FakeJira:
+    """jira.add_comment / comments_text / set_status stand-in. `fail` = calls that raise before doing anything; `lose_reply` = the first
+    comment is stored but the call still raises (a timeout after the write); `hang` = never answers."""
+
+    def __init__(self, status="To Do"):
+        self.comments: list[tuple[str, str]] = []
+        self.moves: list[tuple[str, str]] = []
+        self.status, self.fail, self.lose_reply, self.hang, self.calls = status, 0, False, False, 0
+
+    async def add_comment(self, key, text):
+        self.calls += 1
+        if self.hang:
+            await asyncio.sleep(3600)
+        if self.fail:
+            self.fail -= 1
+            raise RuntimeError("twg jira workitem comment failed: 503")
+        self.comments.append((key, text))
+        if self.lose_reply:
+            self.lose_reply = False
+            raise TimeoutError("reply lost")
+
+    async def comments_text(self, key):
+        return "\n".join(t for k, t in self.comments if k == key)
+
+    async def set_status(self, key, status):
+        self.calls += 1
+        if self.fail:
+            self.fail -= 1
+            raise RuntimeError("twg jira workitem update failed: 503")
+        if self.status.lower() != status.lower():
+            self.moves.append((key, status))
+            self.status = status
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1_000_000.0
+
+    def __call__(self):
+        return self.t
+
+
+def bridge_setup(d, jira_key=None, **kw):
+    """orchid_setup plus the event bridge on, a fake clock and a fake Jira patched in. Returns (fake, cfg, b, fj, clock, patch)."""
+    fake, cfg, b, tokfile = orchid_setup(d)
+    kw.setdefault("jira", True)
+    cfg = _dc.replace(cfg, bridge=OrchidBridgeCfg(enabled=True, **kw))
+    b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+    clock, fj = Clock(), FakeJira()
+    b.orchid.br.clock = clock
+    b.store.kv_set(f"jira_key:{OTID}", jira_key or OTID)                           # the task's ticket (ticket_key would ask Jira for an ad-hoc task)
+    patch = patched((_jira, "add_comment", fj.add_comment), (_jira, "comments_text", fj.comments_text), (_jira, "set_status", fj.set_status))
+    return fake, cfg, b, fj, clock, patch
+
+
+def restart(b, cfg, clock):
+    """A new process: a new bridge on the same db."""
+    nb = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+    nb.br.clock = clock
+    return nb
+
+
+def push_flow(fake, upto="done"):
+    t = f"{OTID}-r1"
+    fake.push("accepted", t, {"revision": 1})
+    fake.push("state_changed", t, {"from": "READY", "to": "RUNNING"})
+    fake.push("gate_result", t, {"gate": "required_tests", "status": "passed"})
+    fake.push("pr_opened", t, {"url": PR_URL, "number": 812, "branch": "task/FRIDAY-1421/a2", "head_sha": SHA, "draft": True})
+    fake.push("cost", t, {"usd": 0.42, "provider": "openai", "model": "gpt_5_codex"})
+    if upto == "done":
+        fake.push("done", t, {"summary": "Rotation implemented and reviewed."})
+
+
+@test
+def test_orchid_bridge_is_off_by_default_and_its_settings_validate():
+    assert _load("").orchid.bridge == OrchidBridgeCfg() and OrchidBridgeCfg().enabled is False
+    s = _load("[orchid.bridge]\nenabled = true\njira = true\nstart_status = 'In Progress'\nmin_interval_seconds = 5\n").orchid.bridge
+    assert s.enabled and s.jira and s.start_status == "In Progress" and s.min_interval_seconds == 5 and s.thread and s.dashboard
+    _bad("[orchid.bridge]\nmax_text = 5\n", "orchid.bridge.max_text")
+    _bad("[orchid.bridge]\ntoken = 'x'\n", "unknown key 'token'")
+    cfg = orchidmod.OrchidConfig("http://127.0.0.1:9", "/nonexistent", repos=(OREPO,))
+    assert cfg.bridge.enabled is False and orchidmod.OrchidBridge(None, orchidmod.OrchidExecutor(cfg)).br is None      # no bridge object, no Jira, no extra record
+
+
+@orchid_test
+async def test_orchid_bridge_updates_thread_jira_and_dashboard_from_events():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, "ABC-7", start_status="In Progress", pr_status="PR Reviewing", done_status="PR Reviewing")
+        try:
+            with patch:
+                await orchid_handoff(b)
+                n0 = len(b.tg.sent)
+                push_flow(fake)
+                await b.orchid.poll_once()
+                await b.orchid.br.idle()                                         # the background Jira run
+                msgs = texts(b)[n0:]
+                assert all(m.startswith("ABC-7 · ") for m in msgs) and any("opened a draft PR" in m for m in msgs) and any("Orchid finished" in m for m in msgs)
+                # Jira: started, PR opened, done: one comment each, the ticket key and the Orchid task + revision in every one, and the moves
+                kinds = [t for _, t in fj.comments]
+                assert len(kinds) == 3 and all(k == "ABC-7" for k, _ in fj.comments)
+                assert "started work" in kinds[0] and PR_URL in kinds[1] and "finished: Rotation implemented" in kinds[2] and "required_tests passed" in kinds[2]
+                assert all(f"Orchid task {OTID}-r1, revision 1" in t and t.startswith("ABC-7 (F.R.I.D.A.Y.): ") for t in kinds)
+                assert fj.moves == [("ABC-7", "In Progress"), ("ABC-7", "PR Reviewing")]            # the done move is a no-op: already there
+                # the F.R.I.D.A.Y. task records the Orchid task and revision; the dashboard row shows state, gates, cost, PR
+                v = b.store.kv_json(f"orchid:view:{OTID}")
+                assert (v["orchid_task"], v["revision"], v["key"]) == (f"{OTID}-r1", 1, "ABC-7")
+                bind = [json.loads(e["text"]) for e in b.store.recent_events(OTID, 50) if e["kind"] == "orchid_bind"]
+                assert bind == [{"orchid_task": f"{OTID}-r1", "revision": 1, "ticket": "ABC-7"}]
+                view = _portal.task_view(b, b.store.get(OTID), dt.datetime.now())
+                o = view["orchid"]
+                assert o["state"] == "DONE" and o["gates"] == {"required_tests": "passed"} and o["pr"] == PR_URL and abs(o["cost"] - 0.42) < 1e-9
+                assert (o["orchid_task"], o["revision"]) == (f"{OTID}-r1", 1) and b.store.get(OTID)["status"] == "review"
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_bridge_with_jira_off_writes_nothing_to_jira_and_dashboard_can_be_hidden():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, jira=False, dashboard=False)
+        try:
+            with patch:
+                await orchid_handoff(b)
+                push_flow(fake)
+                await b.orchid.poll_once()
+                assert fj.calls == 0 and not b.store.kv_json("orchid:bridge:outbox", [])
+                assert _portal.task_view(b, b.store.get(OTID), dt.datetime.now())["orchid"] is None
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_bridge_is_idempotent_across_a_restart_and_a_lost_cursor():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, start_status="In Progress")
+        try:
+            with patch:
+                await orchid_handoff(b)
+                push_flow(fake)
+                await b.orchid.poll_once()
+                await b.orchid.br.idle()
+                n_msgs, n_comments, moves = len(b.tg.sent), len(fj.comments), list(fj.moves)
+                assert n_comments == 3
+                # restart with the global cursor and sequence LOST: the whole log replays; the task's own cursor drops every event
+                b.store.kv_set("orchid:cursor", None)
+                b.store.kv_set("orchid:seq", None)
+                b2 = restart(b, cfg, clock)
+                fake.since_seen.clear()
+                assert await b2.poll_once() == 6 and fake.since_seen[0] is None               # the events were fetched again ...
+                await b2.br.flush_jira()
+                assert len(b.tg.sent) == n_msgs and len(fj.comments) == n_comments and fj.moves == moves     # ... and did nothing
+                # one new event after another restart is the only new thing
+                clock.t += 100
+                fake.push("pr_updated", f"{OTID}-r1", {"url": PR_URL, "number": 812, "branch": "b", "head_sha": SHA, "draft": False})
+                b3 = restart(b, cfg, clock)
+                assert await b3.poll_once() == 1 and len(b.tg.sent) == n_msgs + 1 and len(fj.comments) == n_comments
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_bridge_outbox_survives_a_restart_and_a_lost_reply_is_not_commented_twice():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, jira_retry_seconds=30)
+        try:
+            with patch:
+                await orchid_handoff(b)
+                fj.hang = True                                                            # Jira is down while the events arrive: the poll does not wait for it
+                push_flow(fake, upto="pr")
+                await asyncio.wait_for(b.orchid.poll_once(), 5)
+                assert fj.comments == [] and len(b.store.kv_json("orchid:bridge:outbox")) == 2            # started, PR opened: queued durably
+                b.orchid.br._flush.cancel()                                               # the process dies
+                await b.orchid.br.idle()
+                fj.hang = False
+                fj.lose_reply = True                                                      # the first comment is written, the reply is lost
+                b2 = restart(b, cfg, clock)
+                await b2.br.flush_jira()
+                assert len(fj.comments) == 2 and len(b.store.kv_json("orchid:bridge:outbox")) == 1         # 'started' failed after its write; 'PR opened' went through
+                clock.t += 31
+                await b2.br.flush_jira()                                                  # retry: finds its marker, does not comment again
+                kinds = [t for _, t in fj.comments]
+                assert len(kinds) == 2 and "started work" in kinds[0] and PR_URL in kinds[1], kinds
+                assert not b.store.kv_json("orchid:bridge:outbox") and fj.comments == [(k, t) for k, t in fj.comments]
+                await b2.br.flush_jira()
+                assert len(fj.comments) == 2
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_bridge_jira_failures_are_logged_retried_with_a_bound_and_never_block():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, jira_attempts=3, jira_retry_seconds=10)
+        try:
+            with patch:
+                await orchid_handoff(b)
+                fj.fail = 99
+                n0 = len(b.tg.sent)
+                push_flow(fake, upto="blocked")
+                fake.push("blocked", f"{OTID}-r1", {"reason": "needs a human"})
+                await b.orchid.poll_once()                                                # Jira is failing; the events still reach the thread
+                await b.orchid.br.idle()
+                assert any("Orchid is blocked" in t for t in texts(b)[n0:]) and b.store.get(OTID)["status"] == "waiting"
+                calls = fj.calls
+                await b.orchid.br.flush_jira()
+                assert fj.calls == calls                                                  # inside the back-off: not retried yet
+                for step in (11, 21):                                                     # 10 s, then 20 s (doubling)
+                    clock.t += step
+                    await b.orchid.br.flush_jira()
+                assert not b.store.kv_json("orchid:bridge:outbox") and fj.comments == []
+                assert fj.calls == 3 * 3                                                  # 3 entries x 3 attempts, then dropped
+                assert sum(1 for e in b.store.recent_events(OTID, 50) if e["kind"] == "note" and "dropped after 3 attempts" in e["text"]) == 3
+                clock.t += 1000
+                await b.orchid.br.flush_jira()
+                assert fj.calls == 9                                                      # nothing is retried after the bound
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_bridge_dedups_and_rate_limits_progress_messages_but_never_milestones():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, jira=False, min_interval_seconds=30)
+        try:
+            t = f"{OTID}-r1"
+            await orchid_handoff(b)
+            n0 = len(b.tg.sent)
+            fake.push("state_changed", t, {"from": "READY", "to": "RUNNING"})
+            fake.push("state_changed", t, {"from": "RUNNING", "to": "RUNNING"})              # same text again: a repeat
+            for g in ("scope", "lint", "format", "types"):                                    # a burst of gates inside the window
+                fake.push("gate_result", t, {"gate": g, "status": "passed"})
+            fake.push("pr_opened", t, {"url": PR_URL, "number": 812, "branch": "b", "head_sha": SHA, "draft": True})
+            await b.orchid.poll_once()
+            msgs = texts(b)[n0:]
+            assert len(msgs) == 2 and "a worker is on it" in msgs[0] and "opened a draft PR" in msgs[1], msgs     # one state line, the milestone; 4 gates folded
+            assert "(+4 earlier updates on the dashboard)" in msgs[1]                          # the milestone says what was held back
+            clock.t += 31
+            fake.push("gate_result", t, {"gate": "independent_review", "status": "passed"})
+            await b.orchid.poll_once()
+            last = texts(b)[-1]
+            assert "gate independent_review: passed" in last and "earlier update" not in last
+            assert set(b.store.kv_json(f"orchid:view:{OTID}")["gates"]) == {"scope", "lint", "format", "types", "independent_review"}     # nothing lost from the dashboard
+            n = len(b.tg.sent)
+            fake.push("blocked", t, {"reason": "waiting on the owner"})                       # a milestone is never held back by the window
+            fake.push("done", t, {"summary": "ok"})
+            await b.orchid.poll_once()
+            assert len(b.tg.sent) == n + 2
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_bridge_treats_event_text_as_untrusted_data():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, max_text=120)
+        try:
+            with patch:
+                await orchid_handoff(b)
+                evil = "<!channel> <@U0123ABC> [click](https://evil.example/x) `<!here>` & </script> " + "A" * 3000
+                fake.push("blocked", f"{OTID}-r1", {"reason": evil})
+                fake.push("gate_result", f"{OTID}-r1", {"gate": "<!everyone>[x](https://evil.example)", "status": "failed"})
+                await b.orchid.poll_once()
+                await b.orchid.br.idle()
+                sent = [t for t in texts(b) if "blocked" in t or "gate" in t]
+                assert sent
+                for t in sent:
+                    assert len(t) <= 120 + 80, len(t)                                     # capped (plus the task tag)
+                    slack = _to_mrkdwn(t)
+                    assert "<!channel>" not in slack and "<!here>" not in slack and "<!everyone>" not in slack and "<@U0123ABC>" not in slack
+                    assert "evil.example|" not in slack and "<https://evil" not in slack and "](" not in slack
+                    assert "<!" not in t and "<@" not in t                      # neutralized in the text itself, not only by the adapter
+                assert len(fj.comments) == 1
+                c = fj.comments[0][1]
+                assert len(c) < 700 and "](" not in c and "[~" not in c and "`" not in c      # the plain Jira comment carries no link or mention syntax
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_bridge_ticket_key_is_in_every_message_and_blocked_is_commented_once():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, "ABC-7", blocked_status="Blocked")
+        try:
+            with patch:
+                await orchid_handoff(b)
+                n0 = len(b.tg.sent)
+                t = f"{OTID}-r1"
+                fake.push("state_changed", t, {"from": "RUNNING", "to": "BLOCKED", "reason": "tests need a secret"})
+                fake.push("blocked", t, {"reason": "tests need a secret"})
+                fake.push("approval_required", t, {"gate": "independent_review", "decisions": ["approve", "reject"], "summary": "needs a look"})
+                await b.orchid.poll_once()
+                await b.orchid.br.idle()
+                assert all(m.startswith("ABC-7 · ") for m in texts(b)[n0:]) and len(texts(b)) > n0
+                assert len(fj.comments) == 1 and "blocked or needs the owner" in fj.comments[0][1] and fj.moves == [("ABC-7", "Blocked")]
+                assert b.store.get(OTID)["status"] == "waiting"
+                fake.push("state_changed", t, {"from": "BLOCKED", "to": "RUNNING"})          # unblocked and blocked again: a new block is a new comment
+                fake.push("blocked", t, {"reason": "another one"})
+                await b.orchid.poll_once()
+                await b.orchid.br.idle()
+                assert len(fj.comments) == 3 and "started work" in fj.comments[1][1]        # resumed (the first 'started' of the revision), then the new block
+        finally:
+            fake.stop()
+
+
+HOSTILE = ("<!channel> <@U0123ABC> <!here> [~admin] [x|https://evil.example/a] {code}boom{code} {noformat}x{noformat} "
+           "!https://evil.example/i.png! `<!everyone>` *bold* _it_ ~gone~ www.evil.example https://evil.example/x &amp;")
+
+
+def assert_inert(t, where):
+    slack = _to_mrkdwn(t)
+    for bad in ("<!", "<@", "<http", "[~", "|", "{code}", "{noformat}", "!http", "![", "://", "`", "[x", "evil.example/a]"):
+        assert bad not in slack and bad not in t, (where, bad, t)
+
+
+@test
+def test_orchid_events_are_sanitized_once_where_they_are_parsed_for_every_field_of_every_type():
+    H = HOSTILE
+    payloads = {
+        "accepted": {"revision": 1, "note": H},
+        "state_changed": {"from": H, "to": "BLOCKED", "reason": H},
+        "gate_result": {"gate": H, "status": H},
+        "approval_required": {"gate": H, "decisions": [H, H], "summary": H},
+        "question": {"text": H, "options": [H, H]},
+        "artifact": {"kind": H, "bytes": 3, "url": "https://evil.example/`<!channel>`"},
+        "pr_opened": {"url": "https://evil.example/x|y>", "draft": True, "branch": H},
+        "pr_updated": {"url": "https://evil.example/x[~a]", "head_sha": H},
+        "blocked": {"reason": H, "retry_at": H},
+        "failed": {"reason": H, "retryable": True},
+        "done": {"summary": H},
+    }
+    for typ, p in payloads.items():
+        ev = orchidmod.validate_event({"sequence": 1, "id": H, "type": typ, "task_id": "t-r1", "timestamp": H, "payload": p})
+        assert ev is not None and ev["id"] == "", typ                                   # a hostile event id is dropped (it goes into a Jira marker)
+        assert_inert(ev["timestamp"], typ + " timestamp")
+        flat = json.dumps(ev["payload"], ensure_ascii=False)
+        for bad in ("<!", "<@", "[~", "{code}", "{noformat}", "!https", "`"):
+            assert bad not in flat, (typ, bad, flat)
+        up = orchidmod.map_event(ev)
+        if up.text:
+            assert_inert(up.text, typ)
+        for u in up.prs:
+            assert_inert(u, typ + " pr")
+    assert orchidmod.clean_payload({"url": "https://evil.example/x|y"}) == {"url": None}
+    assert orchidmod.clean_payload({"url": PR_URL}) == {"url": PR_URL}
+
+
+@orchid_test
+async def test_orchid_bridge_slack_and_jira_output_carries_no_markup_from_any_payload_field():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, max_text=400)
+        try:
+            with patch:
+                await orchid_handoff(b)
+                t = f"{OTID}-r1"
+                fake.push("gate_result", t, {"gate": HOSTILE, "status": "failed"})
+                fake.push("approval_required", t, {"gate": HOSTILE, "decisions": ["approve", "reject"], "summary": HOSTILE})
+                fake.push("pr_opened", t, {"url": "https://evil.example/`<!channel>`", "number": 9, "branch": "task/x", "head_sha": SHA, "draft": True})
+                fake.push("blocked", t, {"reason": HOSTILE, "retry_at": "2026-01-01T00:00:00Z"})
+                fake.push("done", t, {"summary": HOSTILE})
+                await b.orchid.poll_once()
+                await b.orchid.br.idle()
+                assert fj.comments, "the milestones should have been commented"
+                for tx in texts(b):
+                    assert_inert(tx, "slack")
+                for _, c in fj.comments:
+                    body = c.rsplit("\n[orchid:", 1)[0]
+                    assert_inert(body, "jira")
+                done = [c for _, c in fj.comments if "finished" in c]
+                assert done and "Gates:" in done[0]
+                assert_inert(json.dumps(b.store.kv_json(f"orchid:view:{OTID}")["gates"]), "dashboard")
+        finally:
+            fake.stop()
+
+
+class Crash(BaseException):
+    """The process dying: not an Exception, so nothing in the bridge's error handling swallows it."""
+
+
+@orchid_test
+async def test_orchid_bridge_a_crash_right_after_the_jira_write_does_not_comment_twice():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, start_status="In Progress")
+        try:
+            with patch:
+                await orchid_handoff(b)
+                fake.push("state_changed", f"{OTID}-r1", {"from": "READY", "to": "RUNNING"})
+
+                async def die(key, status):
+                    raise Crash                                                  # the process dies after add_comment succeeded
+                patch2 = patched((_jira, "set_status", die))
+                with patch2:
+                    try:
+                        await b.orchid.poll_once()
+                        await b.orchid.br.idle()
+                    except BaseException:
+                        pass
+                    try:
+                        await b.orchid.br.flush_jira()
+                    except BaseException:
+                        pass
+                assert len(fj.comments) == 1
+                entry = b.store.kv_json("orchid:bridge:outbox")[0]
+                assert entry["commented"] is True and entry["attempts"] == 0          # recorded before the status move
+                # and a crash before even `commented` was stored: the `posting` flag makes the restart look for the marker first
+                entry.update(commented=False, posting=True)
+                b.store.kv_set_json("orchid:bridge:outbox", [entry])
+                b2 = restart(b, cfg, clock)
+                await b2.br.flush_jira()
+                assert len(fj.comments) == 1, fj.comments
+                assert fj.moves == [(OTID, "In Progress")] and not b.store.kv_json("orchid:bridge:outbox")
+        finally:
+            fake.stop()
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)
