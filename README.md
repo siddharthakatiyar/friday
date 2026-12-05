@@ -43,6 +43,22 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
   data. That needs the `channels:history` scope (public channels) and `groups:history` (private channels), plus `im:history` for DM
   threads; the bot must be a member of the channel. Without them it still answers from your text and tells you which scope is missing.
   The bot scopes are listed in [docs/slack-app-manifest.yml](docs/slack-app-manifest.yml); after adding one, reinstall the app.
+  - *Conversation experience.* While a turn runs, the DM / assistant thread shows "is thinking…" (`assistant.threads.setStatus`, needs
+    `assistant:write`) and a channel message gets a 👀 reaction (`reactions:write`), removed when the reply posts or the turn fails; a failure
+    there is only logged. A thread conversation is answered **in the thread only**; the DM carries task updates and conversations started in it.
+  - *Never left hanging.* Every message addressed to the bot (DM, tag, followed thread) gets a reply. If a turn errors, times out, stalls or comes back
+    empty it says so, in the same place ("I couldn't finish that (reason). Please send it again"). Unanswered messages are kept in the DB, so after a
+    restart a recent one is run once more and an old one gets an honest "please send it again". The one exception is a message that is itself a
+    final message (an FYI, "thanks"): the model then answers with exactly `NO_REPLY`, which the bot honours (and logs); silence any other way
+    is turned into a short fallback reply.
+  - *Tag once, then follow.* When you tag the bot in a channel thread it keeps following that thread (`engage_minutes`, default 120 idle minutes,
+    `0` = tag every time) without another tag, and decides per message whether it is for it: it names the bot ("friday, ..."), or nobody
+    else spoke since the last exchange and there is no other @-mention. It stays quiet on side talk and whenever unsure. "thanks" / "that's all"
+    ends it quietly, "stop following this thread" ends it with a note. Only you can instruct; someone else is answered (status / help /
+    "I only take instructions from ...") only when they name the bot, or ask `status` / `help` right after the bot spoke. The followed-thread set
+    is stored in the DB, so it survives a restart. This needs the `message.channels` and `message.groups` events: **Slack app settings →
+    Event Subscriptions → Subscribe to bot events**, add both (the manifest has them, with `channels:history` and `groups:history`, which are
+    already listed), then **reinstall the app**. Without them nothing changes: the bot works with tags only, as before.
 - **Housekeeping.** Evening digest, 09:00 Jira triage, `git fetch` of workspace repos, stale-worktree cleanup, leftover `next dev`
   servers (asks first), lessons learned per repo (`state/notes`).
 - **Always on.** 24x7 by default; usage-aware pausing (pauses at the Claude usage limit, resumes at the reset); a 07:00 wake-up
@@ -139,7 +155,7 @@ the bot at startup with the key named, and it never falls back to something loos
 | `[contextos]` | optional, off by default ([docs/CONTEXTOS.md](docs/CONTEXTOS.md)): `promote_on_merge`, `propose_lessons`, `binary`, `timeout_seconds` | off. Runs `contextos task promote` after a merge and proposes recorded lessons with `contextos remember --proposed`, best effort |
 | `[chat]` | `adapter` (`telegram` or `slack`) | `WORKBOT_CHAT` |
 | `[chat.telegram]` | `chat_id` | `TELEGRAM_CHAT_ID` |
-| `[chat.slack]` | `owner_id`, `owner_name`, `reviewer_id`, `reviewer_name`, `bot_name`, `custom_name`, `handoff_channel`, `handoff_target`, `pr_post`, `test_notes`, `mention_poll_seconds`, `mention_backfill_hours` | `WORKBOT_SLACK_*`, `WORKBOT_MENTION_*` |
+| `[chat.slack]` | `owner_id`, `owner_name`, `reviewer_id`, `reviewer_name`, `bot_name`, `custom_name`, `handoff_channel`, `handoff_target`, `pr_post`, `test_notes`, `mention_poll_seconds`, `mention_backfill_hours`, `engage_minutes` | `WORKBOT_SLACK_*`, `WORKBOT_MENTION_*` |
 | `[jira]` | `project`, `jql`, `board_jql`, `site`, `board_column`, `poll_seconds`, `review_move`, `review_status`, `reviewer_id` | `WORKBOT_JQL`, `WORKBOT_JIRA_*` |
 | `[github]` | `accounts`, `alt_user`, `org` | `WORKBOT_GH_*` |
 

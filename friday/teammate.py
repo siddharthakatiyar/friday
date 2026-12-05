@@ -45,6 +45,9 @@ IDLE_SECONDS = 1800          # disconnect the CLI process after this long withou
 TURN_TIMEOUT = 900
 RL_POLL = 5.0                # how often a held message re-checks whether the usage limit has lifted
 TYPING_EVERY = 4.0           # Telegram's typing action lasts ~5s
+PENDING_KV = "team:pending"  # messages addressed to the teammate that have no reply yet (survives a restart)
+RETRY_MAX_AGE = 3600         # after a restart, a message younger than this is re-run once; older ones get an honest "please resend"
+NO_REPLY = re.compile(r"NO_REPLY\W*")   # the model's explicit "nothing to say": the only way a turn may end without a reply
 SNAPSHOT_MAX = 7000
 TEAM_TOOLS = (
     "list_tasks", "task_detail", "start_task", "create_task", "message_task", "answer_question", "decide_card",
@@ -744,6 +747,8 @@ class Teammate:
         self.last_prompt = ""
         self.last_snap: str | None = None       # the snapshot the model last saw in this conversation (None: send the full one)
         self.cur_snap = ""
+        self.origins: list[dict] = []           # where the current turn's Slack messages came from (reply goes to each, only there)
+        self.replied = self.no_reply = self.requeued = False
 
     @property
     def active(self) -> bool:
@@ -751,10 +756,47 @@ class Teammate:
 
     # ── input ──
     def submit(self, text: str, via: str = "text", quote: str | None = None, path: str | None = None,
-               origin: dict | None = None) -> None:
-        """origin = {channel, thread_ts} for a message that came from Slack: the reply is mirrored back there."""
-        self.pending.append({"text": text, "via": via, "quote": quote, "path": path, "at": dt.datetime.now(), "origin": origin})
+               origin: dict | None = None, pid: str | None = None, tries: int = 0) -> None:
+        """origin = {channel, thread_ts, ts} for a message that came from Slack: the reply goes back there (and only there).
+        Every message is also kept in a durable pending list until the turn that answers it has replied (or said NO_REPLY)."""
+        pid = pid or uuid.uuid4().hex[:8]
+        self.pending.append({"text": text, "via": via, "quote": quote, "path": path, "at": dt.datetime.now(), "origin": origin, "pid": pid})
+        known = self._pend_load()
+        if pid not in {e.get("pid") for e in known}:
+            self._pend_save([*known, {"pid": pid, "via": via, "origin": origin, "text": short(text, 600), "at": time.time(), "tries": tries}])
         self.wake.set()
+
+    # ── durable "owed a reply" list: a restart mid-turn must not leave anyone hanging ──
+    def _pend_load(self) -> list[dict]:
+        try:
+            v = self.bot.store.kv_json(PENDING_KV, [])
+            return v if isinstance(v, list) else []
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _pend_save(self, items: list[dict]) -> None:
+        try:
+            self.bot.store.kv_set_json(PENDING_KV, items)
+        except Exception as e:  # noqa: BLE001
+            log.warning("pending list not saved: %s", type(e).__name__)
+
+    def _pend_drop(self, batch: list[dict]) -> None:
+        gone = {m.get("pid") for m in batch}
+        self._pend_save([e for e in self._pend_load() if e.get("pid") not in gone])
+
+    async def recover(self) -> None:
+        """On start: answer what was in flight when the last process stopped. A recent message is run once more (with a note to
+        check what is already done); an old one, or one that already had its retry, gets a plain 'please resend'."""
+        now, keep = time.time(), []
+        old = self._pend_load()
+        self._pend_save([])
+        for e in old:
+            if e.get("tries", 0) == 0 and now - e.get("at", 0) < RETRY_MAX_AGE:
+                self.submit("(I restarted while handling this message, so look at what is already done before acting again.)\n" + e["text"],
+                            via=e.get("via", "text"), origin=e.get("origin"), pid=e["pid"], tries=1)
+            else:
+                await self._deliver("😕 I restarted before I could answer this: “" + short(e.get("text", ""), 120) +
+                                    "”. I couldn't pick it back up, so please send it again.", [e["origin"]] if e.get("origin") else [])
 
     def start(self) -> asyncio.Task:
         self.task = asyncio.create_task(self.run())
@@ -768,21 +810,34 @@ class Teammate:
 
     # ── output ──
     async def send(self, text: str) -> None:
+        self.replied = True
+        await self._deliver(text, self.origins)
+
+    async def _deliver(self, text: str, origins: list[dict]) -> None:
+        """A turn that answers a Slack message answers there and ONLY there (a thread conversation is not copied to the owner's DM:
+        the DM carries task updates and conversations started in it). Only if every Slack post failed does it fall back to the chat."""
+        sio = getattr(self.bot, "slackio", None)
+        if sio and origins:
+            if any([await sio.mirror(o, text) for o in origins]):
+                return
+            text = "(I couldn't post this in the Slack thread, so it's here.)\n" + text
         ids = await self.bot.tg.send_ids(text)
         for mid in ids:
             self.bot.store.map_msg(mid, TEAM_ID, "team")
-        sio, origin = getattr(self.bot, "slackio", None), getattr(self, "origin", None)
-        if sio and origin:                      # the turn answers a Slack message: answer there too
-            await sio.mirror(origin, text)
 
     async def _typing_loop(self) -> None:
+        """'Working on it': the chat's typing action, and on Slack the 👀 reaction on the triggering message (idempotent, never raises)."""
         ping = getattr(self.bot.tg, "typing", None)
-        while ping is not None:
-            try:
-                await ping()
-                self.typing_pings += 1
-            except Exception as e:
-                log.debug("typing indicator failed: %s", type(e).__name__)
+        sio = getattr(self.bot, "slackio", None)
+        while ping is not None or (sio and self.origins):
+            if ping is not None:
+                try:
+                    await ping()
+                    self.typing_pings += 1
+                except Exception as e:
+                    log.debug("typing indicator failed: %s", type(e).__name__)
+            for o in self.origins if sio else ():
+                await sio.working(o)
             await asyncio.sleep(TYPING_EVERY)
 
     # ── session ──
@@ -909,7 +964,11 @@ class Teammate:
     async def run_turn(self, batch: list[dict]) -> None:
         bot = self.bot
         self.turn_active = True
-        self.origin = next((m["origin"] for m in reversed(batch) if m.get("origin")), None)
+        seen: set = set()
+        self.origins = [o for m in batch if (o := m.get("origin")) and not ((o.get("channel"), o.get("thread_ts")) in seen
+                                                                           or seen.add((o.get("channel"), o.get("thread_ts"))))]
+        self.replied = self.no_reply = self.requeued = False
+        calls_before, cancelled = len(self.sess.calls), False
         typing: asyncio.Task | None = None
         try:
             await self._wait_rate_limit()
@@ -923,6 +982,7 @@ class Teammate:
                 out = await self.attempt(batch)
                 if bot.is_auth_failed(out):
                     self.pending[:0] = batch
+                    self.requeued = True
                     if not getattr(self, "auth_told", False):
                         self.auth_told = True
                         await self.send("🔑 My Claude login isn't working right now (check the account switcher). I'll answer "
@@ -934,6 +994,7 @@ class Teammate:
                 until = bot.park_for_limit()
                 self.rl_told = bot.rl_until
                 self.pending[:0] = batch              # answer these first once the limit lifts
+                self.requeued = True
                 await self.send(f"⏳ I've hit my usage limit, so I'll pick your message up after "
                                 f"{dt.datetime.fromtimestamp(until):%a %H:%M}.")
                 return
@@ -943,15 +1004,21 @@ class Teammate:
                 return
             r = out.result
             if r is None or r.is_error:
-                why = (r.subtype if r else "crash") + (f" {r.errors}" if r and r.errors else "")
+                why = (r.subtype if r else (out.text if out.text and not out.saw_output else "crash")) + (f" {r.errors}" if r and r.errors else "")
                 log.warning("teammate turn failed: %s", short(why, 200))
                 await self.send(f"😕 I hit a problem and couldn't finish that ({short(why, 120)}). Can you send it again?")
                 return
             bot.avail_ok()
             text = out.text.strip()
-            if text and text != "(no summary)":
+            if NO_REPLY.fullmatch(text):
+                self.no_reply = True               # the model decided nothing needs saying (an FYI, a thank-you): allowed, and logged
+                log.info("teammate: NO_REPLY honoured")
+            elif text and text != "(no summary)":
                 await self.send(text)
+            elif len(self.sess.calls) > calls_before:
+                await self.send("✅ I did what you asked but didn't write a summary. Check the task cards and status above, and ask me if you want details.")
         except asyncio.CancelledError:
+            cancelled = True
             raise
         except Exception as e:
             log.exception("teammate turn crashed")
@@ -960,12 +1027,25 @@ class Teammate:
             if typing:
                 typing.cancel()
                 await asyncio.gather(typing, return_exceptions=True)
+            if not cancelled and not self.requeued:
+                try:
+                    if not self.replied and not self.no_reply:   # never leave anyone hanging: say so, in the same place
+                        await self.send("😕 I read that but didn't come up with an answer. Please send it again or rephrase it.")
+                finally:
+                    self._pend_drop(batch)
+            sio = getattr(bot, "slackio", None)
+            for o in self.origins if sio else ():
+                await sio.done(o)                            # 👀 off, after the reply is posted (or the turn failed)
+            end = getattr(bot.tg, "typing_done", None)
+            if end:
+                await end()
             self.turn_active = False
-            self.origin = None
+            self.origins = []
 
     async def run(self) -> None:
         bot = self.bot
         try:
+            await self.recover()
             while not bot.stop_event.is_set():
                 if self.reset_requested:
                     self.reset_requested = False

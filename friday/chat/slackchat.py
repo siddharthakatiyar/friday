@@ -88,6 +88,9 @@ class SlackChat:
         self.uid = 0
         self.last_ok = time.monotonic()
         self._dm = ""
+        self.thread: tuple[str, str] | None = None        # (channel, thread_ts) of the owner's latest DM / assistant-thread message
+        self.status_on = False
+        self._status_at = 0.0
 
     # ── where: the owner's DM, nothing else ──
     async def dm(self) -> str:
@@ -119,6 +122,8 @@ class SlackChat:
         ch = await self.dm()
         parts = chunks(to_mrkdwn(text))
         ids: list[int] = []
+        if self.status_on:
+            await self.clear_status()                      # a reply is going out: drop "is thinking…" first
         for i, part in enumerate(parts):
             last = i == len(parts) - 1
             p: dict[str, Any] = {"channel": ch, "text": part, "unfurl_links": False, "unfurl_media": False}
@@ -167,8 +172,24 @@ class SlackChat:
             await self._call("assistant.threads.setSuggestedPrompts", {"channel_id": channel, "thread_ts": thread_ts,
                              "prompts": [{"title": t, "message": m} for t, m in self.PROMPTS]})
 
+    STATUS = "is thinking…"
+    STATUS_EVERY = 60.0                                    # Slack keeps a status until the app replies; no need to refresh it every ping
+
     async def typing(self) -> None:
-        return None                                        # bots cannot show "typing" in Slack
+        """Slack has no bot 'typing', but an assistant thread shows a status (assistant.threads.setStatus, scope assistant:write) until
+        the app replies. Set while a turn runs; failures (not an assistant thread, missing scope) are logged by _call and never raised."""
+        if self.thread and time.monotonic() - self._status_at >= self.STATUS_EVERY:
+            self._status_at = time.monotonic()
+            r = await self._call("assistant.threads.setStatus", {"channel_id": self.thread[0], "thread_ts": self.thread[1], "status": self.STATUS})
+            self.status_on = r is not None
+
+    async def clear_status(self) -> None:
+        if self.status_on and self.thread:
+            self.status_on = False
+            self._status_at = 0.0
+            await self._call("assistant.threads.setStatus", {"channel_id": self.thread[0], "thread_ts": self.thread[1], "status": ""})
+
+    typing_done = clear_status                             # the turn ended (reply, failure or NO_REPLY): the status must not linger
 
     async def answer_callback(self, cb_id: str, text: str = "") -> None:
         return None                                        # the button press is acked on the socket; the bot edits the message to show the result
@@ -203,6 +224,8 @@ class SlackChat:
     def feed_message(self, ev: dict) -> None:
         """A DM event from the owner (type message, no bot_id)."""
         text = from_slack(ev.get("text") or "")
+        if ev.get("channel") and (ev.get("thread_ts") or ev.get("ts")):
+            self.thread = (ev["channel"], ev.get("thread_ts") or ev["ts"])
         m: dict[str, Any] = {"message_id": ts_to_id(ev.get("ts") or ""), "chat": {"id": self.chat_id}, "from": {"id": self.chat_id}, "text": text}
         if ev.get("thread_ts") and ev["thread_ts"] != ev.get("ts"):
             m["reply_to_message"] = {"message_id": ts_to_id(ev["thread_ts"]), **({"text": ev["_quote"]} if ev.get("_quote") else {})}
