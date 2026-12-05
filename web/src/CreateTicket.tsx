@@ -1,7 +1,7 @@
 /* The new-ticket modal. She drafts every field from context and tags it "drafted"; the owner changes whatever is wrong (the tag turns to
  * "edited"); nothing reaches Jira until a button is pressed twice: Create, then a plain-language confirm.
  * `CreateTicketView` is presentational (state in, events out) so it can be rendered and tested without a browser. */
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { api } from "./api";
 import { blankForm, DEFAULT_OPTIONS, draftedCount, edit, fromDraft, isValid, mergeRedraft, splitChips, toCreateBody, validate, type DField, type DraftOptions, type DraftResponse, type FieldKey, type Strs, type TicketForm } from "./draft";
 import { Icon } from "./icons";
@@ -25,7 +25,7 @@ export interface ViewProps {
   onEdit: <K extends FieldKey>(key: K, value: TicketForm[K]["value"]) => void;
   onRedraft: () => void;
   onCreate: () => void;
-  onConfirm: () => void;
+  onConfirm: (e: MouseEvent<HTMLButtonElement>) => void;
   onBack: () => void;
   onClose: () => void;
   onView?: (key: string) => void;
@@ -65,8 +65,39 @@ function Chips({ id, f, onChange, placeholder }: { id: string; f: DField<Strs>; 
   );
 }
 
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export function CreateTicketView(p: ViewProps) {
   const { form, options, meta, phase, error, created } = p;
+  const modalRef = useRef<HTMLDivElement>(null);
+  const confirmRef = useRef<HTMLDivElement>(null);
+  const prevFocus = useRef<HTMLElement | null>(null);
+
+  // Trap focus in the dialog (Tab and Shift+Tab wrap) and put focus back where it was when the dialog closes.
+  useEffect(() => {
+    const root = modalRef.current;
+    if (!root) return;
+    const active = document.activeElement;
+    prevFocus.current = active instanceof HTMLElement ? active : null;
+    root.querySelector<HTMLElement>(FOCUSABLE)?.focus();
+    return () => { const el = prevFocus.current; if (el && el.isConnected) el.focus(); };
+  }, []);
+
+  // When the confirm step appears, move focus into it, so keyboard flow lands there and Enter on "Create ticket" never auto-confirms.
+  useEffect(() => { if (phase === "confirm") confirmRef.current?.focus(); }, [phase]);
+
+  const trap = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "Tab") return;
+    const root = modalRef.current;
+    if (!root) return;
+    const nodes = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE));
+    if (!nodes.length) return;
+    const first = nodes[0], last = nodes[nodes.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey) { if (active === first || !root.contains(active)) { e.preventDefault(); last.focus(); } }
+    else if (active === last || !root.contains(active)) { e.preventDefault(); first.focus(); }
+  };
+
   const errs = validate(form);
   const ok = isValid(form);
   const busy = phase === "loading" || phase === "creating";
@@ -101,7 +132,7 @@ export function CreateTicketView(p: ViewProps) {
   }
 
   return (
-    <div className="modal brk" role="dialog" aria-modal="true" aria-label="New ticket">
+    <div className="modal brk" role="dialog" aria-modal="true" aria-label="New ticket" ref={modalRef} onKeyDown={trap}>
       <div className="mh">
         <h2>New ticket {form.project.value && <em>in {form.project.value}</em>}</h2>
         <button type="button" className="ibtn" onClick={p.onClose} title="Close (esc)" aria-label="Close"><Icon name="close" size={16} /></button>
@@ -183,20 +214,21 @@ export function CreateTicketView(p: ViewProps) {
       </div>
       {error && <div className="merr" role="alert">{error}</div>}
       {phase === "confirm" || phase === "creating" ? (
-        <div className="mf confirm-bar">
+        <div className="confirm-panel" ref={confirmRef} tabIndex={-1} role="group" aria-label="Confirm creating the ticket">
           <span className="note2">File <b>{form.summary.value.trim().slice(0, 70)}</b> in {form.project.value}? This writes to Jira.</span>
           <span className="sp" />
           <button type="button" className="btn" onClick={p.onBack} disabled={phase === "creating"}>Back</button>
           <button type="button" className="btn pri" onClick={p.onConfirm} disabled={phase === "creating"}>{phase === "creating" ? "Filing…" : "Yes, create it"}</button>
         </div>
-      ) : (
-        <div className="mf">
-          <span className="note2">{n ? `${n} field${n === 1 ? "" : "s"} still as I drafted them. ` : ""}Nothing reaches Jira until you press a button.</span>
-          <span className="sp" />
-          <button type="button" className="btn" onClick={p.onClose}>Cancel</button>
+      ) : null}
+      <div className="mf">
+        <span className="note2">{phase === "confirm" || phase === "creating" ? "Nothing has been sent yet — you can still back out." : `${n ? `${n} field${n === 1 ? "" : "s"} still as I drafted them. ` : ""}Nothing reaches Jira until you press a button.`}</span>
+        <span className="sp" />
+        <button type="button" className="btn" onClick={p.onClose}>Cancel</button>
+        {phase !== "confirm" && phase !== "creating" && (
           <button type="button" className="btn pri" onClick={p.onCreate} disabled={!ok || busy} title={ok ? "Create the ticket (asks once more)" : Object.values(errs)[0]}>Create ticket<kbd>⌘↵</kbd></button>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }
@@ -222,6 +254,16 @@ export function CreateTicket({ from, site, tasks, onClose, onView, notify }: Pro
   const gen = useRef(0);
   const formRef = useRef(form);
   formRef.current = form;
+  const [confirmArmed, setConfirmArmed] = useState(false);
+
+  // The confirm button ignores clicks for a moment after it appears (a double-click's second click must never confirm),
+  // then arms. Combined with `e.detail > 1` below, a double-click on "Create ticket" can never file a ticket.
+  useEffect(() => {
+    if (phase !== "confirm") { setConfirmArmed(false); return; }
+    setConfirmArmed(false);
+    const id = setTimeout(() => setConfirmArmed(true), 500);
+    return () => clearTimeout(id);
+  }, [phase]);
 
   const draft = useCallback(async (keep: boolean) => {
     const g = ++gen.current;
@@ -258,6 +300,13 @@ export function CreateTicket({ from, site, tasks, onClose, onView, notify }: Pro
     }
   }
 
+  function handleConfirm(e: MouseEvent<HTMLButtonElement>) {
+    if (phase !== "confirm") return;   // never confirm while creating/done
+    if (e.detail > 1) return;          // the second click of a double-click
+    if (!confirmArmed) return;         // still inside the ~500ms guard after the confirm step appeared
+    void confirm();
+  }
+
   useEffect(() => {
     const on = (e: globalThis.KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && phase === "edit" && isValid(formRef.current)) { e.preventDefault(); setPhase("confirm"); } };
     window.addEventListener("keydown", on);
@@ -268,7 +317,7 @@ export function CreateTicket({ from, site, tasks, onClose, onView, notify }: Pro
     <CreateTicketView
       form={form} options={options} meta={meta} phase={phase} error={error} created={created} tasks={tasks}
       onEdit={(k, v) => setForm((f) => edit(f, k, v))} onRedraft={() => void draft(true)}
-      onCreate={() => { setError(""); setPhase("confirm"); }} onConfirm={() => void confirm()} onBack={() => setPhase("edit")}
+      onCreate={() => { setError(""); setPhase("confirm"); }} onConfirm={handleConfirm} onBack={() => setPhase("edit")}
       onClose={onClose} onView={onView}
     />
   );

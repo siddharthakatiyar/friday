@@ -3630,6 +3630,17 @@ def test_portal_eta_math():
     assert portal.eta_text(30, 0) == "—"
 
 
+@test
+def test_portal_host_check_accepts_bracketed_ipv6_loopback():
+    from friday.web import portal
+    p = portal.Portal.__new__(portal.Portal)          # host_ok reads only its headers argument, no server needed
+    for h in ("127.0.0.1", "127.0.0.1:47821", "localhost", "localhost:47821", "[::1]", "[::1]:47821"):
+        assert p.host_ok({"host": h}), h
+    for h in ("evil.example", "evil.example:47821", "example.com", "[::2]", "[::2]:47821", "[::1]evil", "192.168.1.5"):
+        assert not p.host_ok({"host": h}), h
+    assert not p.host_ok({})                          # no Host header at all
+
+
 async def http(port, method, path, body=None, token=None, host="127.0.0.1"):
     r, w = await asyncio.open_connection("127.0.0.1", port)
     data = json.dumps(body).encode() if body is not None else b""
@@ -11174,19 +11185,30 @@ class FakeSmall:
         return self.result
 
 
+def _opt_vals(argv: list[str]) -> dict[str, str]:
+    """The create argv's options as {name: value}: every option is bound as a single `--name=value` element."""
+    opts = {}
+    for x in argv[3:]:
+        assert x.startswith("--") and "=" in x, f"option not bound with `=`: {x!r}"
+        name, _, value = x.partition("=")
+        opts[name] = value
+    return opts
+
+
 @test
 def test_jira_create_args_builds_flags_omits_empty_and_validates():
     from friday import jira
     a = jira.create_args("ABC", "Bug", "Wrong delimiter", "Body", "High", ["export", "regression"], "me", ["dashboard-web", "export-worker"], "ABC-50")
     assert a[:3] == ["jira", "workitem", "create"]
-    assert a[a.index("--space") + 1] == "ABC" and a[a.index("--type") + 1] == "Bug" and a[a.index("--summary") + 1] == "Wrong delimiter"
-    assert a[a.index("--description") + 1] == "Body" and a[a.index("--description-format") + 1] == "markdown"
-    assert a[a.index("--priority") + 1] == "High" and a[a.index("--labels") + 1] == "export,regression"
-    assert a[a.index("--assignee") + 1] == "me" and a[a.index("--parent") + 1] == "ABC-50"
-    assert json.loads(a[a.index("--fields-json") + 1]) == {"components": [{"name": "dashboard-web"}, {"name": "export-worker"}]}
+    o = _opt_vals(a)
+    assert o["--space"] == "ABC" and o["--type"] == "Bug" and o["--summary"] == "Wrong delimiter"
+    assert o["--description"] == "Body" and o["--description-format"] == "markdown"
+    assert o["--priority"] == "High" and o["--labels"] == "export,regression"
+    assert o["--assignee"] == "me" and o["--parent"] == "ABC-50"
+    assert json.loads(o["--fields-json"]) == {"components": [{"name": "dashboard-web"}, {"name": "export-worker"}]}
     assert "--yes" not in a and "-y" not in a
     m = jira.create_args("ABC", "Task", "Just a title")
-    assert m == ["jira", "workitem", "create", "--space", "ABC", "--type", "Task", "--summary", "Just a title"]
+    assert m == ["jira", "workitem", "create", "--space=ABC", "--type=Task", "--summary=Just a title"]
     n = jira.create_args("ABC", "Task", "T", "", None, [], None, [], "")
     assert n == jira.create_args("ABC", "Task", "T")
     for bad in (("", "Task", "s"), ("ABC", "", "s"), ("ABC", "Task", "  "), ("ABC", "Task", "two\nlines"), ("ABC", "Task", "x" * 256)):
@@ -11196,6 +11218,27 @@ def test_jira_create_args_builds_flags_omits_empty_and_validates():
         except ValueError:
             pass
     assert jira.create_args("ABC", "Task", "x" * 255)
+
+
+@test
+def test_jira_create_args_preserves_leading_dashes_and_newlines_as_single_values():
+    from friday import jira
+    # a leading-dash summary must never become a separate flag (`-one` would be parsed as `-o`)
+    a = jira.create_args("ABC", "Bug", "-one weird summary", "a body", None, None, None, None, None)
+    assert a == ["jira", "workitem", "create", "--space=ABC", "--type=Bug", "--summary=-one weird summary", "--description=a body",
+                 "--description-format=markdown"]
+    # labels and components starting with "-" are joined/bound intact
+    o = _opt_vals(jira.create_args("ABC", "Bug", "s", "d", "High", ["-export", "regression"], "me", ["-dashboard-web"], "ABC-50"))
+    assert o["--labels"] == "-export,regression"
+    assert json.loads(o["--fields-json"]) == {"components": [{"name": "-dashboard-web"}]}
+    # a multiline description is one argv element, newlines intact
+    desc = "first line\nsecond line\n\n- bullet"
+    d = jira.create_args("ABC", "Bug", "s", desc)
+    assert f"--description={desc}" in d, d
+    # every value-bearing option uses the = form, so nothing after `create` is a bare flag
+    full = jira.create_args("ABC", "Bug", "-s", "-d", "-p", ["-l"], "-a", ["-c"], "ABC-1")
+    for x in full[3:]:
+        assert x.startswith("--") and "=" in x, x
 
 
 @test
@@ -11430,11 +11473,11 @@ async def test_web_create_ticket_requires_confirm_validates_audits_and_refuses_d
                 assert code == 200 and r == {"ok": True, "key": "ABC-200", "url": "https://jira.example.test/browse/ABC-200"}, r
                 assert len(rec2.calls) == 1
                 c = rec2.calls[0]
-                assert c[:3] == ["jira", "workitem", "create"] and c[c.index("--space") + 1] == "ABC" and c[c.index("--type") + 1] == "Bug"
-                assert c[c.index("--description-format") + 1] == "markdown" and c[c.index("--assignee") + 1] == "me" and c[c.index("--parent") + 1] == "ABC-50"
-                assert c[c.index("--description") + 1] == "Semicolons appear.\n\n## Acceptance criteria\n- [ ] Uses commas\n- [ ] Header kept"
-                assert c[c.index("--priority") + 1] == "High" and c[c.index("--labels") + 1] == "export,regression"
-                assert json.loads(c[c.index("--fields-json") + 1]) == {"components": [{"name": "dashboard-web"}]}
+                assert c[:3] == ["jira", "workitem", "create"] and "--space=ABC" in c and "--type=Bug" in c
+                assert "--description-format=markdown" in c and "--assignee=me" in c and "--parent=ABC-50" in c
+                assert "--description=Semicolons appear.\n\n## Acceptance criteria\n- [ ] Uses commas\n- [ ] Header kept" in c
+                assert "--priority=High" in c and "--labels=export,regression" in c
+                assert json.loads(next(x for x in c if x.startswith("--fields-json=")).split("=", 1)[1]) == {"components": [{"name": "dashboard-web"}]}
                 audit = b.store.kv_json("web:audit")
                 assert len(audit) == 1 and audit[0]["ok"] is True and audit[0]["key"] == "ABC-200" and audit[0]["project"] == "ABC" and audit[0]["task"] == "ABC-101"
                 assert audit[0]["actor"] == "owner" and audit[0]["action"] == "jira.create_ticket" and audit[0]["source"] == "web-ui" and audit[0]["at"]
@@ -11463,10 +11506,10 @@ async def test_web_create_ticket_requires_confirm_validates_audits_and_refuses_d
                 webui.DUP_WINDOW, old = 0.0, webui.DUP_WINDOW
                 try:
                     r = json.loads((await post({"confirm": True, "fields": {**fields, "assignee": "Robin Roe", "components": [], "parent": "", "labels": []}}))[2])
-                    assert r["ok"] and r["notes"] and "--assignee" not in rec4.calls[0] and "--fields-json" not in rec4.calls[0] and "--labels" not in rec4.calls[0]
+                    assert r["ok"] and r["notes"] and not any(x.startswith("--assignee") for x in rec4.calls[0]) and not any(x.startswith("--fields-json") for x in rec4.calls[0]) and not any(x.startswith("--labels") for x in rec4.calls[0])
                     r = json.loads((await post({"confirm": True, "fields": {**fields, "assignee": "712020:0a1b2c3d-4e5f", "acceptance_criteria": []}}))[2])
-                    assert rec4.calls[1][rec4.calls[1].index("--assignee") + 1] == "712020:0a1b2c3d-4e5f" and "notes" not in r
-                    assert rec4.calls[1][rec4.calls[1].index("--description") + 1] == "Semicolons appear."
+                    assert "--assignee=712020:0a1b2c3d-4e5f" in rec4.calls[1] and "notes" not in r
+                    assert "--description=Semicolons appear." in rec4.calls[1]
                 finally:
                     webui.DUP_WINDOW = old
             # failure: 502, redacted, audited, and a retry is allowed

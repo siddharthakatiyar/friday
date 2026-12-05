@@ -43,6 +43,7 @@ def png(w: int, h: int, rgb: tuple[int, int, int]) -> bytes:
 
 SITE = "https://jira.example.test"
 CREATED: list[list[str]] = []          # every `jira workitem create` the UI asked for (recorded and printed, never sent)
+CREATED_TICKETS: dict[str, dict] = {}  # the tickets the fake "create" made, so the drawer can read them back (never a 502)
 
 
 def adf(*blocks: dict) -> dict:
@@ -125,17 +126,50 @@ def fake_issue(key: str) -> dict:
                                      c("Priya Nair", f"{day}T09:48:00.000+0000", "Looks good from my side, thanks.")]}}
 
 
+def _create_opts(args: list[str]) -> dict[str, str]:
+    """The create argv's `--opt=value` elements as a dict (every value is bound with `=`)."""
+    out: dict[str, str] = {}
+    for a in args[3:]:
+        if a.startswith("--") and "=" in a:
+            k, _, v = a.partition("=")
+            out[k] = v
+    return out
+
+
 async def fake_twg(*args: str) -> dict:
-    """Stands in for friday.jira.twg_json: reads answer from the canned tickets, and a create is only recorded and printed."""
+    """Stands in for friday.jira.twg_json: reads answers from the canned tickets, and a create is recorded, printed, and
+    registered in `CREATED_TICKETS` so the drawer can read the new key back instead of a 502. Nothing real is ever sent."""
     await asyncio.sleep(0.15)
     if args[:3] == ("jira", "workitem", "get"):
-        return {"data": fake_issue(args[3])} if args[3] in TICKETS else {"data": {"issues": []}}
+        key = args[3]
+        if key in TICKETS:
+            return {"data": fake_issue(key)}
+        if key in CREATED_TICKETS:
+            return {"data": CREATED_TICKETS[key]}
+        return {"data": {"issues": []}}
     if args[:3] == ("jira", "workitem", "query"):
         return {"data": {"issues": [fake_issue(k) for k in TICKETS]}}
     if args[:3] == ("jira", "workitem", "create"):
         CREATED.append(list(args))
         print("[demo] would create:", " ".join(repr(a) if " " in a else a for a in args[3:]), flush=True)
         key = f"ABC-{105 + len(CREATED)}"
+        o = _create_opts(args)
+        labels = [x for x in (o.get("--labels") or "").split(",") if x]
+        comps: list[str] = []
+        if o.get("--fields-json"):
+            try:
+                comps = [c.get("name", "") for c in json.loads(o["--fields-json"]).get("components", []) if isinstance(c, dict)]
+            except (ValueError, TypeError, AttributeError):
+                comps = []
+        day = dt.date.today().isoformat()
+        CREATED_TICKETS[key] = {
+            "key": key, "summary": o.get("--summary", ""), "status": {"name": "To Do", "statusCategory": {"key": "new"}},
+            "priority": {"name": o.get("--priority") or "Medium"}, "issuetype": {"name": o.get("--type") or "Task"},
+            "assignee": {"accountId": "sid-1", "displayName": "Sid"}, "reporter": {"accountId": "sid-1", "displayName": "Sid"},
+            "labels": labels, "components": [{"name": n} for n in comps if n], "description": o.get("--description", ""),
+            "url": f"{SITE}/browse/{key}", "created": f"{day}T08:12:00.000+0000", "updated": f"{day}T08:12:00.000+0000",
+            "project": {"key": o.get("--space", "ABC")}, "comment": {"comments": []},
+        }
         return {"data": {"key": key, "url": f"{SITE}/browse/{key}"}}
     print("[demo] twg call ignored:", " ".join(args[:4]), flush=True)
     return {"data": {}}

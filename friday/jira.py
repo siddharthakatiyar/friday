@@ -377,19 +377,21 @@ def create_args(project: str, issue_type: str, summary: str, description: str = 
         raise ValueError("project, issue type and summary are required")
     if "\n" in summary or "\r" in summary or len(summary) > 255:
         raise ValueError("summary must be a single line of at most 255 characters")
-    a = ["jira", "workitem", "create", "--space", project, "--type", issue_type, "--summary", summary]
+    # Every value is bound to its option with `--opt=value`, so a value that starts with "-" (or otherwise looks like a flag)
+    # can never be re-parsed as a separate option. twg (>=1.3.9) accepts this form, including multiline values.
+    a = ["jira", "workitem", "create", f"--space={project}", f"--type={issue_type}", f"--summary={summary}"]
     if (description or "").strip():
-        a += ["--description", description, "--description-format", "markdown"]
+        a += [f"--description={description}", "--description-format=markdown"]
     if priority:
-        a += ["--priority", priority]
+        a += [f"--priority={priority}"]
     if labels:
-        a += ["--labels", ",".join(labels)]
+        a += [f"--labels={','.join(labels)}"]
     if assignee:
-        a += ["--assignee", assignee]
+        a += [f"--assignee={assignee}"]
     if parent:
-        a += ["--parent", parent]
+        a += [f"--parent={parent}"]
     if components:
-        a += ["--fields-json", json.dumps({"components": [{"name": c} for c in components]})]
+        a += [f"--fields-json={json.dumps({'components': [{'name': c} for c in components]})}"]
     return a
 
 

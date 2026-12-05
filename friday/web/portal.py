@@ -277,7 +277,17 @@ class Portal:
             pass
 
     def host_ok(self, headers: dict[str, str]) -> bool:
-        host = (headers.get("host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        host = (headers.get("host") or "").strip().lower()
+        if host.startswith("["):
+            end = host.find("]")
+            if end < 0:
+                return False
+            rest = host[end + 1:]
+            if rest and not rest.startswith(":"):
+                return False                          # e.g. "[::1]evil" is not a bracketed host
+            host = host[1:end]                        # bare [::1] and [::1]:<port> both become "::1"
+        else:
+            host = host.rsplit(":", 1)[0]             # drop a trailing :port
         return host in ("127.0.0.1", "localhost", "::1")
 
     def task_url(self, tid: str) -> str:

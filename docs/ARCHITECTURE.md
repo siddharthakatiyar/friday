@@ -256,7 +256,7 @@ Live checks with real agent turns (`python -m friday --selftest`, `--selftest-te
 
 ### 2.30 `friday/claudetrace.py` (139 lines)
 
-Reads a task's session transcript into events `{n, ts, kind (say|think|tool|result|you), text, tool?, ok?}`; everything passes through `redact` (Slack/GitHub/AWS/OpenAI-style tokens, JWTs, Telegram bot tokens, private keys, `password|secret|token|api_key|authorization` assignments). `page(path, since, tail, from_ts)` for incremental reads; `render_text` for chat. Used by `/trace`, the portal `/api/trace`, and `learn`.
+Reads a task's session transcript into events `{n, ts, kind (say|think|tool|result|you), text, tool?, ok?}`; everything passes through `redact` (Slack/GitHub/AWS/OpenAI-style tokens, JWTs, Telegram bot tokens, private keys, `password|secret|token|api_key|authorization` assignments). `page(path, since, tail, from_ts)` for incremental reads; `render_text` for chat. Used by `/trace`, the web UI's trace endpoint, and `learn`.
 
 ### 2.31 `friday/chat/tgformat.py` (188 lines)
 
