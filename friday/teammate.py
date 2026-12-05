@@ -850,7 +850,8 @@ class Teammate:
             if m.get("quote"):
                 body += f"<replying_to>{m['quote']}</replying_to>\n"
             if m.get("path"):
-                body += f'<attachment kind="image" path="{m["path"]}"/>\n'
+                kind = "image" if Path(m["path"]).suffix.lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp") else "file"
+                body += f'<attachment kind="{kind}" path="{m["path"]}"/>\n'
             parts.append(f'<message via="{m["via"]}" at="{m["at"]:%H:%M}">\n{body}{m["text"]}\n</message>')
         return layers.Layers(l4="\n\n".join(parts)).render().text()
 
