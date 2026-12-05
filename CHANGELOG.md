@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`portal.html`, `jira.html`, the inline pages, `snapshot`, `done_open_view`, `cache_view`, `account_email`, `jira.board_snapshot`, the portal's Jira
   and PR-state caches, the trace key). `[jira] board_jql` and `board_column` (and their env vars) are now ignored but still accepted so existing
   files load. `state/portal.token` stays: it signs web UI sessions and login tickets.
+- The Telegram chat adapter. A leftover `[chat.telegram]` table or `chat.adapter = "telegram"` now stops startup with a hint
+  (`Telegram was removed; use "web" or "slack"`), and `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` are no longer read.
 
 ### Changed
 

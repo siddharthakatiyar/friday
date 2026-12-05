@@ -4699,6 +4699,39 @@ async def test_slackio_off_without_tokens_ack_loop_backoff_and_no_secret_in_logs
         assert logs and all("SECRET" not in m for m in logs) and any("ValueError" in m for m in logs), logs
 
 
+@test
+async def test_slack_socket_does_not_relog_auth_backoff_every_retry():
+    import logging
+
+    from friday import handoff
+    from friday.chat import slackio
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(d); sio = b.slackio
+        old_until = handoff._auth_down_until
+        sleeps: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def fake_sleep(s):
+            sleeps.append(s)
+            if len(sleeps) >= 3:
+                sio.stop = True
+            await real_sleep(0)
+        logs: list[str] = []
+        h = logging.Handler()
+        h.emit = lambda r: logs.append(r.getMessage())
+        slackio.log.addHandler(h)
+        try:
+            handoff.note_slack_auth_error("invalid_auth")       # logs once, arms the hour-long backoff
+            with patched((slackio.config, "SLACK_APP_TOKEN", "xapp-1"), (slackio.config, "SLACK_BOT_TOKEN", "x"),
+                         (slackio.asyncio, "sleep", fake_sleep)):
+                await sio.run()
+        finally:
+            slackio.log.removeHandler(h)
+            handoff._auth_down_until = old_until
+        assert sleeps == [1.0, 2.0, 4.0], sleeps                 # it retries, but ...
+        assert sum("backing off" in m for m in logs) == 1 and not any("auth-backoff" in m for m in logs), logs
+
+
 class CtxSlack(FakeSlack):
     """FakeSlack plus conversations.replies (paged, 2 per page) and users.info."""
     def __init__(self, replies=None, page=2):
@@ -6181,9 +6214,11 @@ def test_chat_slack_enabled_defaults_to_the_adapter():
     # adapter = slack -> Slack on by default (owner set to satisfy the cross-check)
     assert _load('[chat]\nadapter = "slack"\n[chat.slack]\nowner_id = "U1"\n').chat.slack.enabled is True
     assert _load(None, {"WORKBOT_CHAT": "slack", "WORKBOT_SLACK_OWNER": "U1"}).chat.slack.enabled is True
-    # an explicit value always wins, whichever the adapter
-    assert _load('[chat]\nadapter = "slack"\n[chat.slack]\nowner_id = "U1"\nenabled = false\n').chat.slack.enabled is False
+    # Slack is the chat, so it cannot be disabled: the contradiction is refused, never silently ignored
+    _bad('[chat]\nadapter = "slack"\n[chat.slack]\nowner_id = "U1"\nenabled = false\n', "needs chat.slack.enabled = true")
+    # an explicit value still wins when the adapter is not Slack
     assert _load('[chat]\nadapter = "web"\n[chat.slack]\nenabled = true\n').chat.slack.enabled is True
+    assert _load('[chat]\nadapter = "web"\n[chat.slack]\nenabled = false\n').chat.slack.enabled is False
 
 
 def _migrate_env(dotenv: dict, **extra):
@@ -6291,6 +6326,100 @@ def test_config_migrate_never_writes_or_prints_a_secret_even_in_a_non_secret_var
     out = subprocess.run([sys.executable, "-m", "friday", "config", "migrate", "--path", str(dd / "friday.toml")],
                          cwd=str(botmod.HOME), env=env, capture_output=True, text=True, timeout=120)
     assert out.returncode == 1 and "WORKBOT_QUIT_HOUR" in out.stderr and tok not in out.stdout + out.stderr, out.stderr
+
+
+@test
+def test_config_migrate_to_toml_quotes_non_bare_table_keys():
+    from friday import config_migrate
+    data = {"orchid": {"repos": {"acme.com": {
+        "url": "https://github.com/acme/repo.git", "owned_files": ["src/**"],
+        "required_tests": [{"test_id": "t", "command": ["pytest"], "timeout_seconds": 60, "required": True}],
+    }}}}
+    text = config_migrate.to_toml(data)
+    assert '[orchid.repos."acme.com"]' in text, text
+    s = _load(text)                                             # and it round-trips through the real loader
+    assert s.orchid.repos[0].name == "acme.com" and s.orchid.repos[0].url == "https://github.com/acme/repo.git"
+
+
+@test
+def test_config_migrate_escapes_control_characters_including_del():
+    from friday import config_migrate
+    text = config_migrate.to_toml({"owner": {"name": 'a\x7fb"c\\d'}})
+    assert "\x7f" not in text and "\\u007F" in text, text       # DEL is a control char TOML forbids raw
+    s = _load(text)
+    assert s.owner.name == 'a\x7fb"c\\d'
+
+
+@test
+def test_config_migrate_parse_error_names_variable_and_type_but_not_the_value():
+    from friday import config_migrate
+    for var, val in (("WORKBOT_QUIT_HOUR", "hunter2-secret"), ("WORKBOT_PARALLEL", "nope-123"), ("WORKBOT_PORTAL_PORT", "redacted"),
+                     ("WORKBOT_QUIT_HOUR", "77"), ("WORKBOT_MENTION_POLL", "-5123"),          # out of range
+                     ("WORKBOT_EXECUTOR", "SECRETEXEC"), ("WORKBOT_SLACK_TARGET", "secrettgt")):  # not an allowed choice
+        try:
+            config_migrate.env_derived({var: val})
+        except fsettings.SettingsError as e:
+            msg = str(e)
+            assert var in msg and val not in msg and "valid" in msg, (var, val, msg)
+        else:
+            raise AssertionError(f"{var} must fail")
+
+
+@test
+def test_config_migrate_quotes_keys_with_a_trailing_newline():
+    from friday import config_migrate
+    assert config_migrate._key("abc\n") != "abc\n" and config_migrate._key("abc") == "abc"
+
+
+@test
+def test_config_migrate_corrupt_existing_file_reports_clean_error():
+    import subprocess
+    dd, env = _migrate_env({"WORKBOT_OWNER_NAME": "Alex", "WORKBOT_QUIT_HOUR": "18"})
+    target = dd / "friday.toml"
+    target.write_text('[owner\nname = "broken"')               # not valid TOML
+    out = subprocess.run([sys.executable, "-m", "friday", "config", "migrate", "--path", str(target), "--write"],
+                         cwd=str(botmod.HOME), env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 1, (out.stdout, out.stderr)
+    assert "not valid TOML" in out.stderr and str(target) in out.stderr
+    assert "Traceback" not in out.stderr and "broken" not in out.stderr
+
+
+@test
+def test_config_migrate_missing_parent_dir_reports_clean_error():
+    import subprocess
+    dd, env = _migrate_env({"WORKBOT_OWNER_NAME": "Alex"})
+    target = dd / "no" / "such" / "friday.toml"
+    out = subprocess.run([sys.executable, "-m", "friday", "config", "migrate", "--path", str(target), "--write"],
+                         cwd=str(botmod.HOME), env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 1, (out.stdout, out.stderr)
+    assert "does not exist" in out.stderr and str(target.parent) in out.stderr
+    assert "Traceback" not in out.stderr
+
+
+@test
+def test_config_migrate_refusing_to_write_names_the_target_not_the_temp_file():
+    import subprocess
+    dd, env = _migrate_env({"WORKBOT_OWNER_NAME": "Alex"})
+    target = dd / "friday.toml"
+    target.write_text('[runtime]\nquit_hour = 99\n')           # valid TOML, invalid value: the merged file is rejected
+    out = subprocess.run([sys.executable, "-m", "friday", "config", "migrate", "--path", str(target), "--write"],
+                         cwd=str(botmod.HOME), env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 1, (out.stdout, out.stderr)
+    assert "refusing to write" in out.stderr and str(target) in out.stderr
+    assert ".tmp" not in out.stderr and "Traceback" not in out.stderr
+
+
+@test
+def test_config_migrate_dry_run_warns_that_write_drops_comments():
+    import subprocess
+    dd, env = _migrate_env({"WORKBOT_QUIT_HOUR": "18"})
+    target = dd / "friday.toml"
+    target.write_text('# a comment\n[owner]\nname = "Existing"\n')
+    out = subprocess.run([sys.executable, "-m", "friday", "config", "migrate", "--path", str(target)],
+                         cwd=str(botmod.HOME), env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, (out.stdout, out.stderr)
+    assert "dropping comments" in out.stdout and "--write" in out.stdout
+
 
 @test
 async def test_slack_loops_noop_quietly_when_disabled():
@@ -9551,6 +9680,27 @@ async def test_slack_recovery_crash_during_resend_notice_keeps_later_entries_and
         assert [e["text"] for e in rescuer._pend_load()] == ["new request"]
         assert "old request" in said(fs)[0] and "send it again" in said(fs)[0]
         assert fs.of("reactions.remove") == [{"channel": "C9", "timestamp": "7.7", "name": "eyes"}]
+
+
+@test
+async def test_slack_disabled_recover_drops_stale_slack_entries_without_slack_calls():
+    from friday.chat.slackio import SlackIO
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(d); fs = FakeSlack()
+        t = teammate.Teammate(b)
+        t.submit("old request", via="slack", origin=ORIGIN)
+        t.submit("answered request", via="slack", origin={**ORIGIN, "ts": "8.8"})
+        t.submit("a chat message", via="text")                    # no Slack origin: must survive
+        old, answered, chat = t._pend_load()
+        old["at"] -= teammate.RETRY_MAX_AGE + 1                   # stale: beyond the retry window
+        answered["reply"] = answered["reply_id"] = "already answered"
+        t._pend_save([old, answered, chat])
+        b.slackio = SlackIO(b)                                    # a restart: no in-memory reaction state
+        with slack_env(fs), patched((config, "SLACK_ENABLED", False)):
+            await teammate.Teammate(b).recover()
+        assert not fs.calls, fs.calls                             # Slack off: no reactions.remove / post / anything
+        remaining = b.store.kv_json("team:pending", [])
+        assert [e["text"] for e in remaining] == ["a chat message"], remaining   # stale Slack entries dropped, chat kept
 
 
 @test
