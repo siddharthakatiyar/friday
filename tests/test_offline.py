@@ -4041,14 +4041,156 @@ async def test_portal_jira_board_view_joins_tasks_caches_and_validates_key():
 def test_slackchat_text_ids_and_blocks():
     from friday.chat import slackchat as sc
     assert sc.id_to_ts(sc.ts_to_id("1733150000.123456")) == "1733150000.123456" and sc.ts_to_id("1733150000.5") == 1733150000500000
-    assert sc.to_mrkdwn("**Done** - see [PR](https://x.io/p) & `a<b`\n- one\n# Head") == "*Done* - see <https://x.io/p|PR> &amp; `a<b`\n• one\n*Head*"
-    assert sc.to_mrkdwn("```\n**x** <y>\n```") == "```\n**x** <y>\n```"                  # code is left alone
+    assert sc.to_mrkdwn("**Done** - see [PR](https://x.io/p) & `a<b`\n- one\n# Head") == "*Done* - see <https://x.io/p|PR> &amp; `a&lt;b`\n• one\n*Head*"
+    assert sc.to_mrkdwn("```\n**x** <y>\n```") == "```\n**x** &lt;y&gt;\n```"            # code keeps its markdown; only &<> escaped
+    assert sc.to_mrkdwn("see `<!channel>` and `<@U123>`") == "see `&lt;!channel&gt;` and `&lt;@U123&gt;`"   # no broadcast from code
+    import re
+    # escaping lengthens text: a cut never splits an entity, nor an inline code span when it can be avoided
+    for k in range(2790, 2801):
+        parts = sc.chunks(sc.to_mrkdwn("y " + "x" * k + " & `a&b` tail"))
+        assert "".join(parts).replace(" ", "") == sc.to_mrkdwn("y " + "x" * k + " & `a&b` tail").replace(" ", "")
+        assert all(not re.search(r"&(amp|lt|gt)?$", p) and not re.match(r"^(amp|lt|gt);", p) for p in parts), k
+    code = sc.to_mrkdwn("intro " + "w" * 1500 + " `" + "x" * 1400 + "&` end")
+    assert all(p.count("`") % 2 == 0 for p in sc.chunks(code))
+    # review cases: a span opened before a long run, a caption opening with code, leading blanks, a fence grown by escaping
+    for src in ["`" + "x" * 2798 + " & y` tail", " " * 800 + "`" + "z&" * 1400 + "`", "```\n" + "x" * 2789 + "&\n```",
+                "a\n\n" + ("word & <tag> " * 400) + "\n```\n" + ("c&d\n" * 900) + "```\nend"]:
+        parts = sc.chunks(sc.to_mrkdwn(src))
+        assert all(p.strip() and len(p) <= sc.CHUNK for p in parts), src[:20]
+        assert all(p.count("```") % 2 == 0 and p.replace("```", "").count("`") % 2 == 0 for p in parts), src[:20]
+        assert all(not re.search(r"&(amp|lt|gt)?$", p) and not re.match(r"^(amp|lt|gt);", p) for p in parts), src[:20]
+    cap = sc.clip(sc.to_mrkdwn("`" + "x" * 998 + "&`"), 1000)
+    assert len(cap) <= 1000 and cap.count("`") % 2 == 0 and not cap.rstrip("`").endswith("&")
+    assert sc.chunks("&amp;", 4) and sc.chunks("a`b", 2)                    # tiny limits still terminate
+    assert sc.chunks("stray ` tick " + "q" * 3000)[0].count("`") == 1       # a lone backtick is not a span to close
+    assert sc.safe_cut("ab&amp;cd", 4) == 2 and sc.safe_cut("ab&amp;cd", 7) == 7 and sc.safe_cut("ab&lt", 5) == 2
     assert sc.from_slack("<@U1> !status &amp; <https://a.b|a.b>") == "/status & https://a.b"
     assert sc.from_slack("hello <@U1>") == "hello"
     parts = sc.chunks("\n".join("line %d" % i for i in range(1000)))
     assert len(parts) > 1 and all(len(x) <= sc.CHUNK for x in parts)
     b = sc.blocks_for("hi", [[("Start", "t:J-1:go"), ("Skip", "t:J-1:skip")], [("More", "x")]])
     assert [x["type"] for x in b] == ["section", "actions", "actions"] and b[1]["elements"][0]["value"] == "t:J-1:go" and len(b[1]["elements"]) == 2
+
+
+def _mrkdwn_content(s):
+    import re
+    return re.sub(r"[`\s]", "", s)
+
+
+def _balanced_code(s):
+    """No ``` fence is left open. A ``` run toggles a fence; a single ` outside a fence toggles an inline span (a
+    lone backtick with no closer on its line is literal content, not a span); backticks inside a fence are content."""
+    fence = inline = False
+    i = 0
+    while i < len(s):
+        if not inline and s.startswith("```", i):
+            fence = not fence
+            i += 3
+            continue
+        c = s[i]
+        if c == "`" and not fence:
+            inline = not inline
+        elif c == "\n" and inline:
+            inline = False
+        i += 1
+    return not fence
+
+
+@test
+def test_slackchat_chunks_reviewer_repros():
+    from friday.chat import slackchat as sc
+    import re
+    F, T = "```", "`"
+    # 1. a cut must never split a ``` delimiter
+    for src in ["x" * 2794 + F + "\ny\n" + F, F + "\n" + "x" * 2791 + F + " tail"]:
+        parts = sc.chunks(sc.to_mrkdwn(src))
+        assert all(p.count(F) % 2 == 0 for p in parts), src[:16]
+        assert all(len(p) <= sc.CHUNK and p.strip() for p in parts)
+    assert sc.chunks(F + "\n" + "x" * 2791 + F + " tail")[-1] == " tail"      # the closer stays whole in the first part
+    # 2. no empty-fence continuation, and blank lines are not all dropped
+    parts = sc.chunks(F + "\n" + "x" * 2791 + "\n" * 4 + F)
+    assert all(any(c not in " \t\n\r`" for c in p) for p in parts)            # no part of only fences/newlines
+    parts = sc.chunks(F + "\n" + "x" * 2000 + "\n\n\n" + "y" * 900 + "\n" + F)
+    assert _mrkdwn_content("".join(parts)) == "x" * 2000 + "y" * 900
+    assert ("x" * 2000 + "\n\n") in parts[0]                                  # drop at most the one cut newline
+    # 3. small limits: every part <= n, never empty
+    assert all(len(p) <= 4 and p for p in sc.chunks("&amp;", 4))
+    assert all(len(p) <= 4 and p.strip() for p in sc.chunks(" ", 4))          # not the 7-char "(empty)"
+    assert all(p.count(T) % 2 == 0 for p in sc.chunks(T + "x" * 32 + T, 32))  # span balanced at n=32
+    assert not any(re.search(r"&(amp|lt|gt)?$", p) or re.match(r"^(amp|lt|gt);", p) for p in sc.chunks("&amp; " * 40))
+    # 4. clip never emits a partial fence, and an empty caption is ""
+    assert sc.clip("", 1000) == "" and sc.clip("   \n", 1000) == ""
+    cap = sc.clip(sc.to_mrkdwn("```\n" + "x" * 2000 + "\n```"), 1000)
+    assert cap.count("```") % 2 == 0 and len(cap) <= 1000
+    # 5. adjacent spans never reopen as a ``` fence, a backtick in a fence is content, Unicode whitespace is empty
+    assert sc.chunks(T + "x" * 58 + T * 2 + "y" * 5 + T, 64) == [T + "x" * 58 + T, T + "y" * 5 + T]
+    assert sc.chunks(T + "x" * 2794 + T * 2 + "y" * 5 + T, 2800) == [T + "x" * 2794 + T, T + "y" * 5 + T]
+    assert sc.chunks(F + "\n" + T + "\n" + F, 64) == [F + "\n" + T + "\n" + F]      # a literal backtick counts
+    assert all(p.strip() for p in sc.chunks("\u00a0" * 64 + "x", 64))                 # NBSP is whitespace, not content
+    assert sc.chunks("&amp;", 4) == ["&amp", ";"]                                      # n < 5 may split an entity
+
+
+@test
+def test_slackchat_chunks_fuzz():
+    from friday.chat import slackchat as sc
+    import random
+    rng = random.Random(0xC0DEC0DE)
+    PARTIAL = ("&amp", "&lt", "&gt", "&am", "&l", "&g", "&a", "&")
+    REM = ("amp;", "mp;", "p;", "lt;", "t;", "gt;", ";")
+    NBSP = "\u00a0"
+
+    def word(maxlen=12):
+        out = [rng.choice("abcdefghij")]                                        # at least one letter, so a case is never blank
+        out += [rng.choice("abcdefghij 0123456789" + NBSP) for _ in range(rng.randint(0, maxlen - 1))]
+        return "".join(out)
+
+    def inline():
+        body = word(30).replace("`", "x")
+        return "`" + body + ("&amp;`" if rng.random() < 0.5 else "`")
+
+    def double_inline():
+        return "``" + word(20).replace("`", "x") + "``"
+
+    def adjacent():
+        return "`" + word(6).replace("`", "x") + "``" + word(6).replace("`", "x") + "`"
+
+    def lone():
+        return word(8).replace("`", "") + "`" + word(8)
+
+    def fence(body):
+        return "```\n" + body + "\n```"
+
+    def body():
+        out = []
+        for _ in range(rng.randint(1, 8)):
+            r = rng.random()
+            if r < 0.16:
+                out.append(fence(word(rng.randint(1, 40)).replace("`", rng.choice(["`", "``", "`x`"]))))
+            elif r < 0.32:
+                out.append(fence(word(rng.randint(1, 40))))
+            elif r < 0.48:
+                out.append(inline())
+            elif r < 0.58:
+                out.append(double_inline())
+            elif r < 0.68:
+                out.append(adjacent())
+            elif r < 0.76:
+                out.append(lone())
+            else:
+                out.append(word(rng.randint(1, 40)))
+        return "\n".join(out)
+
+    cases = [body() for _ in range(5000)]
+    for n in (2800, 1000, 64):
+        for src in cases:
+            parts = sc.chunks(src, n)
+            assert parts, (n, src[:20])                                        # non-empty list
+            assert all(len(p) <= n for p in parts), (n, src[:20])
+            assert all(p.strip() for p in parts), (n, src[:20])                 # Unicode-aware: NBSP is empty
+            assert _mrkdwn_content("".join(parts)) == _mrkdwn_content(src), (n, src[:20])  # no content lost/duplicated
+            assert all(_balanced_code(p) for p in parts), (n, src[:20])         # no open ``` fence per part
+            assert all(not p.endswith(x) for p in parts for x in PARTIAL), (n, src[:20])
+            assert all(not p.startswith(x) for p in parts[1:] for x in REM), (n, src[:20])
 
 
 @test
