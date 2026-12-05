@@ -33,8 +33,8 @@ Please read this before running the bot; several protections are intentionally n
   outbound content scanner. Jira ticket text, PR comments and Slack messages from other people are treated as data, but
   prompt injection through them is possible.
 - **Access control.** Only the configured Telegram chat id (or the resolved Slack owner) can steer the bot; others get
-  read-only `status` / `help` at most. The local portal binds to 127.0.0.1, checks the `Host` header and requires a bearer
-  token for writes. The conversational teammate is read-only (a Bash allow-list of read-only commands).
+  read-only `status` / `help` at most. The local portal binds to 127.0.0.1, checks the `Host` header and serves only the web UI
+  (`/ui/`, `/api/web/*`), which needs a session token. The conversational teammate is read-only (a Bash allow-list of read-only commands).
 - **Secrets.** Tokens live in `.env` (mode 600, git-ignored) and in the `gh` / `twg` / Claude credential stores. The bot
   never logs tokens; HTTP client logging is silenced because request URLs can contain the Telegram token.
 

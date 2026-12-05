@@ -16,6 +16,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "(attached file: PATH, name: ..., type: ...; read it with the Read tool)", with the sender's name and MIME type length-capped and control characters
   removed. Images behave exactly as before.
 
+### Removed
+
+- The old browser dashboard: the page at `/` (and `/index.html`), the Jira board page `/jira` and the trace page `/trace`, with their endpoints `/api/state`,
+  `/api/running`, `/api/jira`, `/api/jira/item`, `/api/trace` (bearer or read-only trace key), `/api/say`, `/api/text` and `/api/act` (bearer token or
+  same-origin click). Use `/ui/`: `GET /` and `/index.html` now redirect there and every other old path is a 404. Dead code went with them
+  (`portal.html`, `jira.html`, the inline pages, `snapshot`, `done_open_view`, `cache_view`, `account_email`, `jira.board_snapshot`, the portal's Jira
+  and PR-state caches, the trace key). `[jira] board_jql` and `board_column` (and their env vars) are now ignored but still accepted so existing
+  files load. `state/portal.token` stays: it signs web UI sessions and login tickets.
+
+### Changed
+
+- The chat `/trace ID` command now links to the task in the web UI (`http://127.0.0.1:<port>/ui/#/task/<id>`) with no token in the URL, instead of the
+  old trace page with a read-only key.
+
 ### Added
 
 - Web UI redesign ("Quiet Instrument") and Jira in the browser. A calm instrument look: serif voice for F.R.I.D.A.Y.'s own words (no bubbles), a *presence ring*

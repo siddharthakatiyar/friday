@@ -1,23 +1,13 @@
-"""Local web portal, started inside the bot process: one HTML page plus a small JSON API on 127.0.0.1.
+"""Local web portal, started inside the bot process: the HTTP server on 127.0.0.1 behind the browser UI of the `web` chat adapter.
 
-  GET  /                 the page (inline CSS/JS, polls /api/state every 10 s)
-  GET  /api/state        everything the page shows (read-only, open on localhost)
-  GET  /api/running?id=X is task X running or queued (read-only)
-  GET  /trace?task=X     live view of what Claude is doing on task X (page); /api/trace?id=X&since=N is its data feed, which needs
-                         `Authorization: Bearer` with the portal token or the read-only trace key (see Portal.trace_token)
-  POST /api/act          {task?, action}       dashboard buttons: start | stop | done | reopen | skip | handoff | pause | unpause. Allowed with the
-                         bearer token OR as a same-origin click from the dashboard page (see Portal.ui_authed)
-  POST /api/say          {task, text}          post about a task through the bot (replies route to that task) -> {ref}
-  POST /api/text         {text, task?}         send text as the owner: to a task (queue_chat), a "/command", or the teammate
-  GET  /ui/  and  /api/web/*   the browser app of the `web` chat adapter (friday/web/webui.py): bearer session token (not a cookie: cookies ignore ports), SSE stream
-POST needs `Authorization: Bearer <state/portal.token>`. The token is created on first start (mode 0600).
+  GET  /ui/  and  /api/web/*   the browser app (friday/web/webui.py): bearer session token (not a cookie: cookies ignore ports), SSE stream
+  GET  /  and  /index.html     302 -> /ui/ (the old dashboard, /jira and /trace pages and their /api endpoints were removed: they answer 404)
+state/portal.token is the signing key of web UI sessions and login tickets (created on first start, mode 0600).
 Plain asyncio streams with a tiny HTTP/1.1 handler: no dependencies, loopback only, Host header checked (DNS rebinding)."""
 from __future__ import annotations
 
 import asyncio
 import datetime as dt
-import hashlib
-import hmac
 import json
 import logging
 import os
@@ -26,7 +16,7 @@ import secrets
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from friday import attach
 from friday import claudetrace as trace
@@ -156,22 +146,6 @@ def task_view(bot: Any, row: Any, now: dt.datetime, events: int = 15) -> dict:
     }
 
 
-_acct_cache: dict[str, Any] = {"mtime": None, "email": None}
-
-
-def account_email() -> str | None:
-    """Email of the active Claude login (~/.claude.json oauthAccount), re-read only when the file changes."""
-    f = Path.home() / ".claude.json"
-    try:
-        mt = f.stat().st_mtime
-        if _acct_cache["mtime"] != mt:
-            d = json.loads(f.read_text())
-            _acct_cache.update(mtime=mt, email=(d.get("oauthAccount") or {}).get("emailAddress"))
-    except Exception:
-        return _acct_cache["email"]
-    return _acct_cache["email"]
-
-
 def bot_state_label(bot: Any) -> str:
     if bot.rl_paused():
         return f"usage limit until {dt.datetime.fromtimestamp(bot.rl_until):%H:%M}"
@@ -180,73 +154,6 @@ def bot_state_label(bot: Any) -> str:
     if bot.paused:
         return "paused"
     return "running"
-
-
-def done_open_view(bot: Any, now: dt.datetime, days: int = 30, limit: int = 20) -> list[dict]:
-    """Done tasks that still have open PRs, from the states the PR watcher keeps in kv (no GitHub call here)."""
-    st = bot.store
-    cutoff = (now - dt.timedelta(days=days)).isoformat(sep=" ", timespec="seconds")
-    out = []
-    for t in st.by_status("done"):
-        when = t["done_at"] or t["updated_at"] or ""
-        if when < cutoff:
-            continue
-        prs_open = []
-        for u in st.pr_urls(t["id"]):
-            rec = st.kv_json(f"pr_state:{u}", None)
-            if rec and rec.get("state") == "OPEN":
-                prs_open.append({"url": u, "draft": bool(rec.get("draft"))})
-        if prs_open:
-            out.append({"id": t["id"], "title": t["title"] or "", "done_at": when, "prs": prs_open})
-    return sorted(out, key=lambda x: x["done_at"], reverse=True)[:limit]
-
-
-def cache_view(st: Any, now: dt.datetime, days: int = 7) -> list[dict]:
-    """Prompt-cache hit ratio per provider over the last `days` days, from the per-call accounting of the direct API calls
-    (cache reads over all input tokens). A sudden drop for a provider means something volatile slipped into the prefix."""
-    since = (now - dt.timedelta(days=days)).isoformat(sep=" ", timespec="seconds")
-    return st.cache_by_provider(since, None)
-
-
-def snapshot(bot: Any) -> dict:
-    now = dt.datetime.now()
-    st = bot.store
-    acct = bot.account_id or bot.read_account_id()
-    needs_q = []
-    for qid in bot.ask_order:
-        if qid in bot.ask_info and qid in bot.pending and not bot.pending[qid].done():
-            tid, text = bot.ask_info[qid]
-            needs_q.append({"id": qid, "task": tid, "text": short(text, 400), "choices": bot.ask_choices.get(qid) or []})
-    needs_c = [{"id": cid, "task": tid, "kind": kind, "text": short(text, 400)}
-               for cid, (tid, kind, text) in bot.card_info.items() if cid in bot.pending and not bot.pending[cid].done()]
-    running = [{"task": o.tid, "kind": o.kind, "busy": bool(o.busy),
-                "since": dt.datetime.fromtimestamp(o.run_since).isoformat(timespec="seconds") if o.run_since else None,
-                "elapsed_s": int(time.time() - o.run_since) if o.run_since else 0,
-                "last": o.last_activity or "", "last_ago_s": int(time.time() - o.last_activity_at) if o.last_activity_at else None,
-                "bg_jobs": [t["desc"] for t in o.blocking_bg()]} for o in bot.slots.values()]
-    tasks = [task_view(bot, r, now) for r in st.open_tasks()]
-    queue = [{"task": t.task_id, "kind": t.kind, "why": bot.wait_reason(t.task_id)}
-             for t in bot.ordered_turns() if t.kind != "chat"]
-    locks = [{"target": lk["target"], "task": lk["task_id"], "since": lk["since"],
-              "waiting": [r["id"] for r in st.deploy_waiters(lk["target"])]} for lk in st.locks()]
-    costs = [{"task": r["id"], "cost": round(r["cost_usd"] or 0, 2)}
-             for r in st.db.execute("SELECT id, cost_usd FROM tasks WHERE cost_usd > 0 AND "
-                                    "(status NOT IN ('done','skipped') OR updated_at >= ?) ORDER BY cost_usd DESC LIMIT 8",
-                                    ((now - dt.timedelta(days=2)).isoformat(sep=" ", timespec="seconds"),))]
-    triaged = []
-    for r in st.by_status("triaged")[:30]:
-        d = st.details(r["id"])
-        triaged.append({"id": r["id"], "title": r["title"] or d.get("summary") or "", "ready": bool(d.get("ready")),
-                        "reason": d.get("reason") or "", "question": d.get("question") or ""})
-    return {
-        "now": now.isoformat(timespec="seconds"),
-        "bot": {"state": bot_state_label(bot), "account": acct[:8] if acct else None, "account_email": account_email(), "spend_today": round(bot.cost_today, 2),
-                "slots_used": len(bot.slots), "slots_total": bot.parallel, "teammate": "thinking" if bot.team.turn_active else "idle"},
-        "needs_you": {"questions": needs_q, "cards": needs_c},
-        "running": running, "tasks": tasks, "queue": queue, "locks": locks, "costs": costs, "triaged": triaged,
-        "done_open": done_open_view(bot, now),
-        "cache": cache_view(st, now),
-    }
 
 
 # ───────────── HTTP server ─────────────
@@ -393,29 +300,9 @@ class Portal:
         host = (headers.get("host") or "").rsplit(":", 1)[0].strip("[]").lower()
         return host in ("127.0.0.1", "localhost", "::1")
 
-    def authed(self, headers: dict[str, str]) -> bool:
-        got = headers.get("authorization") or ""
-        return got.startswith("Bearer ") and bool(self.token) and hmac.compare_digest(got[7:].strip(), self.token)
-
-    def trace_token(self) -> str:
-        """Read-only key for /api/trace, derived from the portal token. It is what the Telegram /trace link carries, so the
-        write token (which can send text as the owner) never leaves this machine."""
-        return hmac.new(self.token.encode(), b"workbot-trace-v1", hashlib.sha256).hexdigest()
-
-    def trace_authed(self, headers: dict[str, str]) -> bool:
-        got = (headers.get("authorization") or "")[7:].strip() if (headers.get("authorization") or "").startswith("Bearer ") else ""
-        return bool(self.token) and bool(got) and (hmac.compare_digest(got, self.token) or hmac.compare_digest(got, self.trace_token()))
-
-    def trace_url(self, tid: str) -> str:
-        return f"http://127.0.0.1:{self.port}/trace?task={tid}#t={self.trace_token()}"
-
-    def ui_authed(self, headers: dict[str, str]) -> bool:
-        """A click on the dashboard itself: the browser says the request came from this same origin (Sec-Fetch-Site; a web page on
-        another site cannot forge it and cannot add the custom header without a CORS preflight, which we never grant) and the Host is
-        loopback. Only the whitelisted /api/act actions accept this; sending text as the owner still needs the bearer token."""
-        origin = headers.get("origin")
-        host_ok = (not origin) or urlsplit(origin).netloc == headers.get("host", "")
-        return headers.get("sec-fetch-site") == "same-origin" and headers.get("x-workbot-ui") == "1" and host_ok
+    def task_url(self, tid: str) -> str:
+        """Where the web UI shows a task. No token in it: a browser that is signed in just opens it, any other shows the sign-in."""
+        return f"http://127.0.0.1:{self.port}/ui/#/task/{quote(tid, safe='')}"
 
     async def route(self, method: str, target: str, headers: dict[str, str], body: bytes) -> bytes:
         if not self.host_ok(headers):
@@ -424,114 +311,11 @@ class Portal:
         path, q = u.path, parse_qs(u.query)
         if path == "/ui" or path.startswith(("/ui/", "/api/web/")):
             return await self.webui.handle(method, path, q, headers, body)
-        if method == "GET":
-            if path in ("/", "/index.html"):
-                return self._resp(200, page_html().encode(), "text/html")
-            if path == "/api/state":
-                return self._json(200, snapshot(self.bot))
-            if path == "/api/running":
-                return self._json(200, self.running((q.get("id") or [""])[0]))
-            if path == "/jira":
-                return self._resp(200, jira_page().encode(), "text/html")
-            if path == "/api/jira":
-                return self._json(200, await self.jira_board(q.get("refresh") == ["1"]))
-            if path == "/api/jira/item":
-                return self._json(*await self.jira_item((q.get("key") or [""])[0]))
-            if path == "/trace":
-                return self._resp(200, TRACE_HTML.encode(), "text/html")
-            if path == "/api/trace":      # raw transcript of what Claude did: token required (tool output can hold secrets)
-                if not self.trace_authed(headers):
-                    return self._resp(401, json.dumps({"error": "bearer token required"}).encode(),
-                                      extra='WWW-Authenticate: Bearer realm="workbot"\r\n')
-                return self._json(200, self.trace_api(q))
-            return self._json(404, {"error": "not found"})
-        if method == "POST" and path in ("/api/say", "/api/text"):
-            if not self.authed(headers):
-                return self._resp(401, json.dumps({"error": "bearer token required"}).encode(),
-                                  extra='WWW-Authenticate: Bearer realm="workbot"\r\n')
-            try:
-                data = json.loads(body or b"{}")
-                if not isinstance(data, dict):
-                    raise ValueError
-            except ValueError:
-                return self._json(400, {"error": "bad json"})
-            return await (self.say(data) if path == "/api/say" else self.text(data))
-        if method == "POST" and path == "/api/act":
-            if not (self.authed(headers) or self.ui_authed(headers)):
-                return self._resp(401, json.dumps({"error": "not allowed"}).encode())
-            try:
-                data = json.loads(body or b"{}")
-                if not isinstance(data, dict):
-                    raise ValueError
-            except ValueError:
-                return self._json(400, {"error": "bad json"})
-            return self._json(200, await self.act(data))
-        if path in ("/", "/jira", "/api/jira", "/api/jira/item", "/api/state", "/api/running", "/api/say", "/api/text", "/trace", "/api/trace", "/api/act"):
-            return self._json(405, {"error": "method not allowed"})
-        return self._json(404, {"error": "not found"})
+        if method in ("GET", "HEAD") and path in ("/", "/index.html"):
+            return self._resp(302, b"", "text/plain", extra="Location: /ui/\r\n")
+        return self._json(404, {"error": "not found", "ui": "/ui/"})
 
-    # ── API actions ──
-    JIRA_TTL = 90
-
-    async def jira_board(self, refresh: bool = False) -> dict:
-        """Cached (90 s) read-only board view, each ticket joined to the workbot task that works it."""
-        from friday import jira as _jira
-        c = getattr(self, "_jira_cache", None)
-        if refresh or not c or time.time() - c[0] > self.JIRA_TTL:
-            try:
-                c = (time.time(), await _jira.board_snapshot(), "")
-            except Exception as e:  # noqa: BLE001
-                c = (c[0] if c else 0, c[1] if c else {"tickets": [], "total": 0}, type(e).__name__ + (": " + short(str(e), 160) if isinstance(e, RuntimeError) else ""))
-            self._jira_cache = c
-        st = self.bot.store
-        tasks = {r["id"]: r for r in st.db.execute("SELECT id, status FROM tasks").fetchall()}
-        out = []
-        for t in c[1]["tickets"]:
-            r = tasks.get(t["key"])
-            out.append({**t, "task": r["status"] if r else None, "prs": len(st.pr_urls(t["key"])) if r else 0})
-        return {"tickets": out, "total": len(out), "fetched": dt.datetime.fromtimestamp(c[0]).isoformat(timespec="seconds") if c[0] else None,
-                "error": c[2], "site": f"{config.JIRA_SITE}/browse/" if config.JIRA_SITE else "", "mycol": config.JIRA_BOARD_COLUMN}
-
-    async def jira_item(self, key: str) -> tuple[int, dict]:
-        import re as _re
-        from friday import jira as _jira
-        if not _re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", key or ""):
-            return 400, {"error": "bad key"}
-        try:
-            d = await _jira.ticket_full(key)
-        except Exception as e:  # noqa: BLE001
-            return 502, {"error": type(e).__name__ + (": " + short(str(e), 160) if isinstance(e, RuntimeError) else "")}
-        st = self.bot.store
-        row = st.get(key)
-        d["task"] = {"status": row["status"], "prs": st.pr_urls(key)} if row else None
-        import re as _re2
-        urls = list(dict.fromkeys(st.pr_urls(key) + _re2.findall(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+", " ".join(c["text"] for c in d["comments"]))))[:80]
-        d["prs"] = await self.pr_states(urls)
-        return 200, d
-
-    async def pr_states(self, urls: list[str]) -> list[dict]:
-        """Merged/open/closed per PR (gh, 8 at a time, each result kept 60 s). A PR that cannot be read is 'unknown', never an error."""
-        from friday import prs as _prs
-        cache = self.__dict__.setdefault("_pr_cache", {})
-        sem = asyncio.Semaphore(8)
-
-        async def one(u: str) -> dict:
-            p = _prs.parse_pr_url(u)
-            base = {"url": u, "repo": p[1] if p else "", "num": p[2] if p else 0}
-            hit = cache.get(u)
-            if hit and time.time() - hit[0] < 60:
-                return {**base, **hit[1]}
-            async with sem:
-                try:
-                    v = await asyncio.wait_for(_prs.slack_view(u), 40)
-                    r = {"state": v["state"], "draft": v.get("draft", False)}
-                except Exception:  # noqa: BLE001
-                    r = {"state": "unknown", "draft": False}
-            if r["state"] != "unknown":
-                cache[u] = (time.time(), r)
-            return {**base, **r}
-        return await asyncio.gather(*(one(u) for u in urls))
-
+    # ── actions the web UI calls (webui.py) ──
     def resolve(self, raw: str) -> str | None:
         row = self.bot.store.resolve(raw)
         return row["id"] if row else None
@@ -599,17 +383,6 @@ class Portal:
         bot = self.bot
         return {"id": tid, "running": tid in bot.slots or any(t.task_id == tid and t.kind != "chat" for t in bot.turns)}
 
-    async def say(self, data: dict) -> bytes:
-        tid, text = self.resolve(str(data.get("task") or "")), str(data.get("text") or "").strip()
-        if not tid or not text:
-            return self._json(400, {"error": "say needs a known task and text"})
-        btns = None
-        if data.get("buttons") == "task":           # attach the task's normal buttons (e.g. 📣 Hand off for review)
-            row = self.bot.store.get(tid)
-            btns = self.bot.task_buttons(tid, row["status"]) if row else None
-        ref = await self.bot.say(tid, text, btns, kind="report")
-        return self._json(200, {"ref": ref, "task": tid})
-
     async def text(self, data: dict) -> bytes:
         text = str(data.get("text") or "").strip()
         if not text:
@@ -628,137 +401,9 @@ class Portal:
         return self._json(200, {"ok": True, "routed": "teammate"})
 
 
-# ───────────── the page ─────────────
-
-PAGE_FILE = Path(__file__).resolve().parent / "portal.html"
-
+# ───────────── transcripts ─────────────
 
 def trace_file(bot: Any, row: Any) -> Path:
     """The session transcript of a task ('' session id -> a path that does not exist, so the viewer shows nothing yet)."""
     sid = row["session_id"] or "none"
     return attach.session_file(bot.work_dir, sid, bot.projects_root)
-
-
-TRACE_HTML = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Task trace</title><style>
-:root{--bg:#fff;--fg:#1c1e21;--mut:#6b7280;--card:#f4f5f7;--line:#e2e5ea;--acc:#2f6fed;--bad:#c62828}
-@media (prefers-color-scheme:dark){:root{--bg:#14161a;--fg:#e6e8eb;--mut:#8b93a1;--card:#1d2026;--line:#2b2f37;--acc:#6ea0ff;--bad:#ff7b72}}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 ui-sans-serif,system-ui,sans-serif}
-header{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;gap:12px;flex-wrap:wrap;align-items:center}
-h1{font-size:16px;margin:0}.mut{color:var(--mut)}label{cursor:pointer;user-select:none}
-main{padding:8px 16px 80px;max-width:1000px;margin:0 auto}
-.e{display:grid;grid-template-columns:62px 22px 1fr;gap:6px;padding:5px 0;border-bottom:1px solid var(--line)}
-.e time{color:var(--mut);font:12px ui-monospace,monospace}pre{margin:0;white-space:pre-wrap;word-break:break-word;font:13px ui-monospace,monospace}
-.tool pre{color:var(--acc)}.result pre{color:var(--mut)}.think pre{color:var(--mut);font-style:italic}.bad pre{color:var(--bad)}
-.say pre{font:14px/1.45 ui-sans-serif,system-ui,sans-serif}.you{background:var(--card);padding-left:6px}
-</style></head><body><header><h1 id="t">Task trace</h1><span id="st" class="mut"></span>
-<label><input type="checkbox" id="th"> thinking</label><label><input type="checkbox" id="rs" checked> tool output</label>
-<label><input type="checkbox" id="fl" checked> follow</label></header><main id="m"></main><script>
-const $=i=>document.getElementById(i),p=new URLSearchParams(location.search),id=p.get("task")||"";
-let tok=localStorage.getItem("wbtok")||"";const h=new URLSearchParams(location.hash.slice(1)).get("t");
-if(h){tok=h;localStorage.setItem("wbtok",h);history.replaceState(null,"",location.pathname+location.search)}
-const ICON={say:"💬",think:"🧠",tool:"🔧",result:"↳",you:"🧑"};let next=null,seen=0;const from=p.get("from")||"";if(from)$("fl").checked=false;$("t").textContent=id||"Task trace";
-function esc(s){return String(s).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))}
-function vis(){document.querySelectorAll(".e.think").forEach(e=>e.hidden=!$("th").checked);document.querySelectorAll(".e.result").forEach(e=>e.hidden=!$("rs").checked)}
-$("th").onchange=$("rs").onchange=vis;
-async function poll(){try{const r=await fetch("/api/trace?id="+encodeURIComponent(id)+(next===null?(from?"&from="+encodeURIComponent(from):""):"&since="+next),{headers:{Authorization:"Bearer "+tok},cache:"no-store"});
- if(r.status===401){$("st").textContent="needs the key";$("m").innerHTML='<div class="e"><span></span><span>🔑</span><pre>This page needs its read-only key, and this browser does not have it yet.\n\nSend /trace '+esc(id)+' to the bot on Telegram and tap the link it replies with. Do that once: this browser remembers the key, and after that every trace link on the dashboard works.</pre></div>';return}
- const d=await r.json();if(d.error){$("st").textContent=d.error;return}
- $("st").textContent=d.status+(d.running?" · running":"")+" · "+d.total+" steps"+(d.session?"":" · no session yet");
- let html="";for(const e of d.events){html+=`<div class="e ${e.kind}${e.ok===false?" bad":""}" data-n="${e.n}"><time>${esc(e.ts?new Date(e.ts).toLocaleTimeString([],{hour12:false}):"")}</time><span>${ICON[e.kind]||"•"}</span><pre>${esc(e.text)}</pre></div>`}
- const first=next===null;if(html){$("m").insertAdjacentHTML("beforeend",html);vis();if($("fl").checked)window.scrollTo(0,document.body.scrollHeight);else if(first&&from)window.scrollTo(0,0)}next=d.next}
- catch(x){$("st").textContent="bot unreachable, retrying…"}}
-poll();setInterval(poll,3000);</script></body></html>"""
-
-
-JIRA_FILE = Path(__file__).resolve().parent / "jira.html"
-
-
-def jira_page() -> str:
-    try:
-        return JIRA_FILE.read_text(encoding="utf-8")
-    except OSError:
-        return "<h1>jira.html missing</h1>"
-
-
-def page_html() -> str:
-    """portal.html next to this file (read per request, so UI edits need no bot restart); the inline page is the fallback."""
-    try:
-        return PAGE_FILE.read_text(encoding="utf-8")
-    except OSError:
-        return PAGE
-
-
-PAGE = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>workbot</title>
-<style>
-:root{--bg:#f6f7f9;--card:#fff;--fg:#1c2330;--mut:#6b7585;--line:#e3e6ec;--acc:#2f6fed;--ok:#1f9d55;--warn:#c77d00;--bad:#d23b3b}
-@media (prefers-color-scheme:dark){:root{--bg:#12151b;--card:#1b2029;--fg:#e6e9ef;--mut:#8b94a5;--line:#2a3140;--acc:#6b9bff;--ok:#3ec47a;--warn:#e0a030;--bad:#ef6b6b}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,system-ui,Segoe UI,sans-serif}
-main{max-width:1000px;margin:0 auto;padding:16px}
-h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:22px 0 8px}
-.strip{display:flex;flex-wrap:wrap;gap:8px 18px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px}
-.strip b{font-weight:600}.mut{color:var(--mut)}.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin-bottom:8px}
-.need{border-left:4px solid var(--warn)}.pill{display:inline-block;font-size:11px;padding:1px 8px;border-radius:99px;border:1px solid var(--line);color:var(--mut)}
-.pill.run{color:var(--ok);border-color:var(--ok)}.pill.bad{color:var(--bad);border-color:var(--bad)}
-table{width:100%;border-collapse:collapse}th{font-size:11px;text-align:left;color:var(--mut);font-weight:500;padding:4px 8px}
-td{padding:8px;border-top:1px solid var(--line);vertical-align:top}tr.t{cursor:pointer}tr.t:hover td{background:color-mix(in srgb,var(--acc) 6%,transparent)}
-.bar{height:8px;border-radius:4px;background:var(--line);min-width:90px;overflow:hidden}.bar i{display:block;height:100%;background:var(--acc)}
-.bar.done i{background:var(--ok)}a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
-.det td{background:color-mix(in srgb,var(--fg) 3%,transparent)}.det ul{margin:4px 0 8px;padding-left:18px}.cols{display:flex;gap:24px;flex-wrap:wrap}.cols>div{flex:1;min-width:240px}
-pre{white-space:pre-wrap;margin:4px 0;font:12px/1.4 ui-monospace,Menlo,monospace}.ev{font-size:12px}.ev span{color:var(--mut)}
-@media(max-width:700px){.hide{display:none}}
-</style></head><body><main>
-<div class="strip" id="strip">loading…</div>
-<div id="needs"></div>
-<h2>Running now</h2><div id="running"></div>
-<h2>Tasks</h2><div class="card" style="padding:0;overflow-x:auto"><table><thead><tr><th>Task</th><th>Status</th><th style="width:140px">Progress</th><th>Spent</th><th>ETA</th><th class="hide">PR</th><th class="hide">Updated</th></tr></thead><tbody id="tasks"></tbody></table></div>
-<h2>Queue and deploy locks</h2><div id="queue"></div>
-<h2>Triaged, not started</h2><div id="triaged"></div>
-<p class="mut" id="foot"></p>
-</main>
-<script>
-const $=id=>document.getElementById(id),open_=new Set();
-const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const dur=s=>{s=Math.max(0,Math.round(s));const m=Math.floor(s/60),h=Math.floor(m/60);return h?h+"h "+String(m%60).padStart(2,"0")+"m":m?m+"m":s+"s"};
-const ago=s=>s==null?"":dur(s)+" ago";
-const prLabel=u=>{const m=u.match(/github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/);return m?m[1]+"#"+m[2]:u};
-const li=a=>a&&a.length?"<ul>"+a.map(x=>"<li>"+esc(x)+"</li>").join("")+"</ul>":'<div class="mut">—</div>';
-function render(d){
- const b=d.bot,st=b.state;
- $("strip").innerHTML=`<span><b class="${st=="running"?"":"mut"}">${esc(st)}</b></span><span class="mut">account</span> <span>${esc(b.account||"?")}</span>`+
-  `<span class="mut">spent today</span> <span>$${b.spend_today.toFixed(2)}</span><span class="mut">slots</span> <span>${b.slots_used}/${b.slots_total}</span><span class="mut">teammate</span> <span>${esc(b.teammate)}</span>`;
- const q=d.needs_you.questions,c=d.needs_you.cards;
- $("needs").innerHTML=(q.length||c.length?"<h2>Needs you (answer on Telegram)</h2>":"")+
-  q.map(x=>`<div class="card need"><b>${esc(x.task)}</b> asks: ${esc(x.text)}${x.choices.length?'<div class="mut">'+x.choices.map(esc).join(" / ")+"</div>":""}</div>`).join("")+
-  c.map(x=>`<div class="card need"><b>${esc(x.task)}</b> <span class="pill">${esc(x.kind)}</span> ${esc(x.text)}</div>`).join("");
- $("running").innerHTML=d.running.length?d.running.map(r=>`<div class="card"><b>${esc(r.task)}</b> <span class="pill run">${esc(r.kind)}${r.busy?"":" · idle"}</span> <span class="mut">for ${dur(r.elapsed_s)}</span><div class="mut">${esc(r.last||"—")} ${ago(r.last_ago_s)}${r.bg_jobs.length?" · waiting on "+esc(r.bg_jobs.join("; ")):""}</div></div>`).join(""):'<div class="mut">Nothing is running.</div>';
- let h="";
- for(const t of d.tasks){
-  const p=t.percent,o=open_.has(t.id);
-  h+=`<tr class="t" data-id="${esc(t.id)}"><td><b>${esc(t.id)}</b> <span class="pill">${esc(t.source)}</span><div>${esc(t.title)}</div></td>`+
-   `<td><span class="pill ${t.running?"run":t.status=="error"?"bad":""}">${esc(d.running.some(r=>r.task===t.id&&r.busy)?"working":t.status)}</span></td>`+
-   `<td>${p==null?'<span class="mut">—</span>':`<div class="bar ${p>=100?"done":""}"><i style="width:${p}%"></i></div><span class="mut">${p}%</span>`}</td>`+
-   `<td>${esc(t.spent)}<div class="mut">wall ${esc(t.wall)}</div></td><td>${esc(t.eta)}</td>`+
-   `<td class="hide">${t.prs.map(u=>`<a href="${esc(u)}" target="_blank" rel="noreferrer">${esc(prLabel(u))}</a>`).join("<br>")||"—"}</td><td class="hide mut">${esc((t.updated||"").slice(5,16))}</td></tr>`;
-  if(o)h+=`<tr class="det"><td colspan="7"><div class="cols"><div><b>Done</b>${li(t.done)}</div><div><b>Left</b>${li(t.left)}</div></div>`+
-   (t.note?`<div class="mut">${esc(t.note)} ${t.progress_at?"("+esc(t.progress_at.slice(11,16))+")":""}</div>`:"")+
-   (t.why_waiting?`<div class="mut">waiting: ${esc(t.why_waiting)}</div>`:"")+
-   (t.summary?`<b>Latest summary</b><pre>${esc(t.summary)}</pre>`:"")+
-   `<div><a href="/trace?task=${encodeURIComponent(t.id)}" target="_blank" rel="noreferrer">🔍 live trace</a> <span class="mut">(open it from /trace in Telegram, which carries the token)</span></div>`+
-   `<b>Recent events</b><div class="ev">${t.events.map(e=>`<div><span>${esc(e.ts.slice(5,16))} ${esc(e.kind)}</span> ${esc(e.text)}</div>`).join("")||"—"}</div><div class="mut">cost $${t.cost.toFixed(2)}</div></td></tr>`;
- }
- $("tasks").innerHTML=h||'<tr><td colspan="7" class="mut">No open tasks.</td></tr>';
- $("queue").innerHTML=(d.queue.length?d.queue.map(x=>`<div class="card"><b>${esc(x.task)}</b> <span class="pill">${esc(x.kind)}</span> <span class="mut">${esc(x.why||"next in line")}</span></div>`).join(""):'<div class="mut">Queue is empty.</div>')+
-  d.locks.map(l=>`<div class="card">lock <b>${esc(l.target)}</b> held by ${esc(l.task)} <span class="mut">since ${esc(l.since.slice(5,16))}${l.waiting.length?" · waiting: "+esc(l.waiting.join(", ")):""}</span></div>`).join("")+
-  (d.costs.length?`<div class="mut">cost: ${d.costs.map(c=>esc(c.task)+" $"+c.cost.toFixed(2)).join(" · ")}</div>`:"");
- $("triaged").innerHTML=d.triaged.length?d.triaged.map(x=>`<div class="card"><b>${esc(x.id)}</b> ${esc(x.title)} <span class="pill ${x.ready?"run":""}">${x.ready?"ready":"needs input"}</span><div class="mut">${esc(x.question||x.reason)}</div></div>`).join(""):'<div class="mut">None.</div>';
- $("foot").textContent="updated "+d.now.slice(11,19)+" · refreshes every 10 s";
-}
-$("tasks").addEventListener("click",e=>{if(e.target.closest("a"))return;const r=e.target.closest("tr.t");if(!r)return;const id=r.dataset.id;open_.has(id)?open_.delete(id):open_.add(id);if(last)render(last)});
-let last=null;
-async function poll(){try{const r=await fetch("/api/state",{cache:"no-store"});last=await r.json();render(last)}catch(e){$("foot").textContent="bot unreachable, retrying…"}}
-poll();setInterval(poll,10000);
-</script></body></html>
-"""

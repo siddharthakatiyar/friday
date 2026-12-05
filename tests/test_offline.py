@@ -3645,64 +3645,41 @@ async def http(port, method, path, body=None, token=None, host="127.0.0.1"):
 
 
 @test
-async def test_portal_http_state_auth_and_write_endpoints():
+async def test_portal_serves_only_the_web_ui_and_the_old_dashboard_is_gone():
     from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         b = new_bot(dd)
-        b.store.create_task("ABC-7", "jira", "Seven", status="working")
-        b.store.update("ABC-7", started_at="2026-11-12 09:00:00", pr_url="https://github.com/o/r/pull/7")
-        b.store.kv_set_json("progress:ABC-7", {"percent": 40, "done": ["a"], "left": ["b", "c"], "note": "", "at": "2026-11-12T10:00:00"})
-        b.store.kv_set("active_ms:ABC-7", str(2 * 3600_000))
-        b.store.create_task("ABC-8", "jira", "Eight", {"ready": False, "question": "which endpoint?"}, status="triaged")
         b.store.create_task("T-1", "adhoc", "adhoc one", status="review")
-        b.store.add_event("T-1", "note", "hello")
         tp = dd / "portal.token"
         p = portal.Portal(b, port=0, token_path=tp)
         await p.start()
         try:
+            # the token file stays: it is the signing key of web UI sessions and login tickets
             assert p.port and tp.stat().st_mode & 0o777 == 0o600 and len(tp.read_text().strip()) == 64
             tok = tp.read_text().strip()
-            code, body = await http(p.port, "GET", "/")
-            assert code == 200 and b"<title>workbot</title>" in body and b"/api/state" in body and b"cdn" not in body.lower()
-            code, body = await http(p.port, "GET", "/api/state")
-            st = json.loads(body)
-            assert code == 200 and {t["id"] for t in st["tasks"]} == {"ABC-7", "T-1"}
-            t7 = next(t for t in st["tasks"] if t["id"] == "ABC-7")
-            assert t7["percent"] == 40 and t7["left"] == ["b", "c"] and t7["eta"].startswith("~3h left") and t7["prs"] == ["https://github.com/o/r/pull/7"]
-            assert next(t for t in st["tasks"] if t["id"] == "T-1")["eta"] == "—"
-            assert st["triaged"][0]["id"] == "ABC-8" and st["triaged"][0]["question"] == "which endpoint?"
-            assert st["bot"]["state"] == "running" and st["bot"]["slots_total"] == b.parallel
-            # open question and card show up as "needs you"
-            b.ask_order.append("a1"); b.ask_info["a1"] = ("T-1", "use Go?"); b.pending["a1"] = asyncio.get_running_loop().create_future()
-            st = json.loads((await http(p.port, "GET", "/api/state"))[1])
-            assert st["needs_you"]["questions"][0]["text"] == "use Go?"
-            # rebinding guard and unknown paths
-            assert (await http(p.port, "GET", "/api/state", host="evil.example"))[0] == 403
-            assert (await http(p.port, "GET", "/nope"))[0] == 404
-            # writes: no token -> 401, wrong token -> 401, right token -> works
-            assert (await http(p.port, "POST", "/api/say", {"task": "T-1", "text": "hi"}))[0] == 401
-            assert (await http(p.port, "POST", "/api/say", {"task": "T-1", "text": "hi"}, token="x" * 64))[0] == 401
-            assert (await http(p.port, "POST", "/api/text", {"text": "hi"}))[0] == 401
-            n = len(b.tg.sent)
-            code, body = await http(p.port, "POST", "/api/say", {"task": "t-1", "text": "report from outside"}, token=tok)
-            out = json.loads(body)
-            assert code == 200 and out["ref"] and out["task"] == "T-1" and "report from outside" in b.tg.sent[n][1]
-            assert b.store.msg_task(out["ref"])[0] == "T-1"
-            assert (await http(p.port, "POST", "/api/say", {"task": "nope", "text": "x"}, token=tok))[0] == 400
-            # text: to a task, a bare number, a command, or the teammate
-            b.turns.clear()
-            assert json.loads((await http(p.port, "POST", "/api/text", {"text": "more please", "task": "T-1"}, token=tok))[1])["routed"] == "task T-1"
-            assert (b.turns[-1].task_id, b.turns[-1].kind, b.turns[-1].prompt) == ("T-1", "chat", "more please")
-            code, body = await http(p.port, "POST", "/api/text", {"text": "/status"}, token=tok)
-            assert code == 200 and json.loads(body)["routed"] == "command" and "running (" in b.tg.last()
-            code, body = await http(p.port, "POST", "/api/text", {"text": "what is going on?"}, token=tok)
-            assert json.loads(body)["routed"] == "teammate" and b.team.pending[-1]["text"] == "what is going on?"
-            assert (await http(p.port, "POST", "/api/text", {"text": ""}, token=tok))[0] == 400
-            # running
-            assert json.loads((await http(p.port, "GET", "/api/running?id=T-1"))[1]) == {"id": "T-1", "running": False}   # queued chat turns do not count
-            b.slots["ABC-7"] = b.make_session("ABC-7")
-            assert json.loads((await http(p.port, "GET", "/api/running?id=7"))[1]) == {"id": "ABC-7", "running": True}
+            # "/" and "/index.html" send the browser to the web UI
+            for path in ("/", "/index.html"):
+                code, body = await http(p.port, "GET", path)
+                assert code == 302 and body == b"", (path, code)
+            r, w = await asyncio.open_connection("127.0.0.1", p.port)
+            w.write(f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{p.port}\r\n\r\n".encode()); await w.drain()
+            head = (await r.read()).split(b"\r\n\r\n")[0].decode().lower(); w.close()
+            assert "location: /ui/" in head
+            # the web UI itself is served
+            code, body = await http(p.port, "GET", "/ui/")
+            assert code == 200 and b"<html" in body.lower()
+            # every old page and endpoint is gone, with or without the old bearer token or the same-origin header
+            for method, path in (("GET", "/api/state"), ("GET", "/api/running?id=T-1"), ("GET", "/jira"), ("GET", "/api/jira"), ("GET", "/api/jira/item?key=ABC-7"),
+                                 ("GET", "/trace?task=T-1"), ("GET", "/api/trace?id=T-1"), ("POST", "/api/say"), ("POST", "/api/text"), ("POST", "/api/act"),
+                                 ("GET", "/nope")):
+                for token in (None, tok):
+                    code, body = await http(p.port, method, path, {"task": "T-1", "text": "hi", "action": "done"} if method == "POST" else None, token=token)
+                    assert code == 404 and json.loads(body)["ui"] == "/ui/", (method, path, code)
+            assert b.store.get("T-1")["status"] == "review" and not b.turns          # nothing was acted on
+            # the rebinding guard still runs first
+            assert (await http(p.port, "GET", "/", host="evil.example"))[0] == 403
+            assert (await http(p.port, "GET", "/api/web/me", host="evil.example"))[0] == 403
         finally:
             await p.stop()
 
@@ -3994,47 +3971,6 @@ async def test_handoff_posts_nothing_to_slack_by_default():
         with slack_env(fs, SLACK_PR_POST=False), patched((jira, "comments_text", _c_text_all), (prs, "draft_state", _p_open)):
             _, res = await handoff.run_handoff(b.store, "ABC-9")
             assert res["slack"][0] == "skipped" and not fs.of("chat.postMessage") and not b.store.kv_json("slack_post:ABC-9")
-
-
-@test
-async def test_portal_jira_board_view_joins_tasks_caches_and_validates_key():
-    from friday import jira
-    from friday.web import portal
-    calls = {"n": 0}
-
-    async def snap():
-        calls["n"] += 1
-        return {"tickets": [{"key": "ABC-7", "summary": "Seven", "status": "BE/FE - A.DOE", "labels": ["QA-Testing"], "mine": True, "resolved": False},
-                            {"key": "ABC-9", "summary": "Nine", "status": "DISCUSSION", "labels": [], "mine": False, "resolved": False}], "total": 2}
-
-    async def full(key): return {"key": key, "comments": [{"author": "A", "at": "", "text": "PRs https://github.com/o/r/pull/8 and https://github.com/o/r/pull/7"}], "labels": []}
-
-    async def sview(u): return {"state": "merged" if u.endswith("/7") else "open", "draft": False, "feedback": 0}
-    with tempfile.TemporaryDirectory() as d:
-        b = new_bot(Path(d))
-        b.store.create_task("ABC-7", "jira", "Seven", status="review")
-        b.store.kv_set_json("prs:ABC-7", ["https://github.com/o/r/pull/7"])
-        p = portal.Portal(b, port=0, token_path=Path(d) / "t")
-        await p.start()
-        try:
-            with patched((jira, "board_snapshot", snap), (jira, "ticket_full", full), (prs, "slack_view", sview)):
-                code, body = await http(p.port, "GET", "/api/jira")
-                j = json.loads(body)
-                t7 = next(t for t in j["tickets"] if t["key"] == "ABC-7")
-                assert code == 200 and t7["task"] == "review" and t7["prs"] == 1 and next(t for t in j["tickets"] if t["key"] == "ABC-9")["task"] is None
-                await http(p.port, "GET", "/api/jira")
-                assert calls["n"] == 1                                            # cached
-                await http(p.port, "GET", "/api/jira?refresh=1")
-                assert calls["n"] == 2
-                code, body = await http(p.port, "GET", "/api/jira/item?key=ABC-7")
-                j = json.loads(body)
-                assert code == 200 and j["task"]["prs"] == ["https://github.com/o/r/pull/7"]
-                assert [(x["num"], x["state"]) for x in j["prs"]] == [(7, "merged"), (8, "open")], j["prs"]      # task PRs + PRs named in comments, deduped
-                assert (await http(p.port, "GET", "/api/jira/item?key=x;rm"))[0] == 400
-                assert (await http(p.port, "GET", "/jira"))[0] == 200
-                assert (await http(p.port, "POST", "/api/jira", {}))[0] == 405
-        finally:
-            await p.stop()
 
 
 @test
@@ -5084,7 +5020,7 @@ async def test_claudetrace_events_redaction_and_paging():
 
 
 @test
-async def test_trace_portal_auth_command_and_link():
+async def test_trace_command_links_to_the_web_ui_task_view_without_a_token():
     from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
@@ -5097,22 +5033,19 @@ async def test_trace_portal_auth_command_and_link():
         p = portal.Portal(b, port=0, token_path=dd / "portal.token"); b.portal = p
         await p.start()
         try:
-            tok = (dd / "portal.token").read_text().strip(); rk = p.trace_token()
-            assert rk != tok and len(rk) == 64
-            assert (await http(p.port, "GET", "/api/trace?id=ABC-7"))[0] == 401
-            assert (await http(p.port, "GET", "/api/trace?id=ABC-7", token="x" * 64))[0] == 401
-            for t in (tok, rk):
-                code, body = await http(p.port, "GET", "/api/trace?id=abc-7", token=t)
-                j = json.loads(body)
-                assert code == 200 and j["status"] == "working" and j["events"][0]["text"] == "$ echo hi" and j["next"] == 0
-            assert json.loads((await http(p.port, "GET", "/api/trace?id=ABC-7&since=0", token=rk))[1])["events"] == []
-            assert (await http(p.port, "POST", "/api/text", {"text": "hi"}, token=rk))[0] == 401   # the read-only key can't write
-            code, body = await http(p.port, "GET", "/trace?task=ABC-7")
-            assert code == 200 and b"/api/trace" in body and b"cdn" not in body.lower()
+            tok = (dd / "portal.token").read_text().strip()
+            assert p.task_url("ABC-7") == f"http://127.0.0.1:{p.port}/ui/#/task/ABC-7"
+            # the old trace page and its token-keyed feed are gone; the transcript is read through the web UI only
+            assert (await http(p.port, "GET", "/trace?task=ABC-7"))[0] == 404
+            assert (await http(p.port, "GET", "/api/trace?id=ABC-7", token=tok))[0] == 404
             await b.on_command("/trace ABC-7")
             msg = b.tg.sent[-1][1]
-            assert "echo hi" in msg and f"#t={rk}" in msg and tok not in msg
+            assert "echo hi" in msg and f"http://127.0.0.1:{p.port}/ui/#/task/ABC-7" in msg
+            assert tok not in msg and "#t=" not in msg and "token" not in msg.lower() and "/trace?task" not in msg      # no secret in the link
             await b.on_command("/trace NOPE"); assert "Usage: /trace" in b.tg.sent[-1][1]
+            b.portal = None                                                           # no portal running: the steps, no link
+            await b.on_command("/trace ABC-7")
+            assert "echo hi" in b.tg.sent[-1][1] and "Live view" not in b.tg.sent[-1][1]
         finally:
             await p.stop()
 
@@ -5255,7 +5188,6 @@ async def test_handoff_moves_ticket_to_review_and_skips_non_jira_tasks():
 
 @test
 async def test_done_tasks_with_open_prs_are_listed():
-    from friday.web import portal
     A, B_, C = (f"https://github.com/o/r/pull/{n}" for n in (91, 92, 93))
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); st = b.store
@@ -5269,13 +5201,11 @@ async def test_done_tasks_with_open_prs_are_listed():
         with patched((prs, "draft_state", ds)):
             assert await b.scan_done_prs() == 3 and sorted(reads) == sorted([A, B_, C])      # only the recent done tasks' PRs
             reads.clear(); assert await b.scan_done_prs() == 1 and reads == [A]              # merged ones are never read again
-        v = portal.done_open_view(b, dt.datetime.now())
-        assert [(x["id"], x["prs"]) for x in v] == [("ABC-20", [{"url": A, "draft": True}])]
-        assert portal.snapshot(b)["done_open"] == v
+        assert [u for u in st.pr_urls("ABC-20") if (st.kv_json(f"pr_state:{u}", None) or {}).get("state") == "OPEN"] == [A]      # the state the watcher keeps
         states[A] = ("MERGED", False)
         with patched((prs, "draft_state", ds)):
             await b.scan_done_prs()
-        assert portal.done_open_view(b, dt.datetime.now()) == []
+        assert not [u for u in st.pr_urls("ABC-20") if (st.kv_json(f"pr_state:{u}", None) or {}).get("state") == "OPEN"]
         async def boom(u): raise RuntimeError("gh down")
         st.create_task("ABC-24", "jira", "x", status="done"); st.update("ABC-24", pr_url="https://github.com/o/r/pull/94")
         with patched((prs, "draft_state", boom)):
@@ -5283,7 +5213,8 @@ async def test_done_tasks_with_open_prs_are_listed():
 
 
 @test
-async def test_dashboard_actions():
+async def test_portal_actions():
+    """The actions the web UI's buttons run (friday/web/webui.py -> Portal.act); the old /api/act endpoint is gone (see test_portal_serves_only_the_web_ui...)."""
     from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d); b = new_bot(dd)
@@ -5291,42 +5222,25 @@ async def test_dashboard_actions():
             b.store.create_task(tid, "adhoc" if tid.startswith("T-") else "jira", f"task {tid}", status=status)
         b.store.update("T-1", pr_url="https://github.com/o/r/pull/5")
         p = portal.Portal(b, port=0, token_path=dd / "portal.token"); b.portal = p
-        await p.start()
-        try:
-            tok = (dd / "portal.token").read_text().strip(); port = p.port
-            async def post(body, hdr=None, token=None):
-                import asyncio as _a
-                r, w = await _a.open_connection("127.0.0.1", port)
-                raw = json.dumps(body).encode(); h = {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "Content-Length": str(len(raw)), **(hdr or {})}
-                if token: h["Authorization"] = "Bearer " + token
-                w.write(("POST /api/act HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h.items()) + "\r\n").encode() + raw); await w.drain()
-                data = await r.read(); w.close()
-                head, _, rest = data.partition(b"\r\n\r\n")
-                return int(head.split()[1]), json.loads(rest or b"{}")
-            ui = {"Sec-Fetch-Site": "same-origin", "X-Workbot-UI": "1"}
-            assert (await post({"action": "done", "task": "T-1"}))[0] == 401                                   # no token, no browser proof
-            assert (await post({"action": "done", "task": "T-1"}, {"Sec-Fetch-Site": "cross-site", "X-Workbot-UI": "1"}))[0] == 401
-            assert (await post({"action": "done", "task": "T-1"}, {"Sec-Fetch-Site": "same-origin"}))[0] == 401   # missing custom header
-            assert (await post({"action": "done", "task": "T-1"}, {**ui, "Origin": "http://evil.example"}))[0] == 401
-            assert b.store.get("T-1")["status"] == "review"
-            code, j = await post({"action": "done", "task": "t-1"}, ui)
-            assert code == 200 and j["ok"] and b.store.get("T-1")["status"] == "done"
-            assert (await post({"action": "reopen", "task": "T-1"}, ui))[1]["ok"] and b.store.get("T-1")["status"] == "pr_open" and b.store.get("T-1")["done_at"] is None
-            assert (await post({"action": "reopen", "task": "T-1"}, ui))[1]["ok"] is False                        # not done any more
-            j = (await post({"action": "start", "task": "T-1"}, ui))[1]
-            assert j["ok"] and any(t.task_id == "T-1" for t in b.turns)
-            assert (await post({"action": "start", "task": "T-1"}, ui))[1]["ok"] is False                         # already queued
-            assert (await post({"action": "start", "task": "T-2"}, ui))[1]["message"] == "it is done: reopen it first"
-            assert (await post({"action": "start", "task": "ABC-30"}, ui))[1]["ok"] and any(t.task_id == "ABC-30" for t in b.turns)
-            assert (await post({"action": "stop", "task": "T-1"}, ui))[1]["ok"] is False                          # nothing live to stop
-            assert (await post({"action": "pause"}, ui))[1]["ok"] and b.paused and (await post({"action": "unpause"}, tok and {} , tok))[1]["ok"] and not b.paused
-            b.store.create_task("ABC-31", "jira", "x", status="triaged")
-            assert (await post({"action": "skip", "task": "ABC-31"}, ui))[1]["ok"] and b.store.get("ABC-31")["status"] == "skipped"
-            assert (await post({"action": "explode", "task": "T-1"}, ui))[1]["message"] == "unknown action"
-            assert (await post({"action": "done", "task": "NOPE"}, ui))[1]["message"] == "no task matches"
-            assert portal.snapshot(b)["tasks"][0].keys() >= {"handed_off"}
-        finally:
-            await p.stop()
+        act = p.act
+        assert b.store.get("T-1")["status"] == "review"
+        j = await act({"action": "done", "task": "t-1"})
+        assert j["ok"] and b.store.get("T-1")["status"] == "done"
+        assert (await act({"action": "reopen", "task": "T-1"}))["ok"] and b.store.get("T-1")["status"] == "pr_open" and b.store.get("T-1")["done_at"] is None
+        assert (await act({"action": "reopen", "task": "T-1"}))["ok"] is False                        # not done any more
+        j = await act({"action": "start", "task": "T-1"})
+        assert j["ok"] and any(t.task_id == "T-1" for t in b.turns)
+        assert (await act({"action": "start", "task": "T-1"}))["ok"] is False                         # already queued
+        assert (await act({"action": "start", "task": "T-2"}))["message"] == "it is done: reopen it first"
+        assert (await act({"action": "start", "task": "ABC-30"}))["ok"] and any(t.task_id == "ABC-30" for t in b.turns)
+        assert (await act({"action": "stop", "task": "T-1"}))["ok"] is False                          # nothing live to stop
+        assert (await act({"action": "pause"}))["ok"] and b.paused and (await act({"action": "unpause"}))["ok"] and not b.paused
+        b.store.create_task("ABC-31", "jira", "x", status="triaged")
+        assert (await act({"action": "skip", "task": "ABC-31"}))["ok"] and b.store.get("ABC-31")["status"] == "skipped"
+        assert (await act({"action": "explode", "task": "T-1"}))["message"] == "unknown action"
+        assert (await act({"action": "done", "task": "NOPE"}))["message"] == "no task matches"
+        assert portal.task_view(b, b.store.get("T-1"), dt.datetime.now()).keys() >= {"handed_off"}
+        assert p.running("T-1") == {"id": "T-1", "running": True}                                      # the start above queued a work turn
 
 
 @test
@@ -7493,15 +7407,11 @@ async def test_small_calls_use_the_layer_renderer_and_keep_the_prefix_across_cal
         assert [x["text"] for x in a["messages"][0]["content"]] == ["REPO", "CTX", "first at 14:31"]
         assert json.dumps(a).count("cache_control") == 3                                                      # system, repo, context
         assert "cache_control" not in a["messages"][0]["content"][-1]
-        # per-provider cache-hit ratio for the dashboard, from the per-call accounting
+        # per-provider cache-hit ratio, from the per-call accounting
         rows = store.cache_by_provider()
         assert len(rows) == 1 and rows[0]["provider"] == "anthropic" and rows[0]["calls"] == 2
         assert rows[0]["cache_read"] == 6000 and abs(rows[0]["hit"] - 6000 / 10240) < 1e-9
-        from friday.web import portal
-        view = portal.cache_view(store, dt.datetime.now())
-        assert view[0]["provider"] == "anthropic" and abs(view[0]["hit"] - 6000 / 10240) < 1e-9
-        assert portal.cache_view(store, dt.datetime.now() + dt.timedelta(days=30)) == []                      # outside the window
-    assert "cache" in botmod.portal.page_html().lower() and 'id="cache"' in botmod.portal.page_html()
+        assert store.cache_by_provider((dt.datetime.now() + dt.timedelta(days=30)).isoformat(sep=" ", timespec="seconds"), None) == []     # outside the window
 
 
 @test
@@ -10451,9 +10361,9 @@ async def test_web_ui_requires_a_bearer_session_and_checks_host_and_origin():
             assert p2.webui.authenticate({"authorization": f"Bearer {tok}"})["user"] == "owner"
             assert (await whttp(port, "POST", "/api/web/logout", token=tok))[0] == 200
             assert (await whttp(port, "GET", "/api/web/me", token=tok))[0] == 401
-            # the old dashboard and its bearer-token API are untouched
-            assert b"<title>workbot</title>" in (await whttp(port, "GET", "/"))[2] and (await whttp(port, "GET", "/api/state"))[0] == 200
-            assert (await whttp(port, "POST", "/api/text", body={"text": "hi"}))[0] == 401
+            # the old dashboard and its bearer-token API are gone: "/" sends the browser here, everything else answers 404
+            assert (await whttp(port, "GET", "/"))[0] == 302 and (await whttp(port, "GET", "/api/state"))[0] == 404
+            assert (await whttp(port, "POST", "/api/text", body={"text": "hi"}))[0] == 404
         finally:
             await p.stop()
 

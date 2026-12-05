@@ -132,19 +132,15 @@ Contains `slack_call(method, params, post)` (the only Slack Web API transport; u
 - `run_handoff(store, tid)`: `drop_closed` (PRs CLOSED without merge are left out), then steps in order: `jira` (`step_jira`: comment the missing PR links through `twg`, idempotent via `jira.comments_text`), `ready` (`step_ready`: `gh pr ready` for OPEN draft PRs), `slack` (`step_slack`: skipped unless `SLACK_PR_POST`), `move` (only if `JIRA_REVIEW_MOVE`: status + assignee through `jira.move_for_review`). Each step records an event `hand-off · <name>: <status> (<detail>)` and `kv handoff:<tid>`. Steps never raise; statuses are `done`, `already done`, `skipped`, `failed`.
 - `ticket_key`: a Jira task is its own key; an ad-hoc task gets a key found in its first PR title or description, accepted only if `jira.review_state` can read that ticket; cached in kv `jira_key:<tid>`.
 - Slack post bookkeeping (only used when `SLACK_PR_POST`): `slack_post:<tid>` record, `sync_post`/`sync_all` (status suffix edits, thread notes, reactions, reviewer reaction notification), `upload_notes` (off unless `WORKBOT_SLACK_TEST_NOTES=1`).
-- Called by: `Bot._handoff`, `Bot.slack_sync` (from `check_prs`), `Bot.start_handoff` (button `k:<tid>:handoff`, teammate tool `handoff_task`, portal `/api/act handoff`).
+- Called by: `Bot._handoff`, `Bot.slack_sync` (from `check_prs`), `Bot.start_handoff` (button `k:<tid>:handoff`, teammate tool `handoff_task`, web UI `/api/web/act handoff`).
 
 ### 2.8 `friday/jira.py` (167 lines): Jira through `twg`
 
-`twg_json(*args)` runs `twg -o json --output-summary none ...` (timeout 180 s). Reads: `list_open_tickets` (uses `config.JQL`), `ticket_details`, `comments_text`, `review_state`, `board_snapshot`, `ticket_full`, `adf_text` (ADF to text). Writes (hand-off only): `add_comment`, `move_for_review`. `BOARD_JQL = config.JIRA_BOARD_JQL` (`WORKBOT_JIRA_BOARD_JQL`, default: the `WORKBOT_JIRA_PROJECT` project plus your own tickets). Called by `Bot.sync_jira/triage/ensure_details`, `handoff`, `mentions`, `portal`.
+`twg_json(*args)` runs `twg -o json --output-summary none ...` (timeout 180 s). Reads: `list_open_tickets` (uses `config.JQL`), `ticket_details`, `comments_text`, `review_state`, `ticket_full`, `adf_text` (ADF to text). Writes (hand-off only): `add_comment`, `move_for_review`. Called by `Bot.sync_jira/triage/ensure_details`, `handoff`, `mentions`, the web UI's ticket drawer. (`board_snapshot` and `BOARD_JQL`, which fed the old `/jira` page, were removed.)
 
-### 2.9 `friday/web/jira.html` (162 lines): Jira page
+### 2.9 `friday/web/portal.py` (the HTTP server behind the web UI)
 
-Single-file page served at `/jira`. See 7.3.
-
-### 2.10 `friday/web/portal.py` (685 lines) and `friday/web/portal.html` (298 lines)
-
-`portal.py`: dependency-free HTTP/1.1 server on `asyncio.start_server`, plus snapshot builders (`snapshot`, `task_view`, `steps_of`, `done_open_view`, `eta_ms/eta_text`) and two inline fallbacks (`PAGE`, `TRACE_HTML`). `portal.html`: the dashboard UI, read from disk next to `portal.py` per request. See section 7. Started in `Bot.run()`; a busy port only logs a warning.
+Dependency-free HTTP/1.1 server on `asyncio.start_server`, plus the builders the web UI reuses: `task_view`, `steps_of`, `bot_state_label`, `eta_ms/eta_text`, `trace_file`, and `Portal.act / text / trace_api / resolve / running / task_url`. It serves `/ui/` and `/api/web/*` (delegated to `friday/web/webui.py`) and answers `GET /` and `/index.html` with a 302 to `/ui/`; every other path is a 404. The old dashboard (`portal.html`, `jira.html`, the inline `PAGE` and `TRACE_HTML`) and its endpoints were removed (see CHANGELOG). Started in `Bot.run()`; a busy port only logs a warning.
 
 ### 2.11 `friday/teammate.py` (955 lines): the conversational teammate
 
@@ -372,7 +368,7 @@ Per-task keys (`<tid>` = task id):
 
 ### 3.3 `state/` and `logs/`
 
-`state/` is git-ignored. Files: `workbot.db` (+ `-wal`, `-shm`), `workbot.lock` (flock, single instance), `portal.token` (bearer token, mode 0600, created on first start), `state.json` (legacy status file, imported once), `notes/*.md` (learned lessons), `tmp/inbox/` (images the owner sent, deleted after 7 days), `workbot.sock` (present on disk, no reference in any `.py`; **unverified**, probably stale). `logs/`: `workbot.log` (also stderr stream), `launchd.out.log/err.log`, `wakeup.log`, `wakeup.launchd.*.log`. Repo root has `FORCE_ON`/`FORCE_OFF` marker files (git-ignored).
+`state/` is git-ignored. Files: `workbot.db` (+ `-wal`, `-shm`), `workbot.lock` (flock, single instance), `portal.token` (signing key of the web UI's sessions and login tickets, mode 0600, created on first start), `state.json` (legacy status file, imported once), `notes/*.md` (learned lessons), `tmp/inbox/` (images the owner sent, deleted after 7 days), `workbot.sock` (present on disk, no reference in any `.py`; **unverified**, probably stale). `logs/`: `workbot.log` (also stderr stream), `launchd.out.log/err.log`, `wakeup.log`, `wakeup.launchd.*.log`. Repo root has `FORCE_ON`/`FORCE_OFF` marker files (git-ignored).
 
 ---
 
@@ -403,7 +399,7 @@ Per-task keys (`<tid>` = task id):
 | Kind | Priority | Created by | Notes |
 |---|---|---|---|
 | `work` | 0 (`PRIO_NORMAL`) | `enqueue` (Start/`/work`/teammate `start_task`), `resume_task`, `new_adhoc_task`, `handoff_target` ("deploy slot is free"), `check_job` (prompt starts "Check on the long-running job"), `recover` (resume after background jobs died) | Blocked before `START_HOUR` unless `overnight` (always true in always-on). Prompt: initial prompt for a first run, `continue_prompt` otherwise, optional lessons block. |
-| `chat` | 50 | `queue_chat` (reply to a task message, `message_task`, portal `/api/text`) | Not hour-gated, not blocked by pause/home gate. Runs inside the task's own session. |
+| `chat` | 50 | `queue_chat` (reply to a task message, `message_task`, web UI reply box `/api/web/reply`) | Not hour-gated, not blocked by pause/home gate. Runs inside the task's own session. |
 | `ship` | 100 | `start_ship` (button, teammate `ship`) | Not hour-gated; paused/home gates still apply. Releases the task's deploy locks first. |
 | `fix` | 90 | `start_fix` (PR feedback), `scan_conflicts` (prompt starts "Merge conflicts on your PR(s)") | |
 | side job | n/a | `start_side` / `run_side` | Not a `Turn`: a fork of the task's session (`fork_session=True`) in a new `Session(kind="chat")`, runs immediately beside the main turn; result stored in `side_notes`. |
@@ -531,8 +527,8 @@ Plan approval no longer blocks edits; see 2.14 and 4.4. The only enforced repo r
 
 - Telegram: only `TELEGRAM_CHAT_ID` (message `chat.id` and `from.id`, button `from.id`); others are ignored (messages logged as "ignored message from chat").
 - Slack, chat mode: only events from the resolved owner (`WORKBOT_SLACK_OWNER` or a lookup by name, cached in kv) are fed into the chat; DMs to the bot from anyone else fall through to `on_message`, where non-owners get only `status <KEY>` (title, status word, PR links) or `help`, else a refusal. No resolvable owner id means nobody is owner (fail-closed). `/workbot` from non-owners: same restriction, replies ephemeral.
-- Portal: loopback bind, `Host` must be `127.0.0.1|localhost|::1`; POST endpoints need the bearer token (7).
-- Approval cards: in chat, buttons or a teammate `decide_card` (only when the owner clearly said yes/no). In the portal there are no approval controls.
+- Portal: loopback bind, `Host` must be `127.0.0.1|localhost|::1`; the web UI under `/ui/` and `/api/web/*` is the only thing it serves (7).
+- Approval cards: in chat, buttons or a teammate `decide_card` (only when the owner clearly said yes/no). The web UI shows cards as buttons in the chat.
 
 ### 5.7 What needs an approval card (summary)
 
@@ -601,7 +597,7 @@ Registered in the manifest (`usage_hint: status [TICKET] | help`). Chat mode and
 
 ---
 
-## 7. Portal (`friday/web/portal.py`, `portal.html`, `jira.html`)
+## 7. Portal (`friday/web/portal.py`) and web UI (`friday/web/webui.py`)
 
 Bind: `127.0.0.1:<WORKBOT_PORTAL_PORT>` (default 47821). Plain asyncio streams, HTTP/1.1, `Connection: close`, every response `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Limits: request line/headers 10 s timeouts, headers <= 16 KiB, body <= 64 KiB, whole request 15 s. Exceptions return `{"error":"internal error"}` with no detail.
 
@@ -609,40 +605,25 @@ Access rules evaluated first: `Host` header must be `127.0.0.1`, `localhost` or 
 
 ### 7.1 Routes
 
-| Method and path | Auth | Meaning |
-|---|---|---|
-| `GET /`, `/index.html` | none (loopback) | Dashboard: `portal.html` read from disk on each request (UI edits need no restart); falls back to inline `PAGE`. |
-| `GET /api/state` | none | `snapshot(bot)`: `now`, `bot{state, account (8 chars), account_email, spend_today, slots_used, slots_total, teammate}`, `needs_you{questions, cards}`, `running[]`, `tasks[]` (each `task_view`), `queue[]`, `locks[]`, `costs[]`, `triaged[]`, `done_open[]`, `cache[]` (per provider over 7 days: `calls`, `input`, `cache_write`, `cache_read`, `cost`, `hit` = cache reads over all input tokens or null). |
-| `GET /api/running?id=X` | none | `{id, running}`: running or has a non-chat turn queued. |
-| `GET /jira` | none | `jira.html`. |
-| `GET /api/jira[?refresh=1]` | none | Board snapshot, 90 s cache (kept and flagged with `error` if a refresh fails), each ticket joined to the bot's task status and PR count; includes `site` = Jira browse base URL. |
-| `GET /api/jira/item?key=` | none | One ticket with description and up to 50 comments; key must match `[A-Z][A-Z0-9]+-\d+` (400 otherwise); adds `task{status, prs}` and `prs[]` states. 502 on a Jira failure. |
-| `GET /trace?task=X[&from=ISO]` | none (page only) | Live transcript viewer (`TRACE_HTML`, inline). |
-| `GET /api/trace?id=&since=&from=` | Bearer: the portal token OR the read-only trace key | Events from the task's session transcript via `claudetrace.page` (redacted). 401 with `WWW-Authenticate` otherwise. |
-| `POST /api/say {task, text, buttons?}` | Bearer portal token | Posts through `Bot.say(kind="report")` so replies route to the task; `buttons:"task"` attaches the task's normal buttons; returns `{ref, task}`. |
-| `POST /api/text {text, task?}` | Bearer portal token | Sends text as the owner: with `task` -> `queue_chat`; leading `/` -> `on_command`; else `deliver_text(via="api")` (teammate). |
-| `POST /api/act {action, task?}` | Bearer token OR same-origin dashboard click | Whitelisted actions `start stop done reopen skip handoff pause unpause`. |
+| Method and path | Meaning |
+|---|---|
+| `GET /`, `/index.html` | 302 to `/ui/`. |
+| `/ui/*`, `/api/web/*` | The web UI (7.1b). |
+| anything else | 404 `{"error":"not found","ui":"/ui/"}`. |
 
-Other methods on a known path return 405; unknown paths 404. `task` accepts an id or a unique number (`1557` -> `ABC-1557`, via `Store.resolve`).
+The old dashboard at `/`, the Jira page `/jira` and the trace page `/trace`, with `/api/state`, `/api/running`, `/api/jira`, `/api/jira/item`, `/api/trace`, `/api/say`, `/api/text` and `/api/act` (bearer token or same-origin click), were removed; the web UI covers all of it. `Portal.act` and `Portal.text` stay: the web UI's `/api/web/act` and `/api/web/reply` call them. `task` accepts an id or a unique number (`1557` -> `ABC-1557`, via `Store.resolve`).
 
-Token handling: `load_token` creates `state/portal.token` (32 random bytes hex, mode 0600) on first start. The trace key is `HMAC-SHA256(token, "workbot-trace-v1")`; it is what the chat `/trace` link carries (`/trace?task=X#t=<key>`), so the write token never leaves the machine. `/trace` stores the key in `localStorage` from the URL fragment. `ui_authed`: request has `Sec-Fetch-Site: same-origin` AND `X-Workbot-UI: 1` AND (no `Origin` or `Origin` host equals `Host`); only `/api/act` accepts it.
+`state/portal.token` (`load_token`: 32 random bytes hex, mode 0600, created on first start) stays: it signs web UI sessions and login tickets. The chat `/trace` command links to `Portal.task_url(tid)` = `http://127.0.0.1:<port>/ui/#/task/<id>`, with no token in it.
 
-`/api/act` semantics: `pause|unpause` act on the whole bot; `stop` interrupts a running task; `done` -> `done_task` (refuses while running); `reopen` -> `reopen_task` (done/skipped -> `pr_open` if it has PRs else `review`); `skip` refused while running; `handoff` -> `start_handoff`; `start` -> `enqueue` (untouched `triaged`) or `resume_task`, refused while running or for done/skipped. Confirmations on the page use `confirm()` dialogs; there is no approval-card control in the portal.
+`Portal.act` semantics: `pause|unpause` act on the whole bot; `stop` interrupts a running task; `done` -> `done_task` (refuses while running); `reopen` -> `reopen_task` (done/skipped -> `pr_open` if it has PRs else `review`); `skip` refused while running; `handoff` -> `start_handoff`; `start` -> `enqueue` (untouched `triaged`) or `resume_task`, refused while running or for done/skipped.
 
 ### 7.1b Browser UI routes (`friday/web/webui.py`)
 
 `GET /ui/` and `/ui/assets/*` (static, no auth, strict CSP); `POST /api/web/login {ticket}` (one-time ticket from `friday ui`, 5 min, HMAC with `state/portal.token`, redeemed atomically in the `web_tickets` table; returns `{token}`, 30 days, only a SHA-256 of it is stored together with the key generation `kg`; never a cookie, because cookies ignore ports and would reach every service on 127.0.0.1); everything else needs `Authorization: Bearer <token>`: `GET /api/web/me | state | task?id | trace?id&since | history?before_seq&limit (messages, more, head_rev = the change counter the snapshot is current to) | file?id | events?since_rev` (SSE; a fetch stream; chat changes carry their durable `rev` as the event id and are replayed from the `chat_changes` table after `since_rev` (or `Last-Event-ID`), across restarts, or answered with `resync` when the cursor is unknown or older than the log keeps; ends with a `signout` event when its session is revoked, expired or its key rotated, checked every 5 s and on logout; `drain()` has a 10 s deadline and the backlog is written in chunks of 50) and `POST /api/web/send | reply | click | act | upload | audio | logout`. A browser-sent `Origin` / `Sec-Fetch-Site` must be same-origin. Rotating the key (delete `state/portal.token`, restart) revokes all sessions. `/upload` and `/audio` take the raw file as the body (`name`, `mime`, `caption`, `reply_to` in the query); the portal authenticates them before reading the body and caps them at `FRIDAY_MAX_DOC_MB` (other bodies stay at 64 KB). `act` and `reply` reuse `Portal.act` and `Portal.text`; `trace` reuses `Portal.trace_api` (`claudetrace.redact`). Authentication is the single method `WebUI.authenticate`. SSE events: `hello` {epoch, head_rev, since_rev} first, `tasks` (the sidebar rows, pushed when they change), `message`, `edit`, `typing`, `toast`, `resync`. Every chat message has a durable `seq` (its id) and the `rev` of its latest change; the browser shows a snapshot plus every change with a higher rev in rev order, and on a hole in the revs, `resync` or a reconnect that did not resume, it fetches a fresh snapshot and reconnects from its head_rev (web/src/historysync.ts). On shutdown new streams get 503 and open ones are ended within a bounded time.
 
-### 7.2 Dashboard behaviour (`portal.html`)
+### 7.2 Progress math
 
-Polls `/api/state` every 3 s (skips when the tab is hidden; re-renders only if the payload without `now` changed). Header: state (running / paused / usage limit / network down), headline, stats (tasks running, spend today, open tasks, tickets not started, Claude account email), Pause/Resume button. "Waiting on you" (questions and cards, read-only; answer in chat). Task rows: percent from `report_progress` (stale-detection when a new step started after the last report), 20-segment bar, time worked / ETA / open-for / cost, running line, PR chips, action buttons (Stop / Reopen / Start / Mark done / Hand off), expandable steps (each linking to a trace from that step's start), done/left lists, PR grid, latest report (own markdown renderer), timeline. "Done, but PRs still open" (from kv `pr_state:<url>`, no GitHub call). Rail: queue with wait reasons, triaged tickets with Start/Skip, spend per task, the prompt-cache hit ratio per provider (hidden until a direct API call has been made), deploy locks.
-
-Progress math: `active_ms` (kv, plus the in-flight turn) and `eta = active * (100 - p) / p` for `0 < p < 100`, shown as "~Xh left (at p% after Y)"; "complete" at 100; "—" without a report. `steps_of` builds steps from events: step 1 = original work, each later `(chat) ...` answer event starts a step, each `turn` event closes the open one.
-
-### 7.3 Jira page (`friday/web/jira.html` + `friday/jira.py`)
-
-- Data: `board_snapshot()` runs `twg ... workitem query --jql "<WORKBOT_JIRA_BOARD_JQL>" --fields ... -n 500` and a second query `assignee = currentUser()` to flag `mine`. Cache 90 s server-side (`Portal.JIRA_TTL`); page reloads every 90 s and has a Refresh button (`?refresh=1`). Per-PR state: `slack_view` through `gh`, at most 8 at a time, 40 s timeout each, results cached 60 s, failure shown as `unknown`, up to 80 PR URLs (those stored for the task plus ones found in Jira comments).
-- Tabs: "On my board" (mine, not resolved, status contains `WORKBOT_JIRA_BOARD_COLUMN`, served as `mycol` by `/api/jira`; empty matches any open status), "Mine, elsewhere", "Past (completed)" (resolved or status `COMPLETED`), "Whole board". Search over key/title/labels/person, status/assignee/type filters, label chips (AND filter), insights panel (label counts, tickets without labels, warns when more than one spelling of "branch testing" exists), tickets grouped by status with the owner's column first. Each row shows labels, the bot task state and PR count. Detail dialog: description (12000 chars max), up to 50 comments, per-PR merged/open/closed/changes pills, "Open in Jira" (only when `WORKBOT_JIRA_SITE` is set). Read-only.
+`active_ms` (kv, plus the in-flight turn) and `eta = active * (100 - p) / p` for `0 < p < 100`, shown as "~Xh left (at p% after Y)"; "complete" at 100; "—" without a report. `steps_of` builds steps from events: step 1 = original work, each later `(chat) ...` answer event starts a step, each `turn` event closes the open one.
 
 ---
 
@@ -697,9 +678,9 @@ The toml key that replaces each variable is in the README table (`friday.toml` s
 | `WORKBOT_OWNER_ROLE` | `software engineer` | Role used where prompts introduce the owner (triage, mentions). |
 | `WORKBOT_COMPANY` | empty | Team/company name in prompts. |
 | `WORKBOT_JIRA_PROJECT` | empty | Project key for examples and the default board query. |
-| `WORKBOT_JIRA_BOARD_JQL` | project + your tickets, or only yours | Query of the portal's `/jira` page. |
+| `WORKBOT_JIRA_BOARD_JQL` | project + your tickets, or only yours | Deprecated, unused (the `/jira` page was removed); still accepted. |
 | `WORKBOT_JIRA_SITE` | empty | `https://<site>.atlassian.net`, for "Open in Jira" links. |
-| `WORKBOT_JIRA_BOARD_COLUMN` | empty | Part of your own column's status name (`/jira` "On my board"). |
+| `WORKBOT_JIRA_BOARD_COLUMN` | empty | Deprecated, unused (the `/jira` page was removed); still accepted. |
 | `WORKBOT_GH_ACCOUNTS` | empty | Your own gh accounts, comma-separated (alternate-account retry; their reviews are not feedback). |
 | `WORKBOT_GH_ALT_USER` | first of `WORKBOT_GH_ACCOUNTS` | Account named in the ship prompt for "Repository not found". |
 | `WORKBOT_GH_ORG` | empty | GitHub org of the work repos (prompt wording only). |
@@ -738,7 +719,7 @@ Other: `GH_PROMPT_DISABLED=1` is set for every `gh` call; `GH_TOKEN` is set per 
 | `MentionWatcher`: `SNOOZE_SECONDS` 3 h, `MAX_PER_PASS` 25 | | Mention cards. |
 | `learn`: `MAX_LINES` 40, `MAX_PROMPT_CHARS` 3000, `MAX_NEW` 4, `MIN_NEW_EVENTS` 12, `MATERIAL_CHARS` 14000 | | Lessons. |
 | `handoff`: `HISTORY_WANTED` 200, `WATCH_AFTER_TERMINAL` 3 days | | Slack post watch. |
-| `portal`: `MAX_BODY` 64 KiB, `REQ_TIMEOUT` 10 s, `JIRA_TTL` 90 s | | Portal limits. |
+| `portal`: `MAX_BODY` 64 KiB, `REQ_TIMEOUT` 10 s | | Portal limits. |
 | `jira.twg_json` timeout | 180 s | `twg` subprocess. |
 | `prs._gh` timeout | 90 s | `gh` subprocess. |
 | External names | | None are hard-coded: deploy dir, dev envs and components, GitHub accounts, Jira site/project/column and Slack names all come from the settings in 8.1 and the dev policy file. |

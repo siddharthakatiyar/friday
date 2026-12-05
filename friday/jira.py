@@ -290,10 +290,7 @@ async def set_status(key: str, status: str) -> str | None:
     return f"status {cur or '?'} -> {status}"
 
 
-# ── board view for the portal (read-only) ──
-
-_BOARD_FIELDS = "summary,status,labels,assignee,issuetype,priority,updated,created,resolution,resolutiondate,reporter"
-BOARD_JQL = config.JIRA_BOARD_JQL          # WORKBOT_JIRA_BOARD_JQL (default: WORKBOT_JIRA_PROJECT's tickets + yours)
+# ── ticket rows for the web UI's ticket drawer (read-only) ──
 
 
 def _person(u: Any) -> dict | None:
@@ -311,15 +308,6 @@ def _ticket_row(it: dict) -> dict:
         "resolved": bool(it.get("resolution")) or bool(it.get("resolutiondate")),
         "project": (it.get("project") or {}).get("key") or it["key"].split("-")[0],
     }
-
-
-async def board_snapshot() -> dict:
-    """Every ticket on the board (BOARD_JQL) plus anything assigned to the owner elsewhere, flagged `mine`."""
-    allq = _issues(await twg_json("jira", "workitem", "query", "--jql", BOARD_JQL, "--fields", _BOARD_FIELDS, "-n", "500"))
-    mineq = _issues(await twg_json("jira", "workitem", "query", "--jql", "assignee = currentUser()", "--fields", "summary", "-n", "500"))
-    mine = {i["key"] for i in mineq}
-    rows = [{**_ticket_row(i), "mine": i["key"] in mine} for i in allq]
-    return {"tickets": rows, "total": len(rows)}
 
 
 KEY_RE = re.compile(r"[A-Z][A-Z0-9_]+-\d+")
