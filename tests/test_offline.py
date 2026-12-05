@@ -4073,6 +4073,7 @@ async def test_handed_off_without_slack_post_means_all_steps_ran_and_none_failed
             _cfg.SLACK_PR_POST = old
 
 
+@test
 async def test_slackchat_assistant_thread_prompts_and_unmapped_thread_is_team():
     from friday import handoff
     from friday.chat import slackchat as sc
@@ -4096,6 +4097,7 @@ async def test_slackchat_assistant_thread_prompts_and_unmapped_thread_is_team():
     assert u["reply_to_message"]["message_id"] == sc.ts_to_id("1733150000.000100") and u["text"] == "hello"
 
 
+@test
 async def test_slackchat_sends_edits_and_feeds_updates_like_telegram():
     from friday import handoff
     from friday.chat import slackchat as sc
@@ -4153,6 +4155,7 @@ async def test_slackchat_sends_edits_and_feeds_updates_like_telegram():
             _c.CHAT = old_chat
 
 
+@test
 def test_testing_section_and_pick_notes():
     from friday import handoff
     t = "Summary\n\n## Testing\n- a\n- b\n### sub\nmore\n\n## Next\nz"
@@ -4432,6 +4435,7 @@ async def test_agent_done_cannot_close_task_with_prs_before_handoff():
         assert st == "done"                                   # no PRs: done as before
 
 
+@test
 def test_slack_pr_view_state_mapping():
     async def go(view):
         async def rd(args): return json.dumps(view)
@@ -4459,6 +4463,34 @@ def sio_bot(d):
     return b
 
 
+@test
+def test_slackio_channel_posts_are_mrkdwn_and_long_ones_are_split():
+    """A teammate reply mirrored into a channel thread was posted as raw markdown (**bold** showed literally) and cut at 3900."""
+    from friday import handoff
+    sent: list[dict] = []
+
+    async def fake(method, params=None, post=False):
+        sent.append({"method": method, **(params or {})})
+        return {"ok": True}
+    old = handoff.slack_call
+    handoff.slack_call = fake
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            b = sio_bot(d)
+            text = "**Two things** stand out, see [PR](https://github.com/o/r/pull/9).\n- a `**x**` <tag> & more"
+            asyncio.run(b.slackio.mirror({"channel": "C1", "thread_ts": "9.9"}, text))
+            assert len(sent) == 1 and sent[0]["method"] == "chat.postMessage" and sent[0]["thread_ts"] == "9.9"
+            assert sent[0]["text"] == "*Two things* stand out, see <https://github.com/o/r/pull/9|PR>.\n• a `**x**` &lt;tag&gt; &amp; more"
+            sent.clear()
+            long = "\n".join(f"line {i} " + "x" * 60 for i in range(200))           # ~13k chars: several posts, nothing lost
+            asyncio.run(b.slackio.post("C1", long, "9.9"))
+            assert len(sent) > 1 and all(len(m["text"]) <= 3000 and m["thread_ts"] == "9.9" for m in sent)
+            assert "\n".join(m["text"] for m in sent).count("line ") == 200
+    finally:
+        handoff.slack_call = old
+
+
+@test
 def test_slackio_event_filtering():
     from friday.chat import slackio
     ok = {"type": "message", "channel_type": "im", "user": "U1", "text": "hi", "channel": "D1", "ts": "1.1"}
