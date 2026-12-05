@@ -118,6 +118,60 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
 * **Cancel.** The existing `/stop` (and the teammate's stop tool) and Skip send the `cancel` action; the resulting `CANCELLED` event sets the
   task `interrupted`. If Orchid cannot be reached the thread says so and the task is not marked cancelled.
 
+## The event bridge: Slack, Jira and the dashboard update themselves (optional, off by default)
+
+With `[orchid.bridge] enabled = true` the follower does more than post one line per event, so the owner touches only **Start** and the **merge**:
+
+```toml
+[orchid.bridge]
+enabled = true
+thread = true                  # concise thread messages (default true once enabled)
+dashboard = true               # state, gates, cost, PR and the Orchid task id/revision on the portal (default true)
+jira = false                   # comment on (and optionally move) the ticket at the milestones below
+min_interval_seconds = 20      # progress messages (state, gates, artifacts) at most this often per task
+max_text = 400                 # cap on Orchid-supplied text in any one message or comment
+jira_attempts = 4              # a Jira write is tried this often, then dropped with a log line and a task note
+jira_retry_seconds = 60        # base wait between attempts, doubling
+start_status = ""              # optional Jira moves, one per milestone; empty = comment only. Use the names of YOUR board's columns
+pr_status = ""                 #   (the hand-off's `jira.review_status` is the natural choice for pr_status)
+blocked_status = ""
+done_status = ""               # "Orchid done" means the PR is ready for review, not merged: do not point this at your Done column
+```
+
+| Orchid event | Thread | Jira (when `jira = true`) | Dashboard |
+|---|---|---|---|
+| `state_changed` to `RUNNING` (first per revision) | progress line | **started**: comment, optional `start_status` | state |
+| `gate_result` | progress line | none (listed in the *done* comment) | gates |
+| `artifact`, `accepted`, other states, `pr_updated` | progress line | none | state |
+| `pr_opened` | milestone | **PR opened**: comment with the link, optional `pr_status` | PR link |
+| `blocked`, `approval_required`, `question`, state `BLOCKED`/`ESCALATED` | milestone | **blocked / needs the owner**: one comment per block, optional `blocked_status` | state |
+| `failed` | milestone | comment, optional `blocked_status` | state |
+| `done` | milestone | **done**: comment with summary, gates and cost, optional `done_status` | state |
+| `cost` | none | none | cost (running total) |
+
+* **Thread messages.** Progress is shown at most once per `min_interval_seconds` per task; what is held back is counted and the next message that gets
+  through says so (*+N earlier updates on the dashboard*). Milestones (PR opened, blocked, needs the owner, failed, done) are never held back. The
+  same text twice in a row is dropped. A task whose ticket key differs from its id (an ad-hoc task) gets the key in front of every message
+  (`ABC-7 · …`); a Jira task's own id is the key and the usual `— ABC-7` tag carries it. Messages go through the normal chat path (Slack: `to_mrkdwn`).
+* **Traceability.** The ticket key is in every thread message and every Jira comment (`ABC-7 (F.R.I.D.A.Y.): Orchid … (Orchid task ABC-7-r1, revision 1)`). The Orchid
+  task id and revision are recorded on the F.R.I.D.A.Y. task: an `orchid_bind` task event, the portal row, and `orchid:view:<task>` in kv.
+* **Cursor.** The follower's global cursor and sequence (`orchid:cursor`, `orchid:seq`, above) are reused, and each task also keeps its own last
+  handled sequence and the ids of the events it handled (`orchid:view:<task>`). An event the task already handled is dropped before it does anything, so a
+  restart, a re-poll, or even a lost global cursor repeats no message and no Jira write. The record is written before the side effects: a crash in
+  between can lose one message (the dashboard still has it) but never repeats one.
+* **Jira writes** go through a persisted outbox (`orchid:bridge:outbox`), one entry per event id and milestone, so a restart neither loses nor repeats
+  them. Each comment ends with a `[orchid:<event id>]` marker; a retry after an ambiguous failure (the write went through, the reply did not) looks for it
+  before commenting again. A move is only made when the ticket is not already in that status. The outbox runs in a background task: a slow or failing
+  Jira never delays event handling. Failures are logged and retried with doubling waits up to `jira_attempts`, then dropped with a task note. Tasks with no
+  Jira ticket (no key found) get no Jira update. The existing `twg` client is used (`add_comment`, and the new `set_status`); the hand-off's own PR comment
+  still works, and sees the bridge's PR link as already posted.
+* **Untrusted text.** Payload text (reasons, summaries, questions, gate names) is data: control characters removed, backticks and square brackets
+  neutralized (so no code span, markdown link or Jira `[~user]` mention survives), one line, capped at 600 and again at `max_text`; the chat adapter
+  escapes `<`, `>` and `&`, so a payload cannot produce `<!channel>`, `<@U…>` or a link in Slack. Only `https://` URLs from the `url` fields are shown.
+  The neutralizing also applies to the plain follower's messages.
+* **Off means unchanged.** With `enabled = false` (or no `[orchid.bridge]`) nothing in `orchid_bridge.py` is imported, no `orchid:view:*` record is written and
+  the follower behaves exactly as described above.
+
 ## Feedback: `revise`
 
 For a task Orchid owns, feedback is **never** turned into a local fix session. It is sent as `POST /v1/tasks/{id}/actions` `revise {feedback}`:
@@ -168,6 +222,6 @@ follow redirects. Contract documents are size-limited by Orchid (1 MiB bodies).
   instead of polling, per-principal tokens and TLS (all Orchid-side first).
 * Compiler follow-ups: pinning `base_sha` (needs a git lookup), per-ticket test selection (ContextOS impact), scope suggestions from ContextOS
   rather than only from paths in the ticket, and answering the card from the portal.
-* Jira comments and the dashboard's Orchid rows (the bridge writes task status, PRs and cost, which the existing portal already shows).
+* The event bridge is verified against the fake Orchid and a fake Jira only; the Jira status names are yours to configure and have not been tried on a real board. Slack thread messages are not edited in place (one new message per milestone), and held-back progress is summarized, not replayed.
 * `cost` events are assumed to carry a running total; check this when Orchid starts emitting them.
 * A live run against a real `orchidctl serve`: this change is verified against a fake server built from Orchid's contract examples only.

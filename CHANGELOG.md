@@ -19,11 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stay quiet; "thanks" / "stop" end it; non-owners only get the read-only answers, and only when clearly addressed). Needs the `message.channels`
   and `message.groups` events (added to docs/slack-app-manifest.yml; reinstall the app); without them it degrades to tags only.
 
-### Changed
-
-- A teammate reply to a Slack thread or channel message is posted in that thread only, no longer also in the owner's DM. If Slack refuses the post,
-  it falls back to the chat with a note.
-
+- Orchid event bridge (roadmap Phase 2, off by default, `[orchid.bridge]`, docs/ORCHID.md): Orchid's events update the task thread, Jira and the portal on their
+  own. Thread messages are concise, deduplicated and rate-limited (milestones always get through) and carry the ticket key; Jira gets one idempotent comment
+  (and an optional move to a configured status) for started, PR opened, blocked or needs the owner, failed and done, through a persisted outbox with bounded,
+  non-blocking retries and a marker that stops a retry from commenting twice; the portal shows state, gates, cost, PR link and the Orchid task id and revision
+  (also recorded as an `orchid_bind` task event). Each task keeps a durable cursor and event-id ledger on top of the follower's global cursor, so a restart or
+  a lost cursor repeats nothing. Event text is treated as untrusted data: capped, with backticks and brackets neutralized, and `<`, `>`, `&` escaped by the
+  chat path (no `<!channel>`, mention or link injection). New `jira.set_status`. With the bridge off nothing changes.
 - Orchid routing rules, ticket compiler and confirmation card (roadmap Phase 2, off by default, docs/ORCHID.md). `[orchid.routing]` with
   `[[orchid.routing.rules]]` (repo, ticket labels, Jira type, triage size, first match wins) replaces the plain `[orchid.repos]` allowlist as the router;
   without the table behaviour is unchanged, and an empty table routes nothing. `friday/executors/orchid_routing.py` is pure and tested, with an explicit owner
@@ -64,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unread-mentions digest also paginates its thread fetch and keeps the parent. Non-owner mentions are unchanged.
 
 ### Changed
+
+- A teammate reply to a Slack thread or channel message is posted in that thread only, no longer also in the owner's DM. If Slack refuses the post,
+  it falls back to the chat with a note.
 
 - One prompt-layer renderer (`friday/layers.py`, roadmap 7.5): L0 static, L1 repo, L2 task, L3 conversation, L4 volatile tail, always in
   that order, with tool definitions sorted and canonical JSON. The direct API calls build their requests through it (new optional

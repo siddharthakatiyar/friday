@@ -178,6 +178,24 @@ class OrchidRouting:
 
 
 @dataclass(frozen=True)
+class OrchidBridgeCfg:
+    """`[orchid.bridge]`: the event bridge (docs/ORCHID.md). Orchid's events update the task's thread, Jira and the dashboard on their own. Off by
+    default: with `enabled = false` the plain follower runs exactly as before. Every Jira status is optional; empty = a comment only, no move."""
+    enabled: bool = False
+    thread: bool = True                                   # concise, deduplicated, rate-limited thread messages (instead of one per event)
+    dashboard: bool = True                                # record state, gates, cost, PR and the Orchid task id/revision for the portal
+    jira: bool = False                                    # comment (and optionally move) the ticket on the milestones; writes are retried, never blocking
+    min_interval_seconds: int = 20                        # progress messages (state, gates, artifacts) at most this often per task
+    max_text: int = 400                                   # cap on Orchid-supplied text in any one message or comment
+    jira_attempts: int = 4                                # a Jira write is tried this many times, then dropped with a log line
+    jira_retry_seconds: int = 60                          # base wait between attempts (doubles each time)
+    start_status: str = ""                                # move the ticket here when Orchid starts work
+    pr_status: str = ""                                   # ... when the PR is opened
+    blocked_status: str = ""                              # ... when Orchid is blocked or needs the owner
+    done_status: str = ""                                 # ... when Orchid finishes (the PR still awaits review: not "Done")
+
+
+@dataclass(frozen=True)
 class Orchid:
     """`[orchid]`: the optional hand-off of tasks to Orchid's Execution API v1 (docs/ORCHID.md). Off by default.
 
@@ -192,6 +210,7 @@ class Orchid:
     usd: float = 0.0                                      # 0 = no dollar budget on the task
     repos: tuple[OrchidRepo, ...] = ()                    # the routing allowlist; empty = nothing goes to Orchid
     routing: OrchidRouting | None = None                  # None = the allowlist alone routes; a table = rules + a confirmation card
+    bridge: OrchidBridgeCfg = field(default_factory=OrchidBridgeCfg)
 
 
 @dataclass(frozen=True)
@@ -306,6 +325,18 @@ _FIELDS: tuple[_F, ...] = (
     _F(("orchid", "attempts"), "int", lo=1, hi=20),
     _F(("orchid", "wall_clock_seconds"), "int", lo=60, hi=604800),
     _F(("orchid", "usd"), "float", lo=0, hi=10000),
+    _F(("orchid", "bridge", "enabled"), "bool"),
+    _F(("orchid", "bridge", "thread"), "bool"),
+    _F(("orchid", "bridge", "dashboard"), "bool"),
+    _F(("orchid", "bridge", "jira"), "bool"),
+    _F(("orchid", "bridge", "min_interval_seconds"), "int", lo=0, hi=3600),
+    _F(("orchid", "bridge", "max_text"), "int", lo=40, hi=2000),
+    _F(("orchid", "bridge", "jira_attempts"), "int", lo=1, hi=10),
+    _F(("orchid", "bridge", "jira_retry_seconds"), "int", lo=1, hi=3600),
+    _F(("orchid", "bridge", "start_status"), "str"),
+    _F(("orchid", "bridge", "pr_status"), "str"),
+    _F(("orchid", "bridge", "blocked_status"), "str"),
+    _F(("orchid", "bridge", "done_status"), "str"),
     _F(("contextos", "promote_on_merge"), "bool"),
     _F(("contextos", "propose_lessons"), "bool"),
     _F(("contextos", "binary"), "str"),
@@ -513,8 +544,8 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
                 kw[fl.name] = orchid_repos
             elif sub == _ORCHID_ROUTING_KEY:
                 kw[fl.name] = orchid_routing
-            elif fl.type in ("Telegram", "Slack", "T3"):
-                kw[fl.name] = build({"Telegram": Telegram, "Slack": Slack, "T3": T3}[fl.type], sub)
+            elif fl.type in ("Telegram", "Slack", "T3", "OrchidBridgeCfg"):
+                kw[fl.name] = build({"Telegram": Telegram, "Slack": Slack, "T3": T3, "OrchidBridgeCfg": OrchidBridgeCfg}[fl.type], sub)
         return cls(**kw)
 
     chat = build(Chat, ("chat",))

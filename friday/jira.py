@@ -1,5 +1,6 @@
 """Jira access via the twg CLI. Read-only, except the owner-tapped hand-off: the PR comment (add_comment) and moving the ticket to review
-(move_for_review). The agent itself never writes to Jira."""
+(move_for_review), and the optional Orchid event bridge (`[orchid.bridge]`, off by default), which comments and moves the ticket through
+add_comment and set_status. The agent itself never writes to Jira."""
 from __future__ import annotations
 
 import asyncio
@@ -122,6 +123,15 @@ async def move_for_review(key: str, status: str, assignee: str) -> list[str]:
     if args:
         await twg_json("jira", "workitem", "update", "--id", key, *args)
     return did
+
+
+async def set_status(key: str, status: str) -> str | None:
+    """Move the ticket to `status` unless it is already there. Returns what it did, or None when nothing was needed."""
+    cur, _ = await review_state(key)
+    if cur.lower() == status.lower():
+        return None
+    await twg_json("jira", "workitem", "update", "--id", key, "--status", status)
+    return f"status {cur or '?'} -> {status}"
 
 
 # ── board view for the portal (read-only) ──
