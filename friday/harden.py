@@ -74,7 +74,7 @@ def tighten(root: Path | None = None, extra_files: tuple[Path, ...] = (), extra_
     for f in extra_files:
         if f.exists():
             _fix(f, 0o600, root, fixed)
-    for d in (root / "tmp", root / "tmp" / "inbox", config.OUTBOX_DIR, *extra_dirs):
+    for d in (root / "tmp", root / "tmp" / "inbox", root / "web", config.OUTBOX_DIR, *extra_dirs):     # web: the web chat's uploads
         if d.exists() and _inside(d, root):
             for dirpath, dirnames, filenames in os.walk(d, followlinks=False):
                 _fix(Path(dirpath), 0o700, root, fixed)

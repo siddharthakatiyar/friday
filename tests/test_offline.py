@@ -11988,16 +11988,17 @@ async def test_permissions_are_tightened_in_the_state_dir_only_and_new_files_sta
         root = Path(d).resolve() / "state"
         (root / "tmp" / "inbox").mkdir(parents=True)
         (root / "outbox").mkdir()
+        (root / "web" / "files").mkdir(parents=True)
         stranger = Path(outside) / "stranger.txt"
         stranger.write_text("not ours")
         os.chmod(stranger, 0o644)
         files = [root / n for n in ("workbot.db", "workbot.db-wal", "workbot.db-shm", "portal.token", "audit.jsonl")]
-        files += [root / "tmp" / "inbox" / "img.png", root / "outbox" / "shot.png"]
+        files += [root / "tmp" / "inbox" / "img.png", root / "outbox" / "shot.png", root / "web" / "files" / ("ab" * 16)]
         for f in files:
             f.write_text("x")
             os.chmod(f, 0o644)
         (root / "outbox" / "escape").symlink_to(stranger)                                   # a link must never be followed out of the state dir
-        for dd in (root, root / "tmp", root / "tmp" / "inbox", root / "outbox"):
+        for dd in (root, root / "tmp", root / "tmp" / "inbox", root / "outbox", root / "web", root / "web" / "files"):
             os.chmod(dd, 0o755)
         old = config.OUTBOX_DIR
         config.OUTBOX_DIR = root / "outbox"
@@ -12006,7 +12007,7 @@ async def test_permissions_are_tightened_in_the_state_dir_only_and_new_files_sta
             assert len(fixed) >= 10, fixed
             for f in files:
                 assert f.stat().st_mode & 0o777 == 0o600, f
-            for dd in (root, root / "tmp", root / "tmp" / "inbox", root / "outbox"):
+            for dd in (root, root / "tmp", root / "tmp" / "inbox", root / "outbox", root / "web", root / "web" / "files"):
                 assert dd.stat().st_mode & 0o777 == 0o700, dd
             assert stranger.stat().st_mode & 0o777 == 0o644                                     # outside the state dir: untouched
             assert _harden.tighten(root) == []                                                   # nothing left to fix
@@ -12629,6 +12630,13 @@ cases = {
     "api%5Fkey=": "api%5Fkey=" * (N // 10), "x=b\"": 'token=b"' * (N // 8), "password = \"\"\"": 'password = """' * (N // 14),
     "Cookie: Str": "\nCookie: Str" * (N // 12), "`token=`": "`token=`" * (N // 8), "a://b:c@": "a://b:c@" * (N // 8),
     "password: |\n": "password: |\n" * (N // 12), "(max_tokens=1)": "(max_tokens=1)" * (N // 14),
+    # round 5: a header in escaped text whose end is far away (or whose quote was never escaped the same way), already redacted
+    " \\'Authorization: Bearer sk-": (" \\'Authorization: Bearer " + "s" + "k-" + "a" * 24 + "\\'") * 18000,
+    " \\'Authorization: Token ghp_": (" \\'Authorization: Token " + "gh" + "p_" + "A" * 30 + "\\'") * 16666,
+    "\\\\\\nAuthorization: Token": ("\\\\\\nAuthorization: Token " + "gh" + "p_" + "A" * 30 + " ") * 16666,
+    " \\\\\\\"Authorization: Token": (" \\\\\\\"Authorization: Token " + "gh" + "p_" + "A" * 30 + "\\\\\\\"") * 15625,
+    " \\'Cookie: [redacted]": " \\'Cookie: [redacted]" * (N // 21), "\\\"Cookie: sid=1": "\\\"Cookie: sid=1" * (N // 14),
+    "--password x ": "--password x " * (N // 13), "redis://:": "redis://:" * (N // 9),
 }
 out = {}
 for name, text in cases.items():
@@ -12992,6 +13000,130 @@ def test_redaction_round4_leaks_are_redacted():
         if exact is not None:
             assert out == exact, (text, out)
         assert redact(out) == out, (text, out)                                  # idempotent
+
+
+# ───────────────────────── redaction, round 5: escaped header ends, DSNs, CLI flags, block scalars ─────────────────────────
+@test
+def test_redaction_round5_escaped_headers_end_at_their_own_quote_and_dsns_are_covered():
+    from friday.claudetrace import redact
+    h = _HEX40
+    cases = [   # (text, parts that must be gone, exact output)
+        ("'curl -H \\'Cookie: sid=abcdef123456\\' https://api.example.com/v1/users'", ["abcdef123456"],
+         "'curl -H \\'Cookie: [redacted]\\' https://api.example.com/v1/users'"),
+        ('{"outer": "{\\"cmd\\": \\"curl -H \\\\\\"Cookie: sid=abcdef123456\\\\\\" https://api.example.com\\", \\"ok\\": true}"}', ["abcdef123456"],
+         '{"outer": "{\\"cmd\\": \\"curl -H \\\\\\"Cookie: [redacted]\\\\\\" https://api.example.com\\", \\"ok\\": true}"}'),
+        (f"a\\\\\\nCookie: sid={h} \\nnext", [h], "a\\\\\\nCookie: [redacted] \\nnext"),                # \\ then an escaped line break
+        (f"x \\\\'Cookie: sid={h}\\\\' y", [h], "x \\\\'Cookie: [redacted]\\\\' y"),
+        (f'"curl -H \\"Cookie: sid={h}\\\\nX: 1\\" z"', [h], '"curl -H \\"Cookie: [redacted]\\\\nX: 1\\" z"'),  # a line break of that string
+        ("postgresql+asyncpg://user:s3cr3tpw@127.0.0.1:5432/app", ["s3cr3tpw"], "postgresql+asyncpg://user:[redacted]@127.0.0.1:5432/app"),
+        ("postgresql+psycopg2://admin:s3cr3tpw@db.internal:5432/prod", ["s3cr3tpw"], "postgresql+psycopg2://admin:[redacted]@db.internal:5432/prod"),
+        ("redis://:my_redis_pass@redis.local:6379/0", ["my_redis_pass"], "redis://:[redacted]@redis.local:6379/0"),
+        ("rediss://:s3cr3tpw@redis.internal:6379/0", ["s3cr3tpw"], "rediss://:[redacted]@redis.internal:6379/0"),
+        ("mysql --password hunter2hunter2 -h db", ["hunter2hunter2"], "mysql --password [redacted] -h db"),
+        ("cli --token 9f8e7d6c5b4a39281706 --verbose", ["9f8e7d6c5b4a39281706"], "cli --token [redacted] --verbose"),
+        ("cli --api-key 'my key value' x", ["my key value"], "cli --api-key '[redacted]' x"),
+        ("https://h.example/?api%5Fkey=abcdef123456?x=1", ["abcdef123456"], "https://h.example/?api%5Fkey=[redacted]?x=1"),
+        ("(see api%5Fkey=abcdef123456)", ["abcdef123456"], "(see api%5Fkey=[redacted])"),
+    ]
+    for text, gone, exact in cases:
+        out = redact(text)
+        for g in gone:
+            assert g not in out, (text, out, g)
+        assert out == exact, (text, out)
+        assert redact(out) == out, (text, out)
+    for plain in ("http://localhost:8080?login=alice@example.com", '{"api":"http://localhost:8080","email":"alice@example.com"}',
+                  "git push --token-file ~/.config/gh/token", "use --password to set it", "pass --token $TOKEN here", "--auth required",
+                  "run `--password` with care", "--no-password --verbose", "--token <your token>"):
+        assert redact(plain) == plain, (plain, redact(plain))
+    # a YAML block scalar longer than the quoted-value cap: replaced whole, so a second pass changes nothing
+    y = "password: |\n" + "".join(f"  line {i} of the secret value\n" for i in range(400)) + "next: 1"
+    once = redact(y)
+    assert once == "password: |\n  [redacted]\nnext: 1", once[:200]
+    assert redact(once) == once
+
+
+_REDACT_FUZZ_SCRIPT = r'''
+import json, random, sys, time
+from friday.claudetrace import redact
+cred = "Qx3" + "abcDEF" * 3 + "9z"
+shapes = ["Authorization: Bearer {v}", "Authorization: Token {v}", "Cookie: sid={v}; theme=dark", "Set-Cookie: a={v}", "password = {q}{v}{q}",
+          "token: {v}", "api_key={v}", "--password {v}", "secret: |\n  {v}\n", "https://u:{v}@h.example/x", "proxyAuthorization = {q}{v}{q}",
+          "DB_PASSWORD={v}", "client_secret := {q}{v}{q}"]
+pre = ["", " ", "\n", '"', "'", ' \\"', " \\'", " \\\\\\\"", "\\n", "\\\\\\n", "curl -H \"", "curl -H \\'", "-H '"]
+post = ["", " ", "\n", '"', "'", '\\"', "\\'", "\\\\\\\"", "\\n", " https://x.example/y", ", \"ok\": true}"]
+values = [cred, "[redacted]", "x", "Bearer [redacted]", "$TOKEN", "a" * 40]
+worst, slow, broken = 0.0, [], []
+for seed in range(int(sys.argv[1]) if len(sys.argv) > 1 else 24):
+    r = random.Random(seed)
+    unit = "".join(r.choice(pre) + r.choice(shapes).format(v=r.choice(values), q=r.choice(['"', "'", ""])) + r.choice(post)
+                   for _ in range(r.randint(1, 4)))
+    for _ in range(r.randint(0, 3)):                                   # 0-3 levels of JSON encoding
+        unit = json.dumps(unit)[1:-1]
+    doc = (unit * (250_000 // max(1, len(unit)) + 1))[:250_000]
+    for label, text in (("raw", doc), ("redacted", None)):
+        if text is None:
+            text = out
+        t = time.perf_counter()
+        out = redact(text)
+        dt = time.perf_counter() - t
+        worst = max(worst, dt)
+        if dt >= 0.25:
+            slow.append((seed, label, round(dt, 3), unit[:120]))
+    if redact(out) != out:
+        broken.append((seed, unit[:120]))
+print(json.dumps({"worst": worst, "slow": slow, "broken": broken}))
+'''
+
+
+@test
+def test_redaction_stays_fast_on_random_nested_escapes_headers_and_redacted_values():
+    # Any unbounded search shows up here: random header / assignment shapes, quoted, escaped 0-3 times, with credentials, already
+    # redacted values and placeholders, repeated to 250 KB; each pass (and the pass over its own output) must take under 0.25 s.
+    import subprocess
+    r = subprocess.run([sys.executable, "-c", _REDACT_FUZZ_SCRIPT, "24"], capture_output=True, text=True, timeout=300, check=False,
+                       cwd=str(Path(__file__).resolve().parent.parent))
+    assert r.returncode == 0, r.stderr[-2000:]
+    res = json.loads(r.stdout.strip().splitlines()[-1])
+    assert not res["slow"], res["slow"][:5]
+    assert not res["broken"], res["broken"][:5]
+    print(f"     redact 250 KB nested-escape fuzz worst case: {res['worst']:.3f}s")
+
+
+@test
+async def test_guard_redacts_button_labels_and_the_web_sidebar_redacts_open_questions():
+    from friday.chat.guard import Guarded
+    from friday.web import webui
+    got = {}
+
+    class Fake:
+        chat_id = 1
+        last_ok = 0.0
+
+        async def send_ids(self, text, buttons=None):
+            got["ids"] = buttons
+            return [1]
+
+        async def send(self, text, buttons=None):
+            got["send"] = buttons
+            return 1
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        g = Guarded(Fake(), "web")
+        await g.send("hi", [[(f"approve {_GH}", "ok:1"), ("no", "no:1")]])
+        await g.send_ids("hi", [[[f"use {_GH}", "x:2"]]])
+    assert got["send"] == [[("approve [redacted]", "ok:1"), ("no", "no:1")]], got
+    assert got["ids"] == [[["use [redacted]", "x:2"]]], got
+
+    class Done:
+        def done(self):
+            return False
+
+    class B:
+        ask_order = ["q1"]
+        ask_info = {"q1": ("T-1", f"paste the token {_GH}?")}
+        card_info = {"c1": ("T-2", "confirm", f"token={_GH}")}
+        pending = {"q1": Done(), "c1": Done()}
+    needs = webui._needs(B())
+    assert len(needs) == 2 and _GH not in json.dumps(needs), needs
 
 
 @test

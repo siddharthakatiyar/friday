@@ -103,14 +103,15 @@ def cli(argv: list[str]) -> int:
 # ───────────── task rows for the sidebar ─────────────
 
 def _needs(bot: Any) -> list[dict]:
+    """Open questions and cards for the sidebar; their text is redacted like everything else the page shows."""
     out = []
     for qid in bot.ask_order:
         if qid in bot.ask_info and qid in bot.pending and not bot.pending[qid].done():
             tid, text = bot.ask_info[qid]
-            out.append({"task": tid, "kind": "question", "text": short(text, 200)})
+            out.append({"task": tid, "kind": "question", "text": short(trace.redact(text or ""), 200)})
     for cid, (tid, kind, text) in bot.card_info.items():
         if cid in bot.pending and not bot.pending[cid].done():
-            out.append({"task": tid, "kind": kind or "card", "text": short(text, 200)})
+            out.append({"task": tid, "kind": kind or "card", "text": short(trace.redact(text or ""), 200)})
     return out
 
 

@@ -33,7 +33,9 @@ MAX_EVENTS = 400         # per request
 # one pattern of shape (b), then works with `str.find`, anchored `match` calls given an end bound, and short Python loops.
 # Every read that decides something is bounded: an unquoted value is read for at most _PEEK (300) characters, a quoted one
 # for at most _QUOTED_CAP (4096). Reading further happens only for text that is then redacted and skipped over (an unquoted
-# run longer than _PEEK is redacted whole), and scanning resumes after it, so the total work is O(n).
+# run longer than _PEEK is redacted whole; a YAML block scalar is replaced whole), and scanning resumes after it, so the
+# total work is O(n). A header line's end is first searched for within _QUOTED_CAP characters (beyond that the value is
+# redacted, so reading on to its end is paid once), and an already redacted header value is recognised before any search.
 # tests/test_offline.py times 1 MB pathological inputs in a subprocess.
 #
 # Which names hold secrets (`_kind`). A name is split into words on `_`, `.`, `-` and case changes (proxyAuthorization
@@ -56,9 +58,10 @@ MAX_EVENTS = 400         # per request
 #   1. Header lines. Authorization, Cookie and Set-Cookie followed by a colon at the start of a line (after indentation
 #      and the markers - > < * # |, as in YAML lists or `curl -v` output; also after an escaped \n in JSON-escaped text),
 #      or at the start of a quoted string (curl -H "Cookie: ...", also with escaped quotes), take the whole rest of that line
-#      or string as the value, before any code check: Cookie: ThemeMode=dark; PHPSESSID=... is redacted. An Authorization
-#      value keeps a known scheme word (Token, HMAC, Negotiate, ...): it becomes `Token [redacted]`. Left alone: a lone
-#      scheme word, a shell reference ($TOKEN, ${X}, $(cmd)) or an <angle placeholder>, and, at the start of a real line or
+#      or string as the value, before any code check: Cookie: ThemeMode=dark; PHPSESSID=... is redacted. In escaped text
+#      the header ends at the quote it opened with at the same escape level (\'...\', \\\"...\\\"), at a quote of an
+#      outer string, or at an escaped line break (an odd run of backslashes before n / r). An Authorization value keeps
+#      a known scheme word (Token, HMAC, Negotiate, ...): it becomes `Token [redacted]`. Left alone: a lone scheme word, a shell reference ($TOKEN, ${X}, $(cmd)) or an <angle placeholder>, and, at the start of a real line or
 #      in a Markdown code span, a Python annotation (`authorization: str | None = None`; then only its `= value` is judged).
 #   2. Quoted values, for any secret name: "...", '...', `...`, bash $'...', escaped \"...\" inside another string,
 #      Python literals with a b / r / u / f / rb / br / fr / rf prefix, and triple-quoted strings, are redacted when
@@ -89,7 +92,9 @@ MAX_EVENTS = 400         # per request
 #        are left alone;
 #      * a line that starts with a secret name and a colon (YAML) redacts the rest of the line when its first word passes
 #        the test above; a YAML block scalar (`password: |`) redacts its indented lines, and a value on the next, deeper
-#        indented line (`password:` then `  hunter2hunter2`) is judged like an unquoted value.
+#        indented line (`password:` then `  hunter2hunter2`) is judged like an unquoted value;
+#      * a secret --flag followed by a space (`--password <pw>`, `--token <tok>` with the value written out): the next argument is judged
+#        like a value anywhere else (quoted: 3+ characters; unquoted: only when it looks like a credential).
 #   4. Authorization / Cookie with a colon in the middle of a line (prose) are redacted only when the value looks like a
 #      credential: 16+ characters with letters and digits, or a scheme word then 8+ characters mixing letters and digits or
 #      upper and lower case. "Needs authorization: ask the owner" stays.
@@ -110,14 +115,15 @@ _TOKENS = [re.compile(p) for p in (
 # without spaces (token_type=bearer proxyAuthorization = "..."), so the key/value scanner still sees that name.
 _SCHEME_TOKENS = [re.compile(r"(?i)\bBearer[ \t]{1,16}([A-Za-z0-9._~+/-]{16,}+)(={0,2})"),
                   re.compile(r"(?i)\bBasic[ \t]{1,16}([A-Za-z0-9+/]{16,}+)(={0,2})")]
-# scheme://user:pw@host: starts only at the start of a scheme run (shape b). The userinfo has a colon and stops at
+# scheme://user:pw@host (also postgresql+asyncpg://, and redis://:pw@ with no user): starts only at the start of a scheme run
+# (shape b). The userinfo has a colon and stops at
 # whitespace, `/ ? #`, quotes, `,` and `;`, so an e-mail address later in a query or a JSON document is never part of it;
 # the password may hold `@` (it runs to the last `@` that is followed by a host character).
-_URL_AUTH = re.compile(r"(?<![A-Za-z0-9+.\-])([A-Za-z][A-Za-z0-9+.\-]{1,12}://[^\s/:@?#\"'`,;]{1,64}:)([^\s/?#\"'`,;]*)@(?=[A-Za-z0-9\[])")
+_URL_AUTH = re.compile(r"(?<![A-Za-z0-9+.\-])([A-Za-z][A-Za-z0-9+.\-]{1,24}://[^\s/:@?#\"'`,;]{0,64}:)([^\s/?#\"'`,;]*)@(?=[A-Za-z0-9\[])")
 _PEM_BEGIN = re.compile(r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
 _PEM_END = re.compile(r"-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
 # a query parameter whose name is written with percent-escapes (`api%5Fkey=`): shape (b), name bounded, value possessive
-_PCT_KEY = re.compile(r"(?<![A-Za-z0-9%_.\-])((?:[A-Za-z0-9_.\-]|%(?!3[DdAa])[0-9A-Fa-f]{2}){1,64}+)(=|%3[Dd])([^&\s#\"'`;,]{6,}+)")
+_PCT_KEY = re.compile(r"(?<![A-Za-z0-9%_.\-])((?:[A-Za-z0-9_.\-]|%(?!3[DdAa])[0-9A-Fa-f]{2}){1,64}+)(=|%3[Dd])([^&\s#?)\"'`;,]{6,}+)")
 
 _KC = r"A-Za-z0-9_.\-"                                                                                # characters of a key name
 _CAND = re.compile(rf"(?<![{_KC}])(?:[{_KC}]{{121,}}|[{_KC}]{{0,120}}?(?i:pass|pwd|secret|token|credential|key|cookie|session|auth)[{_KC}]*)")
@@ -127,7 +133,8 @@ _HWS = re.compile(r"[ \t]*")
 _WS_NL = re.compile(r"[ \t\r\n]*")
 _LEAD = re.compile(r"(?:[ \t>*#|<]|-(?=[ \t]))*")                                                     # indentation / list and quote markers
 _EOL = re.compile(r"[\r\n]")
-_ESC_EOL = re.compile(r"[\r\n]|(?<!\\)\\[nr\"]")                                                       # end of a header line inside escaped text
+_ESC_SCAN = re.compile(r"[\\\r\n\"'`]")                                                           # what can end a header line in escaped text
+_ESC_EOL = ('"', 1, 0)      # a header line after an escaped line break (JSON-escaped text): see _esc_stop
 # An unquoted value: no whitespace, quote, `,` or `;`; a backslash only as `\\` or before a character that is not an escaped line
 # break, tab or quote (`\n`, `\r`, `\t`, `\"`, `\'`), so in JSON-escaped text a value stops at its escaped line end. The three
 # branches start with different characters, so the repeat cannot backtrack.
@@ -394,22 +401,75 @@ def _quoted(text: str, n: int, i: int, q: tuple[str, str, str, int, bool, bool],
     return i, ve, f"{open_tok}[redacted]{close_tok}"
 
 
-def _rest(text: str, n: int, i: int, kind: int, end_rx: re.Pattern) -> tuple[int, int, str] | None:
-    """Header shape: the value is the rest of the line (or of the quoted string the header sits in)."""
-    m = end_rx.search(text, i)
-    e = m.start() if m else n
+def _depth(r: int) -> int:
+    """Nesting depth a run of `r` backslashes escapes the next character to: 0 none (r even), 1 `\\"`, 2 `\\\\\\"`, 3 seven."""
+    return (r ^ (r + 1)).bit_length() - 1
+
+
+def _esc_stop(text: str, i: int, limit: int, quotes: str, qdepth: int, nldepth: int, k: int = -1) -> int:
+    """End of a header line inside escaped text, searched only up to `limit`. The line ends at a raw line break, at a quote in
+    `quotes` escaped to `qdepth` or less (the string the header sits in, or one around it, closes), or at an escaped line break
+    (`\\n`, `\\\\\\n`: an odd run of backslashes is one escaped backslash pair short of `\\n`) whose backslash run has at most `nldepth`
+    trailing zero bits. A quote after exactly `k` backslashes (the run the header opened with) closes it, run and all.
+    Every backslash run is measured once and skipped, so the scan is linear in limit - i."""
+    p = i
+    while True:
+        m = _ESC_SCAN.search(text, p, limit)
+        if m is None:
+            return limit
+        j = m.start()
+        ch = text[j]
+        if ch in "\r\n":
+            return j
+        if ch != "\\":
+            if ch in quotes and qdepth >= 0:
+                return j
+            p = j + 1
+            continue
+        e = _BS.match(text, j, limit).end()
+        if e >= limit:
+            return limit
+        r, c = e - j, text[e]
+        if c in "nr" and ((r & -r).bit_length() - 1) <= nldepth:
+            return e - 1 - ((1 << ((r & -r).bit_length() - 1)) - 1)
+        if c in quotes and r == k:
+            return j
+        if c in quotes and _depth(r) <= qdepth:
+            return e - ((1 << _depth(r)) - 1)
+        p = e if c in "\r\n" else e + 1
+
+
+def _rest(text: str, n: int, i: int, kind: int, end: re.Pattern | tuple) -> tuple[int, int, str] | None:
+    """Header shape: the value is the rest of the line (or of the quoted string the header sits in). An already redacted value
+    (after an optional scheme word) is recognised before anything is searched. The end is looked for within _QUOTED_CAP
+    characters first; only a value that is certainly redacted (no end there) is read on to its end, and all of it is then
+    skipped, so no text is searched twice."""
+    s = i
+    sm = _SCHEME.match(text, i, min(n, i + 48)) if kind == AUTH else None
+    if sm and sm.group(1).lower() in _SCHEMES:
+        s = sm.end()                               # the scheme word stays
+    else:
+        sm = None
+    if text.startswith("[redacted]", s):
+        return None
+    def stop(lo: int, hi: int) -> int:
+        if isinstance(end, re.Pattern):
+            m = end.search(text, lo, hi)
+            return m.start() if m else hi
+        return _esc_stop(text, lo, hi, *end)
+    limit = min(n, i + _QUOTED_CAP)
+    e = stop(i, limit)
+    if e == limit < n:
+        e = stop(limit, n)      # no end within the cap: the value is redacted below, so reading on to its end is paid once
     while e > i and text[e - 1] in " \t":
         e -= 1
     if e - i < 6:
         return None
-    s = i
-    if kind == AUTH:
-        sm = _SCHEME.match(text, i, e)
-        if sm and sm.group(1).lower() in _SCHEMES:
-            s = sm.end()                           # the scheme word stays
-        elif e - i <= 64 and _lone_schemes(text[i:e]):
-            return None                            # scheme words alone: `Authorization: Bearer|Basic` in prose
-    if text.startswith("[redacted]", s) or _is_ref(text[s:e]):
+    if sm is not None and s >= e:
+        s = i
+    if kind == AUTH and s == i and e - i <= 64 and _lone_schemes(text[i:e]):
+        return None                                # scheme words alone: `Authorization: Bearer|Basic` in prose
+    if e - s <= _PEEK and _is_ref(text[s:e]):
         return None
     return s, e, "[redacted]"
 
@@ -458,12 +518,13 @@ def _annotated(text: str, n: int, e: int, kind: int, url: bool) -> tuple[int, in
 
 
 def _block(text: str, n: int, i: int, col: int) -> tuple[int, int, str] | None:
-    """A YAML block scalar (`password: |`): the following lines indented deeper than the key are the value."""
+    """A YAML block scalar (`password: |`): the following lines indented deeper than the key are the value. The block is walked
+    line by line to its end and replaced whole (no character cap), so a second pass finds nothing left: redact stays idempotent."""
     m = _EOL.search(text, i, min(n, i + 64))
     if m is None:
         return None
     start = p = m.end() + (1 if text.startswith("\r\n", m.start()) else 0)
-    limit = min(n, start + _QUOTED_CAP)
+    limit = n                                       # the whole indented block, however long: all of it is redacted and skipped
     end = start
     while p < limit:
         q = text.find("\n", p, limit)
@@ -481,7 +542,7 @@ def _block(text: str, n: int, i: int, col: int) -> tuple[int, int, str] | None:
     return start, end, f"{ind}[redacted]"
 
 
-def _value(text: str, n: int, i: int, kind: int, *, colon: bool, key_quoted: bool, header: bool, hdr_end: re.Pattern | None,
+def _value(text: str, n: int, i: int, kind: int, *, colon: bool, key_quoted: bool, header: bool, hdr_end: re.Pattern | tuple | None,
            url: bool, literal: bool, in_span: bool, ann: bool = True, col: int = 0) -> tuple[int, int, str] | None:
     """The value that starts at `i` (after the separator): (start, end, replacement) to redact, or None to leave it."""
     if i >= n or text.startswith("[redacted]", i):
@@ -631,6 +692,16 @@ def _scan(text: str) -> str:
         elif c == "%" and text[i + 1:i + 2] == "3" and text[i + 2:i + 3] in ("D", "d", "A", "a"):
             colon, url = text[i + 2] in "Aa", True
             i += 3
+        elif spaced and name.startswith("--") and kind != BARE and not key_quoted and c not in "\r\n-|&;<>":
+            # `mysql --password <pw>`, `cli --token <tok>`: the next argument, only when it reads like a credential
+            r = _value(text, n, i, kind, colon=False, key_quoted=False, header=False, hdr_end=None, url=False, literal=False,
+                       in_span=False, ann=False)
+            if r is not None:
+                vs, ve, rep = r
+                out.append(text[last:vs])
+                out.append(rep)
+                last = pos = ve
+            continue
         else:
             continue
         if kind == BARE and not (key_quoted or not colon):
@@ -657,7 +728,8 @@ def _scan(text: str) -> str:
             elif ks > 1 and text[ks - 1] in "\"'" and text[ks - 2] == "\\":
                 b = _bs_run_start(text, ks - 2)
                 if b == lead_end or (b > 0 and text[b - 1] in " \t([{,=:"):
-                    hdr_end = _ESC_EOL                  # the same inside JSON-escaped text: curl -H \"Cookie: ...\"
+                    d = _depth(ks - 1 - b)              # the same inside escaped text: curl -H \"Cookie: ...\", \'Cookie: ...\'
+                    hdr_end = (text[ks - 1], d, d, ks - 1 - b)      # ends at that quote (or an outer one), or a line break of that string
         if (key_quoted or header) and (i >= n or text[i] in "\r\n"):
             j = _WS_NL.match(text, i).end()         # `"Authorization":\n  "Token ..."`, YAML `password:\n  "..."`
             if j < n and (text[j] in _QUOTES or text[j] == "\\" or (header and j - (text.rfind("\n", 0, j) + 1) > ks - ls)):

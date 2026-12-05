@@ -1,6 +1,7 @@
 """One choke point for everything the bot says or sends to a chat: `registry.build` wraps every adapter in `Guarded`.
 
-  - text (send, send_ids, edit, captions) is passed through `claudetrace.redact` before the adapter sees it;
+  - text (send, send_ids, edit, captions, button labels) is passed through `claudetrace.redact` before the adapter sees it
+    (a button's callback data is left as is: the bot matches taps on it);
   - send_photo / send_file only read files from the outbox or the bot's inbox (friday/outbox.py), whatever the caller passes. The file is
     read once through a no-follow descriptor (hard links refused); the adapter is handed a private copy of exactly those bytes, and the
     audit record hashes the same bytes;
@@ -84,11 +85,11 @@ class Guarded:
 
     async def send_ids(self, text: str, buttons: Any = None) -> list[int]:
         with audit.in_adapter():
-            return await self._inner.send_ids(self._clean(text, "send"), buttons)
+            return await self._inner.send_ids(self._clean(text, "send"), _labels(buttons))
 
     async def send(self, text: str, buttons: Any = None) -> int | None:
         with audit.in_adapter():
-            return await self._inner.send(self._clean(text, "send"), buttons)
+            return await self._inner.send(self._clean(text, "send"), _labels(buttons))
 
     async def edit(self, message_id: int, text: str) -> None:
         with audit.in_adapter():
@@ -131,6 +132,21 @@ class Guarded:
 
     async def send_file(self, path: Path, caption: str = "") -> int | None:
         return await self._file("send_file", path, caption)
+
+
+def _labels(buttons: Any) -> Any:
+    """Button rows with each label redacted; the callback data (second item) is kept so taps still match."""
+    if not buttons:
+        return buttons
+    out = []
+    for row in buttons:
+        line = []
+        for b in row:
+            if isinstance(b, (tuple, list)) and len(b) >= 1 and isinstance(b[0], str):
+                b = type(b)([redact(b[0]), *b[1:]]) if isinstance(b, list) else (redact(b[0]), *b[1:])
+            line.append(b)
+        out.append(line)
+    return out
 
 
 def _safe_name(name: str) -> str:
