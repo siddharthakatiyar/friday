@@ -1,12 +1,12 @@
-"""The browser as the owner's chat (`chat.adapter = "web"`): the same small interface the bot uses on Telegram and Slack, so bot.py does not
+"""The browser as the owner's chat (`chat.adapter = "web"`): the same small interface the bot uses on Slack, so bot.py does not
 care which one it talks to. The UI itself is served by the portal (friday/web/webui.py), which authenticates every request and calls the
-`feed_*` methods below; this adapter turns them into Telegram-shaped updates (`message` / `callback_query`) that `Bot.poll` reads.
+`feed_*` methods below; this adapter turns them into the shared update shape (`message` / `callback_query`) that `Bot.poll` reads.
 
 Output goes into the SQLite chat log (db.chat_log) first, together with a row of its durable change log (db.chat_changes, counter `rev`), so
 the history and every change survive a reload or restart; then the change log is fanned out, in rev order, to the event hub that every open
 tab listens to. Message ids are ints (CHAT_ID_BASE + the log row), so msg_map, ask_msgs, edit and reply routing work unchanged.
 Files the owner attaches are saved under generated names in state/web/files and handed to the bot by an opaque token (`download_file`
-copies them into the inbox, where on_photo / on_document take over exactly as for Slack and Telegram)."""
+copies them into the inbox, where on_photo / on_document take over exactly as for Slack)."""
 from __future__ import annotations
 
 import asyncio
@@ -154,7 +154,7 @@ class WebChat:
             hub.publish(c["kind"], c["row"], rev=c["rev"])
             hub.published_rev = c["rev"]
 
-    # ── output (the Telegram interface) ──
+    # ── output (the shared chat interface) ──
     async def send_ids(self, text: str, buttons: list[list[tuple[str, str]]] | None = None) -> list[int]:
         text = text or "(empty)"
         parts = [text[i:i + CHAT_TEXT_MAX] for i in range(0, len(text), CHAT_TEXT_MAX)] or ["(empty)"]
@@ -226,7 +226,7 @@ class WebChat:
             dest.unlink(missing_ok=True)
             return None
 
-    # ── input: the portal feeds owner-authenticated requests, the bot polls them like Telegram updates ──
+    # ── input: the portal feeds owner-authenticated requests, the bot polls them like updates ──
     def _next(self) -> int:
         self.uid += 1
         return self.uid

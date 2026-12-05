@@ -1,4 +1,9 @@
-"""The chat surface the bot talks to. Telegram and Slack implement it; the bot only ever calls these members on `Bot.tg`.
+"""The chat surface the bot talks to. Slack and the web UI implement it; the bot only ever calls these members on `Bot.tg`.
+
+Note (historical): this protocol is still Telegram-shaped — `chat_id` is an integer and `updates` yields dicts with `message` /
+`callback_query` keys — because Telegram was the first adapter and `Bot.poll` still consumes that shape. Adapters whose platform
+pushes events (Slack, the browser) convert them into this shape before feeding them in. Do not rename or reshape `Bot.tg` or
+these members without also updating every adapter and `Bot.poll`.
 
 Ids are integers so `msg_map`, `ask_msgs` and `edit` work for every adapter (Slack maps its `ts` to an int).
 `updates` yields Telegram-shaped dicts (`message` / `callback_query`); an adapter whose platform pushes events converts them.

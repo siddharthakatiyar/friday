@@ -7,7 +7,7 @@ stay in `.env`. Where the file is looked for:
   * `FRIDAY_CONFIG=off`     never read a file (the offline tests use this)
   * unset                   `<checkout>/friday.toml` if it exists
 
-Without a file every value comes from the legacy `WORKBOT_*` variables (and `TELEGRAM_CHAT_ID`) exactly as before, and each
+Without a file every value comes from the legacy `WORKBOT_*` variables exactly as before, and each
 legacy variable that is set produces one deprecation note. With a file, a key it sets wins; a key it leaves out still falls
 back to its legacy variable (with the same note), so a move to `friday.toml` can be done one key at a time.
 
@@ -96,11 +96,6 @@ class Providers:
 
 
 @dataclass(frozen=True)
-class Telegram:
-    chat_id: int = 0                                      # the only chat id ever served
-
-
-@dataclass(frozen=True)
 class Slack:
     owner_id: str = ""
     owner_name: str = ""
@@ -124,8 +119,7 @@ class Web:
 
 @dataclass(frozen=True)
 class Chat:
-    adapter: str = "telegram"                             # a name in friday.chat.registry
-    telegram: Telegram = field(default_factory=Telegram)
+    adapter: str = "web"                                 # a name in friday.chat.registry
     slack: Slack = field(default_factory=Slack)
     web: Web = field(default_factory=Web)
 
@@ -297,7 +291,6 @@ _FIELDS: tuple[_F, ...] = (
     _F(("providers", "t3", "project_id"), "str"),
     _F(("providers", "t3", "routine_approvals"), "str", choices=("ask", "accept")),
     _F(("chat", "adapter"), "str", "WORKBOT_CHAT", lower=True),
-    _F(("chat", "telegram", "chat_id"), "int", "TELEGRAM_CHAT_ID"),
     _F(("chat", "slack", "owner_id"), "str", "WORKBOT_SLACK_OWNER"),
     _F(("chat", "slack", "owner_name"), "str", "WORKBOT_SLACK_OWNER_NAME", lower=True),
     _F(("chat", "slack", "reviewer_id"), "str", "WORKBOT_SLACK_REVIEWER"),
@@ -358,7 +351,7 @@ _ORCHID_ROUTING_KEY = ("orchid", "routing")
 _FREE_TABLES = (_DEV_POLICY_KEY, _ORCHID_REPOS_KEY, _ORCHID_ROUTING_KEY)
 
 # Variables that stay in the environment on purpose: secrets, and process wiring that is not policy.
-ENV_ONLY = ("ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "TELEGRAM_BOT_TOKEN", "WORKBOT_SLACK_BOT_TOKEN", "WORKBOT_SLACK_APP_TOKEN", "WORKBOT_ENV_FILE", "FRIDAY_CONFIG")
+ENV_ONLY = ("ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "WORKBOT_SLACK_BOT_TOKEN", "WORKBOT_SLACK_APP_TOKEN", "WORKBOT_ENV_FILE", "FRIDAY_CONFIG")
 
 
 # ───────────────────────────── validation of one value ─────────────────────────────
@@ -467,6 +460,8 @@ def _walk_unknown(data: dict, path: str = "") -> None:
                 visit(v, full)
             elif full not in known:
                 hint = " (secrets such as bot tokens belong in .env, not here)" if "token" in k.lower() else ""
+                if full == ("chat", "telegram"):
+                    hint = ' (Telegram was removed; set chat.adapter = "web" or "slack")'
                 where = f"[{_dotted(prefix)}]" if prefix else "top level"
                 raise SettingsError(f"unknown key {k!r} at {where}; allowed: {allowed_keys}{hint}")
             elif isinstance(v, dict):
@@ -551,15 +546,17 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
                 kw[fl.name] = orchid_repos
             elif sub == _ORCHID_ROUTING_KEY:
                 kw[fl.name] = orchid_routing
-            elif fl.type in ("Telegram", "Slack", "Web", "T3", "OrchidBridgeCfg"):
-                kw[fl.name] = build({"Telegram": Telegram, "Slack": Slack, "Web": Web, "T3": T3, "OrchidBridgeCfg": OrchidBridgeCfg}[fl.type], sub)
+            elif fl.type in ("Slack", "Web", "T3", "OrchidBridgeCfg"):
+                kw[fl.name] = build({"Slack": Slack, "Web": Web, "T3": T3, "OrchidBridgeCfg": OrchidBridgeCfg}[fl.type], sub)
         return cls(**kw)
 
     chat = build(Chat, ("chat",))
+    if chat.adapter == "telegram":
+        raise SettingsError(f"{path or 'environment'}: chat.adapter = \"telegram\" — Telegram was removed; use \"web\" (the browser UI) or \"slack\"")
     if path is None and chat.adapter not in chat_registry.names():
-        # Today any WORKBOT_CHAT other than "slack" runs Telegram; keep that, but say so.
-        notes.append(f"WORKBOT_CHAT={chat.adapter!r} is not a known chat adapter {chat_registry.names()}; using 'telegram'")
-        chat = Chat(adapter="telegram", telegram=chat.telegram, slack=chat.slack, web=chat.web)
+        # Telegram was the old default for any unknown WORKBOT_CHAT; the new default is the web UI. Keep the fallback, but say so.
+        notes.append(f"WORKBOT_CHAT={chat.adapter!r} is not a known chat adapter {chat_registry.names()}; using 'web'")
+        chat = Chat(adapter="web", slack=chat.slack, web=chat.web)
     elif chat.adapter not in chat_registry.names():
         raise SettingsError(f"{path}: chat.adapter must be one of {list(chat_registry.names())}, got {chat.adapter!r}")
     s = Settings(owner=build(Owner, ("owner",)), workspace=build(Workspace, ("workspace",)), dev=build(Dev, ("dev",)),

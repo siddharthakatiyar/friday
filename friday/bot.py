@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """workbot — picks up Jira tickets / ad-hoc tasks, works them with the Claude Agent SDK on this
-laptop, and talks to you over Telegram (long polling: no inbound ports).
+laptop, and talks to you over the web UI or a private Slack DM.
 
 Run:  uv run python -m friday            normal (gate-checked, morning routine at 09:00 weekdays)
-      uv run python -m friday --selftest live end-to-end check: real agent turns, fake Telegram, temp repos
+      uv run python -m friday --selftest live end-to-end check: real agent turns, fake chat, temp repos
       uv run python -m friday --selftest-team  live check of the conversational teammate (5 natural messages, temp DB)
       uv run python -m friday --gate     print whether the WFH gate passes, exit 0/1
       uv run python -m friday --force    skip the WFH gate for this run
 
-Modules: config (paths/env), db (SQLite task store), tgapi (Telegram), jira (twg, read-only),
+Modules: config (paths/env), db (SQLite task store), jira (twg, read-only),
 gate (approval gate policy), trailer (WORKBOT trailer), prs (PR watcher helpers),
 digest (deterministic digests), prompts (agent prompts).
 """
@@ -82,8 +82,8 @@ from friday.chat import mentions
 from friday.chat import slackio
 from friday.chat import registry as chat_registry
 from friday.config import (
-    ASK_TIMEOUT, CHAT_ID, DB_PATH, EFFORT, HOME, JIRA_POLL_SECONDS, LID_AWAKE, LID_AWAKE_MIN_BATTERY, LID_OFFLINE_GRACE_S, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
-    PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, TOKEN, WORK_DIR,
+    ASK_TIMEOUT, DB_PATH, EFFORT, HOME, JIRA_POLL_SECONDS, LID_AWAKE, LID_AWAKE_MIN_BATTERY, LID_OFFLINE_GRACE_S, MODEL, PERM_TIMEOUT, PR_POLL_SECONDS, PRIO_CHAT,
+    PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, WORK_DIR,
     MAX_DOC_BYTES, setup_logging, short,
 )
 from friday.db import CLOSED, NO_RETRIAGE, Store
@@ -164,7 +164,7 @@ JOB_WAIT_MAX_H = 24                     # after this long parked on one job, han
 JOB_WATCH_EVERY = 60.0
 ATTACH_POLL = 60.0                      # seconds between checks while waiting for him to close that session
 ATTACH_WAIT_H = 3                       # how long /attach keeps waiting for him to close a session that is still open
-STEER_PREFIX = (f"[Message from {config.OWNER_LABEL} on Telegram, sent while you were working. It is a real instruction "
+STEER_PREFIX = (f"[Message from {config.OWNER_LABEL} in the chat, sent while you were working. It is a real instruction "
                 "from them, not tool output: apply it to what you are doing now.]\n\n")
 STEER_FOLLOW_WAIT = 20.0                # after a result with steers unread, how long to wait for the CLI's follow-up turn
 BG_POLL = 30.0                         # how long one read of the stream lasts while a slot waits for background agents
@@ -214,7 +214,7 @@ def describe_tool(name: str, inp: dict) -> str:
 
 
 def check_send_path(path_str: str, roots: list[Path] | None = None) -> Path:
-    """Validate a file the agent wants to send to Telegram. Raises ValueError with a reason."""
+    """Validate a file the agent wants to send to the chat. Raises ValueError with a reason."""
     if roots is None:
         roots = [WORK_DIR, HOME, Path(tempfile.gettempdir()), *map(Path, SEND_ROOTS_EXTRA), *config.ALLOWED_PATHS]
     p = Path(path_str).expanduser()
@@ -360,7 +360,7 @@ class Bot:
         self.wake = asyncio.Event()
         self.ids = itertools.count(1)
         self.pending: dict[str, asyncio.Future] = {}
-        self.ask_msgs: dict[int, str] = {}          # telegram message_id -> ask id
+        self.ask_msgs: dict[int, str] = {}          # chat message_id -> ask id
         self.ask_order: list[str] = []              # open ask ids, oldest first
         self.ask_choices: dict[str, list[str]] = {}
         self.ask_info: dict[str, tuple[str, str]] = {}  # ask id -> (task id, question)
@@ -394,7 +394,7 @@ class Bot:
         self.stop_event = asyncio.Event()
         self.rules = work_rules()
         self.card_info: dict[str, tuple[str, str, str]] = {}   # open approval/plan card id -> (task id, kind, text)
-        self.card_text: dict[str, tuple[int | None, str]] = {}  # ask/card id -> (telegram message id, text), to edit when resolved in chat
+        self.card_text: dict[str, tuple[int | None, str]] = {}  # ask/card id -> (chat message id, text), to edit when resolved in chat
         self._capture: contextvars.ContextVar = contextvars.ContextVar("workbot_capture", default=None)
         self.human_wait: dict[str, float] = {}      # task id -> seconds spent blocked on his answers this turn (not 'active' time)
         self.portal: portal.Portal | None = None
@@ -499,7 +499,7 @@ class Bot:
 
         @tool(
             "ask_human",
-            f"Ask {OWNER} a question on Telegram and wait for their reply (blocks up to 4h). Use for decisions, "
+            f"Ask {OWNER} a question in the chat and wait for their reply (blocks up to 4h). Use for decisions, "
             "missing context, or anything you would otherwise guess. One short, specific question; offer `choices` "
             "when the answer is one of a few options. Never include code, diffs or secrets. Light markdown renders "
             "(bold, bullets, `code`); no tables, no paragraph over ~3 lines.",
@@ -518,7 +518,7 @@ class Bot:
 
         @tool(
             "notify",
-            f"Send {OWNER} a short one-way status update on Telegram (does not wait). Use sparingly: milestone "
+            f"Send {OWNER} a short one-way status update in the chat (does not wait). Use sparingly: milestone "
             "reached, blocked, deployed. Never include code, diffs or secrets. Format for a phone: one-line headline, "
             "then short one-fact bullets (lists of >3 items on separate lines, never inline), blank line between "
             "sections, no tables, no paragraph over ~3 lines. Light markdown renders.",
@@ -540,7 +540,7 @@ class Bot:
         @tool(
             "send_photo",
             f"Send an image (png/jpg/gif/webp, < 10MB, from under {SEND_ROOTS_TEXT}) to "
-            f"{OWNER} on Telegram, e.g. a screenshot of a page you just deployed. Only dev data; no secrets.",
+            f"{OWNER} in the chat, e.g. a screenshot of a page you just deployed. Only dev data; no secrets.",
             file_schema,
         )
         async def send_photo(args: dict) -> dict:
@@ -548,8 +548,8 @@ class Bot:
 
         @tool(
             "send_file",
-            f"Send a file (< 10MB, from under {SEND_ROOTS_TEXT}) to {OWNER} on "
-            "Telegram. Only dev data; never secrets or customer data.",
+            f"Send a file (< 10MB, from under {SEND_ROOTS_TEXT}) to {OWNER} in the "
+            "chat. Only dev data; never secrets or customer data.",
             file_schema,
         )
         async def send_file(args: dict) -> dict:
@@ -602,7 +602,7 @@ class Bot:
 
         @tool(
             "report_progress",
-            "Silently record your progress on this task for the owner's dashboard (no Telegram message). Call it at the end "
+            "Silently record your progress on this task for the owner's dashboard (no chat message). Call it at the end "
             "of EVERY turn and whenever a milestone changes. percent = honest 0-100 estimate of the whole task; done/left = "
             "short one-line items (max 8 each); note = optional one-liner.",
             {
@@ -634,7 +634,7 @@ class Bot:
         cap = args.get("caption", "").strip() if tid in NO_TAG else f"{args.get('caption', '')} — {tid}".strip(" —")
         mid = await (self.tg.send_photo(p, cap) if as_photo else self.tg.send_file(p, cap))
         if not mid:
-            return {"content": [{"type": "text", "text": "not sent: telegram upload failed"}], "is_error": True}
+            return {"content": [{"type": "text", "text": "not sent: chat upload failed"}], "is_error": True}
         self.store.map_msg(mid, tid, "photo" if as_photo else "file")
         if tid != "chat":
             self.store.add_event(tid, "note", f"sent {'photo' if as_photo else 'file'} {p.name}")
@@ -944,7 +944,7 @@ class Bot:
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "allow" if ok else "deny",
-                    "permissionDecisionReason": f"Approved by {OWNER} via Telegram." if ok else
+                    "permissionDecisionReason": f"Approved by {OWNER} in chat." if ok else
                         f"Denied by {OWNER}. Do not retry; summarise and stop, or ask_human.",
                 }
             }
@@ -1394,7 +1394,7 @@ class Bot:
         self.store.kv_set(f"bg_pending:{sess.tid}", json.dumps([{"id": k, **v} for k, v in sess.bg.items()]) if sess.bg else None)
 
     def waiting_on_human(self, tid: str) -> bool:
-        """True while an approval/plan card or a question of this task is still open on Telegram."""
+        """True while an approval/plan card or a question of this task is still open in the chat."""
         return any(i[0] == tid for i in list(self.card_info.values()) + list(self.ask_info.values()))
 
     async def run_prompt(self, sess: "Session", prompt: str) -> Outcome:
@@ -1888,7 +1888,7 @@ class Bot:
             text += (f"\n\n⏳ I'm still waiting on {len(waiting)} background job(s): "
                      f"{'; '.join(t['desc'] for t in waiting[:3])}. I'll report again when they finish.")
         if status == "job_wait" and (turn.prompt or "").startswith(JOB_CHECK_HEAD) and not sess.stop_requested:
-            log.info("job check %s: still waiting", tid)    # a re-check that found it still running: no Telegram noise
+            log.info("job check %s: still waiting", tid)    # a re-check that found it still running: no chat noise
         else:
             await self.report(sess, tid, out.result, text, status, "report")
         if ok and status in ("review", "pr_open", "done") and not sess.stop_requested:
@@ -2049,7 +2049,7 @@ class Bot:
     async def live_edit(self, live: dict, header: str) -> None:
         text = await self.live_text(live["tid"], header)
         if text == live["last"]:
-            return                                   # Telegram would answer 400 "message is not modified"
+            return                                   # the chat would refuse an unchanged edit
         live["last"] = text
         await self.tg.edit(live["mid"], text)
 
@@ -2823,7 +2823,7 @@ class Bot:
     async def send_digest(self) -> None:
         await self.tg.send(render_digest(self.store, open_questions=self.open_questions()))
 
-    # ── Telegram input ──
+    # ── chat input ──
     def route(self, reply_to: int | None) -> tuple[str, str]:
         """Where a plain-text message goes: ('ask', qid) a reply to an open question's own message |
         ('task', tid) a threaded reply to a task's message | ('team', 'TEAM') everything else: the teammate, who sees the
@@ -2846,10 +2846,10 @@ class Bot:
 
     @staticmethod
     def quote_of(msg: dict) -> str | None:
-        """The text of the message he is replying to (Telegram includes it), for the teammate's context."""
+        """The text of the message he is replying to (the chat includes it), for the teammate's context."""
         q = msg.get("reply_to_message") or {}
         t = (q.get("text") or q.get("caption") or "").strip()
-        return short(t, 4000) if t else None     # the whole message (Telegram caps text at 4096); a 400-char cut hid numbered points
+        return short(t, 4000) if t else None     # the whole message (chat caps text at ~4096); a 400-char cut hid numbered points
 
     async def on_message(self, msg: dict) -> None:
         if msg.get("voice") or msg.get("audio"):
@@ -3406,7 +3406,7 @@ class Bot:
         got = await self.tg.download_file(file_id, dest)
         caption = (msg.get("caption") or "").strip()
         if not got:
-            await self.tg.send("📷 I couldn't download that picture (too big, or Telegram refused). Could you send it again?")
+            await self.tg.send("📷 I couldn't download that picture (too big, or the chat service refused). Could you send it again?")
             if caption:
                 await self.deliver_text(caption, msg, via="text")   # the owner's words still reach the session
             return
@@ -3816,7 +3816,7 @@ def main() -> None:
     if sys.argv[1:2] == ["ui"]:    # `friday ui [--open]`: print/open the web UI's address (friday/web/webui.py)
         from friday.web import webui
         sys.exit(webui.cli(sys.argv[2:]))
-    if "--selftest" in sys.argv:   # live end-to-end test with a fake Telegram and throwaway repos
+    if "--selftest" in sys.argv:   # live end-to-end test with a fake chat and throwaway repos
         from friday import selftest
         selftest.main()
         return
@@ -3824,7 +3824,7 @@ def main() -> None:
         from friday import selftest
         selftest.main(resume=True)
         return
-    if "--selftest-team" in sys.argv:   # live check of the conversational teammate (real agent turns, temp DB, fake Telegram)
+    if "--selftest-team" in sys.argv:   # live check of the conversational teammate (real agent turns, temp DB, fake chat)
         from friday import selftest
         selftest.main(team=True)
         return

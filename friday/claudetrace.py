@@ -19,7 +19,7 @@ _SECRETS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"sk-[A-Za-z0-9_-]{20,}"), re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),          # JWT
-    re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"),                                      # Telegram bot token
+    re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"),                                      # bot token (Telegram-style; kept for legacy logs)
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S),
 ]
 _ASSIGN = re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)(\"?\s*[:=]\s*\"?)(?:Bearer\s+)?[^\s\"',;]{6,}")
@@ -128,7 +128,7 @@ ICON = {"say": "💬", "think": "🧠", "tool": "🔧", "result": "↳", "you": 
 
 
 def render_text(events: list[dict], width: int = 300) -> str:
-    """Compact plain text for Telegram: one line per event."""
+    """Compact plain text for chat: one line per event."""
     lines = []
     for e in events:
         txt = " ".join((e["text"] or "").split())

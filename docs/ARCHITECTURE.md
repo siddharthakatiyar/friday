@@ -11,15 +11,15 @@ Contents: 1 Overview and diagram, 2 Modules, 3 Data model, 4 Task lifecycle, 5 S
 
 ## 1. Overview
 
-F.R.I.D.A.Y. is one long-running asyncio process (`friday/bot.py`, invoked as `python -m friday` by launchd as `com.workbot` through `scripts/run.sh`, with a root `run.sh` compatibility shim) on the owner's Mac. It reads Jira tickets read-only through the `twg` CLI, keeps tasks in SQLite, and runs one Claude Agent SDK session per active task (each with its own git worktree, created by the agent itself through the workspace `new-task` skill). Task agents build, deploy to the dev hosts through `deploy-scripts`, smoke-test, and open DRAFT PRs. A separate, read-only conversational "teammate" session handles all free-form chat. The owner talks to the bot in a private Slack DM (`WORKBOT_CHAT=slack`) or in Telegram (the default). A local web portal on `127.0.0.1:47821` shows tasks, progress, Jira board and live transcripts. Nothing is ever posted publicly as the owner: anything outward-facing is behind a narrow approval gate, and the bot itself only writes to Jira (a PR-link comment) and GitHub (`gh pr ready`) during an owner-tapped hand-off.
+F.R.I.D.A.Y. is one long-running asyncio process (`friday/bot.py`, invoked as `python -m friday` by launchd as `com.workbot` through `scripts/run.sh`, with a root `run.sh` compatibility shim) on the owner's Mac. It reads Jira tickets read-only through the `twg` CLI, keeps tasks in SQLite, and runs one Claude Agent SDK session per active task (each with its own git worktree, created by the agent itself through the workspace `new-task` skill). Task agents build, deploy to the dev hosts through `deploy-scripts`, smoke-test, and open DRAFT PRs. A separate, read-only conversational "teammate" session handles all free-form chat. The owner talks to the bot in the browser web UI (`WORKBOT_CHAT=web`, the default) or in a private Slack DM (`WORKBOT_CHAT=slack`). A local web portal on `127.0.0.1:47821` shows tasks, progress, Jira board and live transcripts. Nothing is ever posted publicly as the owner: anything outward-facing is behind a narrow approval gate, and the bot itself only writes to Jira (a PR-link comment) and GitHub (`gh pr ready`) during an owner-tapped hand-off.
 
 ### 1.1 Process diagram
 
 ```
- Slack DM / mention / /workbot / buttons          Telegram long poll (WORKBOT_CHAT=telegram)
-        | Socket Mode (slackio.SlackIO)                    | tgapi.Telegram.updates()
-        v owner check (fail-closed)                        v chat-id allowlist (bot.poll)
-   slackchat.SlackChat.q  --- Telegram-shaped updates --->  Bot.poll()  (self.tg is SlackChat or Telegram)
+ Slack DM / mention / /workbot / buttons          Web UI (WORKBOT_CHAT=web, default)
+        | Socket Mode (slackio.SlackIO)                    | portal feeds webchat.WebChat
+        v owner check (fail-closed)                        v owner-authenticated (loopback, no login)
+   slackchat.SlackChat.q  --- shared update shape --->  Bot.poll()  (self.tg is SlackChat or WebChat)
                                                               |
                           callback_query -> Bot.on_callback   |   message -> Bot.on_message
                                                               |        |-- "/cmd" -> Bot.on_command
@@ -50,8 +50,8 @@ F.R.I.D.A.Y. is one long-running asyncio process (`friday/bot.py`, invoked as `p
 
 ### 1.2 Inbound message path (concrete)
 
-1. Telegram: `Bot.poll()` long-polls `tg.updates(offset)`; messages and button taps are dropped unless both `chat.id` and `from.id` equal `tg.chat_id` (`TELEGRAM_CHAT_ID`).
-2. Slack: `SlackIO.run()` holds the Socket Mode websocket, acks each envelope first, then `bot.spawn(handle(env))`. `handle` verifies the sender is the owner and calls `SlackChat.feed_message / feed_action / feed_text`, which enqueue Telegram-shaped dicts on `SlackChat.q`; `Bot.poll()` drains them through `SlackChat.updates()`.
+1. Web UI: the portal authenticates the owner (loopback, no login) and calls `WebChat.feed_text / feed_file / feed_click`, which enqueue the shared update shape on `WebChat.q`; `Bot.poll()` drains them through `WebChat.updates()`.
+2. Slack: `SlackIO.run()` holds the Socket Mode websocket, acks each envelope first, then `bot.spawn(handle(env))`. `handle` verifies the sender is the owner and calls `SlackChat.feed_message / feed_action / feed_text`, which enqueue the shared update shape on `SlackChat.q`; `Bot.poll()` drains them through `SlackChat.updates()`.
 3. `on_message`: voice/audio is refused; photo or `image/*` document goes to `on_photo`; text starting with `/` goes to `on_command`; other text goes to `deliver_text`.
 4. `route(reply_to)`: a reply to an open question's own message resolves that question; a reply to a message mapped in `msg_map` goes to that task (`queue_chat`) unless the mapping kind is `approval` or the task id is a pseudo id (`TEAM`, `chat`), in which case it goes to the teammate; everything else goes to the teammate. `/focus` no longer redirects plain text.
 5. The teammate (`Teammate.submit`) batches pending messages, injects a fresh `<workbot_state>` snapshot, runs one turn, and sends its reply (`Teammate.send`, mapped in `msg_map` as task `TEAM`, kind `team`). It steers tasks only through the `team` MCP tools, which call existing `Bot` methods.
@@ -64,7 +64,7 @@ Task agent turn ends with a summary plus a `WORKBOT:` trailer. `record_outcome` 
 
 ## 2. Module reference
 
-Line counts are from `wc -l`. "Called by" lists the main callers; `bot` means `Bot` in `friday/bot.py`. All Python modules live in the `friday/` package, with `friday/chat/` (Telegram/Slack I/O), `friday/safety/` (hooks, policy, targets, guards) and `friday/web/` (local portal and HTML assets).
+Line counts are from `wc -l`. "Called by" lists the main callers; `bot` means `Bot` in `friday/bot.py`. All Python modules live in the `friday/` package, with `friday/chat/` (Slack/web I/O), `friday/safety/` (hooks, policy, targets, guards) and `friday/web/` (local portal and HTML assets).
 
 ### 2.1 `friday/bot.py` (3675 lines): bot, scheduler, safety hook, commands
 
@@ -78,7 +78,7 @@ Imports every other module. Key pieces:
 | `Turn` (dataclass) | `task_id, kind (work/ship/fix/chat), prompt, priority, seq, not_before, queued_at`. |
 | `Outcome` | `result (ResultMessage|None), text, saw_output`. |
 | `Session` | One running task's agent session; owns its `ClaudeSDKClient`. Fields include `kind`, `turn`, `busy`, `stop_requested`, `bg` (background jobs the CLI reported), `bg_waiting`, `steers`, `dead_notes`, `epoch` (which Claude login it connected with), `cost_seen`, `cost_fresh`, `pr_create_ids`, `last_activity`, `mcp` (the `workbot` MCP server). Callbacks (`gate_hook`, `can_use_tool`, MCP tools) are bound to the session's task id. |
-| `Bot` | Everything else. Constructor builds `self.tg = SlackChat(self)` if `config.CHAT == "slack"` else `Telegram(TOKEN, CHAT_ID)` (the attribute is still called `tg`), the `Store`, `Learner`, `MentionWatcher`, `SlackIO`, `Teammate`. |
+| `Bot` | Everything else. Constructor builds `self.tg` via `friday.chat.registry.build(config.CHAT, self)` (the attribute is still called `tg`), the `Store`, `Learner`, `MentionWatcher`, `SlackIO`, `Teammate`. |
 | `compute_quit_at`, `morning_due`, `digest_due` | Pure schedule helpers (tested). |
 | `main()` | Flags `--selftest`, `--selftest-resume`, `--selftest-team`, `--gate`, `--force`; WFH gate; `flock` on `state/workbot.lock` (second instance exits); `asyncio.run(Bot(force).run())`. Not at home and `ALWAYS_ON`: sleeps 60 s and exits 3 so launchd `KeepAlive` retries. |
 
@@ -101,7 +101,7 @@ Imports every other module. Key pieces:
 
 ### 2.2 `friday/config.py` and `friday/settings.py`
 
-`friday/settings.py` is the policy schema: frozen dataclasses (`Owner`, `Workspace`, `Dev`, `Runtime`, `Providers`, `Chat` with `Telegram` and `Slack`, `Jira`, `Github`) and `load_settings(environ, home)`. It reads `friday.toml` (`FRIDAY_CONFIG=<path>`, `off`, or `<repo>/friday.toml`), rejects unknown keys and wrong types with the key named (`SettingsError`), and for every key the file leaves out falls back to the legacy `WORKBOT_*` variable (same parsing as before). Each legacy variable that is set adds one entry to `Settings.notes`; `config.setup_logging()` logs them once. Secrets (`TELEGRAM_BOT_TOKEN`, the two Slack tokens) are not part of it. A broken file makes importing `config` exit with "refusing to start" (so `deploy_guard.py` denies too). The field table `_FIELDS` is the single list of keys, their types, ranges and legacy variables.
+`friday/settings.py` is the policy schema: frozen dataclasses (`Owner`, `Workspace`, `Dev`, `Runtime`, `Providers`, `Chat` with `Slack` and `Web`, `Jira`, `Github`) and `load_settings(environ, home)`. It reads `friday.toml` (`FRIDAY_CONFIG=<path>`, `off`, or `<repo>/friday.toml`), rejects unknown keys and wrong types with the key named (`SettingsError`), and for every key the file leaves out falls back to the legacy `WORKBOT_*` variable (same parsing as before). Each legacy variable that is set adds one entry to `Settings.notes`; `config.setup_logging()` logs them once. Secrets (the two Slack tokens) are not part of it. A broken file makes importing `config` exit with "refusing to start" (so `deploy_guard.py` denies too). The field table `_FIELDS` is the single list of keys, their types, ranges and legacy variables.
 
 `friday/config.py` loads `.env` from the repo root (`HOME = Path(__file__).resolve().parent.parent`, or the file named by `WORKBOT_ENV_FILE`) into `os.environ` with `setdefault` (existing environment wins), calls `settings.load_settings`, creates `state/` and `logs/` at the repo root, exposes the settings as the module constants everything imports (section 8; derived values such as `OWNER_NAME`, `SLACK_BOT_NAME`, `GH_ALT_USER`, `JIRA_BOARD_JQL`, `DEPLOY_DIR` stay computed here), including `ALLOWED_REPOS` and `ALLOWED_PATHS` (enforced in `Bot.propose_plan` and `check_send_path`), `setup_logging()` (called only from `friday.bot.main`), and `short(text, n)`. It also holds the identity and workspace settings (owner name, company, Jira project/site/board, GitHub accounts, deploy dir) and helpers derived from them (`owner_cap`, `owner_intro`, `example_ticket`, `tilde`, `claude_project_dir`), and `load_dev_policy()` (the optional JSON dev policy, see 2.23). Imported by nearly everything. Importing it has no network or logging side effects.
 
@@ -109,17 +109,17 @@ Imports every other module. Key pieces:
 
 `Store`: single `sqlite3` connection (WAL, `synchronous=NORMAL`, `isolation_level=None`), used from the event-loop thread. `Store(path, readonly=True)` opens `file:...?mode=ro` for external readers. API: kv (`kv_get/kv_set/kv_json/kv_set_json/kv_keys`), tasks (`create_task, get, resolve` (bare number -> unique `*-N` match), `update, set_status, merge_details, add_cost, by_status, open_tasks, queue, details, session_owner, session_ids, pr_urls, next_adhoc_id`), events (`add_event` truncated to 4000 chars, `recent_events`), `msg_map` (`map_msg, msg_task`), deploy locks (`claim_lock, lock_holder, locks, deploy_waiters, release_lock, release_task_locks, handoff_lock`), digest helpers (`touched_between, done_between, turns_between`), cost per day (`add_day_cost, day_cost`), legacy `import_state_json`. Called by all modules; `friday/safety/deploy_guard.py` opens it in a separate process (the Stop hook).
 
-### 2.4 `friday/chat/tgapi.py` (156 lines): Telegram client
+### 2.4 (removed) `friday/chat/tgapi.py` — Telegram client
 
-`Telegram(token, chat_id)` over `httpx.AsyncClient`. Never logs exception text from httpx (URL contains the token). See 6.1.
+Removed: Telegram was deprecated by the owner and deleted (`friday/chat/tgapi.py` and `friday/chat/tgformat.py`). `chat.adapter = "telegram"` now fails at startup with a `SettingsError` telling the owner to use `"web"` or `"slack"`.
 
 ### 2.5 `friday/chat/slackchat.py` (246 lines): Slack as the chat
 
-`SlackChat` implements the same interface as `Telegram`. Helpers `ts_to_id/id_to_ts`, `to_mrkdwn`, `from_slack`, `chunks`, `blocks_for`. See 6.2. Built in `Bot.__init__` when `WORKBOT_CHAT=slack`; fed by `friday.chat.slackio.SlackIO.handle`.
+`SlackChat` implements the `ChatAdapter` interface. Helpers `ts_to_id/id_to_ts`, `to_mrkdwn`, `from_slack`, `chunks`, `blocks_for`. See 6.2. Built in `Bot.__init__` when `WORKBOT_CHAT=slack`; fed by `friday.chat.slackio.SlackIO.handle`.
 
 ### 2.5b `friday/chat/webchat.py`, `friday/web/hub.py`, `friday/web/webui.py`: the browser chat
 
-`WebChat` is the `web` adapter (registry name `web`, `chat.adapter = "web"`). Output goes to `chat_log` and onto the `Hub`; input arrives from the portal through `feed_text / feed_file / feed_click` and is queued as Telegram-shaped updates for `Bot.poll`. `Hub` is the in-process fan-out of live events (chat changes carry their durable `rev`, typing and toasts none; there is no in-memory replay ring: a reconnecting tab is replayed from the `chat_changes` table, see 7.1b). `WebUI` is what the portal delegates `/ui/*` and `/api/web/*` to: the `guard` checks that replace a login (loopback Host, same origin, `X-Friday: 1`), the JSON endpoints, the uploads, the SSE response, one watcher task that pushes `tasks` events while a tab is connected, and an hourly sweep (orphan uploads, history attachment retention, pruning of the change log). `WebUI.chat` finds the adapter through wrappers such as `Guarded` (`.inner`, else duck typing). Static files come from `friday/web/static/` (the committed build of `web/`). See 6.6.
+`WebChat` is the `web` adapter (registry name `web`, `chat.adapter = "web"`). Output goes to `chat_log` and onto the `Hub`; input arrives from the portal through `feed_text / feed_file / feed_click` and is queued as the shared update shape for `Bot.poll`. `Hub` is the in-process fan-out of live events (chat changes carry their durable `rev`, typing and toasts none; there is no in-memory replay ring: a reconnecting tab is replayed from the `chat_changes` table, see 7.1b). `WebUI` is what the portal delegates `/ui/*` and `/api/web/*` to: the `guard` checks that replace a login (loopback Host, same origin, `X-Friday: 1`), the JSON endpoints, the uploads, the SSE response, one watcher task that pushes `tasks` events while a tab is connected, and an hourly sweep (orphan uploads, history attachment retention, pruning of the change log). `WebUI.chat` finds the adapter through wrappers such as `Guarded` (`.inner`, else duck typing). Static files come from `friday/web/static/` (the committed build of `web/`). See 6.6.
 
 ### 2.6 `friday/chat/slackio.py` (260 lines): Slack Socket Mode
 
@@ -208,7 +208,7 @@ Reads `<WORKBOT_DEPLOY_DIR>/config/{hosts,components,api-testing}.json` (mtime-c
 
 ### 2.25 `friday/power.py` (84 lines)
 
-Keeps the Mac awake with the lid closed via `sudo -n pmset -a disablesleep 1|0` (needs a sudoers rule for exactly those two commands). `awake_reason(on_ac, pct, min_battery, online, is_hot)`: on AC or no battery -> awake; on battery sleep is allowed when battery <= `LID_AWAKE_MIN_BATTERY`, or offline, or thermal pressure. Used by `Bot.power_guard` (every 60 s; "online" = chat transport answered within `LID_OFFLINE_GRACE_S`; both `Telegram` and `SlackChat` expose `last_ok`).
+Keeps the Mac awake with the lid closed via `sudo -n pmset -a disablesleep 1|0` (needs a sudoers rule for exactly those two commands). `awake_reason(on_ac, pct, min_battery, online, is_hot)`: on AC or no battery -> awake; on battery sleep is allowed when battery <= `LID_AWAKE_MIN_BATTERY`, or offline, or thermal pressure. Used by `Bot.power_guard` (every 60 s; "online" = chat transport answered within `LID_OFFLINE_GRACE_S`; both `WebChat` and `SlackChat` expose `last_ok`).
 
 ### 2.26 `friday/netcheck.py` (56 lines)
 
@@ -256,15 +256,15 @@ Live checks with real agent turns (`python -m friday --selftest`, `--selftest-te
 
 ### 2.30 `friday/claudetrace.py` (139 lines)
 
-Reads a task's session transcript into events `{n, ts, kind (say|think|tool|result|you), text, tool?, ok?}`; everything passes through `redact` (Slack/GitHub/AWS/OpenAI-style tokens, JWTs, Telegram bot tokens, private keys, `password|secret|token|api_key|authorization` assignments). `page(path, since, tail, from_ts)` for incremental reads; `render_text` for chat. Used by `/trace`, the web UI's trace endpoint, and `learn`.
+Reads a task's session transcript into events `{n, ts, kind (say|think|tool|result|you), text, tool?, ok?}`; everything passes through `redact` (Slack/GitHub/AWS/OpenAI-style tokens, JWTs, bot tokens, private keys, `password|secret|token|api_key|authorization` assignments). `page(path, since, tail, from_ts)` for incremental reads; `render_text` for chat. Used by `/trace`, the web UI's trace endpoint, and `learn`.
 
-### 2.31 `friday/chat/tgformat.py` (188 lines)
+### 2.31 (removed) `friday/chat/tgformat.py` — Markdown-to-Telegram-HTML
 
-Markdown to Telegram HTML (bold, italic, code, fences -> `<pre>`, links, headings -> bold, bullets, tables -> one bullet per row) with a plain-text fallback; chunking happens on the source (3900 chars) so tags are never split; re-splits smaller if escaping exceeds 4096. Used only by `tgapi`.
+Removed along with the Telegram adapter (see 2.4). Slack and the web UI have their own formatters (`slackchat.to_mrkdwn`, plain text in the web UI).
 
 ### 2.32 `friday/prompts.py` (353 lines)
 
-Text only: `work_rules()` (the system-prompt addition for task agents), `initial_prompt`, `continue_prompt`, `seed_context`, `ship_prompt`, `fix_prompt`, `conflict_prompt` (+ `CONFLICT_HEAD`), `side_prompt`, `dead_jobs_prompt`, `TRIAGE_PROMPT`/`TRIAGE_SCHEMA`, `team_rules()` (teammate system prompt), `screenshot_hint()` (detects headless Chrome and Playwright at runtime), `PLAN_RULE`. Wording is chat-neutral ("Slack DM or Telegram").
+Text only: `work_rules()` (the system-prompt addition for task agents), `initial_prompt`, `continue_prompt`, `seed_context`, `ship_prompt`, `fix_prompt`, `conflict_prompt` (+ `CONFLICT_HEAD`), `side_prompt`, `dead_jobs_prompt`, `TRIAGE_PROMPT`/`TRIAGE_SCHEMA`, `team_rules()` (teammate system prompt), `screenshot_hint()` (detects headless Chrome and Playwright at runtime), `PLAN_RULE`. Wording is chat-neutral ("the web UI or a Slack DM").
 
 ### 2.33 Non-Python files
 
@@ -308,7 +308,7 @@ Index `tasks_status`. `update()` rejects unknown fields (`_FIELDS`). Constants: 
 
 **`deploy_locks`** (`target` PK, `task_id`, `since`): one holder per target. The special holder `main-restore` marks a restore-to-main deploy in progress (deleted at startup by `recover`).
 
-**`chat_log`** (`id` autoinc, `ts`, `role` `bot|user`, `text` max 20000, `buttons` JSON rows of `[label, data]`, `attach` JSON `{kind image|file|audio, name, file token, size, mime}`, `reply_to` message id, `edited_at`): the web chat's history (`WebChat`). The adapter message id is `CHAT_ID_BASE (10**12) + id`, above Telegram's ids and below Slack's `ts`-derived ones, so `msg_map` rows from other adapters never collide with it.
+**`chat_log`** (`id` autoinc, `ts`, `role` `bot|user`, `text` max 20000, `buttons` JSON rows of `[label, data]`, `attach` JSON `{kind image|file|audio, name, file token, size, mime}`, `reply_to` message id, `edited_at`): the web chat's history (`WebChat`). The adapter message id is `CHAT_ID_BASE (10**12) + id`, above Slack's `ts`-derived ones, so `msg_map` rows from other adapters never collide with it.
 
 **`msg_map`** (`message_id` INTEGER PK, `task_id`, `kind` default `msg`): maps a chat message id to the task it was about. For Slack the id is the message `ts` encoded as an integer (6.2). Kinds written: `msg`, `status`, `ask`, `approval`, `notify`, `photo`, `file`, `report`, `triage`, `pr`, `hold`, `live`, `hint`, `team`. Semantics: routing is by message id, never by text; `route()` treats kind `approval` and task ids `TEAM`/`chat` as "go to the teammate". Entries are never deleted. Uploads in Slack get a synthetic id (time-based) because Slack returns no `ts` for file uploads.
 
@@ -520,12 +520,12 @@ Plan approval no longer blocks edits; see 2.14 and 4.4. The only enforced repo r
 ### 5.5 Outbound file and message checks
 
 - `send_photo` / `send_file` (`Bot.send_media`, `check_send_path`): absolute path; must be an existing file; resolved path under `WORK_DIR`, the repo dir (`HOME`), the system temp dir, or `/tmp`; refuses names starting `.env`, suffixes `.pem .key .p12 .pfx .db .sqlite .sqlite3 .env`, any path part `.ssh .aws .git .gnupg`; size < 10 MB; `send_photo` also needs `png/jpg/jpeg/gif/webp`. The blocklist is narrow. Captions get the task id suffix.
-- Chat output goes through a third party (Slack or Telegram); the agent prompts forbid code, diffs, secrets and customer data. There is no outbound scrubbing or audit log in the code (`claudetrace.redact` is applied only to transcript views and learned notes).
-- Slack file download (`SlackChat.download_file`): only `https://files.slack.com/` URLs, bot token header, no redirects, 20 MB cap. Telegram download: `getFile` with 20 MB cap.
+- Chat output may go through a third party (Slack); the agent prompts forbid code, diffs, secrets and customer data. There is no outbound scrubbing or audit log in the code (`claudetrace.redact` is applied only to transcript views and learned notes).
+- Slack file download (`SlackChat.download_file`): only `https://files.slack.com/` URLs, bot token header, no redirects, 20 MB cap.
 
 ### 5.6 Chat allowlist and other access control
 
-- Telegram: only `TELEGRAM_CHAT_ID` (message `chat.id` and `from.id`, button `from.id`); others are ignored (messages logged as "ignored message from chat").
+- Web UI: the portal is loopback-only with no login; any process on the Mac can reach it (see 7).
 - Slack, chat mode: only events from the resolved owner (`WORKBOT_SLACK_OWNER` or a lookup by name, cached in kv) are fed into the chat; DMs to the bot from anyone else fall through to `on_message`, where non-owners get only `status <KEY>` (title, status word, PR links) or `help`, else a refusal. No resolvable owner id means nobody is owner (fail-closed). `/workbot` from non-owners: same restriction, replies ephemeral.
 - Portal: loopback bind, `Host` must be `127.0.0.1|localhost|::1`; the web UI under `/ui/` and `/api/web/*` is the only thing it serves (7).
 - Approval cards: in chat, buttons or a teammate `decide_card` (only when the owner clearly said yes/no). The web UI shows cards as buttons in the chat.
@@ -540,28 +540,28 @@ Non-draft `gh pr create` outside a ship turn; `gh pr merge`; `gh pr close`; `gh 
 
 ### 6.1 Shared interface (what `friday/bot.py` calls on `self.tg`)
 
-The interface is `friday.chat.base.ChatAdapter` (a runtime-checkable `Protocol`). `Bot.__init__` builds the adapter with `friday.chat.registry.build(config.CHAT, bot)`; the registry maps a name to a `"module:factory"` string (`telegram` -> `tgapi.make_adapter`, `slack` -> `slackchat.make_adapter`) and imports it lazily, so `friday.settings` can validate `chat.adapter` without loading any chat code. `registry.register(name, "pkg.mod:factory")` adds another.
+The interface is `friday.chat.base.ChatAdapter` (a runtime-checkable `Protocol`). `Bot.__init__` builds the adapter with `friday.chat.registry.build(config.CHAT, bot)`; the registry maps a name to a `"module:factory"` string (`slack` -> `slackchat.make_adapter`, `web` -> `webchat.make_adapter`) and imports it lazily, so `friday.settings` can validate `chat.adapter` without loading any chat code. `registry.register(name, "pkg.mod:factory")` adds another. The protocol is still Telegram-shaped (int ids, `message`/`callback_query` update dicts) for historical reasons — see the note in `friday/chat/base.py`.
 
-| Method | Telegram (`tgapi.Telegram`) | Slack (`slackchat.SlackChat`) |
+| Method | Web (`webchat.WebChat`) | Slack (`slackchat.SlackChat`) |
 |---|---|---|
-| `send_ids(text, buttons) -> list[int]` | Chunks via `tgformat.html_chunks`, HTML parse mode, falls back to plain text when Telegram rejects entities; `disable_web_page_preview`; inline keyboard on the last chunk. | `to_mrkdwn`, `chunks` (2800 chars), one `chat.postMessage` per chunk into the owner DM, `unfurl_links/media` off; Block Kit `blocks_for` only on the last chunk. Returns `ts_to_id(ts)` values. |
+| `send_ids(text, buttons) -> list[int]` | Splits at `CHAT_TEXT_MAX`; one `chat_log` row per part; buttons JSON only on the last part. | `to_mrkdwn`, `chunks` (2800 chars), one `chat.postMessage` per chunk into the owner DM, `unfurl_links/media` off; Block Kit `blocks_for` only on the last chunk. Returns `ts_to_id(ts)` values. |
 | `send(text, buttons) -> int|None` | last id | last id |
-| `send_photo(path, caption)`, `send_file(path, caption)` | `sendPhoto` / `sendDocument` multipart (caption cut to 1000 chars, one 429 retry) | Same implementation for both: `files.getUploadURLExternal` (GET) -> POST bytes -> `files.completeUploadExternal` into the DM with `initial_comment` (1000 chars); returns a time-based synthetic id. |
-| `edit(message_id, text)` | `editMessageText` (first chunk only); buttons are dropped because no `reply_markup` is sent | `chat.update` of the first chunk with `blocks_for(text)` without buttons (what the bot relies on after a tap). |
-| `typing()` | `sendChatAction typing` | no-op (bots cannot show typing in Slack). |
-| `answer_callback(cb_id, text)` | `answerCallbackQuery` | no-op (the socket envelope is acked; the bot edits the message to show the result). |
-| `download_file(file_id, dest)` | `getFile` + download from the file API, 20 MB cap | `file_id` is a Slack private download URL; `files.slack.com` only; 20 MB cap. |
-| `updates(offset, timeout=50)` | `getUpdates` long poll for `message` and `callback_query` | Drains `SlackChat.q` (waits up to `timeout` for the first item). |
-| `chat_id`, `last_ok` | `TELEGRAM_CHAT_ID`; time of last successful API answer | `config.CHAT_ID or 1`; time of last successful Slack call or inbound update. |
+| `send_photo(path, caption)`, `send_file(path, caption)` | Copies the file under a generated token into `state/web/files`; one `chat_log` row with an attachment. | Same implementation for both: `files.getUploadURLExternal` (GET) -> POST bytes -> `files.completeUploadExternal` into the DM with `initial_comment` (1000 chars); returns a time-based synthetic id. |
+| `edit(message_id, text)` | `chat_edit` in the DB; publishes an `edit` event; buttons dropped. | `chat.update` of the first chunk with `blocks_for(text)` without buttons (what the bot relies on after a tap). |
+| `typing()` | publishes a `typing` event. | no-op (bots cannot show typing in Slack). |
+| `answer_callback(cb_id, text)` | publishes a `toast` when `text` is set. | no-op (the socket envelope is acked; the bot edits the message to show the result). |
+| `download_file(file_id, dest)` | `file_id` is a staged-file token; copies it into the inbox, size-checked. | `file_id` is a Slack private download URL; `files.slack.com` only; 20 MB cap. |
+| `updates(offset, timeout=50)` | Drains `WebChat.q` (waits up to `timeout` for the first item). | Drains `SlackChat.q` (waits up to `timeout` for the first item). |
+| `chat_id`, `last_ok` | `config.CHAT_ID or 1`; always "now" (this process is the platform). | `config.CHAT_ID or 1`; time of last successful Slack call or inbound update. |
 
-Both are used only through these methods. Telegram `_post` retries up to 5 times on 429/network errors; Slack calls go through `handoff.slack_call` and a failed call is logged (error code only) and returns `None`.
+Both are used only through these methods. Slack calls go through `handoff.slack_call` and a failed call is logged (error code only) and returns `None`.
 
 ### 6.2 SlackChat specifics
 
 - **Where**: only the owner's DM with the bot. `dm()` opens it with `conversations.open` for the owner id and caches the channel in kv `slack:chat_dm`. There is no channel option. Posts are top-level (not in the assistant thread).
 - **Ids**: `ts_to_id("1733150000.123456") = 1733150000*1_000_000 + 123456`; `id_to_ts` inverts it. This keeps the integer-keyed `msg_map`, `ask_msgs` and `edit` working.
 - **Text**: `to_mrkdwn` stashes code spans/fences, escapes `& < >`, converts `[x](url)` to `<url|x>`, headings and `**bold**` to `*bold*`, `- ` bullets to `• `. `from_slack` strips `<@U..>` mentions, unwraps links, unescapes, and turns a leading `!word` into `/word` (a typed `/cmd` is eaten by Slack): `!status` = `/status`.
-- **Buttons**: one `actions` block per row (max 5 buttons per row), `action_id` `b<row>_<col>`, label cut to 75 chars, `value` = the bot's callback data (cut to 1900). The callback is delivered as a Telegram-shaped `callback_query` (`data` = value, `message.message_id` = `ts_to_id(message.ts)`, `message.text`).
+- **Buttons**: one `actions` block per row (max 5 buttons per row), `action_id` `b<row>_<col>`, label cut to 75 chars, `value` = the bot's callback data (cut to 1900). The callback is delivered as a `callback_query` (`data` = value, `message.message_id` = `ts_to_id(message.ts)`, `message.text`).
 - **Inbound**: `feed_message(ev)` -> `message` update; `thread_ts` different from `ts` becomes `reply_to_message.message_id = ts_to_id(thread_ts)`; image file -> `photo` + `document` with the private download URL as `file_id`, caption = text; audio file -> `audio` (then refused as unsupported). `feed_text` (slash command) -> message with id 0. `feed_action` -> callback.
 - **Assistant thread (Agent experience)**: every message in an assistant thread carries `thread_ts` and becomes a reply to the thread root; `Bot.route` only treats it as a task/question reply if that root id is in `ask_msgs`/`msg_map`; otherwise it goes to the teammate as plain chat (test `test_slackchat_assistant_thread_prompts_and_unmapped_thread_is_team`). `assistant_thread_started` from the owner makes `SlackChat.suggest_prompts` call `assistant.threads.setSuggestedPrompts` with four fixed prompts (`PROMPTS`: status, my tickets, next task, stop); needs the `assistant:write` scope, failures are only logged.
 - Replies to a bot message are thread replies to that message: they carry the bot message's `ts` as `thread_ts`, so `route` finds the task via `msg_map`.
@@ -633,7 +633,7 @@ Routes: `GET /ui/` and `/ui/assets/*` (static, strict CSP); `GET /api/web/me | s
 
 ## 8. Environment variables, files and constants
 
-Policy settings are read from `friday.toml` (section 2.2, schema in `friday/settings.py`, example in `friday.example.toml`). The `WORKBOT_*` variables in 8.1 are the **deprecated** fallback for the same keys (one deprecation note per variable in use); `.env` is loaded first through `setdefault`. Secrets (`TELEGRAM_BOT_TOKEN`, `WORKBOT_SLACK_BOT_TOKEN`, `WORKBOT_SLACK_APP_TOKEN`) are environment-only. `FRIDAY_CONFIG` names the toml file (or `off`). Values of secrets are never shown.
+Policy settings are read from `friday.toml` (section 2.2, schema in `friday/settings.py`, example in `friday.example.toml`). The `WORKBOT_*` variables in 8.1 are the **deprecated** fallback for the same keys (one deprecation note per variable in use); `.env` is loaded first through `setdefault`. Secrets (`WORKBOT_SLACK_BOT_TOKEN`, `WORKBOT_SLACK_APP_TOKEN`) are environment-only. `FRIDAY_CONFIG` names the toml file (or `off`). Values of secrets are never shown.
 
 ### 8.1 Environment variables
 
@@ -642,9 +642,7 @@ The toml key that replaces each variable is in the README table (`friday.toml` s
 | Name | Default | Meaning |
 |---|---|---|
 | `WORKBOT_ENV_FILE` | `<repo>/.env` | Env file to load (set in the real environment). The offline tests point it at `/dev/null`. |
-| `WORKBOT_CHAT` | `telegram` | Chat transport: `telegram` or `slack` (owner DM). |
-| `TELEGRAM_BOT_TOKEN` | empty | Telegram bot token (secret). |
-| `TELEGRAM_CHAT_ID` | `0` | Numeric Telegram user id (the allowlist). In Slack mode `SlackChat.chat_id = CHAT_ID or 1`. |
+| `WORKBOT_CHAT` | `web` | Chat transport: `web` (the browser UI at `/ui/`) or `slack` (owner DM). |
 | `HOME_GATEWAY_MACS` | empty (required unless `FORCE_ON`) | Comma-separated MACs of the home router (read directly in `friday/bot.py`). |
 | `WORKBOT_CWD` | `~/code` | Workspace root and the agents' cwd. |
 | `WORKBOT_ALWAYS_ON` | `1` | `0` restores the old 09:00-17:00 behaviour (any value but `0` means on). |
@@ -718,7 +716,6 @@ Other: `GH_PROMPT_DISABLED=1` is set for every `gh` call; `GH_TOKEN` is set per 
 | `terminal` override | 15 min | `force_terminal`. |
 | `Teammate`: `IDLE_SECONDS` 1800, `TURN_TIMEOUT` 900, `TYPING_EVERY` 4, `RL_POLL` 5, `SNAPSHOT_MAX` 7000 | | teammate loop. |
 | `SlackChat.CHUNK` | 2800 | Slack message chunk. |
-| `tgformat.CHUNK`, `HARD_LIMIT` | 3900, 4096 | Telegram chunking. |
 | `netcheck`: `BACKOFF_START` 30 s, `BACKOFF_CAP` 300 s, `MAX_NET_FAILS` 5 | | Network failure policy. |
 | `MentionWatcher`: `SNOOZE_SECONDS` 3 h, `MAX_PER_PASS` 25 | | Mention cards. |
 | `learn`: `MAX_LINES` 40, `MAX_PROMPT_CHARS` 3000, `MAX_NEW` 4, `MIN_NEW_EVENTS` 12, `MATERIAL_CHARS` 14000 | | Lessons. |
@@ -786,9 +783,9 @@ The teammate's own built-in tools are `Read`, `Grep`, `Glob`, `Bash` under the g
 
 ### 10.1 `tests/test_offline.py` (158 `@test` functions)
 
-Runs as a script: `uv run python tests/test_offline.py`. The `@test` decorator executes each test immediately at import time (sync or `asyncio.run`), records `ok`/`FAIL` with a traceback, and the file ends with `N passed, M failed` and exit code 1 on any failure. No network, no real agent sessions: `FakeTG`, `FakeClient`/`QueueClient` (scripted SDK clients), `FakeSlack` (patches `handoff.slack_call`), `FakeVoiceTG`, temp dirs and temp DBs. Environment set before imports: a hermetic fixture (a temp workspace with a fake `deploy-scripts/config`, a dev policy with neutral names, `WORKBOT_ENV_FILE=/dev/null` so the checkout's `.env` is never read, `FRIDAY_CONFIG=off` so a real `friday.toml` is never read, every other `WORKBOT_*` variable removed), fake Telegram token, chat id 1, `WORKBOT_ALWAYS_ON=0` (older tests describe the 09:00-17:00 behaviour; always-on tests set `b.always_on` explicitly). `config.RESTORE_BRANCH = ""` and `b.run_deploy` is stubbed so nothing deploys; `prs.merge_state` is stubbed so nothing reaches `gh`; `JIRA_REVIEW_MOVE = False` by default.
+Runs as a script: `uv run python tests/test_offline.py`. The `@test` decorator executes each test immediately at import time (sync or `asyncio.run`), records `ok`/`FAIL` with a traceback, and the file ends with `N passed, M failed` and exit code 1 on any failure. No network, no real agent sessions: `FakeTG`, `FakeClient`/`QueueClient` (scripted SDK clients), `FakeSlack` (patches `handoff.slack_call`), `FakeVoiceTG`, temp dirs and temp DBs. Environment set before imports: a hermetic fixture (a temp workspace with a fake `deploy-scripts/config`, a dev policy with neutral names, `WORKBOT_ENV_FILE=/dev/null` so the checkout's `.env` is never read, `FRIDAY_CONFIG=off` so a real `friday.toml` is never read, every other `WORKBOT_*` variable removed), `WORKBOT_ALWAYS_ON=0` (older tests describe the 09:00-17:00 behaviour; always-on tests set `b.always_on` explicitly). `config.RESTORE_BRANCH = ""` and `b.run_deploy` is stubbed so nothing deploys; `prs.merge_state` is stubbed so nothing reaches `gh`; `JIRA_REVIEW_MOVE = False` by default.
 
-Sections (comment banners) in order: db; routing; trailer; PR watcher; gate; dev auto-allow; deploy locks; v4 (repoguard, plan/multi-repo, parallel scheduler, working-hours gate, usage limit, network failure, parked turns); v4 stage B (triage cards, morning housekeeping, README/.env.example checks); bypass mode; `/attach`; the conversational teammate (snapshot, routing, tools, guard, options/hook, typing/batching/resume, cost, restore-to-main); always-on; single-writer guard, resume leaf, empty turns, background jobs; cost baselines and running markers; `tgformat` and Telegram HTML send; live progress; portal (ETA math, HTTP auth, busy port); hand-off; Slack (post records, status sync, reactions, upload, assistant thread, `SlackChat`, `SlackIO` event filtering/access control/slash/mirroring/socket backoff and no secret in logs); Slack mentions and trace; steps and dashboard actions; gh account retry; learn; job_wait; steering; executor seam; `friday.toml` (schema, env fallback and notes, invalid config, adapter registry, allowed repos/paths). `test_readme_and_env_example` asserts README and `.env.example` mention certain settings, so doc edits there can fail tests.
+Sections (comment banners) in order: db; routing; trailer; PR watcher; gate; dev auto-allow; deploy locks; v4 (repoguard, plan/multi-repo, parallel scheduler, working-hours gate, usage limit, network failure, parked turns); v4 stage B (triage cards, morning housekeeping, README/.env.example checks); bypass mode; `/attach`; the conversational teammate (snapshot, routing, tools, guard, options/hook, typing/batching/resume, cost, restore-to-main); always-on; single-writer guard, resume leaf, empty turns, background jobs; cost baselines and running markers; live progress; portal (ETA math, HTTP auth, busy port); hand-off; Slack (post records, status sync, reactions, upload, assistant thread, `SlackChat`, `SlackIO` event filtering/access control/slash/mirroring/socket backoff and no secret in logs); Slack mentions and trace; steps and dashboard actions; gh account retry; learn; job_wait; steering; executor seam; `friday.toml` (schema, env fallback and notes, invalid config, adapter registry, allowed repos/paths). `test_readme_and_env_example` asserts README and `.env.example` mention certain settings, so doc edits there can fail tests.
 
 ### 10.2 Time of day
 

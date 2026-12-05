@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS chat_changes (
 );
 """
 
-# The web chat adapter's message ids are CHAT_ID_BASE + chat_log.id: far above Telegram's small ids and below Slack's ts-derived ones,
+# The web chat adapter's message ids are CHAT_ID_BASE + chat_log.id: far below Slack's ts-derived ones,
 # so msg_map rows written under another adapter never collide with them.
 CHAT_ID_BASE = 10**12
 CHAT_TEXT_MAX = 20000

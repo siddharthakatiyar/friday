@@ -1,5 +1,5 @@
 # friday.toml: policy for your F.R.I.D.A.Y. Copy to friday.toml (next to pyproject.toml, or point FRIDAY_CONFIG at it).
-# Secrets do NOT go here: bot tokens stay in .env (TELEGRAM_BOT_TOKEN, WORKBOT_SLACK_BOT_TOKEN, WORKBOT_SLACK_APP_TOKEN).
+# Secrets do NOT go here: bot tokens stay in .env (WORKBOT_SLACK_BOT_TOKEN, WORKBOT_SLACK_APP_TOKEN).
 # Every key is optional; the value shown is the default (placeholders where there is none). An unknown key or a value of the
 # wrong type stops the bot at startup. A key left out falls back to its legacy WORKBOT_* variable (deprecated, one note each).
 
@@ -107,10 +107,7 @@ api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x
 # timeout_seconds = 120
 
 [chat]
-adapter = "telegram"          # telegram | slack | web (friday/chat/registry.py). web = the browser UI at http://127.0.0.1:<portal_port>/ui/ (`friday ui --open` opens it; no login, loopback only; `/` redirects to `/ui/`)
-
-[chat.telegram]
-chat_id = 123456789           # your numeric Telegram user id; the only chat served (0 = unset)
+adapter = "web"               # web | slack (friday/chat/registry.py). web = the browser UI at http://127.0.0.1:<portal_port>/ui/ (`friday ui --open` opens it; no login, loopback only; `/` redirects to `/ui/`)
 
 [chat.slack]
 owner_id = "U00000000"        # your Slack user id, or owner_name to look it up

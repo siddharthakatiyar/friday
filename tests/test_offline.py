@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests: no network, no Telegram, no agent sessions.  Run: uv run python tests/test_offline.py"""
+"""Offline tests: no network, no chat service, no agent sessions.  Run: uv run python tests/test_offline.py"""
 from __future__ import annotations
 
 import asyncio
@@ -60,8 +60,6 @@ for _k in [k for k in os.environ if k.startswith("WORKBOT_") and k not in (
 import atexit  # noqa: E402
 import shutil  # noqa: E402
 atexit.register(shutil.rmtree, _FIX, True)
-os.environ["TELEGRAM_BOT_TOKEN"] = "TEST-TOKEN-NOT-REAL"   # set before importing config (setdefault semantics)
-os.environ["TELEGRAM_CHAT_ID"] = "1"
 os.environ["WORKBOT_ALWAYS_ON"] = "0"   # the pre-existing tests describe the 09:00-17:00 behaviour; always-on tests set b.always_on explicitly
 
 from claude_agent_sdk import ResultMessage  # noqa: E402
@@ -659,7 +657,7 @@ async def test_send_path_and_tools():
             raise AssertionError("10MB file accepted")
         except ValueError:
             pass
-        # the tool body (send_media) via a fake telegram
+        # the tool body (send_media) via a fake chat
         b = new_bot(Path(d))
         b.store.create_task("ABC-5", "jira", "five", status="working")
         r = await b.send_media({"path": str(png), "caption": "login page"}, True, "ABC-5")
@@ -1470,10 +1468,10 @@ def test_readme_and_env_example():
     root = Path(botmod.HOME)
     readme = (root / "README.md").read_text()
     envex = (root / ".env.example").read_text()
-    for needle in ("BotFather", "TELEGRAM_BOT_TOKEN", "com.workbot.wakeup.plist", "pmset", "twg", "/release", "deploy lock",
+    for needle in ("web UI", "WORKBOT_CHAT", "com.workbot.wakeup.plist", "pmset", "twg", "/release", "deploy lock",
                    "multi-repo", "propose_plan", "tests/test_offline.py", "--selftest"):
         assert needle.lower() in readme.lower(), needle
-    for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "HOME_GATEWAY_MACS", "WORKBOT_PARALLEL", "WORKBOT_QUIT_HOUR", "WORKBOT_START_HOUR"):
+    for k in ("HOME_GATEWAY_MACS", "WORKBOT_PARALLEL", "WORKBOT_QUIT_HOUR", "WORKBOT_START_HOUR"):
         assert k in envex and k in readme
     # no real secrets anywhere in the documentation files
     real = {}
@@ -1751,7 +1749,7 @@ async def test_power_guard_lid_awake_only_on_ac():
             if ticks[0] == 1:
                 batt[0] = (False, 50)                             # unplugged but online: stays awake (no call)
             elif ticks[0] == 2:
-                b.tg.last_ok = botmod.time.monotonic() - 3600     # no Telegram answer for an hour: offline -> sleep
+                b.tg.last_ok = botmod.time.monotonic() - 3600     # no chat answer for an hour: offline -> sleep
             elif ticks[0] == 3:
                 batt[0] = (True, 51)                              # plugged in again: awake
             else:
@@ -2184,7 +2182,7 @@ async def test_team_message_task_queues_a_chat_turn_for_that_task():
         assert any(e["kind"] == "answer" and "README" in e["text"] for e in b.store.recent_events("T-1", 5))
         out = await tools["message_task"]({"id": "T-2", "text": "squash the commits"})
         assert (b.turns[-1].task_id, b.turns[-1].kind) == ("T-2", "chat") and len(b.turns) == 2
-        # nothing was said on Telegram by the tool (the teammate words the confirmation itself)
+        # nothing was said in the chat by the tool (the teammate words the confirmation itself)
         assert not b.tg.sent
         # a task blocked on a question gets a pointer to answer_question
         await add_pending(b)
@@ -2321,7 +2319,7 @@ async def test_team_turn_typing_batching_resume_and_reply():
             assert p1.count("<workbot_state") == 1 and "what are you working on?" in p1 and "and T-2?" not in p1
             assert p2.count("<workbot_state") == 1 and "and T-2?" in p2 and "ship it" in p2
             assert p2.index("<workbot_state") < p2.index("<message")
-            # replies went to Telegram without a task tag, are mapped to TEAM, and typing stopped when the turn ended
+            # replies went to the chat without a task tag, are mapped to TEAM, and typing stopped when the turn ended
             replies = [m for m in b.tg.sent if m[1] == "ok"]
             assert len(replies) == 2 and all(b.store.msg_task(m[0]) == ("TEAM", "team") for m in replies)
             n = b.tg.typing_n
@@ -2452,7 +2450,7 @@ def test_voice_and_user_facing_templates_sound_like_one_teammate():
     for new in ("I'm online", "I couldn't get this started", "I've hit my usage limit", "number {self.position(t)} in line",
                 "Want me to take it?", "I need your OK before I do this"):
         assert new in src, new
-    assert "Telegram" in prompts.team_rules() and "no tables" in prompts.team_rules()
+    assert "web UI" in prompts.team_rules() and "no tables" in prompts.team_rules()
 
 
 # ───────────────────────── always-on (WORKBOT_ALWAYS_ON) ─────────────────────────
@@ -2647,7 +2645,7 @@ async def test_terminal_guard_holds_notifies_once_releases_and_override():
         assert "sending what was held" in out and "fork" in out and "T-1" not in b.term_hold
         assert b.pick_turn().task_id == "T-1" and await b.terminal_hold_check(w) is False
         assert await b.team.tools["send_anyway"]({"id": "T-1"}) == "nothing is being held for T-1 (it is not blocked by a terminal)."
-        # the Telegram button does the same
+        # the chat button does the same
         b.term_force.clear()
         assert await b.terminal_hold_check(w) is True
         await b.on_callback({"id": "c", "data": "k:T-1:force", "message": {"message_id": 1, "text": "x"}})
@@ -3292,125 +3290,6 @@ async def test_running_marker_status_and_always_on_wording():
         await b.on_command("/status")
         assert "overnight: always on" in b.tg.last() and "overnight: always on" not in "x"
         assert "always on (24x7)" in teammate.render_snapshot(b)
-
-
-@test
-def test_tgformat_bold_italic_code_link_heading_bullets():
-    from friday.chat import tgformat as tf
-    r = tf.render("# Title\n**Done** and *soft* and _also_ `x < y` [docs](https://a.b/c?d=1&e=2)\n- one\n* two\n  - nested")
-    assert r.startswith("<b>Title</b>\n")
-    assert "<b>Done</b>" in r and "<i>soft</i>" in r and "<i>also</i>" in r and "<code>x &lt; y</code>" in r
-    assert '<a href="https://a.b/c?d=1&amp;e=2">docs</a>' in r
-    assert "\n• one\n• two\n  • nested" in r
-
-
-@test
-def test_tgformat_table_becomes_bullet_lines():
-    from friday.chat import tgformat as tf
-    r = tf.render("| Service | Lost | Dupes | Mem | Verdict |\n|---|---|---|---|---|\n| `tools` | 0 | 5 | 27 MiB | Pass |\n| agg | 1 | 0 | 3 MiB | Fail |")
-    assert r == "• <code>tools</code>: lost 0, dupes 5, mem 27 MiB, Pass\n• agg: lost 1, dupes 0, mem 3 MiB, Fail", r
-    assert "|" not in r and "<pre>" not in r
-
-
-@test
-def test_tgformat_underscores_and_ids_are_not_italic():
-    from friday.chat import tgformat as tf
-    for t in ("acme_cronjob and SLACK_ERROR_WEBHOOK", "T-3 job_aggregator_v2 ABC-1558", "a * b * c", "src/*.py and *.ts"):
-        assert "<i>" not in tf.render(t), t
-    assert tf.render("acme_cronjob") == "acme_cronjob"
-    assert tf.render("(_x_) and _y_.") == "(<i>x</i>) and <i>y</i>."
-    assert tf.render("`a_b_c` _ok_") == "<code>a_b_c</code> <i>ok</i>"
-
-
-@test
-def test_tgformat_escapes_html_and_fences():
-    from friday.chat import tgformat as tf
-    assert tf.render("a < b & c > d <ok>") == "a &lt; b &amp; c &gt; d &lt;ok&gt;"
-    r = tf.render("before\n```py\nif a<b: **x** & y\n```\nafter **b**")
-    assert r == "before\n<pre>if a&lt;b: **x** &amp; y</pre>\nafter <b>b</b>", r
-    assert tf.render("```\nunclosed <b>") == "<pre>unclosed &lt;b&gt;</pre>"
-
-
-@test
-def test_tgformat_chunks_on_lines_and_never_split_tags():
-    import re
-    from friday.chat import tgformat as tf
-    text = "\n".join(f"- **item {i}** with `code_{i}` & <x>" for i in range(400))
-    parts = tf.html_chunks(text)
-    assert len(parts) > 1
-    for h, plain in parts:
-        assert len(h) <= tf.HARD_LIMIT and len(plain) <= tf.HARD_LIMIT
-        assert h.count("<b>") == h.count("</b>") and h.count("<code>") == h.count("</code>")
-        assert not re.search(r"&(?![a-z]+;)", h) and not h.rstrip().endswith(("<", "&amp", "&lt"))
-    assert all(src.count("\n") >= 0 for src in tf.chunk_source(text))
-    assert "\n".join(tf.chunk_source(text)) == text                      # lossless, only split at line boundaries
-    # a fence cut by a chunk boundary is closed and reopened, so each piece renders as a <pre>
-    fenced = "```\n" + "\n".join(f"line {i} <" for i in range(1000)) + "\n```"
-    ps = tf.html_chunks(fenced)
-    assert len(ps) > 1 and all(h.startswith("<pre>") and h.endswith("</pre>") for h, _ in ps)
-    # a single huge line is hard-split rather than looping or overflowing
-    assert all(len(c) <= tf.CHUNK for c in tf.chunk_source("x" * 10000))
-    assert sum(len(c) for c in tf.chunk_source("x" * 10000)) == 10000
-    # entity-heavy text re-splits so the converted size stays under Telegram's limit
-    assert all(len(h) <= tf.HARD_LIMIT for h, _ in tf.html_chunks("&\n" * 3000))
-
-
-@test
-def test_tgformat_plain_fallback_strips_symbols():
-    from friday.chat import tgformat as tf
-    p = tf.to_plain("# Head\n**Done** `x` _y_ [d](https://a.b)\n- a & b <c>\n| h | v |\n|---|---|\n| k | 1 |\n```\ncode\n```")
-    assert p == "Head\nDone x y d (https://a.b)\n• a & b <c>\n• k: v 1\ncode", p
-
-
-@test
-async def test_telegram_html_send_falls_back_to_plain_and_never_logs_token():
-    import logging
-    from friday.chat import tgapi
-    tg = tgapi.Telegram("TEST-TOKEN-NOT-REAL", 1)
-    sent: list[dict] = []
-
-    async def post(method, params):
-        sent.append(params)
-        if params.get("parse_mode") == "HTML":
-            return None, 400, "Bad Request: can't parse entities: Unsupported start tag at byte offset 3"
-        return {"message_id": 7}, None, ""
-    tg._post = post
-    ids = await tg.send_ids("**hi** a<b")
-    assert ids == [7] and len(sent) == 2
-    assert sent[0]["parse_mode"] == "HTML" and sent[0]["text"] == "<b>hi</b> a&lt;b"
-    assert "parse_mode" not in sent[1] and sent[1]["text"] == "hi a<b"
-    # other 400s (e.g. message not modified) are not retried as plain text
-    sent.clear()
-
-    async def post2(method, params):
-        sent.append(params)
-        return None, 400, "Bad Request: message is not modified"
-    tg._post = post2
-    await tg.edit(5, "x")
-    assert len(sent) == 1
-    # transport errors log the exception type only, never str(e) (which can embed the token URL)
-    import httpx
-    records: list[str] = []
-
-    class H(logging.Handler):
-        def emit(self, rec): records.append(rec.getMessage())
-    h = H()
-    logging.getLogger("workbot").addHandler(h)
-    tg2 = tgapi.Telegram("SECRET-TOKEN-XYZ", 1)
-
-    async def boom(url, json=None):
-        raise httpx.ConnectError("failed for https://api.telegram.org/botSECRET-TOKEN-XYZ/sendMessage")
-    tg2.http.post = boom
-    real_sleep = asyncio.sleep
-
-    async def nosleep(_): return None
-    tgapi.asyncio.sleep = nosleep
-    try:
-        assert await tg2.call("sendMessage", chat_id=1, text="x") is None
-    finally:
-        tgapi.asyncio.sleep = real_sleep
-        logging.getLogger("workbot").removeHandler(h)
-    assert records and all("SECRET" not in r for r in records) and any("ConnectError" in r for r in records)
 
 
 # ───────────────────────── live progress ─────────────────────────
@@ -4185,7 +4064,7 @@ async def test_slackchat_assistant_thread_prompts_and_unmapped_thread_is_team():
 
 
 @test
-async def test_slackchat_sends_edits_and_feeds_updates_like_telegram():
+async def test_slackchat_sends_edits_and_feeds_updates():
     from friday import handoff
     from friday.chat import slackchat as sc
     from friday.chat import slackio
@@ -4342,7 +4221,7 @@ async def test_slack_sync_already_reacted_ok_failures_retry_and_reviewer_reactio
 
 
 @test
-async def test_check_prs_runs_slack_sync_and_tells_telegram_about_reviewer_reaction():
+async def test_check_prs_runs_slack_sync_and_tells_chat_about_reviewer_reaction():
     A = "https://github.com/o/r/pull/71"
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d)); fs = FakeSlack()
@@ -4696,8 +4575,8 @@ async def test_slackio_slash_command_access_and_teammate_reply_mirrored_to_origi
             p = fs.of("chat.postMessage")[-1]
             assert p["channel"] == "D1" and p["thread_ts"] == "3.3" and p["text"] == "done, deployed"
             n = len(fs.calls)
-            await slack_turn(b, answer("telegram only"), origin=None)
-            assert len(fs.calls) == n and b.tg.sent[-1][1] == "telegram only"
+            await slack_turn(b, answer("chat only"), origin=None)
+            assert len(fs.calls) == n and b.tg.sent[-1][1] == "chat only"
             real = teammate.Teammate(b)
             real.submit("hi", via="slack", origin={"channel": "D1", "thread_ts": None})
             assert real.pending[-1]["origin"] == {"channel": "D1", "thread_ts": None}
@@ -5731,7 +5610,7 @@ def test_empty_env_values_mean_the_default():
     empty = {k: "" for k in ("WORKBOT_CHAT", "WORKBOT_QUIT_HOUR", "WORKBOT_START_HOUR", "WORKBOT_RESTORE_TIMEOUT", "WORKBOT_SLACK_TARGET",
                              "WORKBOT_JIRA_REVIEW_MOVE", "WORKBOT_JIRA_REVIEW_STATUS", "WORKBOT_JQL")}
     out = _py(code, empty)
-    assert out.stdout.split() == ["telegram", "17", "9", "1200", "channel", "False", "'PR", "Reviewing'", "True"], (out.stdout, out.stderr)
+    assert out.stdout.split() == ["web", "17", "9", "1200", "channel", "False", "'PR", "Reviewing'", "True"], (out.stdout, out.stderr)
     for val, want in (("1", "True"), ("on", "True"), ("YES", "True"), ("0", "False"), ("maybe", "False"), ("2", "False")):
         out = _py("from friday import config; print(config.JIRA_REVIEW_MOVE)", {"WORKBOT_JIRA_REVIEW_MOVE": val})
         assert out.stdout.strip() == want, (val, out.stdout, out.stderr)
@@ -6001,8 +5880,6 @@ model = "claude-haiku-5-5"
 effort = "low"
 [chat]
 adapter = "Slack"
-[chat.telegram]
-chat_id = 42
 [chat.slack]
 owner_id = "UOWNER"
 reviewer_name = "Robin ROE"
@@ -6026,7 +5903,7 @@ org = "initech"
 def test_friday_toml_example_file_loads_and_has_documented_defaults():
     ex = fsettings.load_settings({"FRIDAY_CONFIG": str(Path(botmod.HOME) / "friday.example.toml")}, Path(_FIX))
     assert ex.source.startswith("friday.toml: ") and ex.notes == ()
-    assert ex.owner.name == "Alex" and ex.chat.adapter == "telegram" and ex.chat.telegram.chat_id == 123456789
+    assert ex.owner.name == "Alex" and ex.chat.adapter == "web"
     d = _load(None)                                    # no file, no legacy variables: the documented defaults
     assert d.source == "environment" and d.notes == ()
     assert (d.owner, d.workspace.dir, d.workspace.allowed_repos, d.dev.restore_branch, d.dev.restore_timeout) == (
@@ -6034,7 +5911,7 @@ def test_friday_toml_example_file_loads_and_has_documented_defaults():
     assert (d.runtime.always_on, d.runtime.quit_hour, d.runtime.start_hour, d.runtime.parallel, d.runtime.portal_port, d.runtime.learn) == (
         True, 17, 9, 0, 47821, True)
     assert (d.providers.executor, d.providers.model, d.providers.effort) == ("local_claude", "claude-sonnet-5-5", "high")
-    assert d.chat.adapter == "telegram" and d.chat.slack.handoff_target == "channel" and d.chat.slack.mention_poll_seconds == 300
+    assert d.chat.adapter == "web" and d.chat.slack.handoff_target == "channel" and d.chat.slack.mention_poll_seconds == 300
     assert d.jira.review_move is False and d.jira.review_status == "PR Reviewing" and "currentUser()" in d.jira.jql
 
 
@@ -6048,7 +5925,7 @@ def test_friday_toml_typed_schema_loads_every_section():
     assert Path(s.dev.policy_file).parent == s.config_dir
     assert (s.runtime.always_on, s.runtime.quit_hour, s.runtime.parallel, s.runtime.portal_port, s.runtime.learn) == (False, 18, 3, 50000, False)
     assert (s.providers.model, s.providers.effort) == ("claude-haiku-5-5", "low")
-    assert s.chat.adapter == "slack" and s.chat.telegram.chat_id == 42        # adapter name is lowercased
+    assert s.chat.adapter == "slack"                                # adapter name is lowercased
     assert s.chat.slack.reviewer_name == "robin roe" and s.chat.slack.custom_name is False and s.chat.slack.handoff_target == "dm"
     assert s.chat.slack.pr_post is True and s.chat.slack.mention_poll_seconds == 0 and s.chat.slack.mention_backfill_hours == 1.5
     assert s.jira.project == "XYZ" and s.jira.review_move is True and s.jira.poll_seconds == 60 and s.github.accounts == ("sam-work", "sam-home")
@@ -6084,7 +5961,7 @@ def test_env_fallback_matches_legacy_parsing_and_notes_each_variable_once():
     env = {"WORKBOT_OWNER_NAME": "Alex", "WORKBOT_QUIT_HOUR": "18", "WORKBOT_PARALLEL": "2", "WORKBOT_ALWAYS_ON": "0",
            "WORKBOT_RESTORE_BRANCH": "", "WORKBOT_SLACK_PR_POST": "YES", "WORKBOT_SLACK_CUSTOM_NAME": "off", "WORKBOT_LEARN": "no",
            "WORKBOT_SLACK_TEST_NOTES": "1", "WORKBOT_GH_ACCOUNTS": " a , b ,", "WORKBOT_SLACK_OWNER_NAME": "Alex DOE",
-           "WORKBOT_MENTION_POLL": "0", "WORKBOT_PORTAL_PORT": "", "WORKBOT_JIRA_REVIEW_MOVE": "maybe", "TELEGRAM_CHAT_ID": "77",
+           "WORKBOT_MENTION_POLL": "0", "WORKBOT_PORTAL_PORT": "", "WORKBOT_JIRA_REVIEW_MOVE": "maybe",
            "WORKBOT_CHAT": "SLACK", "WORKBOT_SLACK_TARGET": "DM", "WORKBOT_EXECUTOR": "local_claude"}
     s = _load(None, env)
     assert s.owner.name == "Alex" and s.runtime.quit_hour == 18 and s.runtime.parallel == 2 and s.runtime.always_on is False
@@ -6092,7 +5969,7 @@ def test_env_fallback_matches_legacy_parsing_and_notes_each_variable_once():
     assert s.chat.slack.pr_post is True and s.chat.slack.custom_name is False and s.runtime.learn is False
     assert s.chat.slack.test_notes is True and s.jira.review_move is False         # "maybe" is not on
     assert s.github.accounts == ("a", "b") and s.chat.slack.owner_name == "alex doe" and s.chat.slack.mention_poll_seconds == 0
-    assert s.chat.telegram.chat_id == 77 and s.chat.adapter == "slack" and s.chat.slack.handoff_target == "dm"
+    assert s.chat.adapter == "slack" and s.chat.slack.handoff_target == "dm"
     notes = list(s.notes)
     used = [k for k, v in env.items() if v.strip() or k == "WORKBOT_RESTORE_BRANCH"]
     for k in used:
@@ -6101,7 +5978,7 @@ def test_env_fallback_matches_legacy_parsing_and_notes_each_variable_once():
     assert len(notes) == len(set(notes)) == len(used)
     assert all("friday.toml" in n and "deprecated" in n for n in notes)
     # secrets and process wiring never produce a note
-    quiet = _load(None, {"TELEGRAM_BOT_TOKEN": "x", "WORKBOT_SLACK_BOT_TOKEN": "y", "WORKBOT_SLACK_APP_TOKEN": "z", "WORKBOT_ENV_FILE": "/dev/null"})
+    quiet = _load(None, {"WORKBOT_SLACK_BOT_TOKEN": "y", "WORKBOT_SLACK_APP_TOKEN": "z", "WORKBOT_ENV_FILE": "/dev/null"})
     assert quiet.notes == ()
 
 
@@ -6123,7 +6000,7 @@ def test_no_toml_behaviour_is_identical_to_the_same_values_in_toml():
             "'MENTION_POLL_SECONDS','MENTION_BACKFILL_HOURS','SLACK_PR_POST','JIRA_REVIEW_MOVE','JIRA_REVIEW_STATUS','JIRA_REVIEWER_ID',"
             "'JIRA_POLL_SECONDS','SLACK_TEST_NOTES','LEARN','OWNER_NAME','OWNER_ROLE','COMPANY','SLACK_OWNER_NAME','SLACK_REVIEWER_NAME',"
             "'SLACK_BOT_NAME','JIRA_PROJECT','JIRA_BOARD_JQL','JIRA_SITE','JIRA_BOARD_COLUMN','GH_ACCOUNTS','GH_ALT_USER','GH_ORG','DEPLOY_DIR')])")
-    legacy = {"WORKBOT_CHAT": "slack", "TELEGRAM_CHAT_ID": "5", "WORKBOT_CWD": "/tmp/eq-code", "WORKBOT_ALWAYS_ON": "0", "WORKBOT_QUIT_HOUR": "16",
+    legacy = {"WORKBOT_CHAT": "slack", "WORKBOT_CWD": "/tmp/eq-code", "WORKBOT_ALWAYS_ON": "0", "WORKBOT_QUIT_HOUR": "16",
               "WORKBOT_START_HOUR": "8", "WORKBOT_PARALLEL": "4", "WORKBOT_RESTORE_BRANCH": "develop", "WORKBOT_RESTORE_TIMEOUT": "900",
               "WORKBOT_JQL": "project = EQ", "WORKBOT_PORTAL_PORT": "40000", "WORKBOT_SLACK_CHANNEL": "#eq", "WORKBOT_SLACK_REVIEWER": "UR",
               "WORKBOT_SLACK_OWNER": "UO", "WORKBOT_SLACK_TARGET": "dm", "WORKBOT_SLACK_CUSTOM_NAME": "0", "WORKBOT_MENTION_POLL": "60",
@@ -6153,8 +6030,6 @@ portal_port = 40000
 learn = false
 [chat]
 adapter = "slack"
-[chat.telegram]
-chat_id = 5
 [chat.slack]
 owner_id = "UO"
 owner_name = "Eq Q"
@@ -6202,6 +6077,8 @@ def test_friday_toml_rejects_invalid_config():
     _bad("[providers]\nexecutor = 'orchid'\n", "providers.executor must be one of ['local_claude', 't3']")
     _bad("[providers]\neffort = 'turbo'\n", "providers.effort must be one of")
     _bad("[chat]\nadapter = 'irc'\n", "chat.adapter must be one of")
+    _bad("[chat]\nadapter = 'telegram'\n", "Telegram was removed")
+    _bad("[chat.telegram]\nchat_id = 1\n", "Telegram was removed")
     _bad("[chat]\nadapter = 'slack'\n", 'needs chat.slack.owner_id or chat.slack.owner_name')
     _bad("[chat.slack]\nhandoff_target = 'room'\n", "chat.slack.handoff_target must be one of ['channel', 'dm']")
     _bad("[chat]\nslack = 3\n", "chat.slack must be a table")
@@ -6227,9 +6104,14 @@ def test_friday_toml_rejects_invalid_config():
 
 
 @test
-def test_unknown_legacy_chat_value_still_means_telegram_with_a_note():
+def test_unknown_legacy_chat_value_means_web_with_a_note():
     s = _load(None, {"WORKBOT_CHAT": "carrier-pigeon"})
-    assert s.chat.adapter == "telegram" and any("not a known chat adapter" in n for n in s.notes)
+    assert s.chat.adapter == "web" and any("not a known chat adapter" in n for n in s.notes)
+
+
+@test
+def test_legacy_chat_value_telegram_fails_with_a_clear_error():
+    _bad(None, "Telegram was removed", {"WORKBOT_CHAT": "telegram"})
 
 
 _FAKECHAT = object()
@@ -6237,18 +6119,18 @@ _FAKECHAT = object()
 
 @test
 async def test_chat_adapter_selection_through_the_registry():
-    assert chat_registry.names()[:2] == ("telegram", "slack")
-    holder = types.SimpleNamespace(store=None, slackio=None)
-    tg = chat_registry.build("telegram", holder)
+    assert chat_registry.names()[:2] == ("slack", "web")
+    holder = types.SimpleNamespace(store=types.SimpleNamespace(chat_head_rev=lambda: 0), slackio=None)
     sl = chat_registry.build("slack", holder)
-    assert type(tg).__name__ == "Telegram" and type(sl).__name__ == "SlackChat"
-    assert isinstance(tg, ChatAdapter) and isinstance(sl, ChatAdapter)
-    assert tg.chat_id == config.CHAT_ID
+    web = chat_registry.build("web", holder)
+    assert type(sl).__name__ == "SlackChat" and type(web).__name__ == "WebChat"
+    assert isinstance(sl, ChatAdapter) and isinstance(web, ChatAdapter)
+    assert sl.chat_id == config.CHAT_ID
     try:
         chat_registry.build("irc", holder)
         raise AssertionError("unknown adapter must not be constructed")
     except ValueError as e:
-        assert "irc" in str(e) and "telegram" in str(e)
+        assert "irc" in str(e) and "web" in str(e)
     # pluggable: a registered adapter is selectable by name and by friday.toml
     plugin = types.ModuleType("fake_chat_plugin")           # not tests.test_offline: importing that would rerun the whole suite
     plugin.make = lambda bot: _FAKECHAT
@@ -8886,7 +8768,7 @@ async def test_oversize_and_refused_documents_are_reported_not_dropped():
 
 
 @test
-async def test_telegram_document_is_saved_with_a_safe_name():
+async def test_document_is_saved_with_a_safe_name():
     with tempfile.TemporaryDirectory() as d:
         dd = Path(d)
         src = dd / "in.bin"
@@ -8964,40 +8846,6 @@ async def test_slack_download_refuses_redirect_and_aborts_midstream_without_part
             assert await chat.download_file("https://files.slack.com/files-pri/T-F/big", dd / "big.bin", max_bytes=10) is None
             assert not (dd / "big.bin").exists()
     assert seen2 == ["https://files.slack.com/files-pri/T-F/big"]
-
-
-@test
-async def test_telegram_download_refuses_oversize_and_aborts_midstream_without_partial():
-    from friday.chat import tgapi
-    import httpx
-    tg = tgapi.Telegram("TEST-TOKEN-NOT-REAL", 1)
-
-    # getFile already reports a size over the cap: refused before any HTTP download
-    with tempfile.TemporaryDirectory() as d:
-        dd = Path(d)
-
-        async def getfile_oversize(method, **kw):
-            return {"file_path": "documents/big.pdf", "file_size": 11}
-        tg.call = getfile_oversize
-        assert await tg.download_file("f", dd / "big.pdf", max_bytes=10) is None
-        assert not (dd / "big.pdf").exists()
-
-    # no file_size in getFile -> the stream itself stops once more than max_bytes arrive, no partial left
-    seen = []
-
-    def handler(req):
-        seen.append(str(req.url))
-        return httpx.Response(200, content=b"y" * 40)
-    tg.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    with tempfile.TemporaryDirectory() as d:
-        dd = Path(d)
-
-        async def getfile_nosize(method, **kw):
-            return {"file_path": "documents/no.pdf"}       # no file_size
-        tg.call = getfile_nosize
-        assert await tg.download_file("f", dd / "no.pdf", max_bytes=10) is None
-        assert not (dd / "no.pdf").exists()
-    assert seen == ["https://api.telegram.org/file/botTEST-TOKEN-NOT-REAL/documents/no.pdf"]
 
 
 # ───────────────────────── Slack multi-file / routing fixes ─────────────────────────
@@ -10174,7 +10022,7 @@ def test_web_adapter_is_registered_selectable_and_implements_the_protocol():
     from friday.chat import registry
     from friday.chat.base import ChatAdapter
     from friday.chat.webchat import WebChat
-    assert "web" in registry.names() and registry.names()[:2] == ("telegram", "slack")
+    assert "web" in registry.names() and registry.names()[:2] == ("slack", "web")
     assert settings.load_settings({"WORKBOT_CHAT": "web"}, Path(tempfile.gettempdir())).chat.adapter == "web"
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
@@ -10237,7 +10085,7 @@ async def test_web_adapter_message_ids_map_to_tasks_for_replies_and_timelines():
         assert m["message_id"] == mid and m["chat"]["id"] == chat.chat_id == m["from"]["id"] and m["text"] == "also add tests"
         assert m["reply_to_message"]["message_id"] == ref and "PR is up" in m["reply_to_message"]["text"]
         b.turns.clear()
-        await b.on_message(m)                                  # the bot routes it exactly as it would a Telegram reply
+        await b.on_message(m)                                  # the bot routes it exactly as it would a chat reply
         assert (b.turns[-1].task_id, b.turns[-1].kind, b.turns[-1].prompt) == ("T-1", "chat", "also add tests")
         # a plain message goes to the teammate; a "/command" to on_command; an unknown reply target is dropped, not trusted
         chat.feed_text("what is up?", reply_to=424242)

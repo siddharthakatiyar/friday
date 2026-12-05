@@ -1,4 +1,4 @@
-"""Slack Socket Mode (two-way). The OWNER is routed to the teammate as if they typed on Telegram, and the teammate's
+"""Slack Socket Mode (two-way). The OWNER is routed to the teammate as if they typed in the chat, and the teammate's
 reply is mirrored back to where they asked; everyone else only gets read-only `status` / `help`. Fail-closed: no resolvable owner id
 = nobody is the owner. Slack text is untrusted. Off unless both WORKBOT_SLACK_APP_TOKEN and the bot token are set. Secrets are never
 logged; connection errors log the exception type only."""

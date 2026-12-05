@@ -58,9 +58,8 @@ def _max_doc_bytes(value: str) -> int:
 
 MAX_DOC_BYTES = _max_doc_bytes(_env("FRIDAY_MAX_DOC_MB", "25"))   # largest file he can attach (non-image documents)
 
-CHAT = _S.chat.adapter                               # where the owner talks to the bot: a name in friday.chat.registry ("telegram" | "slack")
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")      # a secret: stays in .env
-CHAT_ID = _S.chat.telegram.chat_id
+CHAT = _S.chat.adapter                               # where the owner talks to the bot: a name in friday.chat.registry ("web" | "slack")
+CHAT_ID = 1                                          # placeholder "chat id" every adapter-fed update carries; Bot.poll compares it against self.tg.chat_id
 WORK_DIR = Path(_S.workspace.dir).expanduser()        # workspace root: every repo the agents work in
 ALLOWED_REPOS = frozenset(_S.workspace.allowed_repos)  # repo dir names a plan may touch; empty = any repo under WORK_DIR
 ALLOWED_PATHS = tuple(Path(p).expanduser() for p in _S.workspace.allowed_paths)   # extra roots files may be sent from
@@ -149,7 +148,7 @@ JIRA_REVIEWER_ID = _S.jira.reviewer_id                         # Atlassian accou
 JIRA_POLL_SECONDS = _S.jira.poll_seconds                       # board check every 5 min
 LID_AWAKE = os.environ.get("WORKBOT_LID_AWAKE", "1") != "0"                      # keep awake with the lid closed (power.py)
 LID_AWAKE_MIN_BATTERY = int(os.environ.get("WORKBOT_LID_AWAKE_MIN_BATTERY", "25") or 25)  # on battery at/below this %, allow sleep
-LID_OFFLINE_GRACE_S = int(os.environ.get("WORKBOT_LID_OFFLINE_GRACE_S", "600") or 600)    # no Telegram answer this long = offline
+LID_OFFLINE_GRACE_S = int(os.environ.get("WORKBOT_LID_OFFLINE_GRACE_S", "600") or 600)    # no chat answer this long = offline
 SLACK_TEST_NOTES = _S.chat.slack.test_notes                                          # attach <TID>-testing.md in the hand-off thread
 LEARN = _S.runtime.learn                                                             # write lessons to state/notes after tasks
 

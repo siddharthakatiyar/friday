@@ -37,7 +37,7 @@ money (roughly $0.1 to $0.5 each). Run them when you change how sessions are dri
   `friday.example.toml`, the README `friday.toml` table and `docs/ARCHITECTURE.md` section 8. Only a secret goes in `.env`.
   Add a legacy `WORKBOT_*` variable only when an existing install already reads one.
 - Changes to the safety surface (`friday/safety/gate.py`, `friday/safety/devpolicy.py`, `friday/safety/targets.py`, the teammate guard in `friday/teammate.py`, chat access
-  control in `friday/chat/tgapi.py` / `friday/chat/slackio.py`, `check_send_path`) need a test for both the allowed and the refused case, and a note in
+  control in `friday/chat/webchat.py` / `friday/chat/slackio.py`, `check_send_path`) need a test for both the allowed and the refused case, and a note in
   the PR description.
 - Commit messages: short imperative subject (conventional prefixes like `fix:`, `feat:`, `docs:`, `test:` are welcome).
 
@@ -45,7 +45,7 @@ money (roughly $0.1 to $0.5 each). Run them when you change how sessions are dri
 
 - Python 3.13, standard library first; new dependencies need a good reason.
 - Match the surrounding code: type hints, small functions, comments that say why.
-- Never log secrets or exception text that could contain a token (see how `friday/chat/tgapi.py` and `friday/handoff.py` log only exception
+- Never log secrets or exception text that could contain a token (see how `friday/chat/webchat.py` and `friday/handoff.py` log only exception
   type names).
 
 By contributing you agree that your contributions are licensed under the [MIT License](LICENSE).
