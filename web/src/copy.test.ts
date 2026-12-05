@@ -51,8 +51,10 @@ describe("what is on her desk", () => {
       t({ id: "A-2", status: "review", prs: 1 }),                               // moved back to in progress
       t({ id: "A-3", status: "review", prs: 1, handed_off: true }),             // still handed off
       t({ id: "A-4", status: "done", prs: 1, handed_off: true }),               // settled, even though its hand-off record lingers
+      t({ id: "A-5", status: "pr_open", prs: 1, needs: true }),                 // waits on the owner: "Needs you" only
     ]));
     expect(d.review.map((r) => r.task)).toEqual(["A-1", "A-3"]);
+    expect(d.calls.map((c) => c.task)).toContain("A-5");
     expect(d.review.find((r) => r.task === "A-3")?.handedOff).toBe(true);
   });
 });

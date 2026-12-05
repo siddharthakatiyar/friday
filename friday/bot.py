@@ -2516,6 +2516,8 @@ class Bot:
             return f"it is already {row['status']}"
         if tid in self.slots or any(t.task_id == tid and t.kind != "chat" for t in self.turns):
             return "it is running: stop it first"
+        if tid in self.handing_off:
+            return "a hand-off is running: try again when it finishes"
         self.store.kv_set(f"handoff:{tid}", None)      # the handed-off flag lives in kv handoff:<tid> (friday/handoff.py)
         audit.action("task_unreview", tid)
         self.store.set_status(tid, "review")

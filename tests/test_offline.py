@@ -5283,6 +5283,10 @@ async def test_unreview_refuses_a_running_or_settled_task():
         j = await p.act({"action": "unreview", "task": "T-10"})
         assert j == {"ok": False, "message": "T-10 is running: stop it first"}
         b.slots.clear()
+        b.handing_off.add("T-10")                                               # a hand-off in flight would rewrite handoff:<tid> afterwards
+        j = await p.act({"action": "unreview", "task": "T-10"})
+        assert j["ok"] is False and "hand-off is running" in j["message"] and b.store.get("T-10")["status"] == "pr_open", j
+        b.handing_off.clear()
         b.store.create_task("T-11", "adhoc", "done", status="done"); b.store.update("T-11", pr_url="https://github.com/o/r/pull/9")
         j = await p.act({"action": "unreview", "task": "T-11"})
         assert j == {"ok": False, "message": "it is already done"}
