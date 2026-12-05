@@ -4044,6 +4044,15 @@ def test_slackchat_text_ids_and_blocks():
     assert sc.to_mrkdwn("**Done** - see [PR](https://x.io/p) & `a<b`\n- one\n# Head") == "*Done* - see <https://x.io/p|PR> &amp; `a&lt;b`\n• one\n*Head*"
     assert sc.to_mrkdwn("```\n**x** <y>\n```") == "```\n**x** &lt;y&gt;\n```"            # code keeps its markdown; only &<> escaped
     assert sc.to_mrkdwn("see `<!channel>` and `<@U123>`") == "see `&lt;!channel&gt;` and `&lt;@U123&gt;`"   # no broadcast from code
+    import re
+    # escaping lengthens text: a cut never splits an entity, nor an inline code span when it can be avoided
+    for k in range(2790, 2801):
+        parts = sc.chunks(sc.to_mrkdwn("y " + "x" * k + " & `a&b` tail"))
+        assert "".join(parts).replace(" ", "") == sc.to_mrkdwn("y " + "x" * k + " & `a&b` tail").replace(" ", "")
+        assert all(not re.search(r"&(amp|lt|gt)?$", p) and not re.match(r"^(amp|lt|gt);", p) for p in parts), k
+    code = sc.to_mrkdwn("intro " + "w" * 1500 + " `" + "x" * 1400 + "&` end")
+    assert all(p.count("`") % 2 == 0 for p in sc.chunks(code))
+    assert sc.safe_cut("ab&amp;cd", 4) == 2 and sc.safe_cut("ab&amp;cd", 7) == 7 and sc.safe_cut("ab&lt", 5) == 2
     assert sc.from_slack("<@U1> !status &amp; <https://a.b|a.b>") == "/status & https://a.b"
     assert sc.from_slack("hello <@U1>") == "hello"
     parts = sc.chunks("\n".join("line %d" % i for i in range(1000)))

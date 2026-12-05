@@ -62,12 +62,24 @@ def from_slack(text: str) -> str:
     return "/" + t[1:] if re.match(r"^!\w", t) else t
 
 
+def safe_cut(text: str, cut: int) -> int:
+    """`cut`, moved back so it never splits an &amp;/&lt;/&gt; entity or (on a hard cut) an open inline code span."""
+    amp = text.rfind("&", max(0, cut - 4), cut)          # an entity is at most 5 chars: `&amp;`
+    if amp != -1 and ";" not in text[amp:cut]:
+        cut = amp
+    if text[:cut].count("`") % 2:                         # inside an inline code span: cut before its opening backtick
+        opener = text.rfind("`", 0, cut)
+        if opener > cut // 4:
+            cut = opener
+    return cut
+
+
 def chunks(text: str, n: int = CHUNK) -> list[str]:
     text = (text or "(empty)").rstrip()
     out: list[str] = []
     while len(text) > n:
         cut = text.rfind("\n", 0, n)
-        cut = cut if cut > n // 2 else n
+        cut = cut if cut > n // 2 else safe_cut(text, n)
         out.append(text[:cut].rstrip())
         text = text[cut:].lstrip("\n")
     return [*out, text] if text else out or ["(empty)"]
@@ -142,7 +154,7 @@ class SlackChat:
             d = await handoff.slack_call("files.getUploadURLExternal", {"filename": path.name, "length": len(data)}, post=False)
             await handoff._upload_bytes(d["upload_url"], data)
             await handoff.slack_call("files.completeUploadExternal", {"files": [{"id": d["file_id"], "title": path.name}], "channel_id": ch,
-                                                                      "initial_comment": to_mrkdwn(caption)[:1000]}, post=True)
+                                                                      "initial_comment": (lambda t: t[:safe_cut(t, 1000)])(to_mrkdwn(caption))}, post=True)
             self.last_ok = time.monotonic()
             return int(time.time() * 1_000_000)           # Slack does not return the message ts for an upload
         except Exception as e:  # noqa: BLE001
