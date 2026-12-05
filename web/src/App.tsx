@@ -52,8 +52,8 @@ export function App() {
     try {
       const t = ticketFrom(location.hash);
       if (t) {
+        history.replaceState(null, "", "/ui/#/chat");       // the ticket leaves the address bar (and history) before it is redeemed
         try { setToken((await api.login(t)).token); } catch (e) { setAuthError(e instanceof ApiError ? e.message : errText(e)); }
-        history.replaceState(null, "", "/ui/#/chat");
         setRoute({ kind: "chat" });
       }
       if (!getToken()) throw new ApiError(401, "signed out");
@@ -78,10 +78,14 @@ export function App() {
   const loadOlder = useCallback(async () => {
     const first = log.current.messages[0];
     if (!first) return;
-    const h = await api.history(first.id);
-    log.current.prepend(h.messages);
-    setMessages(log.current.messages);
-    setMore(h.more);
+    const chat = log.current;
+    const token = chat.beginPage();
+    try {
+      const h = await api.history(first.id);
+      if (!chat.finishPage(token, h)) return;                   // a resync replaced the log meanwhile
+      setMessages(chat.messages);
+      setMore(h.more);
+    } catch (e) { chat.abortPage(); throw e; }
   }, []);
 
   // The server refused the session (signed out elsewhere, expired, key rotated): back to the sign-in page.
@@ -102,8 +106,8 @@ export function App() {
     let stream: { stop: () => void } | null = null;
     let dead = false;
     const publish = () => setMessages(chat.messages);
-    const load = async (): Promise<string | undefined> => {
-      chat.beginLoad();
+    const load = async (reset = false): Promise<string | undefined> => {
+      chat.beginLoad(reset);
       try {
         const h = await api.history();
         chat.finishLoad(h);
@@ -134,7 +138,7 @@ export function App() {
             case "edit": chat.live({ id: ev.id, event: "edit", data }); publish(); break;
             case "typing": setTypingAt((data as { at: number }).at ? Date.now() : 0); break;
             case "toast": notify((data as { text: string }).text); break;
-            case "resync": void load().catch(() => undefined); void api.state().then(setState).catch(() => undefined); break;
+            case "resync": void load(true).catch(() => undefined); void api.state().then(setState).catch(() => undefined); break;
           }
         },
       });

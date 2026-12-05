@@ -61,7 +61,7 @@ export function startStream(o: StreamOpts): Stream {
     while (!stopped) {
       try {
         const r = await f(o.url, {
-          cache: "no-store", signal: ctl.signal,
+          cache: "no-store", credentials: "omit", signal: ctl.signal,
           headers: { Accept: "text/event-stream", Authorization: `Bearer ${o.token()}`, ...(last ? { "Last-Event-ID": last } : {}) },
         });
         if (r.status === 401) { stopped = true; o.onAuthLost(); return; }

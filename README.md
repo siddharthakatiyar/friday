@@ -322,7 +322,8 @@ before a byte is read, are capped by `FRIDAY_MAX_DOC_MB`, and are stored under g
 by their magic bytes, voice notes by webm/ogg/mp4/wav/mp3 headers; anything else is refused) and served back only as inline images or as
 downloads under `CSP: sandbox`. Staged files nobody used are swept hourly, and files in the chat history are deleted
 `[chat.web] attachment_retention_days` (default 90, `0` = keep) after their message; the text stays. The page itself runs under a strict CSP (no inline script, no CDN, nothing
-external). All sign-in decisions go through one function, `WebUI.authenticate`, so multi-user sign-in (OIDC) replaces that single function later.
+external). **Trade-off:** the token is readable by any JavaScript that runs on this origin, including the legacy portal pages served from the same
+port; an `HttpOnly` cookie would have prevented that, at the cost of the cross-service leak above. The CSP is what keeps foreign script out. All sign-in decisions go through one function, `WebUI.authenticate`, so multi-user sign-in (OIDC) replaces that single function later.
 
 **Develop it.** The source is in `web/` (React, Vite, TypeScript, exact-pinned dependencies, `package-lock.json` committed). The build output in
 `friday/web/static/` **is committed**, so the bot runs without node:

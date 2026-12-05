@@ -50,6 +50,7 @@ SESSION_TTL = 30 * 86400
 TICKET_TTL = 300
 STATIC = Path(__file__).resolve().parent / "static"
 UPLOAD_PATHS = ("/api/web/upload", "/api/web/audio")
+STOP_GRACE = 1.0                  # on shutdown, how long open streams get to say goodbye before their connections are cut
 DRAIN_TIMEOUT = 10.0                # a client that cannot take what we write within this long is dropped (it reconnects and resumes)
 REPLAY_CHUNK = 50                   # events written per drain while replaying a backlog
 CHECK_EVERY = 5.0                   # an open stream re-checks its session this often (and on the sign-out signal)
@@ -217,6 +218,8 @@ class EventStream:
 
     def __init__(self, ui: "WebUI", sub: Any, backlog: list[dict], first: dict, sid: str = "") -> None:
         self.ui, self.sub, self.backlog, self.first, self.sid = ui, sub, backlog, first, sid
+        self.writer: Any = None
+        self.done = asyncio.Event()
 
     @staticmethod
     def frame(ev: dict) -> bytes:
@@ -231,13 +234,24 @@ class EventStream:
         except asyncio.QueueFull:
             pass
 
-    @staticmethod
-    async def _flush(writer: asyncio.StreamWriter) -> None:
-        """drain() with a deadline: a client that stops reading must not hold this task (and its queue) forever."""
-        await asyncio.wait_for(writer.drain(), DRAIN_TIMEOUT)
+    def abort(self) -> None:
+        """Drop the connection now, without flushing what a stalled client never read."""
+        tr = getattr(self.writer, "transport", None)
+        if tr is not None:
+            tr.abort()
+
+    async def _flush(self, writer: asyncio.StreamWriter) -> None:
+        """drain() with a deadline: a client that stops reading must not hold this task (and its queue) forever. At the deadline the
+        transport is aborted: close() would wait for the buffered output to flush, which a stalled client never allows."""
+        try:
+            await asyncio.wait_for(writer.drain(), DRAIN_TIMEOUT)
+        except asyncio.TimeoutError:
+            self.abort()
+            raise
 
     async def stream(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.ui.streams.add(self)
+        self.writer = writer
         gone = asyncio.ensure_future(reader.read(1))            # EOF: the tab went away (watched from the start, also while the backlog is written)
         try:
             writer.write((f"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\n"
@@ -247,6 +261,8 @@ class EventStream:
                 if gone.done() or self.sub.dead or not self.ui.session_ok(self.sid):
                     break
                 for ev in frames[i:i + REPLAY_CHUNK]:
+                    if self.sub.dead or not self.ui.session_ok(self.sid):     # re-checked per frame: the session may end mid-replay
+                        break
                     writer.write(self.frame(ev))
                 await self._flush(writer)
             last = time.monotonic()
@@ -255,7 +271,7 @@ class EventStream:
                 done, _ = await asyncio.wait({getter, gone}, timeout=CHECK_EVERY, return_when=asyncio.FIRST_COMPLETED)
                 if getter in done:
                     ev = getter.result()
-                    if ev is None:
+                    if ev is None or self.sub.dead or not self.ui.session_ok(self.sid):     # the session may have ended while we waited
                         break
                     writer.write(self.frame(ev))
                     last = time.monotonic()
@@ -276,6 +292,7 @@ class EventStream:
             gone.cancel()
             self.ui.streams.discard(self)
             self.ui.hub.unsubscribe(self.sub)
+            self.done.set()
 
 
 # ───────────── the UI ─────────────
@@ -577,8 +594,14 @@ class WebUI:
             await asyncio.sleep(SWEEP_EVERY)
 
     async def stop(self) -> None:
-        for s in list(self.streams):                      # open event streams would keep the server from closing
+        live = list(self.streams)                         # open event streams would keep the server from closing
+        for s in live:
             s.close()
+        if live:                                          # a short grace to deliver `signout`; a stalled client is cut, never waited for
+            await asyncio.wait([asyncio.ensure_future(s.done.wait()) for s in live], timeout=STOP_GRACE)
+            for s in live:
+                if not s.done.is_set():
+                    s.abort()
         if self._sweeper is not None:
             self._sweeper.cancel()
             await asyncio.gather(self._sweeper, return_exceptions=True)

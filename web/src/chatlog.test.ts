@@ -42,7 +42,7 @@ describe("history load racing live events", () => {
   it("a resync reload keeps older pages already shown and the live tail", () => {
     const log = new ChatLog();
     log.finishLoad({ messages: [msg(10), msg(11)], last: "ab:2" });
-    log.prepend([msg(7), msg(8), msg(9)]);                             // "load earlier"
+    log.finishPage(log.beginPage(), { messages: [msg(7), msg(8), msg(9)], last: "ab:1" });                             // "load earlier"
     log.beginLoad();                                                   // the stream said resync
     log.live({ id: "ab:9", event: "message", data: msg(13) });
     log.finishLoad({ messages: [msg(10), msg(11), msg(12)], last: "ab:8" });
@@ -59,5 +59,47 @@ describe("history load racing live events", () => {
 
   it("mergeById sorts by id", () => {
     expect(mergeById([msg(3)], [msg(1), msg(2)]).map((m) => m.id)).toEqual([1, 2, 3]);
+  });
+});
+
+describe("resync and pagination", () => {
+  const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => msg(a + i));
+
+  it("a resync restarts from the snapshot, so 'load earlier' continues from it (no unreachable gap)", () => {
+    const log = new ChatLog();
+    log.beginLoad();
+    log.finishLoad({ messages: range(1, 60), last: "ab:60" });
+    log.beginLoad(true);                                               // the cursor fell out of the ring
+    log.finishLoad({ messages: range(101, 160), last: "ab:160" });
+    expect(ids(log)[0]).toBe(101);
+    expect(ids(log).length).toBe(60);                                  // no 60 -> 101 jump
+    const t = log.beginPage();                                         // "load earlier" asks before=101
+    expect(log.finishPage(t, { messages: range(41, 100), last: "ab:160" })).toBe(true);
+    expect(ids(log)[0]).toBe(41);
+    expect(ids(log).slice(55, 65)).toEqual([96, 97, 98, 99, 100, 101, 102, 103, 104, 105]);
+  });
+
+  it("drops an older page requested before a resync", () => {
+    const log = new ChatLog();
+    log.beginLoad();
+    log.finishLoad({ messages: range(61, 120), last: "ab:120" });
+    const t = log.beginPage();
+    log.beginLoad(true);
+    log.finishLoad({ messages: range(201, 260), last: "ab:260" });
+    expect(log.finishPage(t, { messages: range(1, 60), last: "ab:120" })).toBe(false);
+    expect(ids(log)[0]).toBe(201);
+  });
+
+  it("a delayed older page cannot show stale text after a live edit", () => {
+    const log = new ChatLog();
+    log.beginLoad();
+    log.finishLoad({ messages: range(61, 120), last: "ab:120" });
+    const t = log.beginPage();
+    log.live({ id: "ab:121", event: "edit", data: { id: 70, text: "new" } });     // a shown row, edited meanwhile
+    log.live({ id: "ab:122", event: "edit", data: { id: 30, text: "newer" } });   // a row the page is about to bring in
+    log.finishPage(t, { messages: [msg(30, "old30"), msg(70, "old70")], last: "ab:120" });
+    const by = (i: number) => log.messages.find((m) => m.id === i)!.text;
+    expect(by(70)).toBe("new");
+    expect(by(30)).toBe("newer");
   });
 });

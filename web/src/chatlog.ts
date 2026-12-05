@@ -22,10 +22,13 @@ export function mergeById(cur: ChatMessage[], incoming: ChatMessage[]): ChatMess
 export class ChatLog {
   messages: ChatMessage[] = [];
   private pending: LiveEvent[] | null = null;
+  private pagePending: LiveEvent[] | null = null;
+  private reset = false;
+  private gen = 0;
 
-  /** A history request is about to go out: from now on live events are remembered too. */
-  beginLoad(): void { this.pending = []; }
-  abortLoad(): void { this.pending = null; }
+  /** A history request is about to go out: from now on live events are remembered too. `reset` = a resync: the snapshot replaces everything. */
+  beginLoad(reset = false): void { this.pending = []; this.reset = reset; }
+  abortLoad(): void { this.pending = null; this.reset = false; }
 
   private apply(ev: LiveEvent): void {
     if (ev.event === "message") {
@@ -37,25 +40,48 @@ export class ChatLog {
     }
   }
 
-  /** A live event: shown at once (also while history is loading), and kept for the replay if a load is in flight. */
-  live(ev: LiveEvent): void {
-    this.pending?.push(ev);
-    this.apply(ev);
-  }
-
-  /** The snapshot arrived: it is the truth up to its cursor; live events after the cursor are applied on top of it. Older pages already shown stay. */
-  finishLoad(h: History): void {
-    const pend = this.pending ?? [];
-    this.pending = null;
-    const first = h.messages[0]?.id ?? Infinity;
-    this.messages = mergeById(this.messages.filter((m) => m.id < first), h.messages);
-    const cur = seqOf(h.last);
-    for (const ev of pend) {
+  private replay(evs: LiveEvent[], last: string): void {
+    const cur = seqOf(last);
+    for (const ev of evs) {
       const s = seqOf(ev.id);
       if (!cur || !s || s.epoch !== cur.epoch || s.n > cur.n) this.apply(ev);
     }
   }
 
-  /** An older page ("load earlier"). */
-  prepend(older: ChatMessage[]): void { this.messages = mergeById(this.messages, older); }
+  /** A live event: shown at once (also while history is loading), and kept for the replay if a load or an older-page request is in flight. */
+  live(ev: LiveEvent): void {
+    this.pending?.push(ev);
+    this.pagePending?.push(ev);
+    this.apply(ev);
+  }
+
+  /** The snapshot arrived: it is the truth up to its cursor; live events after the cursor are applied on top of it. Older pages already shown stay,
+   *  except after a resync: the event cursor fell out of the server's ring, so rows between what is shown and the snapshot may be missing. Then the
+   *  log restarts from the snapshot, and "load earlier" continues from its first row (no unreachable gap). */
+  finishLoad(h: History): void {
+    const pend = this.pending ?? [];
+    const reset = this.reset;
+    this.pending = null;
+    this.reset = false;
+    const first = h.messages[0]?.id ?? Infinity;
+    if (reset) { this.gen++; this.pagePending = null; }
+    this.messages = mergeById(reset ? [] : this.messages.filter((m) => m.id < first), h.messages);
+    this.replay(pend, h.last);
+  }
+
+  /** An older page is about to be requested: returns a token for finishPage. */
+  beginPage(): number { this.pagePending = []; return this.gen; }
+  abortPage(): void { this.pagePending = null; }
+
+  /** The older page arrived. Rows already shown win (they are at least as new); live edits that landed meanwhile are re-applied on top of the page.
+   *  A page requested before a resync is dropped. */
+  finishPage(token: number, h: History): boolean {
+    const pend = this.pagePending ?? [];
+    this.pagePending = null;
+    if (token !== this.gen) return false;
+    const have = new Set(this.messages.map((m) => m.id));
+    this.messages = mergeById(this.messages, h.messages.filter((m) => !have.has(m.id)));
+    this.replay(pend, h.last);
+    return true;
+  }
 }

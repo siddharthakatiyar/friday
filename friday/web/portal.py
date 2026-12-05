@@ -276,7 +276,10 @@ class Portal:
         await self.webui.stop()
         if self.server:
             self.server.close()
-            await self.server.wait_closed()
+            try:
+                await asyncio.wait_for(self.server.wait_closed(), 5)      # never wait on a stalled client
+            except asyncio.TimeoutError:
+                log.warning("portal: closing with connections still open")
             self.server = None
 
     # ── plumbing ──

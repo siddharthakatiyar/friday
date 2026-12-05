@@ -10702,6 +10702,67 @@ async def test_web_ui_event_stream_replays_in_chunks_and_drops_a_client_that_sto
             webui.DRAIN_TIMEOUT, webui.REPLAY_CHUNK, webui.CHECK_EVERY = old
 
 
+class _TransportSink(_Sink):
+    """A _Sink with a transport that records abort()."""
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.aborted = False
+        self.transport = type("T", (), {"abort": lambda t: setattr(self, "aborted", True)})()
+
+
+@test
+async def test_web_ui_event_stream_never_delivers_after_the_session_ends_and_aborts_a_stalled_client():
+    from friday.web import portal, webui
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p.token = "p" * 64
+        ui = p.webui
+        tok = ui.login(webui.mint_ticket(p.token))
+        sid = webui.hashlib.sha256(tok.encode()).hexdigest()
+        old = (webui.DRAIN_TIMEOUT, webui.CHECK_EVERY, webui.STOP_GRACE)
+        webui.DRAIN_TIMEOUT, webui.CHECK_EVERY, webui.STOP_GRACE = 0.1, 5.0, 0.2
+        try:
+            # the session expires while the stream waits on its queue; an event published right after must not be written (only `signout`)
+            sub, _ = ui.hub.subscribe()
+            sink = _TransportSink()
+            written = []
+            sink.write = lambda data: written.append(data)
+            st = webui.EventStream(ui, sub, [], {"event": "tasks", "data": {}}, sid)
+            task = asyncio.ensure_future(st.stream(asyncio.StreamReader(), sink))
+            await asyncio.sleep(0.05)
+            ui._load()[sid]["exp"] = time.time() - 1
+            ui.hub.publish("message", {"secret": "after-expiry"})
+            await asyncio.wait_for(task, 2)
+            out = b"".join(written)
+            assert b"after-expiry" not in out and b"event: signout" in out, out
+            # a stalled client: the transport is aborted at the write deadline
+            ui._load()[sid]["exp"] = time.time() + 100
+            sub2, _ = ui.hub.subscribe()
+            stalled = _TransportSink(stall=True)
+            st2 = webui.EventStream(ui, sub2, [], {"event": "tasks", "data": {}}, sid)
+            await asyncio.wait_for(st2.stream(asyncio.StreamReader(), stalled), 3)
+            assert stalled.aborted
+            # shutdown never waits on a stalled client: stop() aborts it after the short grace
+            sub3, _ = ui.hub.subscribe()
+            stalled3 = _TransportSink()
+            st3 = webui.EventStream(ui, sub3, [], {"event": "tasks", "data": {}}, sid)
+            webui.DRAIN_TIMEOUT = 30.0
+            task3 = asyncio.ensure_future(st3.stream(asyncio.StreamReader(), stalled3))
+            await asyncio.sleep(0.05)
+            stalled3.stall = True
+            ui.hub.publish("message", {"n": 1})              # the stream is now stuck in a drain that never finishes
+            await asyncio.sleep(0.05)
+            t0 = time.monotonic()
+            await ui.stop()
+            assert time.monotonic() - t0 < 1.5 and stalled3.aborted
+            task3.cancel()
+            await asyncio.gather(task3, return_exceptions=True)
+        finally:
+            webui.DRAIN_TIMEOUT, webui.CHECK_EVERY, webui.STOP_GRACE = old
+
+
 @test
 async def test_web_ui_finds_the_adapter_through_the_guarded_wrapper_of_the_soc2_branch():
     from friday.chat.webchat import WebChat
