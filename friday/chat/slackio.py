@@ -199,7 +199,7 @@ class SlackIO:
             await self.done({"channel": channel, "ts": ts}, recover=True)
 
     async def working(self, origin: dict) -> None:
-        if not origin.get("channel") or not origin.get("ts") or origin.get("dm"):
+        if not config.SLACK_ENABLED or not origin.get("channel") or not origin.get("ts") or origin.get("dm"):
             return
         key = (origin["channel"], origin["ts"])
         if key in self.reacting:
@@ -223,7 +223,7 @@ class SlackIO:
                 await self._remove_eyes(key)
 
     async def done(self, origin: dict, *, recover: bool = False) -> None:
-        if not origin.get("channel") or not origin.get("ts") or origin.get("dm"):
+        if not config.SLACK_ENABLED or not origin.get("channel") or not origin.get("ts") or origin.get("dm"):
             return
         key = (origin["channel"], origin["ts"])
         if key in self.reaction_removals or (not recover and key not in self.reacting):
@@ -480,6 +480,8 @@ class SlackIO:
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
-                log.warning("slack socket: %s", short(str(e), 60) if isinstance(e, RuntimeError) else type(e).__name__)
+                # The auth-backoff case is logged once by note_slack_auth_error(); don't re-log it every retry.
+                if not (handoff.slack_auth_backed_off() and "auth-backoff" in str(e)):
+                    log.warning("slack socket: %s", short(str(e), 60) if isinstance(e, RuntimeError) else type(e).__name__)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60.0)

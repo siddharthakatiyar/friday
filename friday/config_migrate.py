@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -75,10 +75,45 @@ def _dump(v: Any) -> str:
     if isinstance(v, float):
         return repr(v)
     if isinstance(v, str):
-        return json.dumps(v, ensure_ascii=False)   # JSON basic-string escaping is valid TOML
+        return _basic(v)
     if isinstance(v, (list, tuple)):
         return "[" + ", ".join(_dump(x) for x in v) + "]"
     raise TypeError(f"cannot serialize {type(v).__name__}")
+
+
+_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _basic(value: str) -> str:
+    """A TOML basic string literal: quote/backslash escaped, and every control char (incl. DEL, which JSON leaves raw)
+    written as an escape so the output is always valid TOML."""
+    out = ['"']
+    for ch in value:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04X}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def _key(k: str) -> str:
+    """A TOML key: bare when it can be, otherwise a quoted string (e.g. [orchid.repos."acme.com"])."""
+    return k if _BARE_KEY.fullmatch(k) else _basic(k)
 
 
 def _emit(out: list[str], table: dict, prefix: str = "") -> None:
@@ -94,14 +129,14 @@ def _emit(out: list[str], table: dict, prefix: str = "") -> None:
         else:
             scalars.append((k, v))
     for k, v in scalars:
-        out.append(f"{k} = {_dump(v)}")
+        out.append(f"{_key(k)} = {_dump(v)}")
     for k, v in subtables:
-        out.append(f"[{prefix}{k}]")
-        _emit(out, v, prefix + k + ".")
+        out.append(f"[{prefix}{_key(k)}]")
+        _emit(out, v, prefix + _key(k) + ".")
     for k, v in arrays:
         for item in v:
-            out.append(f"[[{prefix}{k}]]")
-            _emit(out, item, prefix + k + ".")
+            out.append(f"[[{prefix}{_key(k)}]]")
+            _emit(out, item, prefix + _key(k) + ".")
 
 
 def to_toml(data: dict) -> str:
@@ -112,7 +147,10 @@ def to_toml(data: dict) -> str:
 
 def _load_existing(path: Path) -> dict:
     if path.is_file():
-        return settings._read_toml(path)
+        try:
+            return settings._read_toml(path)
+        except settings.SettingsError:
+            raise settings.SettingsError(f"{path} is not valid TOML") from None
     return {}
 
 
@@ -131,7 +169,11 @@ def run(args: argparse.Namespace) -> int:
     except settings.SettingsError as e:
         print(f"friday config migrate: {e}", file=sys.stderr)
         return 1
-    existing = _load_existing(path)
+    try:
+        existing = _load_existing(path)
+    except settings.SettingsError as e:
+        print(f"friday config migrate: {e}", file=sys.stderr)
+        return 1
     to_write = [(k, src, v) for k, src, v in items if not _has(existing, k)]
     if not to_write:
         print("friday config migrate: nothing to migrate (every legacy variable is already in friday.toml or unset)")
@@ -141,7 +183,13 @@ def run(args: argparse.Namespace) -> int:
         for key, src, _ in to_write:
             print(f"{key} <- {src}")
         print(f"({len(to_write)} key(s) would be written; re-run with --write to write {path})")
+        if path.is_file():
+            print(f"(note: --write re-dumps {path}, dropping comments and formatting; the original is kept as a .bak- backup)")
         return 0
+
+    if not path.parent.is_dir():
+        print(f"friday config migrate: {path.parent} does not exist (create it before --write)", file=sys.stderr)
+        return 1
 
     merged = _deep_merge(existing, _nested([(k, v) for k, _, v in to_write]))
     content = to_toml(merged)
@@ -153,7 +201,8 @@ def run(args: argparse.Namespace) -> int:
             fh.write(content)
         settings.load_settings({**environ, "FRIDAY_CONFIG": tmp_name}, path.parent)
     except settings.SettingsError as e:
-        print(f"friday config migrate: refusing to write: {e}", file=sys.stderr)
+        # load_settings names the temp file it was handed; report the real target instead.
+        print(f"friday config migrate: refusing to write: {str(e).replace(tmp_name, str(path))}", file=sys.stderr)
         return 1
     finally:
         os.unlink(tmp_name)
