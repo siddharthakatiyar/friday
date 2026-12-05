@@ -4,9 +4,17 @@ import type { ChatMessage } from "./types";
 // events from the stream. Rules: merge by message id, never replace the list; while a history load is in flight remember every live event, and
 // when the snapshot lands start from it and replay the live events that are newer than its cursor.
 //
-// Every request (a snapshot load, a resync, an older page) gets its own token and its own buffer of live events, so overlapping requests cannot
-// consume or clear each other's. Only the latest load may be applied: an older response that arrives late is discarded. Every row remembers the
+// Every request (a snapshot load, a resync, an older page) gets its own token. Only the NEWEST load may ever be applied: once a newer load has
+// begun, every older one is superseded for good, whatever happens to the newer one (it may fail, or be overtaken in turn). Every row remembers the
 // event cursor it is current to, so a response never overwrites a newer copy of a message with an older one.
+//
+// Resync = "the gap". The stream's cursor fell out of the server's ring, so messages between what is shown and what the stream now delivers may
+// be missing. From the moment a resync begins until a snapshot is applied the log is in the gap-pending state: live messages are NOT shown (they
+// are buffered, together with live edits, which are also applied to rows already shown), so the list never presents a contiguous history across
+// the hole, and "Load earlier" is not offered. When a snapshot lands the log restarts from it and the buffered events newer than its cursor are
+// replayed. A failed resync leaves the log in the gap (the caller retries: see historysync.ts); it never makes an older response eligible.
+//
+// Invariant: at any moment the ids between the oldest and the newest shown message are all shown (older ones are reachable through "Load earlier").
 
 export interface LiveEvent { id?: string; event: "message" | "edit"; data: unknown }
 export interface EditData { id: number; text: string }
@@ -33,25 +41,31 @@ interface Page { gen: number; buf: LiveEvent[] }
 export class ChatLog {
   messages: ChatMessage[] = [];
   private ver = new Map<number, Seq>();          // message id -> the event cursor its copy is current to
-  private loads = new Map<number, Load>();       // history loads in flight, by token
-  private latest = 0;                            // token of the newest load still in flight (0 = none)
+  private loads = new Map<number, Load>();       // history loads in flight, by token (only the newest can ever be applied)
+  private newest = 0;                            // token of the newest load ever begun: never goes back, even when that load fails
   private loadSeq = 0;
+  private gapOpen = false;                       // a resync is outstanding or has failed: live messages are held back
+  private gapBuf: LiveEvent[] = [];              // live events since the gap opened (kept across failed and superseded resyncs)
   private pages = new Map<number, Page>();       // older-page requests in flight, by token
   private pageSeq = 0;
   private gen = 0;                               // bumped by every applied resync: pages requested before it are stale
 
-  /** A history request is about to go out: from now on live events are remembered for it. `reset` = a resync: the snapshot replaces everything.
-   *  Returns the load's token; pass it to finishLoad / abortLoad. */
+  /** A history request is about to go out. `reset` = a resync: the snapshot replaces everything, and until one is applied the log is in the gap
+   *  (a load begun while the gap is open is a resync too). Returns the load's token; pass it to finishLoad / abortLoad. Beginning a load
+   *  supersedes every earlier one for good. */
   beginLoad(reset = false): number {
     const token = ++this.loadSeq;
-    this.loads.set(token, { reset, buf: [] });
-    this.latest = token;
+    const resync = reset || this.gapOpen;
+    if (resync) this.gapOpen = true;
+    for (const k of [...this.loads.keys()]) this.loads.delete(k);
+    this.loads.set(token, { reset: resync, buf: [] });
+    this.newest = token;
     return token;
   }
-  abortLoad(token: number = this.latest): void {
-    this.loads.delete(token);
-    this.latest = Math.max(0, ...this.loads.keys());
-  }
+  /** The load failed. It is forgotten; an older load does NOT become eligible again, and a resync stays pending (gap) until a newer load lands. */
+  abortLoad(token: number = this.newest): void { this.loads.delete(token); }
+  /** True while a resync is outstanding or has failed: live messages are held back and older pages are not offered. */
+  get gap(): boolean { return this.gapOpen; }
   get pageBusy(): boolean { return this.pages.size > 0; }
 
   private seqOfRow(id: number): Seq | undefined { return this.ver.get(id); }
@@ -93,8 +107,14 @@ export class ChatLog {
     return [...byId.values()].sort((a, b) => a.id - b.id);
   }
 
-  /** A live event: shown at once (also while history is loading), and kept, per request, for the replay of every load and older-page request in flight. */
+  /** A live event: shown at once (also while a plain history load is in flight), and kept, per request, for the replay of every load and older-page
+   *  request in flight. In the gap a message is only buffered (it would be shown across a hole); an edit is applied to the rows shown and buffered. */
   live(ev: LiveEvent): void {
+    if (this.gapOpen) {
+      this.gapBuf.push(ev);
+      if (ev.event === "edit") this.apply(ev);
+      return;
+    }
     for (const l of this.loads.values()) l.buf.push(ev);
     for (const p of this.pages.values()) p.buf.push(ev);
     this.apply(ev);
@@ -102,23 +122,28 @@ export class ChatLog {
 
   /** The snapshot arrived: it is the truth up to its cursor; live events after the cursor are applied on top of it. Older pages already shown stay,
    *  except after a resync: the event cursor fell out of the server's ring, so rows between what is shown and the snapshot may be missing. Then the
-   *  log restarts from the snapshot, and "load earlier" continues from its first row (no unreachable gap).
-   *  Only the latest load is applied; a response of an older one (it was overtaken by a newer resync) is discarded and false is returned. A call
-   *  without a token means "the latest load" (or a plain non-resync load when none is in flight). */
+   *  log restarts from the snapshot, the gap closes, the buffered live events newer than the cursor are replayed, and "load earlier" continues from
+   *  the snapshot's first row (no unreachable gap).
+   *  Only the newest load is applied; a response of any older one (it was superseded, whatever became of the newer load) is discarded and false is
+   *  returned. A call without a token means "the newest load" (or a plain non-resync load when none was ever begun, never while in the gap). */
   finishLoad(h: History, token?: number): boolean {
-    const t = token ?? this.latest;
-    const load = this.loads.get(t) ?? (token === undefined ? { reset: false, buf: [] } : undefined);
-    if (!load || (this.loads.has(t) && t !== this.latest)) { this.loads.delete(t); return false; }
-    this.loads.delete(t);
-    for (const k of [...this.loads.keys()]) if (k < t) this.loads.delete(k);     // overtaken: their responses will be discarded
-    this.latest = Math.max(0, ...this.loads.keys());
+    const t = token ?? (this.loads.has(this.newest) ? this.newest : undefined);
+    let load: Load | undefined;
+    if (t === undefined) load = this.gapOpen ? undefined : { reset: false, buf: [] };
+    else { load = t === this.newest ? this.loads.get(t) : undefined; this.loads.delete(t); }
+    if (!load) return false;
     const first = h.messages[0]?.id ?? Infinity;
     if (load.reset) { this.gen++; this.pages.clear(); this.ver.clear(); }
     const keep = load.reset ? [] : this.messages.filter((m) => m.id < first);
     this.messages = this.mergeRows(keep, h.messages, h.last);
     const shown = new Set(this.messages.map((m) => m.id));
     for (const id of [...this.ver.keys()]) if (!shown.has(id)) this.ver.delete(id);
-    this.replay(load.buf, h.last);
+    if (load.reset) {
+      const buffered = this.gapBuf;
+      this.gapOpen = false;
+      this.gapBuf = [];
+      this.replay(buffered, h.last);
+    } else this.replay(load.buf, h.last);
     return true;
   }
 
@@ -131,11 +156,12 @@ export class ChatLog {
   abortPage(token?: number): void { if (token === undefined) this.pages.clear(); else this.pages.delete(token); }
 
   /** The older page arrived. Rows already shown are replaced only when the page is at least as new as they are; live edits that landed meanwhile
-   *  are re-applied on top of the page. A page requested before a resync is dropped. */
+   *  are re-applied on top of the page. A page requested before a resync is dropped, and so is any page that lands while the gap is open (replaying
+   *  the buffered live messages would show them across the hole). */
   finishPage(token: number, h: History): boolean {
     const page = this.pages.get(token);
     this.pages.delete(token);
-    if (!page || page.gen !== this.gen) return false;
+    if (!page || page.gen !== this.gen || this.gapOpen) return false;
     this.messages = this.mergeRows(this.messages, h.messages, h.last);
     this.replay(page.buf, h.last);
     return true;

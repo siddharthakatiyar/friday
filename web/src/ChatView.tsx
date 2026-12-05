@@ -9,6 +9,7 @@ import { errText, useNotify } from "./ui";
 interface Props {
   messages: ChatMessage[];
   hasMore: boolean;
+  catchingUp?: boolean;
   loadOlder: () => Promise<void>;
   thinking: boolean;
   enabled: boolean;
@@ -92,7 +93,7 @@ function Bubble({ m, byId, onReply, onClick }: { m: ChatMessage; byId: Map<numbe
   );
 }
 
-export function ChatView({ messages, hasMore, loadOlder, thinking, enabled, maxUpload }: Props) {
+export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, enabled, maxUpload }: Props) {
   const notify = useNotify();
   const list = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -161,6 +162,7 @@ export function ChatView({ messages, hasMore, loadOlder, thinking, enabled, maxU
             </div>
           );
         })}
+        {catchingUp && <p className="empty" role="status">Catching up on missed messages…</p>}
         {thinking && <div className="msg bot"><div className="bubble typing" aria-label="F.R.I.D.A.Y. is thinking"><span /><span /><span /><em>thinking…</em></div></div>}
       </div>
       {enabled ? (

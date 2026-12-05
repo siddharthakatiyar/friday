@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, setOnAuthLost } from "./api";
 import { ChatLog } from "./chatlog";
 import { ChatView } from "./ChatView";
+import { HistorySync } from "./historysync";
 import { Login, ticketFrom } from "./Login";
 import { clearToken, getToken, setToken } from "./session";
 import { startStream } from "./sse";
@@ -26,6 +27,7 @@ export function App() {
   const [state, setState] = useState<State | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [more, setMore] = useState(false);
+  const [catchingUp, setCatchingUp] = useState(false);
   const [live, setLive] = useState(false);
   const [typingAt, setTypingAt] = useState(0);
   const [now, setNow] = useState(Date.now());
@@ -75,18 +77,8 @@ export function App() {
   useEffect(() => { if (route.kind === "chat") setUnread(0); }, [route, messages.length]);
 
   const log = useRef(new ChatLog());
-  const loadOlder = useCallback(async () => {
-    const chat = log.current;
-    const first = chat.messages[0];
-    if (!first || chat.pageBusy) return;                        // one older-page request at a time: a second click while it is in flight is ignored
-    const token = chat.beginPage();
-    try {
-      const h = await api.history(first.id);
-      if (!chat.finishPage(token, h)) return;                   // a resync replaced the log meanwhile
-      setMessages(chat.messages);
-      setMore(h.more);
-    } catch (e) { chat.abortPage(token); throw e; }
-  }, []);
+  const sync = useRef<HistorySync | null>(null);
+  const loadOlder = useCallback(async () => { await sync.current?.older(); }, []);
 
   // The server refused the session (signed out elsewhere, expired, key rotated): back to the sign-in page.
   const authLost = useCallback(() => {
@@ -94,6 +86,7 @@ export function App() {
     setMe(null);
     setState(null);
     setMessages([]);
+    setCatchingUp(false);
     setLive(false);
   }, []);
   useEffect(() => { setOnAuthLost(authLost); }, [authLost]);
@@ -106,23 +99,25 @@ export function App() {
     let stream: { stop: () => void } | null = null;
     let dead = false;
     const publish = () => setMessages(chat.messages);
-    const load = async (reset = false): Promise<string | undefined> => {
-      const token = chat.beginLoad(reset);                       // this load's own token and event buffer: an overlapping resync cannot touch them
-      try {
-        const h = await api.history();
-        if (!chat.finishLoad(h, token)) return undefined;        // overtaken by a newer resync: its response is stale, discard it
-        setMore(h.more);
-        publish();
-        return h.last;
-      } catch (e) { chat.abortLoad(token); throw e; }
-    };
+    // One HistorySync owns every history request: a superseded response is never applied, and a failed one is retried with backoff (a resync
+    // that failed leaves the chat in a catching-up state, live messages held back, until a snapshot lands; historysync.ts).
+    const hs = (sync.current = new HistorySync({
+      log: chat,
+      fetchHistory: (before) => api.history(before),
+      after: (fn, ms) => { const t = window.setTimeout(fn, ms); return () => window.clearTimeout(t); },
+      onSnapshot: (h) => { setMore(h.more); publish(); },
+      onPage: (h) => { setMore(h.more); publish(); },
+      onGap: setCatchingUp,
+      onError: (e, attempt) => { if (attempt === 1 && !dead) notify(errText(e), "error"); },
+    }));
+    const onVisible = () => { if (document.visibilityState === "visible") hs.retryNow(); };
+    document.addEventListener("visibilitychange", onVisible);
     void (async () => {
-      let last: string | undefined;
-      try { last = await load(); } catch (e) { if (!dead) notify(errText(e), "error"); }
+      const last = await hs.start();
       if (dead) return;
       stream = startStream({
         url: "/api/web/events", token: getToken, lastId: last, onAuthLost: authLost,
-        onOpen: () => setLive(true), onDrop: () => setLive(false),
+        onOpen: () => { setLive(true); hs.retryNow(); }, onDrop: () => setLive(false),
         onEvent: (ev) => {
           const data = JSON.parse(ev.data) as unknown;
           switch (ev.event) {
@@ -138,12 +133,12 @@ export function App() {
             case "edit": chat.live({ id: ev.id, event: "edit", data }); publish(); break;
             case "typing": setTypingAt((data as { at: number }).at ? Date.now() : 0); break;
             case "toast": notify((data as { text: string }).text); break;
-            case "resync": void load(true).catch(() => undefined); void api.state().then(setState).catch(() => undefined); break;
+            case "resync": void hs.start(true); void api.state().then(setState).catch(() => undefined); break;
           }
         },
       });
     })();
-    return () => { dead = true; stream?.stop(); };
+    return () => { dead = true; stream?.stop(); hs.stop(); document.removeEventListener("visibilitychange", onVisible); };
   }, [me, notify, authLost]);
 
   useEffect(() => { const h = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(h); }, []);
@@ -172,7 +167,7 @@ export function App() {
         <Sidebar tasks={state?.tasks ?? []} route={route} go={go} unread={unread} bot={state?.bot ?? null} live={live} theme={effTheme} toggleTheme={toggleTheme} onPause={() => void pause()} onSignOut={() => void signOut()} />
         <main>
           {route.kind === "chat" || (!task && !state) ? (
-            <ChatView messages={messages} hasMore={more} loadOlder={loadOlder} thinking={thinking} enabled={me.chat} maxUpload={me.max_upload} />
+            <ChatView messages={messages} hasMore={more && !catchingUp} catchingUp={catchingUp} loadOlder={loadOlder} thinking={thinking} enabled={me.chat} maxUpload={me.max_upload} />
           ) : task ? (
             <TaskView key={task.id} task={task} rowKey={rowKey} lastMessageId={lastMsg} paused={!!state?.bot.paused} />
           ) : (
