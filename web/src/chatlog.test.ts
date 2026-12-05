@@ -103,3 +103,86 @@ describe("resync and pagination", () => {
     expect(by(30)).toBe("newer");
   });
 });
+
+describe("review blockers: overlapping resyncs and overlapping older-page requests", () => {
+  const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => msg(a + i));
+  const text = (l: ChatLog, id: number) => l.messages.find((m) => m.id === id)?.text;
+
+  it("an older resync response delivered after a newer one is discarded, so there is no 160 -> 261 gap", () => {
+    const log = new ChatLog();
+    log.finishLoad({ messages: range(1, 60), last: "ab:60" });
+    const r1 = log.beginLoad(true);                                    // resync 1: its snapshot (101-160) is delayed
+    const r2 = log.beginLoad(true);                                    // resync 2: snapshot 201-260
+    log.finishLoad({ messages: range(201, 260), last: "ab:260" }, r2);
+    log.finishLoad({ messages: range(101, 160), last: "ab:160" }, r1); // the first response finally arrives (stale)
+    log.live({ id: "ab:261", event: "message", data: msg(261) });
+    expect(ids(log)).toEqual(Array.from({ length: 61 }, (_, i) => 201 + i));   // 201..261, nothing from 101-160, no jump
+    // "Load earlier" asks before=201 (the first row shown): nothing between it and the next row is unreachable
+    expect(ids(log)[0]).toBe(201);
+  });
+
+  it("a stale resync response does not consume or clear the live events buffered for the latest one", () => {
+    const log = new ChatLog();
+    log.finishLoad({ messages: range(1, 60), last: "ab:60" });
+    const r1 = log.beginLoad(true);
+    const r2 = log.beginLoad(true);
+    log.live({ id: "ab:261", event: "message", data: msg(261) });      // arrives while both are in flight
+    expect(log.finishLoad({ messages: range(101, 160), last: "ab:160" }, r1)).toBe(false);
+    expect(log.finishLoad({ messages: range(201, 260), last: "ab:260" }, r2)).toBe(true);
+    expect(ids(log)).toEqual(Array.from({ length: 61 }, (_, i) => 201 + i));
+  });
+
+  it("a newer resync that fails leaves the older one applicable", () => {
+    const log = new ChatLog();
+    const r1 = log.beginLoad(true);
+    const r2 = log.beginLoad(true);
+    log.abortLoad(r2);
+    expect(log.finishLoad({ messages: range(101, 160), last: "ab:160" }, r1)).toBe(true);
+    expect(ids(log)[0]).toBe(101);
+  });
+
+  it("a live edit survives when the second of two 'load earlier' requests starts after it (and the first response predates the edit)", () => {
+    const log = new ChatLog();
+    log.finishLoad({ messages: range(61, 120), last: "ab:120" });
+    const p1 = log.beginPage();                                        // first click, response held
+    log.live({ id: "ab:121", event: "edit", data: { id: 30, text: "edited" } });
+    const p2 = log.beginPage();                                        // second click
+    const edited = range(1, 60).map((m) => (m.id === 30 ? msg(30, "edited", { edited: true }) : m));
+    log.finishPage(p1, { messages: range(1, 60), last: "ab:120" });    // predates the edit
+    log.finishPage(p2, { messages: edited, last: "ab:121" });          // contains the edit
+    expect(text(log, 30)).toBe("edited");
+    expect(log.messages.find((m) => m.id === 30)!.edited).toBe(true);
+  });
+
+  it("the second request's response also wins when no live event was seen: the newest copy of a row is kept", () => {
+    const log = new ChatLog();
+    log.finishLoad({ messages: range(61, 120), last: "ab:120" });
+    const p1 = log.beginPage();
+    const p2 = log.beginPage();
+    const edited = range(1, 60).map((m) => (m.id === 30 ? msg(30, "edited", { edited: true }) : m));
+    log.finishPage(p1, { messages: range(1, 60), last: "ab:120" });
+    log.finishPage(p2, { messages: edited, last: "ab:121" });
+    expect(text(log, 30)).toBe("edited");
+  });
+
+  it("an older page response delivered after a newer one cannot bring a stale copy back", () => {
+    const log = new ChatLog();
+    log.finishLoad({ messages: range(61, 120), last: "ab:120" });
+    const p1 = log.beginPage();
+    const p2 = log.beginPage();
+    const edited = range(1, 60).map((m) => (m.id === 30 ? msg(30, "edited", { edited: true }) : m));
+    log.finishPage(p2, { messages: edited, last: "ab:121" });
+    log.finishPage(p1, { messages: range(1, 60), last: "ab:120" });
+    expect(text(log, 30)).toBe("edited");
+  });
+
+  it("pageBusy reports an older-page request in flight until it finishes or is aborted", () => {
+    const log = new ChatLog();
+    log.finishLoad({ messages: range(61, 120), last: "ab:120" });
+    expect(log.pageBusy).toBe(false);
+    const p = log.beginPage();
+    expect(log.pageBusy).toBe(true);
+    log.abortPage(p);
+    expect(log.pageBusy).toBe(false);
+  });
+});

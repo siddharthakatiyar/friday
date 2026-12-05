@@ -76,16 +76,16 @@ export function App() {
 
   const log = useRef(new ChatLog());
   const loadOlder = useCallback(async () => {
-    const first = log.current.messages[0];
-    if (!first) return;
     const chat = log.current;
+    const first = chat.messages[0];
+    if (!first || chat.pageBusy) return;                        // one older-page request at a time: a second click while it is in flight is ignored
     const token = chat.beginPage();
     try {
       const h = await api.history(first.id);
       if (!chat.finishPage(token, h)) return;                   // a resync replaced the log meanwhile
       setMessages(chat.messages);
       setMore(h.more);
-    } catch (e) { chat.abortPage(); throw e; }
+    } catch (e) { chat.abortPage(token); throw e; }
   }, []);
 
   // The server refused the session (signed out elsewhere, expired, key rotated): back to the sign-in page.
@@ -107,14 +107,14 @@ export function App() {
     let dead = false;
     const publish = () => setMessages(chat.messages);
     const load = async (reset = false): Promise<string | undefined> => {
-      chat.beginLoad(reset);
+      const token = chat.beginLoad(reset);                       // this load's own token and event buffer: an overlapping resync cannot touch them
       try {
         const h = await api.history();
-        chat.finishLoad(h);
+        if (!chat.finishLoad(h, token)) return undefined;        // overtaken by a newer resync: its response is stale, discard it
         setMore(h.more);
         publish();
         return h.last;
-      } catch (e) { chat.abortLoad(); throw e; }
+      } catch (e) { chat.abortLoad(token); throw e; }
     };
     void (async () => {
       let last: string | undefined;

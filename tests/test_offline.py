@@ -10764,6 +10764,48 @@ async def test_web_ui_event_stream_never_delivers_after_the_session_ends_and_abo
 
 
 @test
+async def test_web_ui_stop_aborts_a_stream_whose_handler_finished_while_the_socket_is_still_flushing():
+    from friday.web import portal, webui
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+        p.token = "p" * 64
+        ui = p.webui
+        tok = ui.login(webui.mint_ticket(p.token))
+        sid = webui.hashlib.sha256(tok.encode()).hexdigest()
+        old = webui.STOP_GRACE
+        webui.STOP_GRACE = 0.2
+        try:
+            # a paused reader below the high watermark: drain() returns at once, the handler ends, but the socket never finishes closing
+            class Sink(_TransportSink):
+                async def wait_closed(self):
+                    await asyncio.sleep(30)
+            sub, _ = ui.hub.subscribe()
+            sink = Sink()
+            st = webui.EventStream(ui, sub, [], {"event": "tasks", "data": {}}, sid)
+            task = asyncio.ensure_future(st.stream(asyncio.StreamReader(), sink))
+            await asyncio.sleep(0.05)
+            st.close()
+            await asyncio.wait_for(task, 2)
+            assert st.done.is_set() and not sink.aborted
+            # a stream that is open and a stream that is done but not closed: both are cut after the grace, neither is waited for
+            sub2, _ = ui.hub.subscribe()
+            sink2 = Sink()
+            st2 = webui.EventStream(ui, sub2, [], {"event": "tasks", "data": {}}, sid)
+            task2 = asyncio.ensure_future(st2.stream(asyncio.StreamReader(), sink2))
+            await asyncio.sleep(0.05)
+            assert st in ui.lingering and st not in ui.streams     # finished, not yet closed: tracked so stop() can still cut it
+            t0 = time.monotonic()
+            await ui.stop()
+            assert time.monotonic() - t0 < 1.5, "stop() must not wait for a socket that never closes"
+            assert sink.aborted, "a finished handler whose socket is still open must have its transport aborted"
+            await asyncio.wait_for(task2, 2)
+        finally:
+            webui.STOP_GRACE = old
+
+
+@test
 async def test_web_ui_finds_the_adapter_through_the_guarded_wrapper_of_the_soc2_branch():
     from friday.chat.webchat import WebChat
     from friday.web import portal

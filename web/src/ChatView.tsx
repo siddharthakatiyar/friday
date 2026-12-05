@@ -148,7 +148,7 @@ export function ChatView({ messages, hasMore, loadOlder, thinking, enabled, maxU
     <section className="pane chat" onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDrag(true); } }} onDragLeave={(e) => { if (e.currentTarget === e.target) setDrag(false); }} onDrop={onDrop}>
       <header className="pane-head"><h2>F.R.I.D.A.Y.</h2><span className="muted">Talk to it like a person. Replies to its task messages go to that task.</span></header>
       <div className="messages" ref={list} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }} role="log" aria-live="polite" aria-label="Conversation">
-        {hasMore && <button className="ghost older" onClick={() => void loadOlder()}>Load earlier messages</button>}
+        {hasMore && <button className="ghost older" onClick={() => void loadOlder().catch((e) => notify(errText(e), "error"))}>Load earlier messages</button>}
         {messages.length === 0 && <p className="empty">Nothing here yet. Say hello, or ask what is going on.</p>}
         {messages.map((m) => {
           const day = dayLabel(parseLocal(m.ts));

@@ -219,7 +219,9 @@ class EventStream:
     def __init__(self, ui: "WebUI", sub: Any, backlog: list[dict], first: dict, sid: str = "") -> None:
         self.ui, self.sub, self.backlog, self.first, self.sid = ui, sub, backlog, first, sid
         self.writer: Any = None
-        self.done = asyncio.Event()
+        self.done = asyncio.Event()                           # the handler has finished
+        self.closed = asyncio.Event()                         # ... and the connection is really closed (the socket can still be flushing after `done`)
+        self._linger_task: asyncio.Future | None = None
 
     @staticmethod
     def frame(ev: dict) -> bytes:
@@ -233,6 +235,20 @@ class EventStream:
             self.sub.q.put_nowait(None)
         except asyncio.QueueFull:
             pass
+
+    async def _until_closed(self) -> None:
+        """After the handler is done, wait for the socket itself to close: close() flushes what is buffered, which a paused reader can hold up
+        even below the write-buffer high watermark. Until then the stream stays in `ui.lingering` so stop() can still cut it."""
+        try:
+            wait_closed = getattr(self.writer, "wait_closed", None)
+            if wait_closed is not None:
+                try:
+                    await wait_closed()
+                except Exception:  # noqa: BLE001  (a reset connection is closed enough)
+                    pass
+        finally:
+            self.closed.set()
+            self.ui.lingering.discard(self)
 
     def abort(self) -> None:
         """Drop the connection now, without flushing what a stalled client never read."""
@@ -293,6 +309,8 @@ class EventStream:
             self.ui.streams.discard(self)
             self.ui.hub.unsubscribe(self.sub)
             self.done.set()
+            self.ui.lingering.add(self)
+            self._linger_task = asyncio.ensure_future(self._until_closed())
 
 
 # ───────────── the UI ─────────────
@@ -306,6 +324,7 @@ class WebUI:
         self._sweeper: asyncio.Task | None = None
         self._last = ""
         self.streams: set[EventStream] = set()
+        self.lingering: set[EventStream] = set()          # handler finished, socket possibly still flushing
 
     # ── auth: the one place that decides who the caller is ──
     @property
@@ -597,10 +616,11 @@ class WebUI:
         live = list(self.streams)                         # open event streams would keep the server from closing
         for s in live:
             s.close()
-        if live:                                          # a short grace to deliver `signout`; a stalled client is cut, never waited for
-            await asyncio.wait([asyncio.ensure_future(s.done.wait()) for s in live], timeout=STOP_GRACE)
-            for s in live:
-                if not s.done.is_set():
+        every = {*live, *self.lingering}                  # also streams whose handler is done but whose socket is still flushing
+        if every:                                         # a short grace to deliver `signout`; a stalled client is cut, never waited for
+            await asyncio.wait([asyncio.ensure_future(s.closed.wait()) for s in every], timeout=STOP_GRACE)
+            for s in every:
+                if not s.closed.is_set():
                     s.abort()
         if self._sweeper is not None:
             self._sweeper.cancel()
