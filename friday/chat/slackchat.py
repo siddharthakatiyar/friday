@@ -177,6 +177,7 @@ class SlackChat:
         """`file_id` is a Slack private download URL. Only files.slack.com, with the bot token."""
         if not file_id.startswith(FILE_HOST):
             return None
+        got = False
         try:
             async with httpx.AsyncClient(timeout=60, follow_redirects=False) as c:
                 async with c.stream("GET", file_id, headers={"Authorization": f"Bearer {config.SLACK_BOT_TOKEN}"}) as r:
@@ -190,10 +191,14 @@ class SlackChat:
                             if n > max_bytes:
                                 return None
                             fh.write(chunk)
+            got = True
             return dest
         except (httpx.HTTPError, OSError) as e:
             log.warning("slack chat download: %s", type(e).__name__)
             return None
+        finally:
+            if not got:
+                dest.unlink(missing_ok=True)   # a refused or oversize download must not leave a partial file
 
     # ── input: SlackIO feeds owner-checked events, the bot polls them like Telegram updates ──
     def _next(self) -> int:
@@ -216,6 +221,8 @@ class SlackChat:
                     extra.append(doc)             # a further file in the same message: its own update, same thread
                 continue
             if mime.startswith("image/"):
+                if not url:
+                    continue                # an image entry with no download URL: leave the text alone
                 m["photo"] = [{"file_id": url, "file_size": f.get("size", 0)}]
                 m["document"] = {k: doc[k] for k in ("file_id", "file_name", "mime_type")}
                 m["caption"], m["text"] = text, ""

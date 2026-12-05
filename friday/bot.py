@@ -2855,7 +2855,7 @@ class Bot:
         if msg.get("voice") or msg.get("audio"):
             await self.tg.send("🎙 Voice notes aren't supported, please type it.")
             return
-        if msg.get("photo") or (msg.get("document") or {}).get("mime_type", "").startswith("image/"):
+        if msg.get("photo") or ((msg.get("document") or {}).get("mime_type") or "").startswith("image/"):
             self.spawn(self.on_photo(msg))
             return
         if (msg.get("document") or {}).get("file_id"):
@@ -3402,12 +3402,14 @@ class Bot:
         ping = getattr(self.tg, "typing", None)
         if ping:
             await ping()
-        dest = self.inbox_dir / f"img-{msg.get('message_id', 0)}-{int(time.time())}{ext}"
+        dest = self.inbox_dir / f"img-{msg.get('message_id', 0)}-{uuid.uuid4().hex[:8]}{ext}"
         got = await self.tg.download_file(file_id, dest)
+        caption = (msg.get("caption") or "").strip()
         if not got:
             await self.tg.send("📷 I couldn't download that picture (too big, or Telegram refused). Could you send it again?")
+            if caption:
+                await self.deliver_text(caption, msg, via="text")   # the owner's words still reach the session
             return
-        caption = (msg.get("caption") or "").strip()
         await self.deliver_text(caption or "(no caption)", msg, via="photo", path=str(got))
 
     # ── documents (PDFs, text, office files ...): same inbox, same hand-over by path ──
@@ -3420,11 +3422,16 @@ class Bot:
         ext = safe_ext(doc.get("file_name"))
         cap = MAX_DOC_BYTES
         mb = f"{cap / 1048576:g} MB"
+        caption = (msg.get("caption") or "").strip()
         if ext in DOC_EXT_DENY:
             await self.tg.send(f"📎 I won't take {name!r}: {ext} files can run code, so I don't accept them. Send it zipped or as text if you need me to read it.")
+            if caption:
+                await self.deliver_text(caption, msg, via="text")   # the owner's words still reach the session
             return
         if (doc.get("file_size") or 0) > cap:
             await self.tg.send(f"📎 {name!r} is too big ({(doc['file_size']) / 1048576:.1f} MB; my limit is {mb}). Could you send a smaller part of it?")
+            if caption:
+                await self.deliver_text(caption, msg, via="text")   # the owner's words still reach the session
             return
         ping = getattr(self.tg, "typing", None)
         if ping:
@@ -3438,8 +3445,9 @@ class Bot:
                 dest.unlink(missing_ok=True)       # a refused or oversize download can leave a partial file
         if not got:
             await self.tg.send(f"📎 I couldn't download {name!r} (over {mb}, or the chat service refused). Could you send it again?")
+            if caption:
+                await self.deliver_text(caption, msg, via="text")   # the owner's words still reach the session
             return
-        caption = (msg.get("caption") or "").strip()
         await self.deliver_text(caption or "(no caption)", msg, via="file", path=str(got), file=(name, mime))
 
     # ── morning housekeeping ──

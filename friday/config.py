@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 from pathlib import Path
@@ -44,11 +45,18 @@ def _env(name: str, default: str) -> str:
     return os.environ.get(name, "").strip() or default
 
 
+def _max_doc_bytes(value: str) -> int:
+    """FRIDAY_MAX_DOC_MB in bytes; anything non-numeric, non-finite or <= 0 falls back to 25 MB."""
+    try:
+        mb = float(value)
+        if not math.isfinite(mb) or mb <= 0:
+            raise ValueError(value)
+        return max(1, int(mb * 1024 * 1024))
+    except (ValueError, OverflowError):
+        return 25 * 1024 * 1024
 
-try:
-    MAX_DOC_BYTES = max(1, int(float(_env("FRIDAY_MAX_DOC_MB", "25")) * 1024 * 1024))   # largest file he can attach (non-image documents)
-except ValueError:
-    MAX_DOC_BYTES = 25 * 1024 * 1024
+
+MAX_DOC_BYTES = _max_doc_bytes(_env("FRIDAY_MAX_DOC_MB", "25"))   # largest file he can attach (non-image documents)
 
 CHAT = _S.chat.adapter                               # where the owner talks to the bot: a name in friday.chat.registry ("telegram" | "slack")
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")      # a secret: stays in .env

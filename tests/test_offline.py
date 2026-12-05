@@ -8809,6 +8809,186 @@ async def test_telegram_document_is_saved_with_a_safe_name():
         assert len(botmod.clean_label("a" * 500)) <= 81 and "\n" not in botmod.clean_label("a\nb\x1bc\u202e")
 
 
+# ───────────────────────── document download (real code, fake transport) ─────────────────────────
+
+@test
+async def test_slack_download_only_files_host_with_token_never_leaks_it():
+    from friday.chat import slackchat
+    import httpx
+    seen = []
+
+    def handler(req):
+        seen.append((str(req.url), req.headers.get("authorization")))
+        return httpx.Response(200, content=b"hello-world")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+    chat = slackchat.SlackChat(types.SimpleNamespace(store=None, slackio=None))
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        with patched((slackchat.httpx, "AsyncClient", lambda **kw: client)):
+            # anything that is not https://files.slack.com/ is refused before a request goes out, token never sent
+            assert await chat.download_file("https://evil.com/x", dd / "a.bin") is None
+            assert await chat.download_file("https://files.slack.com@evil.com/x", dd / "b.bin") is None
+            assert seen == []
+            # a genuine files.slack.com URL downloads and carries the bot token
+            got = await chat.download_file("https://files.slack.com/files-pri/T-F/x", dd / "c.bin")
+            assert got is not None and (dd / "c.bin").read_bytes() == b"hello-world"
+    assert len(seen) == 1 and seen[0][0] == "https://files.slack.com/files-pri/T-F/x"
+    assert seen[0][1] == f"Bearer {config.SLACK_BOT_TOKEN}"
+
+
+@test
+async def test_slack_download_refuses_redirect_and_aborts_midstream_without_partial():
+    from friday.chat import slackchat
+    import httpx
+    chat = slackchat.SlackChat(types.SimpleNamespace(store=None, slackio=None))
+
+    # a 3xx is refused: the token must not be able to follow it to another host
+    seen = []
+
+    def redirect(req):
+        seen.append(str(req.url))
+        return httpx.Response(302, headers={"Location": "https://files.slack.com/other"})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(redirect), follow_redirects=False)
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        with patched((slackchat.httpx, "AsyncClient", lambda **kw: client)):
+            assert await chat.download_file("https://files.slack.com/files-pri/T-F/x", dd / "r.bin") is None
+            assert not (dd / "r.bin").exists()
+    assert len(seen) == 1                                # the redirect was not followed
+
+    # bytes streaming past max_bytes (no size hint anywhere) stop the download and leave no partial file
+    body = b"x" * 40
+    seen2 = []
+
+    def big(req):
+        seen2.append(str(req.url))
+        return httpx.Response(200, content=body)
+    client2 = httpx.AsyncClient(transport=httpx.MockTransport(big), follow_redirects=False)
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        with patched((slackchat.httpx, "AsyncClient", lambda **kw: client2)):
+            assert await chat.download_file("https://files.slack.com/files-pri/T-F/big", dd / "big.bin", max_bytes=10) is None
+            assert not (dd / "big.bin").exists()
+    assert seen2 == ["https://files.slack.com/files-pri/T-F/big"]
+
+
+@test
+async def test_telegram_download_refuses_oversize_and_aborts_midstream_without_partial():
+    from friday.chat import tgapi
+    import httpx
+    tg = tgapi.Telegram("TEST-TOKEN-NOT-REAL", 1)
+
+    # getFile already reports a size over the cap: refused before any HTTP download
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+
+        async def getfile_oversize(method, **kw):
+            return {"file_path": "documents/big.pdf", "file_size": 11}
+        tg.call = getfile_oversize
+        assert await tg.download_file("f", dd / "big.pdf", max_bytes=10) is None
+        assert not (dd / "big.pdf").exists()
+
+    # no file_size in getFile -> the stream itself stops once more than max_bytes arrive, no partial left
+    seen = []
+
+    def handler(req):
+        seen.append(str(req.url))
+        return httpx.Response(200, content=b"y" * 40)
+    tg.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+
+        async def getfile_nosize(method, **kw):
+            return {"file_path": "documents/no.pdf"}       # no file_size
+        tg.call = getfile_nosize
+        assert await tg.download_file("f", dd / "no.pdf", max_bytes=10) is None
+        assert not (dd / "no.pdf").exists()
+    assert seen == ["https://api.telegram.org/file/botTEST-TOKEN-NOT-REAL/documents/no.pdf"]
+
+
+# ───────────────────────── Slack multi-file / routing fixes ─────────────────────────
+
+@test
+async def test_slackio_non_owner_file_share_never_reaches_slackchat():
+    from friday.chat import slackchat
+    from friday import config as _c
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(Path(d))
+        chat = slackchat.SlackChat(types.SimpleNamespace(store=None, slackio=None))
+
+        async def owner(): return "UOWNER"
+        b.slackio.owner_id = owner
+        b.tg = chat
+
+        def ev(user):
+            return {"type": "events_api", "envelope_id": "e-" + user, "payload": {"event_id": "Ev-" + user, "event": {
+                "type": "message", "channel_type": "im", "user": user, "subtype": "file_share", "text": "x", "ts": "5.1", "channel": "D1",
+                "files": [{"name": "a.pdf", "mimetype": "application/pdf", "url_private_download": "https://files.slack.com/x"}]}}}
+        old_chat, _c.CHAT = _c.CHAT, "slack"
+        try:
+            assert await b.slackio.handle(ev("UEVIL")) == "ignored"
+            assert chat.q.empty()                        # a non-owner's file never feeds SlackChat
+            assert await b.slackio.handle(ev("UOWNER")) == "chat"
+            assert not chat.q.empty()                    # the owner's file still feeds SlackChat
+        finally:
+            _c.CHAT = old_chat
+
+
+@test
+async def test_slack_several_images_in_one_message_land_as_distinct_files():
+    from friday.chat import slackchat
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        src = dd / "in.bin"
+        src.write_bytes(b"img")
+        b = botmod.Bot(tg=FakeVoiceTG(src), store=Store(dd / "t.db"), force=True)
+        b.inbox_dir = dd / "inbox"
+        chat = slackchat.SlackChat(types.SimpleNamespace(store=None, slackio=None))
+        U = "https://files.slack.com/files-pri/T-F/download/"
+        ev = {"ts": "100.000001", "channel": "D1", "text": "three shots",
+              "files": [{"name": "a.png", "mimetype": "image/png", "size": 5, "url_private_download": U + "a"},
+                        {"name": "b.jpg", "mimetype": "image/jpeg", "size": 5, "url_private_download": U + "b"},
+                        {"name": "c.png", "mimetype": "image/png", "size": 5, "url_private_download": U + "c"}]}
+        chat.feed_message(ev)
+        await _drain_slack(chat, b)
+        paths = [m["path"] for m in b.team.pending]
+        assert len(paths) == 3 and len({Path(p).name for p in paths}) == 3, paths   # same message_id: no overwrites
+        assert all(Path(p).parent == dd / "inbox" and Path(p).name.startswith("img-") for p in paths)
+
+
+@test
+async def test_slack_multi_file_refused_first_still_delivers_caption_once():
+    from friday.chat import slackchat
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        src = dd / "in.bin"
+        src.write_bytes(b"x")
+        b = botmod.Bot(tg=FakeVoiceTG(src), store=Store(dd / "t.db"), force=True)
+        b.inbox_dir = dd / "inbox"
+        chat = slackchat.SlackChat(types.SimpleNamespace(store=None, slackio=None))
+        U = "https://files.slack.com/files-pri/T-F/download/"
+        ev = {"ts": "100.000001", "channel": "D1", "text": "use these to update the audit",
+              "files": [{"name": "evil.exe", "mimetype": "application/octet-stream", "size": 5, "url_private_download": U + "e"},
+                        {"name": "notes.txt", "mimetype": "text/plain", "size": 5, "url_private_download": U + "n"}]}
+        chat.feed_message(ev)
+        await _drain_slack(chat, b)
+        texts = [m["text"] for m in b.team.pending]
+        assert texts.count("use these to update the audit") == 1, texts     # the owner's words, exactly once
+        assert any((m["path"] or "").endswith(".txt") for m in b.team.pending)
+        assert "won't take 'evil.exe'" in b.tg.last()                        # the refusal was still reported
+
+
+@test
+def test_max_doc_mb_parsing_rejects_bad_and_non_finite_values():
+    from friday import config as cfg
+    assert cfg._max_doc_bytes("25") == 25 * 1024 * 1024
+    assert cfg._max_doc_bytes("2") == 2 * 1024 * 1024
+    assert cfg._max_doc_bytes("0.5") == int(0.5 * 1024 * 1024)
+    for bad in ("abc", "", "inf", "-inf", "nan", "0", "-3", "1e999"):
+        assert cfg._max_doc_bytes(bad) == 25 * 1024 * 1024, bad
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)
