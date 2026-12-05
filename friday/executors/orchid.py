@@ -225,7 +225,7 @@ GLOB_CHARS = re.compile(r"[*?\[]")
 
 
 def build_submission(tid: str, title: str, description: str, repo: OrchidRepo, cfg: OrchidConfig, revision: int = 1,
-                     extra: str = "") -> dict:
+                     extra: str = "", frozen_required: bool = True) -> dict:
     """The `task_submission` document for one F.R.I.D.A.Y. task. Everything about the repository comes from `[orchid.repos.<name>]`;
     nothing is guessed. Orchid validates it (JSON Schema, then server-side checks) and a refusal is reported with its details."""
     if not TASK_ID_RE.match(tid):
@@ -238,7 +238,7 @@ def build_submission(tid: str, title: str, description: str, repo: OrchidRepo, c
     concrete = [p for p in repo.prohibited_files if not GLOB_CHARS.search(p)]
     frozen = [dict(f) for f in repo.frozen_interfaces] or ([
         {"interface_id": "prohibited-files", "rule": "These files must not change.", "locations": concrete}] if concrete else [])
-    if not frozen:
+    if not frozen and frozen_required:
         raise OrchidAPIError(400, "frozen_interfaces_missing",
                              f"set [orchid.repos.{repo.name}].frozen_interfaces to files that exist at {repo.base_ref} "
                              "(prohibited_files has only glob patterns, which Orchid cannot read as frozen files)")

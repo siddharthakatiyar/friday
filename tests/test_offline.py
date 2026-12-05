@@ -7927,6 +7927,9 @@ def test_orchid_commit_subject_is_a_clean_line_and_frozen_files_are_never_globs(
     assert len(subj) <= 72 and subj == subj.strip()
     assert oc.commit_subject("fix: tidy up.", "T-1") == "fix: tidy up" and oc.commit_subject("  ", "T-1") == "T-1"
     assert oc.commit_subject("x" * 100, "T-1") == "x" * 72
+    assert oc.commit_subject("fix\x00bug\x07now", "T-1") == "fix bug now"                    # Orchid refuses NUL in a subject
+    assert oc.commit_subject("... ---", "T-1") == "T-1" and oc.commit_subject("!!!", "T-1") == "T-1"
+    assert oc.commit_subject('Rename "foo"', "T-1") == 'Rename "foo"'
     cfg = orchidmod.OrchidConfig("http://127.0.0.1:9", "/nonexistent", attempts=3, wall_clock_seconds=7200, usd=0, repos=(OREPO,))
     sub = orchidmod.build_submission(OTID, live, "", OREPO, cfg)
     assert sub["task"]["required_commit"]["message_subject"] == subj
@@ -13496,6 +13499,22 @@ async def test_web_chat_output_goes_through_the_guard_redaction_outbox_and_audit
         assert _GH not in au.p.read_text()
 
 
+
+@test
+def test_orchid_card_never_sends_a_glob_frozen_location():
+    globs = OrchidRepo("acme-api", "https://github.com/acme/api.git", ("src/**",), OREPO.required_tests, "main", (".github/**",), ())
+    c = compiled(repo=globs)                                       # never raises: the card says what to set instead
+    assert not c.startable and any("Frozen files: none" in b for b in c.blockers), c.blockers
+    c = compiled(repo=globs, amend=occ.Amend(deny=("LICENSE",)))  # the owner's `deny:` supplies a real file
+    assert c.submission["task"]["frozen_interfaces"][0]["locations"] == ["LICENSE"]
+    assert not any("Frozen files" in b for b in c.blockers)
+    mixed = OrchidRepo("acme-api", "https://github.com/acme/api.git", ("src/**",), OREPO.required_tests, "main", (".github/**", "LICENSE"), ())
+    fz = compiled(repo=mixed).submission["task"]["frozen_interfaces"]
+    assert fz == [{"interface_id": "prohibited-files", "rule": "These files must not change.", "locations": ["LICENSE"]}]
+    assert all(not any(ch in loc for ch in "*?[") for f in fz for loc in f["locations"])
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)
+

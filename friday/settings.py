@@ -162,7 +162,7 @@ class OrchidRepo:
     required_tests: tuple[dict, ...]                      # {test_id, command: [..], timeout_seconds, required}
     base_ref: str = "main"
     prohibited_files: tuple[str, ...] = (".github/**",)
-    frozen_interfaces: tuple[dict, ...] = ()              # {interface_id, rule, locations}; empty = derived from prohibited_files
+    frozen_interfaces: tuple[dict, ...] = ()              # {interface_id, rule, locations}: real files, never globs; empty = the concrete prohibited_files (none = refused)
     risk: str = "ordinary"                                # ordinary | high_risk
 
 
