@@ -100,6 +100,7 @@ AUDIT_PATH = STATE_DIR / "audit.jsonl"                                         #
 AUDIT_RETENTION_DAYS = _S.security.audit_retention_days
 AUDIT_KEEP_TEXT = _S.security.audit_keep_text                                  # keep the redacted text of outbound messages in the audit log
 OUTBOX_DIR = Path(_S.security.outbox_dir).expanduser() if _S.security.outbox_dir else STATE_DIR / "outbox"   # files may only be sent from here or the inbox
+SEND_STAGE_DIR = STATE_DIR / "tmp" / "send"                                    # private per-send copies of files going to a chat (friday/chat/guard.py), removed after each send
 PORTAL_TOKEN_PATH = STATE_DIR / "portal.token"                                # bearer token for the portal's write endpoints
 
 # priorities (higher runs first)

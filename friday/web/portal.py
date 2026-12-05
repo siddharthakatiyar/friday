@@ -387,7 +387,10 @@ class Portal:
                     n = int((q.get("n") or ["100"])[0])
                 except ValueError:
                     return self._json(400, {"error": "bad n"})
-                return self._json(200, {"records": audit.read(n, (q.get("kind") or [None])[0], (q.get("since") or [None])[0])})
+                try:
+                    return self._json(200, {"records": audit.read(n, (q.get("kind") or [None])[0], (q.get("since") or [None])[0])})
+                except ValueError:
+                    return self._json(400, {"error": "bad since (an ISO time)"})
             return self._json(404, {"error": "not found"})
         if method == "POST" and path in ("/api/say", "/api/text"):
             if not self.authed(headers):

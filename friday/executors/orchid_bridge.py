@@ -27,7 +27,7 @@ import logging
 import time
 from typing import Any, Callable
 
-from friday import jira
+from friday import audit, jira
 from friday.executors.orchid import _s
 from friday.settings import OrchidBridgeCfg
 
@@ -244,10 +244,12 @@ class EventBridge:
                     self._store_entry(e, False)
                     await asyncio.wait_for(jira.add_comment(key, f"{key} (F.R.I.D.A.Y.): {e['text']}\n{e['marker']}"), STEP_TIMEOUT)
                     e["commented"] = True
+                    audit.action("orchid_jira_comment", tid, key=key, kind=e.get("kind"), length=len(str(e["text"])))
                 self._store_entry(e, False)                  # recorded before the status move, which can be cancelled or crash
             if not e["moved"]:
                 await asyncio.wait_for(jira.set_status(key, e["status"]), STEP_TIMEOUT)
                 e["moved"] = True
+                audit.action("orchid_jira_status", tid, key=key, status=e["status"])
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001

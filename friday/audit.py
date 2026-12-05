@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any, Iterator
@@ -82,7 +83,7 @@ def write(kind: str, /, **fields: Any) -> None:
         line = json.dumps(rec, ensure_ascii=False, default=str) + "\n"
         p = path()
         with _lock:
-            fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)   # never through a symlink
             try:
                 os.fchmod(fd, 0o600)
                 os.write(fd, line.encode())
@@ -100,13 +101,16 @@ def message(adapter: str, dest: Any, original: str, redacted: str, *, task: str 
     write("message", task=task, **rec)
 
 
-def file_sent(adapter: str, dest: Any, p: Path, caption_len: int, ok: bool | None = None) -> None:
-    try:
-        data = p.read_bytes()
-        size, digest = len(data), sha(data)
-    except OSError:
-        size, digest = None, None
-    write("file", adapter=adapter, dest=str(dest), name=p.name, size=size, sha256=digest, caption_length=caption_len, sent=ok)
+def file_sent(adapter: str, dest: Any, p: Path | str, caption_len: int, ok: bool | None = None, data: bytes | None = None) -> None:
+    """A file went to a chat. `data` is the exact bytes that were sent (the size and hash are of these); without it the file is read once."""
+    name = Path(p).name
+    if data is None:
+        try:
+            data = Path(p).read_bytes()
+        except OSError:
+            data = None
+    write("file", adapter=adapter, dest=str(dest), name=name, size=None if data is None else len(data),
+          sha256=None if data is None else sha(data), caption_length=caption_len, sent=ok)
 
 
 def file_refused(adapter: str, dest: Any, raw: str, why: str) -> None:
@@ -119,60 +123,100 @@ def action(what: str, task: str | None = None, actor: str | None = None, **detai
     write("action", what=what, task=task, actor=actor if actor in ACTORS else current_actor(), **clean)
 
 
+def parse_ts(ts: Any) -> dt.datetime | None:
+    """An ISO 8601 time (`Z` or `+00:00`, with or without seconds; a naive time counts as UTC), or None when it is not one."""
+    raw = re.sub(r"(T\d\d:\d\d(?::\d\d(?:\.\d+)?)?) (\d\d:\d\d)$", r"\1+\2", str(ts).strip())   # a `+` in a query string arrives as a space
+    try:
+        t = dt.datetime.fromisoformat(raw.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+
+
+def _raw_lines(p: Path) -> list[str]:
+    """The log's lines, read through a no-follow descriptor (a symlinked audit.jsonl is never followed). Missing file: none."""
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return []
+    with os.fdopen(fd, "r", errors="replace") as fh:
+        return [ln if ln.endswith("\n") else ln + "\n" for ln in fh.read().splitlines() if ln.strip()]
+
+
 def _records(p: Path) -> Iterator[dict]:
     try:
-        with p.open(errors="replace") as fh:
-            for line in fh:
-                try:
-                    r = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(r, dict):
-                    yield r
-    except FileNotFoundError:
+        lines = _raw_lines(p)
+    except OSError as e:
+        log.warning("audit read failed: %s", type(e).__name__)
         return
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            yield r
 
 
 def read(n: int = 50, kind: str | None = None, since: str | None = None) -> list[dict]:
-    """The newest `n` records (oldest first), optionally only of one kind (message | file | file_refused | action) or after an ISO time."""
+    """The newest `n` records (oldest first), optionally only of one kind (message | file | file_refused | action) or at/after an ISO time
+    (compared as times, so `...Z` and `...+00:00` agree; an unparseable `since` raises ValueError)."""
     n = max(1, min(int(n), 1000))
-    out = [r for r in _records(path()) if (not kind or r.get("kind") == kind) and (not since or str(r.get("ts", "")) >= since)]
+    cut = None
+    if since:
+        cut = parse_ts(since)
+        if cut is None:
+            raise ValueError(f"not an ISO time: {since!r}")
+    out = []
+    for r in _records(path()):
+        if kind and r.get("kind") != kind:
+            continue
+        if cut is not None:
+            t = parse_ts(r.get("ts", ""))
+            if t is None or t < cut:
+                continue
+        out.append(r)
     return out[-n:]
 
 
 def prune(days: int | None = None, now: dt.datetime | None = None) -> int:
-    """Drop records older than `days` (default: the configured retention). Returns how many were removed."""
+    """Drop records older than `days` (default: the configured retention). Returns how many were removed.
+    A record whose time cannot be parsed is kept. The file and its temp copy are opened without following symlinks."""
     days = days if days is not None else config.AUDIT_RETENTION_DAYS
-    cutoff = ((now or dt.datetime.now(dt.timezone.utc)) - dt.timedelta(days=days)).isoformat(timespec="seconds")
+    cutoff = (now or dt.datetime.now(dt.timezone.utc)) - dt.timedelta(days=days)
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=dt.timezone.utc)
     p = path()
     with _lock:
+        try:
+            lines = _raw_lines(p)
+        except OSError as e:
+            log.warning("audit prune skipped: %s", type(e).__name__)
+            return 0
         keep, dropped = [], 0
-        for line in _raw_lines(p):
+        for line in lines:
             try:
-                ts = str(json.loads(line).get("ts", ""))
+                t = parse_ts(json.loads(line).get("ts", ""))
             except (ValueError, AttributeError):
-                ts = ""
-            if ts and ts < cutoff:
+                t = None
+            if t is not None and t < cutoff:
                 dropped += 1
             else:
                 keep.append(line)
         if not dropped:
             return 0
         tmp = p.with_name(p.name + ".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.unlink(tmp)                                                              # a stale (or planted) temp file is never reused
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as f:
             f.writelines(keep)
         os.replace(tmp, p)
         os.chmod(p, 0o600)
     log.info("audit: pruned %d record(s) older than %d days", dropped, days)
     return dropped
-
-
-def _raw_lines(p: Path) -> list[str]:
-    try:
-        return [ln if ln.endswith("\n") else ln + "\n" for ln in p.read_text(errors="replace").splitlines() if ln.strip()]
-    except FileNotFoundError:
-        return []
 
 
 def render(rows: list[dict]) -> str:

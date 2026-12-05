@@ -25,18 +25,37 @@ _SECRETS = [
     re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"),                                                 # Telegram bot token
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"),                                           # Authorization: Bearer <token>
     re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/]{16,}={0,2}"),                                          # Authorization: Basic <b64>
-    re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,12}://[^\s/:@]{1,64}:[^\s/@]{3,}@"),                       # user:password@ in a URL
+    re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,12}://[^\s/:@]{1,64}:[^\s/]{3,}@"),                         # user:password@ in a URL (the password may hold '@': up to the last one before the path)
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S),
 ]
-# KEY=value / "key": "value" for secret-looking names, including .env style (DB_PASSWORD=..., AWS_SECRET_ACCESS_KEY=...).
-_ASSIGN = re.compile(r"(?i)([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization)"
-                     r"[A-Za-z0-9_.-]*)(\"?\s*[:=]\s*\"?)(?:Bearer\s+|Basic\s+)?[^\s\"',;]{6,}")
+# KEY=value / "key": "value" / KEY='value with spaces' for secret-looking names, including .env style (DB_PASSWORD=..., AWS_SECRET_ACCESS_KEY=...).
+# A quoted value is taken up to its closing quote (spaces allowed); an unquoted one up to the next space, quote, comma or semicolon.
+_WORDS = (r"password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization"
+          r"|(?:signing|encryption|auth|license|session|master|webhook|client|service|ssh)[_-]?key")
+_ASSIGN = re.compile(r"(?i)((?:[A-Za-z0-9_.-]*(?:" + _WORDS + r")[A-Za-z0-9_.-]*)|(?:[A-Za-z0-9_.-]*[_-]key))"
+                     r"([\"']?\s*[:=]\s*)(?:([\"'])(?:(?!\3)[^\r\n]){3,}\3|[\"']?(?:Bearer\s+|Basic\s+)?[^\s\"',;]{6,})")
+_STRONG = re.compile(r"(?i)" + _WORDS)
+# names that end in _key without being secrets (database / cache keys, public keys), and counters such as max_tokens=100000
+_BENIGN_KEY = re.compile(r"(?i)(?:^|[_.-])(?:primary|foreign|sort|partition|cache|public|row|index|shard|group|order|lookup|hash|join|unique|"
+                         r"composite|idempotency|dedup\w*|object|map|dict|i18n|translation|storage)[_-]key$")
+_COUNTER = re.compile(r"(?i)(?:tokens|token[_-]?(?:count|limit|budget|usage|used|total|max))$")
+_NUMBER = re.compile(r"[\d_,.]+")
+
+
+def _assignment(m: re.Match) -> str:
+    name, sep, quote = m.group(1), m.group(2), m.group(3) or ""
+    value = m.group(0)[len(name) + len(sep):]
+    if _BENIGN_KEY.search(name) and not _STRONG.search(name):
+        return m.group(0)
+    if _COUNTER.search(name) and _NUMBER.fullmatch(value.strip("\"'")):
+        return m.group(0)
+    return f"{name}{sep}{quote}[redacted]{quote}"
 
 
 def redact(text: str) -> str:
     for rx in _SECRETS:
         text = rx.sub("[redacted]", text)
-    return _ASSIGN.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
+    return _ASSIGN.sub(_assignment, text)
 
 
 def clip(text: str, n: int = MAX_TEXT) -> str:

@@ -70,6 +70,7 @@ from friday import bot as botmod  # noqa: E402
 from friday import config  # noqa: E402
 config.AUDIT_PATH = _FIX / "audit.jsonl"      # never the checkout state/audit.jsonl
 config.OUTBOX_DIR = _FIX / "outbox"
+config.SEND_STAGE_DIR = _FIX / "send-stage"
 config.RESTORE_BRANCH = ""   # no test redeploys anything; the restore test switches it on with a fake deploy
 from friday import prs  # noqa: E402
 from friday import handoff as _handoff0  # noqa: E402
@@ -133,7 +134,7 @@ def new_bot(tmp: Path):
     b.find_holders = lambda sid, path: []   # never run ps/lsof against the real machine
     b.deploys = []
 
-    async def no_ssh_deploy(env, comp, branch):
+    async def no_ssh_deploy(env, comp, branch, tid=None):
         b.deploys.append((env, comp, branch))
         return 0, ""
     b.run_deploy = no_ssh_deploy            # never run deploy.sh over SSH
@@ -2121,7 +2122,7 @@ async def test_slot_release_redeploys_main_unless_someone_is_waiting():
             assert any("redeployed main" in e["text"] for e in b.store.recent_events("T-1", 5))
             assert "back on `main`" in b.tg.last()
             # a failed redeploy still frees the slot and tells him
-            async def boom(env, comp, branch):
+            async def boom(env, comp, branch, tid=None):
                 return 1, "ssh: connection refused"
             b.run_deploy = boom
             b.store.claim_lock(tgt, "T-1")
@@ -10451,6 +10452,390 @@ async def test_teammate_settles_a_chat_entry_only_when_every_part_was_sent():
         assert await t._deliver("short", batch) is True and drops == [1, 1]
         b.tg = FakeTG()                                                                         # an adapter without part_count: one part, as before
         assert await t._deliver("x", batch) is True and drops == [1, 1, 1]
+
+
+# ───────────────────────── SOC 2 review round 2 (PR #20): every repro of the review ─────────────────────────
+def _acts(n: int = 300) -> list[tuple]:
+    return [(r["what"], r.get("task"), r["actor"]) for r in _audit.read(n, "action")]
+
+
+@test
+async def test_approval_button_taps_are_audited_for_p_and_g_cards():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        for tap, want in (("y", True), ("n", False)):
+            fut = asyncio.ensure_future(b.approve("gh pr merge", "merge #1", "ABC-5"))
+            await asyncio.sleep(0.05)
+            pid = next(iter(b.pending))
+            await b.on_callback({"id": "c1", "data": f"{pid}:{tap}", "message": {"message_id": 9, "text": "card"}})   # the button, not resolve_card
+            assert await fut is want
+        gfut = asyncio.get_running_loop().create_future()
+        b.pending["g9"], b.card_info["g9"] = gfut, ("ABC-6", "plan", "plan: two repos")
+        await b.on_callback({"id": "c2", "data": "g9:hold", "message": {"message_id": 9, "text": "plan"}})
+        assert await gfut == "hold"
+        rows = [r for r in _audit.read(50, "action") if r["what"] == "approval_decision"]
+        assert [(r["task"], r["actor"], r["decision"], r["via"]) for r in rows] == [
+            ("ABC-5", "owner", "allowed", "button"), ("ABC-5", "owner", "denied", "button"), ("ABC-6", "owner", "hold", "button")], rows
+
+
+@test
+async def test_spawn_keeps_the_audit_actor_and_drops_the_capture_buffer():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        seen = []
+
+        async def probe():
+            seen.append((_audit.current_actor(), b._capture.get()))
+        with _audit.as_actor("owner"):
+            tok = b._capture.set(["a teammate tool's buffer"])
+            try:
+                t1 = b.spawn(probe())
+            finally:
+                b._capture.reset(tok)
+        await t1
+        assert seen == [("owner", None)], seen                                                 # the actor survives, the buffer does not
+        # an owner photo sent as a reply to a task message queues the turn as the owner
+        src = Path(d) / "in.bin"
+        src.write_bytes(b"png")
+        b.tg = FakeVoiceTG(src)
+        b.inbox_dir = Path(d) / "inbox"
+        b.store.create_task("ABC-9", "jira", "nine", status="review")
+        mid = await b.say("ABC-9", "report", kind="report")
+        _audit.set_actor("system")
+        await b.on_message({"message_id": 5, "photo": [{"file_id": "p1", "file_size": 3}], "caption": "look", "reply_to_message": {"message_id": mid}})
+        await asyncio.gather(*list(b.bg))
+        assert b.turns[-1].task_id == "ABC-9" and b.turns[-1].by == "owner", b.turns[-1].by
+
+
+@test
+async def test_handoff_pr_ready_is_audited_with_the_task_and_the_owner():
+    from friday import handoff
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        b.store.create_task("ABC-5", "jira", "five", status="review")
+        b.store.kv_set_json("prs:ABC-5", ["https://github.com/o/r/pull/5"])
+
+        async def draft_state(u):
+            return ("OPEN", True)
+
+        async def mark_ready(u):
+            return None
+
+        async def ok(*a, **k):
+            return (handoff.DONE, "ok")
+
+        async def keep(links):
+            return links, []
+
+        async def key(*a):
+            return "ABC-5"
+        with patched((prs, "draft_state", draft_state), (prs, "mark_ready", mark_ready), (handoff, "step_jira", ok), (handoff, "step_slack", ok),
+                     (handoff, "drop_closed", keep), (handoff, "ticket_key", key)):
+            with _audit.as_actor("owner"):
+                assert b.start_handoff("ABC-5") == "started"
+            await asyncio.gather(*list(b.bg))
+        assert ("handoff", "ABC-5", "owner") in _acts() and ("pr_ready", "ABC-5", "owner") in _acts(), _acts()
+
+
+@test
+def test_outbox_deny_list_ignores_case_and_hard_links_are_refused():
+    from friday import outbox
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        outb = Path(d) / "outbox"
+        (outb / ".SSH").mkdir(parents=True)
+        (outb / ".AWS").mkdir()
+        secret = Path(d) / "secret.txt"
+        secret.write_text("private")
+        bad = [outb / ".ENV", outb / ".ENV.local", outb / ".SSH" / "id_rsa", outb / ".AWS" / "credentials", outb / "SERVER.PEM", outb / "App.DB"]
+        for f in bad:
+            f.write_text("x")
+            try:
+                outbox.check(str(f), [outb])
+            except ValueError as e:
+                assert "secret-like" in str(e), (f, e)
+            else:
+                raise AssertionError(f"{f} must be refused")
+        (outb / "ok.txt").write_text("fine")
+        assert outbox.check(str(outb / "ok.txt"), [outb]).name == "ok.txt"
+        os.link(secret, outb / "hl.txt")                                                          # a hard link to a file outside the outbox
+        for fn in (outbox.check, outbox.read_checked):
+            try:
+                fn(str(outb / "hl.txt"), [outb])
+            except ValueError as e:
+                assert "hard-linked" in str(e)
+            else:
+                raise AssertionError("a hard link must be refused")
+
+
+class _ReadingAdapter(_RecAdapter):
+    """Reads the file it is handed, then changes the original while the 'upload' is still running."""
+    def __init__(self, original):
+        super().__init__()
+        self.original, self.got = original, None
+
+    async def send_file(self, path, caption=""):
+        self.got = (path, path.read_bytes())
+        self.original.write_bytes(b"changed after the check")
+        return 4
+
+
+@test
+async def test_the_audit_hash_is_of_the_bytes_that_were_sent_and_the_copy_is_removed():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        outb = Path(d) / "outbox"
+        outb.mkdir()
+        f = outb / "report.txt"
+        f.write_bytes(b"original bytes")
+        old = config.OUTBOX_DIR
+        config.OUTBOX_DIR = outb
+        try:
+            ad = _ReadingAdapter(f)
+            g = _guard.wrap(ad, "rec", types.SimpleNamespace(inbox_dir=Path(d) / "inbox"))
+            assert await g.send_file(f, "") == 4
+        finally:
+            config.OUTBOX_DIR = old
+        sent = _audit.read(5, "file")[0]
+        assert ad.got[1] == b"original bytes" and sent["sha256"] == _audit.sha(b"original bytes") == _audit.sha(ad.got[1]) and sent["size"] == 14
+        assert ad.got[0] != f and ad.got[0].name == "report.txt" and not ad.got[0].exists()            # a private copy, gone after the send
+        assert not list(Path(config.SEND_STAGE_DIR).iterdir())
+
+
+@test
+def test_redaction_closes_the_quote_url_and_key_name_bypasses_and_keeps_counters():
+    from friday.claudetrace import redact
+    cases = {
+        "DB_PASSWORD='mysecretpassword'": "mysecretpassword",
+        'DB_PASSWORD="my secret pass"': "secret pass",
+        "https://user:p@ssword123@example.com/path": "ssword123",
+        "SIGNING_KEY=abcdef123456": "abcdef123456",
+        "ENCRYPTION_KEY=abcdef123456": "abcdef123456",
+        "AUTH_KEY=abcdef123456": "abcdef123456",
+        "MY_SERVICE_KEY: 'abc def ghi'": "abc def ghi",
+        'password="unterminatedsecret': "unterminatedsecret",
+    }
+    for text, leak in cases.items():
+        out = redact(text)
+        assert leak not in out and "[redacted]" in out, (text, out)
+        assert redact(out) == out, out                                                         # idempotent
+    assert redact("https://user:p@ssword123@example.com/path").endswith("example.com/path")      # the host is kept
+    for plain in ("max_tokens=100000", "max_tokens: 4096", "input_tokens=1200", "primary_key=customer_id_x", "sort_key=created_at_desc",
+                  "see https://example.com:8080/x?mail=a@b.com", "ssh://git@github.com/o/r", "the key is in the vault"):
+        assert redact(plain) == plain, plain
+    assert redact("token=abc123456xyz") == "token=[redacted]" and redact("max_tokens=sk-abcdefghijklmnopqrstuvwxyz").count("[redacted]") == 1
+
+
+@test
+async def test_upload_notes_are_redacted_and_audited():
+    from friday import handoff
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        fs = FakeSlack()
+        b.store.create_task("ABC-5", "jira", "x", status="pr_open")
+        b.store.kv_set("lastreport:ABC-5", f"Did it.\n\n## Testing\nDB_PASSWORD=hunter2hunter2 and {_GH} ran fine\n")
+        rec = {"channel": "C0123456", "ts": "1.2", "label": "ABC-5"}
+        with slack_env(fs, SLACK_TEST_NOTES=True):
+            assert await handoff.upload_notes(b.store, "ABC-5", rec) is True
+        body = fs.uploads[0][1]
+        assert b"hunter2hunter2" not in body and _GH.encode() not in body and b"ran fine" in body
+        sent = _audit.read(5, "file")
+        assert len(sent) == 1 and sent[0]["adapter"] == "slack" and sent[0]["name"] == "ABC-5-testing.md" and sent[0]["dest"] == "C0123456"
+        assert sent[0]["size"] == len(body) and sent[0]["sha256"] == _audit.sha(body)
+
+
+@test
+async def test_block_kit_only_posts_respond_and_answer_callback_are_audited_and_redacted():
+    from friday import handoff
+    from friday.chat import slackio
+    import httpx
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = sio_bot(d)
+        _FakeHttp.posts = []
+        blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": _DIRTY}}]
+        with patched((httpx, "AsyncClient", _FakeHttp), (config, "SLACK_BOT_TOKEN", "test-bot-token"), (handoff, "slack_call", _REAL_SLACK_CALL)):
+            await handoff.slack_call("chat.postMessage", {"channel": "C1", "blocks": blocks}, post=True)       # no text at all
+            await b.slackio.respond(slackio.HOOKS + "T/B/x", _DIRTY)
+        for _, payload in _FakeHttp.posts:
+            _assert_clean(json.dumps(payload))
+        recs = _audit.read(10, "message")
+        assert [(r["what"], r["redacted"]) for r in recs] == [("chat.postMessage", True), ("slash-response", True)], recs
+        ad = types.SimpleNamespace(got=None)
+
+        class CbAdapter(_RecAdapter):
+            async def answer_callback(self, cb_id, text=""):
+                ad.got = (cb_id, text)
+        g = _guard.wrap(CbAdapter(), "rec", b)
+        await g.answer_callback("cb1", f"ok token={_GH}")
+        assert ad.got[0] == "cb1" and _GH not in ad.got[1] and "[redacted]" in ad.got[1]
+        assert _audit.read(1, "message")[0]["what"] == "callback"
+
+
+@orchid_test
+async def test_orchid_bridge_jira_comments_and_moves_are_audited():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, "ABC-7", start_status="In Progress", pr_status="PR Reviewing", done_status="PR Reviewing")
+        try:
+            with patch:
+                await orchid_handoff(b)
+                push_flow(fake)
+                await b.orchid.poll_once()
+                await b.orchid.br.idle()
+                acts = _acts()
+                assert [a for a in acts if a[0] == "orchid_jira_comment"] and [a for a in acts if a[0] == "orchid_jira_status"]
+                assert all(a[1] == OTID for a in acts if a[0].startswith("orchid_jira"))
+                assert len([a for a in acts if a[0] == "orchid_jira_comment"]) == len(fj.comments) == 3
+                assert len([a for a in acts if a[0] == "orchid_jira_status"]) >= len(fj.moves) == 2        # every status call, also the no-op one
+        finally:
+            fake.stop()
+
+
+@test
+async def test_pause_overnight_triage_skip_dismiss_housekeeping_and_releases_are_audited():
+    from friday import morning
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        b.store.create_task("ABC-5", "jira", "five", status="review")
+        b.store.create_task("ABC-6", "jira", "six", status="review")
+        await b.set_paused(True)
+        await b.set_paused(False)
+        b.set_overnight(True)
+        cb = lambda data: b.on_callback({"id": "c", "data": data, "message": {"message_id": 1, "text": "x"}})   # noqa: E731
+        _audit.set_actor("system")
+        await cb("t:ABC-77:skip")                                                                  # triage skip (an unknown ticket)
+        await cb("k:ABC-6:dismiss")
+        assert b.claim_deploy("dev1:alice", "ABC-5").startswith("ok")
+        await cb("k:ABC-5:tested")                                                                 # releases the slot
+        b.work_dir = Path(d) / "w"
+        wt = b.work_dir / "wt-a"
+        wt.mkdir(parents=True)
+        b.store.kv_set_json("hk_worktrees", [str(wt)])
+        killed = []
+        with patched((morning, "remove_worktree", lambda p, force=False: (True, "")),
+                     (morning, "leftover_dev_servers", lambda held, busy: [{"port": 3001, "pid": 4242, "cwd": "/x"}]),
+                     (botmod.os, "kill", lambda pid, sig: killed.append((pid, sig)))):
+            await cb("hk:rm")
+            await cb("hk:stop:3001:4242")
+        assert killed == [(4242, 15)]
+        acts = _acts()
+        for want in (("pause", None, "owner"), ("unpause", None, "owner"), ("overnight", None, "owner"), ("task_skip", "ABC-77", "owner"),
+                     ("task_skip", "ABC-6", "owner"), ("deploy_release", "ABC-5", "owner"), ("housekeeping_remove_worktree", None, "owner"),
+                     ("housekeeping_stop_process", None, "owner")):
+            if want[0] in ("pause", "unpause", "overnight"):
+                want = (want[0], None, "system")                                                   # set directly: no owner entry point in this test
+            assert want in acts, (want, acts)
+        rel = [r for r in _audit.read(50, "action") if r["what"] == "deploy_release"]
+        assert rel and rel[-1]["why"] == "tested" and rel[-1]["target"].endswith(":alice")
+        assert [r for r in _audit.read(50, "action") if r["what"] == "task_skip"][0]["via"] == "triage"
+
+
+@test
+async def test_run_deploy_audit_carries_the_task_id():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+
+        class Proc:
+            returncode = 0
+
+            async def communicate(self):
+                return b"deployed\n", None
+
+        async def fake_exec(*a, **k):
+            return Proc()
+        with patched((asyncio, "create_subprocess_exec", fake_exec)):
+            assert await botmod.Bot.run_deploy(b, "dev1", "alice", "main", "ABC-5") == (0, "deployed")
+        assert [r for r in _audit.read(5, "action") if r["what"] == "deploy"][0]["task"] == "ABC-5"
+        seen = []
+
+        async def stub(env, comp, branch, tid=None):
+            seen.append(tid)
+            return 0, ""
+        b.run_deploy = stub
+        await b._restore("dev1:alice", ("dev1", "alice"), "main", "ABC-5", "done")
+        assert seen == ["ABC-5"]                                                                   # the restore passes its task on
+
+
+@test
+def test_audit_since_compares_times_and_the_log_is_never_opened_through_a_symlink():
+    with tempfile.TemporaryDirectory() as d, _Audited(d) as au:
+        rows = [{"ts": "2026-12-05T10:00:00+00:00", "kind": "action", "what": "at", "actor": "system"},
+                {"ts": "2026-12-05T09:59:59Z", "kind": "action", "what": "before", "actor": "system"},
+                {"ts": "2026-12-05T10:00:01Z", "kind": "action", "what": "after", "actor": "system"},
+                {"ts": "2026-12-05T15:30:00+05:30", "kind": "action", "what": "later-zone", "actor": "system"}]
+        au.p.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        for since in ("2026-12-05T10:00:00Z", "2026-12-05T10:00:00+00:00", "2026-12-05T10:00:00 00:00"):    # the last is a `+` decoded by a query string
+            got = [r["what"] for r in _audit.read(10, since=since)]
+            assert got == ["at", "after", "later-zone"], (since, got)
+        try:
+            _audit.read(10, since="yesterday")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("an unparseable since must be an error, not a silent match")
+        assert _audit.prune(days=0, now=dt.datetime(2026, 12, 5, 10, 0, 0, tzinfo=dt.timezone.utc)) == 1   # prune parses times too: only "before" is older
+        # a symlinked log is not followed by write, read or prune
+        target = Path(d) / "elsewhere.jsonl"
+        target.write_text(json.dumps({"ts": "2020-01-01T00:00:00+00:00", "kind": "action", "what": "old", "actor": "system"}) + "\n")
+        au.p.unlink()
+        au.p.symlink_to(target)
+        before = target.read_text()
+        _audit.write("action", what="x", actor="owner")
+        assert _audit.prune(days=1) == 0 and target.read_text() == before and au.p.is_symlink()
+        assert _audit.read(10) == []
+
+
+@test
+async def test_audit_api_rejects_an_unparseable_since():
+    from friday.web import portal
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        _audit.write("action", what="task_skip", task="ABC-1", actor="owner")
+        p = portal.Portal(b, port=0, token_path=Path(d) / "portal.token")
+        await p.start()
+        try:
+            tok = (Path(d) / "portal.token").read_text().strip()
+            assert (await http(p.port, "GET", "/api/audit?since=yesterday", token=tok))[0] == 400
+            code, body = await http(p.port, "GET", "/api/audit?since=2000-01-01T00:00:00Z", token=tok)
+            assert code == 200 and len(json.loads(body)["records"]) == 1
+        finally:
+            await p.stop()
+
+
+@test
+def test_a_custom_outbox_dir_is_tightened_alone_and_the_home_directory_is_left_alone():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d).resolve() / "state"
+        root.mkdir()
+        out = Path(d).resolve() / "elsewhere" / "out"
+        out.mkdir(parents=True)
+        for dd_ in (out.parent, out):
+            os.chmod(dd_, 0o755)
+        inside = out / "a.txt"
+        inside.write_text("x")
+        os.chmod(inside, 0o644)
+        old = config.OUTBOX_DIR
+        try:
+            config.OUTBOX_DIR = out
+            fixed = _harden.tighten(root)
+            assert out.stat().st_mode & 0o777 == 0o700 and any("outbox_dir" in f for f in fixed)
+            assert out.parent.stat().st_mode & 0o777 == 0o755 and inside.stat().st_mode & 0o777 == 0o644      # only that directory
+            home = Path(d).resolve() / "home"
+            home.mkdir()
+            os.chmod(home, 0o755)
+            config.OUTBOX_DIR = home
+            with patched((Path, "home", staticmethod(lambda: home))):
+                _harden.tighten(root)
+            assert home.stat().st_mode & 0o777 == 0o755
+        finally:
+            config.OUTBOX_DIR = old
+
+
+@test
+def test_manifest_turns_mcp_off_and_the_controls_doc_matches_the_code():
+    root = Path(botmod.HOME)
+    manifest = (root / "docs" / "slack-app-manifest.yml").read_text()
+    assert "is_mcp_enabled: false" in manifest and "is_mcp_enabled: true" not in manifest
+    doc = (root / "docs" / "SECURITY_CONTROLS.md").read_text()
+    assert "is_mcp_enabled: true" not in doc and "WORKBOT_SLACK_TEST_NOTES" in doc and "outbox_dir" in doc and "hard link" in doc
+    assert "answer_callback" in doc and "O_NOFOLLOW" in doc.replace("no-follow", "O_NOFOLLOW")
 
 
 if __name__ == "__main__":

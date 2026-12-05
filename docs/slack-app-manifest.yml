@@ -63,6 +63,6 @@ settings:
     is_enabled: true
   org_deploy_enabled: false
   socket_mode_enabled: true
-  is_mcp_enabled: true
+  is_mcp_enabled: false     # the bot offers no Slack MCP server (its `workbot` / `team` MCP servers are in-process, inside the agent SDK session)
   token_rotation_enabled: false
   app_level_token_rotation_enabled: false

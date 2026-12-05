@@ -1,19 +1,26 @@
 """One choke point for everything the bot says or sends to a chat: `registry.build` wraps every adapter in `Guarded`.
 
   - text (send, send_ids, edit, captions) is passed through `claudetrace.redact` before the adapter sees it;
-  - send_photo / send_file only read files from the outbox or the bot's inbox (friday/outbox.py), whatever the caller passes;
+  - send_photo / send_file only read files from the outbox or the bot's inbox (friday/outbox.py), whatever the caller passes. The file is
+    read once through a no-follow descriptor (hard links refused); the adapter is handed a private copy of exactly those bytes, and the
+    audit record hashes the same bytes;
+  - answer_callback text is redacted and audited like any other message;
   - every message and file is written to the audit log (friday/audit.py): length + hash of the redacted text, never the text itself
     unless `security.audit_keep_text` is on.
+
+The wrapped adapter is `.inner`.
 
 Generic on purpose: it knows only the ChatAdapter interface, so any adapter (telegram, slack, web, ...) is covered without its own code.
 Attribute reads and everything else (typing, updates, download_file, ...) pass straight through."""
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
-from friday import audit, outbox
+from friday import audit, config, outbox
 from friday.claudetrace import redact
 
 log = logging.getLogger("workbot")
@@ -52,8 +59,9 @@ class Guarded:
     async def typing(self, *a: Any, **k: Any) -> Any:
         return await self._inner.typing(*a, **k)
 
-    async def answer_callback(self, *a: Any, **k: Any) -> Any:
-        return await self._inner.answer_callback(*a, **k)
+    async def answer_callback(self, cb_id: str, text: str = "", *a: Any, **k: Any) -> Any:
+        with audit.in_adapter():
+            return await self._inner.answer_callback(cb_id, self._clean(text, "callback") if text else text, *a, **k)
 
     async def download_file(self, *a: Any, **k: Any) -> Any:
         return await self._inner.download_file(*a, **k)
@@ -86,23 +94,31 @@ class Guarded:
         with audit.in_adapter():
             return await self._inner.edit(message_id, self._clean(text, "edit"))
 
-    def _file_ok(self, path: Path) -> Path | None:
+    def _file_ok(self, path: Path) -> tuple[Path, bytes] | None:
         extra = [Path(self._bot.inbox_dir)] if getattr(self._bot, "inbox_dir", None) else []
         try:
-            return outbox.check(str(path), outbox.roots(extra))
+            return outbox.read_checked(str(path), outbox.roots(extra))
         except ValueError as e:
             log.warning("file send refused (%s): %s", Path(str(path)).name[:80], e)
             audit.file_refused(self._name, self._dest(), str(path), str(e))
             return None
 
     async def _file(self, method: str, path: Path, caption: str) -> int | None:
-        p = self._file_ok(path)
-        if p is None:
+        got = self._file_ok(path)
+        if got is None:
             return None
+        p, data = got
         cap = redact(caption or "")
-        with audit.in_adapter():
-            mid = await getattr(self._inner, method)(p, cap)
-        audit.file_sent(self._name, self._dest(), p, len(cap), ok=bool(mid))
+        stage = Path(config.SEND_STAGE_DIR)
+        stage.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="send-", dir=stage) as d:       # 0700; the adapter reads this copy, not the original path
+            copy = Path(d) / p.name
+            fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            with audit.in_adapter():
+                mid = await getattr(self._inner, method)(copy, cap)
+        audit.file_sent(self._name, self._dest(), p, len(cap), ok=bool(mid), data=data)
         if cap:
             audit.message(self._name, self._dest(), caption, cap, what="caption")
         return mid

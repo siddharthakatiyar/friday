@@ -690,6 +690,8 @@ class Bot:
         """Release every deploy lock held by a task (Ship / Tested / Done / skip / merged)."""
         released = self.store.release_task_locks(tid)
         self.store.kv_set(f"waiting_target:{tid}", None)
+        for t in released:
+            audit.action("deploy_release", tid, target=t, why=why)
         if released:
             self.store.add_event(tid, "note", f"released deploy slot(s) {', '.join(released)} ({why})")
         for t in released:
@@ -714,13 +716,13 @@ class Bot:
         job.add_done_callback(self.restore_tasks.discard)
         return True
 
-    async def run_deploy(self, env: str, comp: str, branch: str) -> tuple[int, str]:
+    async def run_deploy(self, env: str, comp: str, branch: str, tid: str | None = None) -> tuple[int, str]:
         """deploy-scripts deploy.sh <env> <component> <branch> build, with a timeout; returns (exit code, last output lines)."""
         script = targets.DEPLOY_DIR / "deploy.sh"
-        audit.action("deploy", env=env, component=comp, branch=branch)
+        audit.action("deploy", tid, env=env, component=comp, branch=branch)
         proc = await asyncio.create_subprocess_exec(
             str(script), env, comp, branch, "build", cwd=str(targets.DEPLOY_DIR),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.STDOUT)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), config.RESTORE_TIMEOUT)
         except asyncio.TimeoutError:
@@ -732,7 +734,7 @@ class Bot:
     async def _restore(self, target: str, comp: tuple[str, str], branch: str, tid: str, why: str) -> None:
         env, name = comp
         try:
-            code, tail = await self.run_deploy(env, name, branch)
+            code, tail = await self.run_deploy(env, name, branch, tid)
             ok = code == 0
             self.store.add_event(tid, "note", f"redeployed {branch} to {env}:{name} after {why}: "
                                               + ("ok" if ok else f"FAILED ({code}) {short(tail, 300)}"))
@@ -910,7 +912,7 @@ class Bot:
         if fut is None or fut.done() or cid not in self.card_info:
             return None
         tid = self.card_info[cid][0]
-        audit.action("approval_decision", tid, actor="owner", card=cid, decision="allowed" if allow else "denied", title=self.card_info[cid][2][:120])
+        audit.action("approval_decision", tid, actor="owner", card=cid, decision="allowed" if allow else "denied", title=self.card_info[cid][2][:120], via="chat")
         await self._mark_card(cid, "✅ allowed in chat" if allow else "❌ denied in chat")
         if not fut.done():
             fut.set_result(("go" if allow else "hold") if cid.startswith("g") else bool(allow))
@@ -2972,7 +2974,7 @@ class Bot:
         self.sides[tid] = self.sides.get(tid, 0) + 1
         self.store.add_event(tid, "note", f"side job started: {short(' / '.join(asks), 240)}")
         # a fresh context: started from a teammate tool call, its status lines must not land in that call's capture buffer
-        t = asyncio.get_running_loop().create_task(self.run_side(tid, asks), context=contextvars.Context())
+        t = asyncio.get_running_loop().create_task(self.run_side(tid, asks), context=self.fresh_context())
         self.side_tasks.add(t)
         t.add_done_callback(self.side_tasks.discard)
         return "started"
@@ -3050,6 +3052,7 @@ class Bot:
             elif action == "mine":
                 await self.offer_sessions(key)
             else:
+                audit.action("task_skip", key, via="triage")
                 if self.store.get(key) is None:
                     self.store.create_task(key, "jira", "", {}, status="skipped")
                 else:
@@ -3101,6 +3104,7 @@ class Bot:
                 ok = await self.force_terminal(tid)
                 await mark("📨 sending anyway" if ok else "nothing was held", edit=ok)
             elif action == "dismiss":
+                audit.action("task_skip", tid, via="dismiss", known=bool(self.store.get(tid)))
                 self.store.set_status(tid, "skipped") if self.store.get(tid) else None
                 await mark("🙈 dismissed")
             elif action == "ignore":
@@ -3125,10 +3129,14 @@ class Bot:
         if fut is None or fut.done():
             await self.answer(cb_id, "expired")
             return
+        card_tid, _kind, card_title = self.card_info.get(pid, ("chat", "", ""))
         if pid.startswith("g"):
+            audit.action("approval_decision", card_tid, actor="owner", card=pid, decision=val, title=card_title[:120], via="button")
             fut.set_result(val)
             label = {"go": "▶️ go", "chg": "✏️ change", "hold": "⏸ hold"}.get(val, val)
         elif pid.startswith("p"):
+            audit.action("approval_decision", card_tid, actor="owner", card=pid, decision="allowed" if val == "y" else "denied",
+                         title=card_title[:120], via="button")
             fut.set_result(val == "y")
             label = "✅ allowed" if val == "y" else "❌ denied"
         else:
@@ -3346,11 +3354,13 @@ class Bot:
         return list(dict.fromkeys([o.tid for o in live] + remote))
 
     async def set_paused(self, on: bool) -> None:
+        audit.action("pause" if on else "unpause")
         self.paused = on
         if not on:
             self.wake.set()
 
     def set_overnight(self, on: bool) -> None:
+        audit.action("overnight", on=bool(on))
         self.store.kv_set("overnight", "1" if on else "0")
 
     def wait_reason(self, tid: str) -> str | None:
@@ -3404,8 +3414,15 @@ class Bot:
                     log.exception("handling update failed")
 
     # ═════════ stage B: spawn helper, port, photos, housekeeping ═════════
+    def fresh_context(self) -> contextvars.Context:
+        """A copy of the current context (so the audit actor carries over) without a teammate tool's output capture: a background job's
+        status lines must not land in that call's buffer."""
+        ctx = contextvars.copy_context()
+        ctx.run(self._capture.set, None)
+        return ctx
+
     def spawn(self, coro) -> "asyncio.Task":
-        t = asyncio.create_task(coro, context=contextvars.Context())   # clean context: never inherit a teammate tool's output capture
+        t = asyncio.create_task(coro, context=self.fresh_context())
         self.bg.add(t)
         t.add_done_callback(self.bg.discard)
         return t
@@ -3531,12 +3548,14 @@ class Bot:
                 wt = Path(p)
                 if self.work_dir.resolve() in wt.resolve().parents:
                     ok, _ = await asyncio.to_thread(morning.remove_worktree, wt, True)
+                    audit.action("housekeeping_remove_worktree", path=wt.name, removed=bool(ok), force=True)
                     n += ok
             return f"removed {n}/{len(paths)}"
         if data.startswith("hk:stop:"):
             _, _, port, pid = data.split(":")
             cur = await asyncio.to_thread(morning.leftover_dev_servers, set(), set())
             if any(s["pid"] == int(pid) and s["port"] == int(port) for s in cur):
+                audit.action("housekeeping_stop_process", pid=int(pid), port=int(port), signal="SIGTERM")
                 os.kill(int(pid), 15)
                 return f"stopped :{port}"
             return "no longer running"

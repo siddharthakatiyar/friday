@@ -5,6 +5,7 @@ duplicates anything. Steps never raise: a failure is reported and the next step 
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import re
 import time
@@ -52,15 +53,22 @@ def scrub_params(obj: Any) -> Any:
     return obj
 
 
+def _publish_text(params: dict) -> str:
+    """Everything a publishing call shows people, as one string for the audit record: the text, the upload caption, the Block Kit blocks
+    and attachments, the assistant status and prompts. Text-only calls give exactly the text."""
+    parts = [params[k] for k in ("text", "initial_comment", "status") if isinstance(params.get(k), str) and params[k]]
+    parts += [json.dumps(params[k], ensure_ascii=False, sort_keys=True, default=str) for k in ("blocks", "attachments", "prompts", "view") if params.get(k)]
+    return "\n".join(parts)
+
+
 async def slack_call(method: str, params: dict | None = None, *, post: bool = False) -> dict:
     """One Slack Web API call. Raises RuntimeError(slack error code) when ok=false; transport errors surface as
     their type name only. Anything that publishes text (chat.postMessage / chat.update / ..., upload captions) is redacted here, so
     the posts that never pass through the chat adapter (hand-off, channel replies, mentions) are covered too, and audited."""
     if params and method.startswith(_PUBLISHES):
         clean = scrub_params(params)
-        if not audit.nested() and isinstance(params.get("text") or params.get("initial_comment"), str):
-            key = "text" if isinstance(params.get("text"), str) else "initial_comment"
-            audit.message("slack", params.get("channel") or params.get("channel_id") or "", params[key], clean[key], what=method)
+        if not audit.nested() and (shown := _publish_text(params)):
+            audit.message("slack", params.get("channel") or params.get("channel_id") or "", shown, _publish_text(clean), what=method)
         params = clean
     hdr = {"Authorization": f"Bearer {config.SLACK_BOT_TOKEN}"}
     try:
@@ -294,11 +302,13 @@ async def upload_notes(store: Any, tid: str, rec: dict) -> bool:
         notes = pick_notes(store, tid)
         if not notes:
             return False
-        data, name = f"# {rec.get('label') or tid} testing notes\n\n{notes}\n".encode(), f"{tid}-testing.md"
+        body = f"# {rec.get('label') or tid} testing notes\n\n{notes}\n"
+        data, name = redact(body).encode(), f"{tid}-testing.md"          # task text can hold a secret: redacted like every other outbound text
         d = await slack_call("files.getUploadURLExternal", {"filename": name, "length": len(data)})
         await _upload_bytes(d["upload_url"], data)
         await slack_call("files.completeUploadExternal", {"files": [{"id": d["file_id"], "title": name}], "channel_id": rec["channel"],
                                                            "thread_ts": rec["ts"]}, post=True)
+        audit.file_sent("slack", rec["channel"], name, 0, ok=True, data=data)
         rec["uploaded"] = True
         store.kv_set_json(f"slack_post:{tid}", rec)
         return True
@@ -431,7 +441,7 @@ async def step_move(key: str) -> tuple[str, str]:
         return FAILED, short(str(e), 160) if isinstance(e, RuntimeError) else type(e).__name__
 
 
-async def step_ready(links: list[str]) -> tuple[str, str]:
+async def step_ready(links: list[str], tid: str | None = None) -> tuple[str, str]:
     readied, already, skipped, failed = [], 0, 0, []
     for u in links:
         try:
@@ -442,7 +452,7 @@ async def step_ready(links: list[str]) -> tuple[str, str]:
                 already += 1
             else:
                 await prs.mark_ready(u)
-                audit.action("pr_ready", url=u)
+                audit.action("pr_ready", tid, url=u)
                 readied.append(u)
         except Exception as e:  # noqa: BLE001
             log.warning("handoff ready: %s", type(e).__name__)
@@ -512,7 +522,7 @@ async def run_handoff(store: Any, tid: str) -> tuple[list[str], dict]:
         res = {"closed": (SKIPPED, f"all {len(dropped)} PR(s) are closed ({nums}); nothing to hand off")}
     else:
         key = await ticket_key(store, tid, links)
-        res = {"jira": await step_jira(key, links), "ready": await step_ready(links), "slack": await step_slack(store, tid, links)}
+        res = {"jira": await step_jira(key, links), "ready": await step_ready(links, tid), "slack": await step_slack(store, tid, links)}
         if config.JIRA_REVIEW_MOVE:
             res["move"] = await step_move(key)
         if dropped:

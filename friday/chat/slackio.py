@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 import httpx
 
-from friday import config, handoff
+from friday import audit, config, handoff
 from friday.chat import mentions
 from friday.claudetrace import redact
 from friday.config import short
@@ -153,9 +153,11 @@ class SlackIO:
     async def respond(self, url: str, text: str) -> None:
         if not url.startswith(HOOKS):
             return
+        clean = redact(text)
+        audit.message("slack", "response_url", text, clean, what="slash-response")
         try:
             async with httpx.AsyncClient(timeout=15) as c:
-                await c.post(url, json={"response_type": "ephemeral", "text": redact(text)[:3900]})
+                await c.post(url, json={"response_type": "ephemeral", "text": clean[:3900]})
         except Exception as e:  # noqa: BLE001
             log.warning("slack respond: %s", type(e).__name__)
 

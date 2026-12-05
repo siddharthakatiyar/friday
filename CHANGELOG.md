@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Follow-ups: `orchid._EVENT_ID` / `_https` use `fullmatch` (a trailing newline is rejected); the Orchid bridge looks a gate up by its truncated key before
   the `GATES_MAX` check; `Teammate._deliver` settles a chat-destined entry only when every part was sent (`part_count` on the adapters); the Slack bot-name
   matcher also recognises "stop following, friday" in a thread where others have spoken.
+- Review round 2: approval-card taps are audited; `Bot.spawn` and side jobs keep the audit actor (and `handoff` `pr_ready` carries the task);
+  the outbox deny list is case-folded, hard-linked files are refused, a send reads one no-follow descriptor and the audit hash is of those bytes (the adapter gets a
+  private copy); redaction covers quoted and spaced values, `@` in URL passwords and `*_KEY` names (counters such as `max_tokens=100000` are kept); the testing-notes upload is
+  redacted and audited, Block-Kit-only posts, slash responses and callback answers are audited, the Orchid bridge's Jira writes, pause / overnight, triage skip, dismiss,
+  housekeeping removals and every deploy release are recorded, `deploy` carries its task; `audit.read(since=)` compares times, the log is never opened through a symlink,
+  a custom `outbox_dir` is set 0700; `is_mcp_enabled` is `false` in the manifest. Also fixed: `Bot.run_deploy` used the non-existent `asyncio.STDOUT` (the redeploy always failed).
 
 ### Fixed
 
