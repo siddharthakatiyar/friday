@@ -4,7 +4,8 @@ Reads `.env` through the normal loader into a local dict (values are never print
 variable to its dotted friday.toml key, and prints only the dotted KEY NAMES plus the source variable. `--write`
 writes the merged file (mode 0600), backs up an existing friday.toml as `friday.toml.bak-<timestamp>`, and validates
 the result with `load_settings` before replacing anything. Secrets (`settings.ENV_ONLY` and anything token/key/secret
--like) stay in `.env`. Existing friday.toml keys always win over the legacy variables.
+-like) stay in `.env`, and so does any value that `claudetrace.redact` would change (a token pasted into a non-secret
+variable). Error messages are printed redacted. Existing friday.toml keys always win over the legacy variables.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from friday import settings
+from friday.claudetrace import redact
 
 # Env-var name fragments that mark a value as a secret to keep out of friday.toml (on top of settings.ENV_ONLY).
 _SECRETISH = ("TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE")
@@ -39,7 +41,10 @@ def env_derived(environ: dict[str, str]) -> list[tuple[str, str, Any]]:
         raw = environ.get(f.env, "")
         if not raw.strip() and not (f.keep_empty and f.env in environ):
             continue
-        out.append((".".join(f.path), f.env, settings._from_legacy(f, raw)))
+        val = settings._from_legacy(f, raw)
+        if any(redact(x) != x for x in (val if isinstance(val, (list, tuple)) else [val]) if isinstance(x, str)):
+            continue                                 # looks like it holds a secret: it stays in .env
+        out.append((".".join(f.path), f.env, val))
     return out
 
 
@@ -167,7 +172,7 @@ def run(args: argparse.Namespace) -> int:
     try:
         items = env_derived(environ)
     except settings.SettingsError as e:
-        print(f"friday config migrate: {e}", file=sys.stderr)
+        print(redact(f"friday config migrate: {e}"), file=sys.stderr)
         return 1
     try:
         existing = _load_existing(path)
@@ -202,7 +207,7 @@ def run(args: argparse.Namespace) -> int:
         settings.load_settings({**environ, "FRIDAY_CONFIG": tmp_name}, path.parent)
     except settings.SettingsError as e:
         # load_settings names the temp file it was handed; report the real target instead.
-        print(f"friday config migrate: refusing to write: {str(e).replace(tmp_name, str(path))}", file=sys.stderr)
+        print(redact(f"friday config migrate: refusing to write: {str(e).replace(tmp_name, str(path))}"), file=sys.stderr)
         return 1
     finally:
         os.unlink(tmp_name)

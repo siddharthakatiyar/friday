@@ -31,4 +31,5 @@ def build(name: str, bot: Any) -> Any:
     if target is None:
         raise ValueError(f"unknown chat adapter {name!r} (known: {', '.join(names())})")
     module, _, factory = target.partition(":")
-    return getattr(importlib.import_module(module), factory)(bot)
+    from friday.chat import guard                         # every adapter, built-in or registered later, is wrapped: redaction + outbox + audit
+    return guard.wrap(getattr(importlib.import_module(module), factory)(bot), name, bot)

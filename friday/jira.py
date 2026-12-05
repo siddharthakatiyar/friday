@@ -10,6 +10,7 @@ import re
 from typing import Any
 
 from friday import config
+from friday.claudetrace import redact
 from friday.config import JQL
 
 
@@ -253,6 +254,7 @@ def _bodies(node: Any) -> list[Any]:
 
 
 async def add_comment(key: str, text: str) -> None:
+    text = redact(text)                                   # a comment is outbound text too: same redaction as chat
     await twg_json("jira", "workitem", "comment", "create", "--issue-id", key, "--body", text, "--body-format", "plain")
 
 

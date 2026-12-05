@@ -38,7 +38,7 @@ from urllib.parse import urlparse
 import httpx
 from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
 
-from friday import config
+from friday import audit, config
 from friday.executors import orchid_compile as oc
 from friday.executors import orchid_routing as routing
 from friday.settings import Orchid, OrchidBridgeCfg, OrchidRepo, OrchidRouting
@@ -308,10 +308,10 @@ def _s(v: Any, n: int = 300) -> str:
 
 
 def _https(v: Any) -> str | None:
-    return v if isinstance(v, str) and re.match(r"^https://[^\s`<>\[\]{}|!~*]+$", v) else None
+    return v if isinstance(v, str) and re.fullmatch(r"https://[^\s`<>\[\]{}|!~*]+", v) else None
 
 
-_EVENT_ID = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
+_EVENT_ID = re.compile(r"[A-Za-z0-9._:-]{1,80}")
 
 
 def clean_payload(v: Any, key: str = "", depth: int = 0) -> Any:
@@ -340,7 +340,7 @@ def validate_event(ev: Any) -> dict | None:
         return None
     out = dict(ev)
     out["payload"] = clean_payload(ev["payload"])
-    out["id"] = ev["id"] if isinstance(ev.get("id"), str) and _EVENT_ID.match(ev["id"]) else ""      # it is written into a Jira marker
+    out["id"] = ev["id"] if isinstance(ev.get("id"), str) and _EVENT_ID.fullmatch(ev["id"]) else ""      # it is written into a Jira marker
     out["timestamp"] = _s(ev.get("timestamp") or "", 40)
     return out
 
@@ -477,6 +477,7 @@ class OrchidExecutor:
         else:
             sub = build_submission(tid, task["title"], str(details.get("description") or ""), repo, self.cfg, revision, extra)
         doc, created = await self.client.submit(sub)
+        audit.action("orchid_submit", tid, revision=revision, created=created)
         got = str(doc.get("task_id") or orchid_task_id(tid, revision))
         if not TASK_ID_RE.match(got):
             raise OrchidProtocolError("Orchid returned an invalid task id")
@@ -826,6 +827,7 @@ class OrchidBridge:
                 return False
             await self.bot.say(tid, f"Could not reach Orchid with your message ({_s(e, 160)}). Nothing was sent; try again.", kind="status")
             return False
+        audit.action("orchid_revise", tid, accepted=bool(res.get("accepted")), source=source)
         if res.get("accepted"):
             self.after_revise(tid, bound)
             await self.bot.say(tid, "📝 Sent the feedback to Orchid as a revise request; I'll post its progress here.", kind="status")

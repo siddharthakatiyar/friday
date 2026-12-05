@@ -12,6 +12,8 @@
   GET  /api/web/ticket?key=ABC-1   one Jira ticket (read-only): fields, description, comments, its Jira url, and the local task's PR/branch links
   POST /api/web/draft-ticket {task?, message_id?, hint?}   a draft of ALL ticket fields from a task or the recent chat (model when available, else the context); sends nothing
   POST /api/web/create-ticket {confirm: true, fields, task?}   create the reviewed ticket in Jira (explicit confirm, audited, serialized, no double-clicks)
+  GET  /api/web/audit?n=&kind=&since=   the audit log (friday/audit.py): newest n (default 100, max 1000), one kind (message | file |
+                                        file_refused | action), records at or after an ISO time; 400 on a bad n, kind or since
   POST /api/web/upload?name=&mime=&caption=&reply_to=   raw body = the file;  /api/web/audio?mime=   raw body = a voice note
 
 THERE IS NO LOGIN. This is the single-user build: the listener is bound to 127.0.0.1 and any process on this Mac can reach it, so anything that
@@ -51,6 +53,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
+from friday import audit
 from friday import claudetrace as trace
 from friday import config
 from friday import jira
@@ -75,7 +78,6 @@ WATCH_EVERY = 2.0                   # seconds between task-change checks while a
 SETTLED_DAYS = 30
 SETTLED_MAX = 80
 DUP_WINDOW = 10.0                   # an identical (project, summary) create within this many seconds is a double-click: refused with 409
-AUDIT_MAX = 200                     # entries kept in the store's `web:audit` list
 DRAFT_TIMEOUT = 75.0
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; "
        "media-src 'self' blob:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
@@ -101,14 +103,15 @@ def cli(argv: list[str]) -> int:
 # ───────────── task rows for the sidebar ─────────────
 
 def _needs(bot: Any) -> list[dict]:
+    """Open questions and cards for the sidebar; their text is redacted like everything else the page shows."""
     out = []
     for qid in bot.ask_order:
         if qid in bot.ask_info and qid in bot.pending and not bot.pending[qid].done():
             tid, text = bot.ask_info[qid]
-            out.append({"task": tid, "kind": "question", "text": short(text, 200)})
+            out.append({"task": tid, "kind": "question", "text": short(trace.redact(text or ""), 200)})
     for cid, (tid, kind, text) in bot.card_info.items():
         if cid in bot.pending and not bot.pending[cid].done():
-            out.append({"task": tid, "kind": kind or "card", "text": short(text, 200)})
+            out.append({"task": tid, "kind": kind or "card", "text": short(trace.redact(text or ""), 200)})
     return out
 
 
@@ -441,6 +444,8 @@ class WebUI:
             return await self._ticket(arg("key"))
         if path == "/api/web/trace":
             return self._json(200, self.portal.trace_api(q))
+        if path == "/api/web/audit":
+            return self._audit_read(q)
         if path == "/api/web/history":
             b = arg("before_seq") or arg("before")
             before = int(b) if b.isdigit() else None
@@ -574,12 +579,24 @@ class WebUI:
                                 "drafted_at": dt.datetime.now().isoformat(timespec="seconds"),
                                 "fields": {k: {"value": v, "drafted": True} for k, v in fields.items()}, "options": opts})
 
-    def _audit(self, **entry: Any) -> None:
-        """No audit module on this branch: log the write and keep the last AUDIT_MAX in the store (`web:audit`). Never a description body or a token."""
-        e = {"at": dt.datetime.now().isoformat(timespec="seconds"), "actor": "owner", "action": "jira.create_ticket", "source": "web-ui", **entry}
-        log.info("audit %s", json.dumps(e, ensure_ascii=False))
-        st = self.bot.store
-        st.kv_set_json("web:audit", ((st.kv_json("web:audit", []) or []) + [e])[-AUDIT_MAX:])
+    def _audit_read(self, q: dict) -> bytes:
+        """GET /api/web/audit: the audit log, behind the same guard as every /api/web/* request."""
+        try:
+            n = int((q.get("n") or ["100"])[0])
+        except ValueError:
+            return self._json(400, {"error": "bad n"})
+        kind = (q.get("kind") or [None])[0]
+        if kind is not None and kind not in audit.KINDS:
+            return self._json(400, {"error": "bad kind (message | file | file_refused | action)"})
+        try:
+            return self._json(200, {"records": audit.read(n, kind, (q.get("since") or [None])[0])})
+        except ValueError:
+            return self._json(400, {"error": "bad since (an ISO time)"})
+
+    @staticmethod
+    def _audit(what: str, task: str, **detail: Any) -> None:
+        """A Jira create from the web UI, in the audit log (friday/audit.py): actor owner, the linked task. Never a description body or a token."""
+        audit.action(what, task=task or None, actor="owner", source="web-ui", **detail)
 
     async def _create_ticket(self, data: dict) -> bytes:
         if data.get("confirm") is not True:
@@ -616,15 +633,16 @@ class WebUI:
             self._recent_creates = {k: t for k, t in self._recent_creates.items() if now - t < DUP_WINDOW}
             if (project, summary) in self._recent_creates:
                 return self._json(409, {"ok": False, "error": "an identical ticket was just created: not creating it twice"})
+            self._audit("jira_create_ticket_attempt", linked, project=project, issue_type=itype, summary=trace.redact(short(summary, 120)))
             try:
                 made = await jira.create_ticket(project, itype, summary, desc, prio, labels, assignee, comps, parent or None)
             except Exception as e:  # noqa: BLE001  (twg failures and ValueErrors alike: a short redacted 502, audited)
                 msg = self._err(e)
-                self._audit(ok=False, key="", project=project, summary=short(summary, 120), task=linked, error=short(msg, 200))
+                self._audit("jira_create_ticket", linked, ok=False, project=project, summary=trace.redact(short(summary, 120)), error=short(msg, 200))
                 return self._json(502, {"ok": False, "error": msg})
             self._recent_creates[(project, summary)] = time.monotonic()
         key = made["key"]
-        self._audit(ok=True, key=key, project=project, summary=short(summary, 120), task=linked)
+        self._audit("jira_create_ticket", linked, ok=True, key=key, project=project, summary=trace.redact(short(summary, 120)))
         if linked:
             self.bot.store.add_event(linked, "ticket", f"created {key} from the web UI")
         out: dict[str, Any] = {"ok": True, "key": key, "url": jira.jira_url(key, made.get("url") or "")}

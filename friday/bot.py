@@ -66,6 +66,7 @@ except config.DevPolicyError as _e:
     sys.exit(f"workbot: refusing to start: {_e}")
 
 from friday import attach
+from friday import audit, harden, outbox
 from friday import contextos
 from friday import claudetrace as trace
 from friday import availability
@@ -109,17 +110,15 @@ REPORT_LEAD = {
     "error": "❌ I ran into an error", "interrupted": "⚠️ I got interrupted", "shipping": "🚀 Shipping", "working": "🚧 Still working",
 }
 TITLE_PHRASE = {"outward-facing action": "it acts as you outside this laptop (a post, a merge or a PR)"}
-SEND_ROOTS_EXTRA = ("/tmp",)
 OWNER = config.OWNER_NAME                                   # WORKBOT_OWNER_NAME ("the owner" when unset)
-SEND_ROOTS_TEXT = ", ".join([config.tilde(config.WORK_DIR), config.tilde(config.HOME), *map(config.tilde, config.ALLOWED_PATHS)]) + " or the temp dir"
+SEND_ROOTS_TEXT = config.tilde(config.OUTBOX_DIR)
 EX_TARGETS = ", ".join(targets.example_targets()) or "<env>:<component>"
 FRONT_PORTS = "/".join(str(p) for p in targets.FRONTENDS.values()) or "a configured frontend port"
-MAX_SEND_BYTES = 10 * 1024 * 1024
+MAX_SEND_BYTES = outbox.MAX_SEND_BYTES
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-DENY_SUFFIX = {".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3", ".env"}
-DENY_PARTS = {".ssh", ".aws", ".git", ".gnupg"}
 INBOX_DIR = STATE_DIR / "tmp" / "inbox"  # photos / images he sends (deleted after INBOX_KEEP_DAYS in morning housekeeping)
 INBOX_KEEP_DAYS = 7
+AUDITED_COMMANDS = {"/task", "/work", "/skip", "/done", "/stop", "/pause", "/resume", "/quit", "/release", "/overnight", "/route", "/attach", "/new", "/triage", "/live"}
 DOC_EXT_DENY = {".exe", ".dll", ".bat", ".cmd", ".com", ".scr", ".msi", ".app", ".dmg", ".pkg", ".jar", ".apk", ".so", ".dylib", ".sh", ".command"}
 _CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
@@ -214,22 +213,9 @@ def describe_tool(name: str, inp: dict) -> str:
 
 
 def check_send_path(path_str: str, roots: list[Path] | None = None) -> Path:
-    """Validate a file the agent wants to send to the chat. Raises ValueError with a reason."""
-    if roots is None:
-        roots = [WORK_DIR, HOME, Path(tempfile.gettempdir()), *map(Path, SEND_ROOTS_EXTRA), *config.ALLOWED_PATHS]
-    p = Path(path_str).expanduser()
-    if not p.is_absolute():
-        raise ValueError("path must be absolute")
-    p = p.resolve()
-    if not p.is_file():
-        raise ValueError("not a file")
-    if not any(p == r.resolve() or r.resolve() in p.parents for r in roots):
-        raise ValueError(f"path must be under {SEND_ROOTS_TEXT}")
-    if p.name.startswith(".env") or p.suffix.lower() in DENY_SUFFIX or DENY_PARTS & set(p.parts):
-        raise ValueError("refusing to send secret-like or database files")
-    if p.stat().st_size >= MAX_SEND_BYTES:
-        raise ValueError("file must be < 10MB")
-    return p
+    """Validate a file the agent wants to send to the chat: only from the outbox or the bot's inbox (friday/outbox.py).
+    Raises ValueError with a reason."""
+    return outbox.check(path_str, roots if roots is not None else [config.OUTBOX_DIR, INBOX_DIR])
 
 
 @dataclass
@@ -241,6 +227,7 @@ class Turn:
     seq: int = 0
     not_before: float = 0.0     # epoch seconds: don't start before (rate-limit re-queue)
     queued_at: float = field(default_factory=time.time)
+    by: str = field(default_factory=audit.current_actor)     # who queued it (owner | model | schedule | system), for the audit log
 
 
 @dataclass
@@ -539,8 +526,9 @@ class Bot:
 
         @tool(
             "send_photo",
-            f"Send an image (png/jpg/gif/webp, < 10MB, from under {SEND_ROOTS_TEXT}) to "
-            f"{OWNER} in the chat, e.g. a screenshot of a page you just deployed. Only dev data; no secrets.",
+            f"Send an image (png/jpg/gif/webp, < 10MB) to {OWNER} in the chat, e.g. a screenshot of a page you just deployed. "
+            f"The file MUST be inside the outbox {SEND_ROOTS_TEXT}: copy it there first (mkdir -p, cp), then pass that absolute path. "
+            "Anything outside it is refused. Only dev data; no secrets.",
             file_schema,
         )
         async def send_photo(args: dict) -> dict:
@@ -548,8 +536,8 @@ class Bot:
 
         @tool(
             "send_file",
-            f"Send a file (< 10MB, from under {SEND_ROOTS_TEXT}) to {OWNER} in the "
-            "chat. Only dev data; never secrets or customer data.",
+            f"Send a file (< 10MB) to {OWNER} in the chat. The file MUST be inside the outbox {SEND_ROOTS_TEXT}: copy it there first "
+            "(mkdir -p, cp), then pass that absolute path. Anything outside it is refused. Only dev data; never secrets or customer data.",
             file_schema,
         )
         async def send_file(args: dict) -> dict:
@@ -564,7 +552,8 @@ class Bot:
             {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
         )
         async def claim_deploy(args: dict) -> dict:
-            return {"content": [{"type": "text", "text": bot.claim_deploy(args.get("target", ""), sess.tid)}]}
+            with audit.as_actor("model"):           # scoped: the actor must not leak into whatever runs next in this context
+                return {"content": [{"type": "text", "text": bot.claim_deploy(args.get("target", ""), sess.tid)}]}
 
         @tool(
             "release_deploy",
@@ -573,7 +562,8 @@ class Bot:
             {"type": "object", "properties": {"target": {"type": "string"}}},
         )
         async def release_deploy(args: dict) -> dict:
-            return {"content": [{"type": "text", "text": await bot.release_own(sess.tid, args.get("target", ""))}]}
+            with audit.as_actor("model"):
+                return {"content": [{"type": "text", "text": await bot.release_own(sess.tid, args.get("target", ""))}]}
 
         @tool("deploy_status", "List the current deploy locks (target, holder task, since) and who is waiting.", {})
         async def deploy_status(args: dict) -> dict:
@@ -597,7 +587,8 @@ class Bot:
             },
         )
         async def propose_plan(args: dict) -> dict:
-            text = await bot.propose_plan(sess, args.get("repos") or [], args.get("summary", ""))
+            with audit.as_actor("model"):
+                text = await bot.propose_plan(sess, args.get("repos") or [], args.get("summary", ""))
             return {"content": [{"type": "text", "text": text}]}
 
         @tool(
@@ -625,11 +616,17 @@ class Bot:
                    propose_plan, report_progress])
 
     async def send_media(self, args: dict, as_photo: bool, tid: str = "chat") -> dict:
+        raw = args.get("path", "")
         try:
-            p = check_send_path(args.get("path", ""))
+            p = check_send_path(raw, [config.OUTBOX_DIR, self.inbox_dir])
             if as_photo and p.suffix.lower() not in IMAGE_EXT:
                 raise ValueError("send_photo needs a png/jpg/gif/webp; use send_file for other types")
         except ValueError as e:
+            log.warning("send_%s refused for %s: %s (%s)", "photo" if as_photo else "file", tid, e, trace.redact(Path(str(raw)).name)[:80])
+            audit.file_refused(config.CHAT, "owner", str(raw), str(e))
+            if tid != "chat":
+                self.store.add_event(tid, "note", f"file not sent: {e}")
+            await self.tg.send(f"🚫 I refused to send a file{'' if tid in NO_TAG else f' for {tid}'}: {e}")
             return {"content": [{"type": "text", "text": f"not sent: {e}"}], "is_error": True}
         cap = args.get("caption", "").strip() if tid in NO_TAG else f"{args.get('caption', '')} — {tid}".strip(" —")
         mid = await (self.tg.send_photo(p, cap) if as_photo else self.tg.send_file(p, cap))
@@ -637,7 +634,7 @@ class Bot:
             return {"content": [{"type": "text", "text": "not sent: chat upload failed"}], "is_error": True}
         self.store.map_msg(mid, tid, "photo" if as_photo else "file")
         if tid != "chat":
-            self.store.add_event(tid, "note", f"sent {'photo' if as_photo else 'file'} {p.name}")
+            self.store.add_event(tid, "note", f"sent {'photo' if as_photo else 'file'} {trace.redact(p.name)}")
         return {"content": [{"type": "text", "text": "sent"}]}
 
     # ── deploy locks ──
@@ -646,6 +643,7 @@ class Bot:
         if target is None:
             return f"error: {why}"
         ok, holder, since = self.store.claim_lock(target, tid)
+        audit.action("deploy_claim", tid, target=target, granted=ok)
         if ok:
             if tid != "chat":
                 self.store.add_event(tid, "note", f"deploy slot claimed: {target}")
@@ -682,6 +680,7 @@ class Bot:
             held = [target]
         for t in held:
             self.store.release_lock(t)
+            audit.action("deploy_release", tid, target=t)
             if tid not in NO_TAG:
                 self.store.add_event(tid, "note", f"deploy slot {t} released by the agent")
             await self.handoff_target(t, f"{tid} finished with it")
@@ -691,6 +690,8 @@ class Bot:
         """Release every deploy lock held by a task (Ship / Tested / Done / skip / merged)."""
         released = self.store.release_task_locks(tid)
         self.store.kv_set(f"waiting_target:{tid}", None)
+        for t in released:
+            audit.action("deploy_release", tid, target=t, why=why)
         if released:
             self.store.add_event(tid, "note", f"released deploy slot(s) {', '.join(released)} ({why})")
         for t in released:
@@ -715,12 +716,13 @@ class Bot:
         job.add_done_callback(self.restore_tasks.discard)
         return True
 
-    async def run_deploy(self, env: str, comp: str, branch: str) -> tuple[int, str]:
+    async def run_deploy(self, env: str, comp: str, branch: str, tid: str | None = None) -> tuple[int, str]:
         """deploy-scripts deploy.sh <env> <component> <branch> build, with a timeout; returns (exit code, last output lines)."""
         script = targets.DEPLOY_DIR / "deploy.sh"
+        audit.action("deploy", tid, env=env, component=comp, branch=branch)
         proc = await asyncio.create_subprocess_exec(
             str(script), env, comp, branch, "build", cwd=str(targets.DEPLOY_DIR),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.STDOUT)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), config.RESTORE_TIMEOUT)
         except asyncio.TimeoutError:
@@ -732,7 +734,7 @@ class Bot:
     async def _restore(self, target: str, comp: tuple[str, str], branch: str, tid: str, why: str) -> None:
         env, name = comp
         try:
-            code, tail = await self.run_deploy(env, name, branch)
+            code, tail = await self.run_deploy(env, name, branch, tid)
             ok = code == 0
             self.store.add_event(tid, "note", f"redeployed {branch} to {env}:{name} after {why}: "
                                               + ("ok" if ok else f"FAILED ({code}) {short(tail, 300)}"))
@@ -861,6 +863,7 @@ class Bot:
         self.pending[pid] = fut
         self.card_info[pid] = (tid, "approval", f"{title}: {short(detail, 200)}")
         text = f"🔐 I need your OK before I do this: {TITLE_PHRASE.get(title, title)}\n\n{detail[:1500]}"
+        audit.action("approval_requested", tid, card=pid, title=title)
         mid = await self.say(tid, text, [[("✅ Allow", f"{pid}:y"), ("❌ Deny", f"{pid}:n")]], kind="approval")
         self.card_text[pid] = (mid, text)
         ok = False
@@ -869,6 +872,7 @@ class Bot:
             ok = bool(await asyncio.wait_for(fut, PERM_TIMEOUT))
             return ok
         except asyncio.TimeoutError:
+            audit.action("approval_decision", tid, actor="system", card=pid, decision="timeout (denied)", title=title)
             if mid:
                 await self.tg.edit(mid, text + "\n\n⌛ No answer, so I said no.")
             return False
@@ -908,6 +912,7 @@ class Bot:
         if fut is None or fut.done() or cid not in self.card_info:
             return None
         tid = self.card_info[cid][0]
+        audit.action("approval_decision", tid, actor="owner", card=cid, decision="allowed" if allow else "denied", title=self.card_info[cid][2][:120], via="chat")
         await self._mark_card(cid, "✅ allowed in chat" if allow else "❌ denied in chat")
         if not fut.done():
             fut.set_result(("go" if allow else "hold") if cid.startswith("g") else bool(allow))
@@ -1917,7 +1922,7 @@ class Bot:
         t = Turn(tid, kind, prompt, priority, next(self.seq), not_before)
         if kind in ("work", "fix"):
             self.store.set_status(tid, "queued", priority=priority)
-            self.store.kv_set_json(f"pending:{tid}", {"kind": kind, "prompt": prompt})
+            self.store.kv_set_json(f"pending:{tid}", {"kind": kind, "prompt": prompt, "by": t.by})
         elif kind == "ship":
             self.store.set_status(tid, "shipping", priority=priority)
         if not_before and tid != "chat":
@@ -1925,8 +1930,10 @@ class Bot:
             if kind not in ("work", "fix"):
                 # a parked chat/ship turn (rate limit, network) has no `queued` row; persist it so a restart keeps it
                 self.store.kv_set_json(f"parked:{tid}", {"kind": kind, "prompt": prompt, "priority": priority,
-                                                          "not_before": not_before})
+                                                          "not_before": not_before, "by": t.by})
         self.turns.append(t)
+        if kind != "chat":
+            audit.action("task_queued", tid, turn=kind)
         self.wake.set()
         return t
 
@@ -1936,7 +1943,7 @@ class Bot:
         for r in self.store.queue():
             p = self.store.kv_json(f"pending:{r['id']}", {}) or {}
             nb = float(self.store.kv_get(f"not_before:{r['id']}", "0") or 0)
-            self.turns.append(Turn(r["id"], p.get("kind", "work"), p.get("prompt"), r["priority"], next(self.seq), nb))
+            self.turns.append(self._restored_by(Turn(r["id"], p.get("kind", "work"), p.get("prompt"), r["priority"], next(self.seq), nb), p))
         have = {t.task_id for t in self.turns}
         for k, v in self.store.db.execute("SELECT k, v FROM kv WHERE k LIKE 'parked:%'").fetchall():
             tid = k.split(":", 1)[1]
@@ -1946,10 +1953,17 @@ class Bot:
                 p = {}
             if tid in have or not p.get("kind") or not self.store.get(tid):
                 continue
-            self.turns.append(Turn(tid, p["kind"], p.get("prompt"), int(p.get("priority") or 0), next(self.seq),
-                                   float(p.get("not_before") or 0)))
+            self.turns.append(self._restored_by(Turn(tid, p["kind"], p.get("prompt"), int(p.get("priority") or 0), next(self.seq),
+                                                     float(p.get("not_before") or 0)), p))
         self.wake.set()
         return len(self.store.queue())
+
+    @staticmethod
+    def _restored_by(t: Turn, p: dict) -> Turn:
+        """A restored turn keeps who queued it; entries written before `by` was stored keep the default (the current actor)."""
+        if p.get("by") in audit.ACTORS:
+            t.by = p["by"]
+        return t
 
     def ordered_turns(self) -> list[Turn]:
         return sorted(self.turns, key=lambda t: (-t.priority, t.seq))
@@ -2101,18 +2115,26 @@ class Bot:
 
     async def run_slot(self, sess: "Session", turn: Turn | None) -> None:
         cut = "the session was closed after its turn"
+        first = True
         try:
             while turn is not None and not self.stop_event.is_set():
-                if sess.client and sess.epoch != self.account_epoch:
-                    await self.close_session(sess)       # the Claude login was switched: reconnect (resume) on the new one
-                live = await self.live_start(sess, turn)
-                try:
-                    await self.execute(sess, turn)
-                    turn = self.next_turn_for(sess.tid)
-                    if turn is None and sess.blocking_bg() and not sess.stop_requested:
-                        turn, cut = await self.wait_background(sess)     # keep the session (and the slot) open for background agents
-                finally:
-                    await self.live_stop(live)
+                # Everything this turn causes runs as the actor who queued it: the turn itself, the wait for its background
+                # agents and the follow-up turns the CLI runs when they finish. A later turn picked up here gets its own binding.
+                with audit.as_actor(turn.by):
+                    if not first and turn.kind != "chat":
+                        audit.action("task_start", turn.task_id, actor=turn.by, turn=turn.kind)   # start_turn records the first one
+                    first = False
+                    if sess.client and sess.epoch != self.account_epoch:
+                        await self.close_session(sess)       # the Claude login was switched: reconnect (resume) on the new one
+                    live = await self.live_start(sess, turn)
+                    try:
+                        await self.execute(sess, turn)
+                        nxt = self.next_turn_for(sess.tid)
+                        if nxt is None and sess.blocking_bg() and not sess.stop_requested:
+                            nxt, cut = await self.wait_background(sess)     # keep the session (and the slot) open for background agents
+                    finally:
+                        await self.live_stop(live)
+                turn = nxt
                 if turn is not None and await self.terminal_hold_check(turn):
                     self.turns.append(turn)                  # the owner opened it in a terminal meanwhile: hold, free the slot
                     turn = None
@@ -2212,9 +2234,12 @@ class Bot:
 
     def start_turn(self, turn: Turn) -> "Session":
         self.turns.remove(turn)
+        if turn.kind != "chat":
+            audit.action("task_start", turn.task_id, actor=turn.by, turn=turn.kind)
         sess = self.make_session(turn.task_id)
         self.slots[turn.task_id] = sess
-        sess.task = asyncio.create_task(self.run_slot(sess, turn))
+        with audit.as_actor(turn.by):       # the slot task copies this context: actions inside the queued turn carry the turn's actor
+            sess.task = asyncio.create_task(self.run_slot(sess, turn))
         return sess
 
     async def worker(self) -> None:
@@ -2475,6 +2500,7 @@ class Bot:
         if row["status"] not in ("done", "skipped"):
             return f"it is already {row['status']}"
         self.store.update(tid, done_at=None)
+        audit.action("task_reopen", tid)
         self.store.set_status(tid, "pr_open" if self.store.pr_urls(tid) else "review")
         self.store.add_event(tid, "note", "reopened from the web UI")
         return ""
@@ -2491,12 +2517,14 @@ class Bot:
         self.turns = [t for t in self.turns if t.task_id != tid or t.kind == "chat"]
         self.store.kv_set(f"pending:{tid}", None)
         self.store.set_status(tid, "done", priority=0)
+        audit.action("task_done", tid)
         self.store.add_event(tid, "note", "marked done")
         await self.release_task(tid, "done")
         await self.say(tid, "✅ Closed it.", kind="status")
         return True
 
     async def skip_task(self, key: str) -> None:
+        audit.action("task_skip", key)
         self.turns = [t for t in self.turns if t.task_id != key or t.kind == "chat"]
         if self.store.get(key) is None:
             self.store.create_task(key, "jira", "", {}, status="skipped")
@@ -2516,6 +2544,7 @@ class Bot:
         if holder is None:
             return f"Nobody holds {target}. Held right now:\n" + (self.lock_summary() or "none")
         self.store.release_lock(target)
+        audit.action("deploy_release", holder, target=target, manual=True)
         self.store.add_event(holder, "note", f"deploy slot {target} released manually")
         await self.handoff_target(target, "manual release")
         return f"🔓 Freed {target} (it was held by {holder})."
@@ -2539,6 +2568,7 @@ class Bot:
         if tid in self.handing_off:
             return "already handing off"
         self.handing_off.add(tid)
+        audit.action("handoff", tid)
         self.spawn(self._handoff(tid))
         return "started"
 
@@ -2561,6 +2591,7 @@ class Bot:
         # on 2026-11-12 and the PRs then needed a card each). Only an untouched ticket or a ship already queued can't.
         if row["status"] in ("triaged", "shipping") or any(t.task_id == tid and t.kind == "ship" for t in self.turns):
             return f"can't ship from status {row['status']}"
+        audit.action("ship", tid)
         self.store.add_event(tid, "note", "🚀 Ship: push + draft PR(s) authorised for this turn only" + (f" ({short(note, 200)})" if note else ""))
         await self.release_task(tid, "shipped")
         t = self.enqueue_turn(tid, "ship", ship_prompt(row) + (f"\n\n{config.owner_cap()}'s instructions for this ship: {note}" if note else ""),
@@ -2575,6 +2606,7 @@ class Bot:
         if row["status"] not in ("pr_open", "review", "error"):
             return f"can't fix from status {row['status']}"
         feedback = self.store.kv_get(f"pr_feedback:{tid}") or "(no stored details: read the PR yourself with gh pr view / gh pr checks)"
+        audit.action("fix", tid)
         self.store.add_event(tid, "note", "🔧 Fix tapped")
         t = self.enqueue_turn(tid, "fix", fix_prompt(row, feedback), PRIO_FIX)
         await self.say(tid, f"🔧 I'll fix this next (number {self.position(t)} in line).", kind="status")
@@ -2854,6 +2886,7 @@ class Bot:
         return short(t, 4000) if t else None     # the whole message (chat caps text at ~4096); a 400-char cut hid numbered points
 
     async def on_message(self, msg: dict) -> None:
+        audit.set_actor("owner")                               # only the owner's chat reaches here (other Slack users get read-only status elsewhere)
         if msg.get("voice") or msg.get("audio"):
             await self.tg.send("🎙 Voice notes aren't supported, please type it.")
             return
@@ -2959,7 +2992,7 @@ class Bot:
         self.sides[tid] = self.sides.get(tid, 0) + 1
         self.store.add_event(tid, "note", f"side job started: {short(' / '.join(asks), 240)}")
         # a fresh context: started from a teammate tool call, its status lines must not land in that call's capture buffer
-        t = asyncio.get_running_loop().create_task(self.run_side(tid, asks), context=contextvars.Context())
+        t = asyncio.get_running_loop().create_task(self.run_side(tid, asks), context=self.fresh_context())
         self.side_tasks.add(t)
         t.add_done_callback(self.side_tasks.discard)
         return "started"
@@ -3001,6 +3034,7 @@ class Bot:
                 "redo them:\n" + "\n".join(lines) + ")\n\n")
 
     async def on_callback(self, cb: dict) -> None:
+        audit.set_actor("owner")
         data = cb.get("data", "")
         cb_id = cb["id"]
         mid = (cb.get("message") or {}).get("message_id")
@@ -3036,6 +3070,7 @@ class Bot:
             elif action == "mine":
                 await self.offer_sessions(key)
             else:
+                audit.action("task_skip", key, via="triage")
                 if self.store.get(key) is None:
                     self.store.create_task(key, "jira", "", {}, status="skipped")
                 else:
@@ -3087,6 +3122,7 @@ class Bot:
                 ok = await self.force_terminal(tid)
                 await mark("📨 sending anyway" if ok else "nothing was held", edit=ok)
             elif action == "dismiss":
+                audit.action("task_skip", tid, via="dismiss", known=bool(self.store.get(tid)))
                 self.store.set_status(tid, "skipped") if self.store.get(tid) else None
                 await mark("🙈 dismissed")
             elif action == "ignore":
@@ -3111,10 +3147,14 @@ class Bot:
         if fut is None or fut.done():
             await self.answer(cb_id, "expired")
             return
+        card_tid, _kind, card_title = self.card_info.get(pid, ("chat", "", ""))
         if pid.startswith("g"):
+            audit.action("approval_decision", card_tid, actor="owner", card=pid, decision=val, title=card_title[:120], via="button")
             fut.set_result(val)
             label = {"go": "▶️ go", "chg": "✏️ change", "hold": "⏸ hold"}.get(val, val)
         elif pid.startswith("p"):
+            audit.action("approval_decision", card_tid, actor="owner", card=pid, decision="allowed" if val == "y" else "denied",
+                         title=card_title[:120], via="button")
             fut.set_result(val == "y")
             label = "✅ allowed" if val == "y" else "❌ denied"
         else:
@@ -3145,6 +3185,8 @@ class Bot:
         cmd, _, arg = text.partition(" ")
         cmd = cmd.split("@")[0].lower()
         arg = arg.strip()
+        if cmd in AUDITED_COMMANDS:
+            audit.action("command", cmd=cmd, arg=arg[:80])
         if cmd in ("/start", "/help"):
             await self.tg.send(
                 "Just talk to me normally, by text, like you would to a teammate on Slack (English, Hindi or Hinglish). "
@@ -3152,7 +3194,7 @@ class Bot:
                 "Reply to one of my task messages to talk to that task directly. The commands below are only shortcuts.\n\n"
                 "/task <desc> – new ad-hoc task (queued right away)\n/tasks – open tasks + buttons\n"
                 "/focus ID – note which task you mean by \"it\"\n/attach ID <session-uuid> – bind an existing Claude Code session to a task\n/resume ID [extra] – continue a task's session\n"
-                "/done ID – close a task\n/log ID – last events\n"
+                "/done ID – close a task\n/log ID – last events\n/audit [n] – the last n audit records (messages, files, actions)\n"
                 "/status – what's running, queued, locked, usage limit\n/digest – summary now\n/overnight – keep working past sign-off until the queue drains\n"
                 "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work KEY [context] – queue a ticket\n/route KEY orchid|local|auto – where a ticket runs (only with [orchid.routing])\n/skip KEY – drop a ticket\n"
                 "/queue – show queue\n"
@@ -3221,6 +3263,12 @@ class Bot:
             else:
                 n = await self.learner.reflect(row["id"], force=True)
                 await self.tg.send(f"📓 {row['id']}: {n} new lesson(s)." if n else f"📓 {row['id']}: nothing worth writing down.")
+        elif cmd == "/audit":
+            try:
+                n = int(arg.split()[0]) if arg else 20
+            except ValueError:
+                n = 20
+            await self.tg.send("🧾 Audit log (newest last)\n" + audit.render(audit.read(min(max(n, 1), 60))))
         elif cmd == "/log" and arg:
             tid = arg.split()[0].upper()
             ev = self.store.recent_events(tid, 10)
@@ -3317,6 +3365,8 @@ class Bot:
         """Interrupt running task sessions (one, or all when want is None); returns the task ids interrupted."""
         live = [o for o in self.slots.values() if o.client and (o.busy or o.turn or o.bg_waiting) and (want is None or o.tid == want)]
         remote = await self.orchid.cancel_active(want) if self.orchid is not None else []   # /stop reaches tasks Orchid is running
+        for t in dict.fromkeys([o.tid for o in live] + remote):
+            audit.action("task_stop", t)
         for o in live:
             o.stop_requested = True
             if o.bg:
@@ -3325,11 +3375,13 @@ class Bot:
         return list(dict.fromkeys([o.tid for o in live] + remote))
 
     async def set_paused(self, on: bool) -> None:
+        audit.action("pause" if on else "unpause")
         self.paused = on
         if not on:
             self.wake.set()
 
     def set_overnight(self, on: bool) -> None:
+        audit.action("overnight", on=bool(on))
         self.store.kv_set("overnight", "1" if on else "0")
 
     def wait_reason(self, tid: str) -> str | None:
@@ -3383,8 +3435,15 @@ class Bot:
                     log.exception("handling update failed")
 
     # ═════════ stage B: spawn helper, port, photos, housekeeping ═════════
+    def fresh_context(self) -> contextvars.Context:
+        """A copy of the current context (so the audit actor carries over) without a teammate tool's output capture: a background job's
+        status lines must not land in that call's buffer."""
+        ctx = contextvars.copy_context()
+        ctx.run(self._capture.set, None)
+        return ctx
+
     def spawn(self, coro) -> "asyncio.Task":
-        t = asyncio.create_task(coro, context=contextvars.Context())   # clean context: never inherit a teammate tool's output capture
+        t = asyncio.create_task(coro, context=self.fresh_context())
         self.bg.add(t)
         t.add_done_callback(self.bg.discard)
         return t
@@ -3407,8 +3466,11 @@ class Bot:
         ping = getattr(self.tg, "typing", None)
         if ping:
             await ping()
+        harden.ensure_dir(self.inbox_dir, self.inbox_dir)
         dest = self.inbox_dir / f"img-{msg.get('message_id', 0)}-{uuid.uuid4().hex[:8]}{ext}"
         got = await self.tg.download_file(file_id, dest)
+        if got:
+            harden.private_file(got)
         caption = (msg.get("caption") or "").strip()
         if not got:
             await self.tg.send("📷 I couldn't download that picture (too big, or the chat service refused). Could you send it again?")
@@ -3441,10 +3503,13 @@ class Bot:
         ping = getattr(self.tg, "typing", None)
         if ping:
             await ping()
+        harden.ensure_dir(self.inbox_dir, self.inbox_dir)
         dest = self.inbox_dir / f"doc-{msg.get('message_id', 0)}-{uuid.uuid4().hex[:8]}{ext}"
         got = None
         try:
             got = await self.tg.download_file(file_id, dest, max_bytes=cap)
+            if got:
+                harden.private_file(got)
         finally:
             if not got:
                 dest.unlink(missing_ok=True)       # a refused or oversize download can leave a partial file
@@ -3504,12 +3569,14 @@ class Bot:
                 wt = Path(p)
                 if self.work_dir.resolve() in wt.resolve().parents:
                     ok, _ = await asyncio.to_thread(morning.remove_worktree, wt, True)
+                    audit.action("housekeeping_remove_worktree", path=wt.name, removed=bool(ok), force=True)
                     n += ok
             return f"removed {n}/{len(paths)}"
         if data.startswith("hk:stop:"):
             _, _, port, pid = data.split(":")
             cur = await asyncio.to_thread(morning.leftover_dev_servers, set(), set())
             if any(s["pid"] == int(pid) and s["port"] == int(port) for s in cur):
+                audit.action("housekeeping_stop_process", pid=int(pid), port=int(port), signal="SIGTERM")
                 os.kill(int(pid), 15)
                 return f"stopped :{port}"
             return "no longer running"
@@ -3720,6 +3787,9 @@ class Bot:
                 await asyncio.sleep(30)
             first = False
             now = dt.datetime.now()
+            if self.store.kv_get("audit_prune_date") != now.date().isoformat():          # retention: once a day
+                self.store.kv_set("audit_prune_date", now.date().isoformat())
+                await asyncio.to_thread(audit.prune)
             home = self.home_ok()
             if was_home and not home:
                 log.info("left home network: pausing new work")
@@ -3780,6 +3850,10 @@ class Bot:
             await self.tg.send(f"📥 I'm back, and I've restored the {n} task(s) I had queued.")
 
     async def run(self) -> None:
+        audit.set_actor("schedule")                  # watchers and loops started below act on their own schedule; owner / model entry points set theirs
+        harden.ensure_dir(config.OUTBOX_DIR)
+        harden.tighten()                             # state dir, db (+wal/shm), token, audit log, inbox/outbox: 0700 dirs, 0600 files
+        audit.prune()
         n = self.store.import_state_json(STATE_DIR / "state.json")
         if n:
             log.info("imported %d task(s) from state.json", n)
@@ -3790,8 +3864,9 @@ class Bot:
         except Exception:
             log.exception("attached-session repo derivation failed")
         try:
-            self.portal = portal.Portal(self)
-            await self.portal.start()
+            with audit.as_actor("owner"):            # portal requests (bearer token, or a click on the dashboard) are the owner's: connections inherit this
+                self.portal = portal.Portal(self)
+                await self.portal.start()
         except Exception as e:     # a busy port must never take the bot down
             log.warning("portal not started (%s)", type(e).__name__)
             self.portal = None

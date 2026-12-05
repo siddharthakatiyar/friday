@@ -14,8 +14,9 @@ from typing import Any, Callable
 
 import httpx
 
-from friday import config, handoff
+from friday import audit, config, handoff
 from friday.chat import mentions
+from friday.claudetrace import redact
 from friday.config import short
 
 log = logging.getLogger("workbot")
@@ -56,7 +57,8 @@ def public_status(store: Any, arg: str) -> str:
 ENGAGED_KV = "slack:engaged"
 EYES_KV = "slack:working_eyes"
 _BOT_NAME = re.compile(r"^\W*(?:(?:hey|hi|hello|ok|okay)\W+)?(?:f\.r\.i\.d\.a\.y|friday|workbot)\s*(?:[,:!?]|$|\s+(?:can|could|please|pls|what|how|why|is|are|do|does|will|would|status|help|check|run|start|stop|pause)\b)"
-                       r"|\bf\.r\.i\.d\.a\.y\b|\b(?:hey|hi|ok|okay|thanks?|thank you),?\s+(?:friday|workbot)\b|\b(?:friday|workbot)\s*[,:]", re.I)
+                       r"|\bf\.r\.i\.d\.a\.y\b|\b(?:hey|hi|ok|okay|thanks?|thank you),?\s+(?:friday|workbot)\b|\b(?:friday|workbot)\s*[,:]"
+                       r"|\b(?:stop|leave|please)\b[^.?!\n]*[,:]\s*(?:friday|workbot|f\.r\.i\.d\.a\.y)\W*$", re.I)
 _THANKS = re.compile(r"^\W*(?:(?:ok(?:ay)?|great|perfect|cool|awesome|got it|nice)\W+)?(?:thanks?(?: you)?(?: so much| a lot)?|thx|ty|cheers|(?:that'?s all|that is all|all good|all done)(?:\W+(?:thanks?(?: you)?|thx|ty))?|"
                      r"never ?mind|nvm)(?:\W+(?:friday|workbot|f\.r\.i\.d\.a\.y))?\W*$", re.I)
 _STOP = re.compile(r"\bstop (?:following|listening|replying|responding|answering|watching)\b|^\W*(?:please )?stop\W*$|\bleave (?:this|the) thread\b|\bno more replies\b", re.I)
@@ -153,9 +155,11 @@ class SlackIO:
     async def respond(self, url: str, text: str) -> None:
         if not url.startswith(HOOKS):
             return
+        clean = redact(text)
+        audit.message("slack", "response_url", text, clean, what="slash-response")
         try:
             async with httpx.AsyncClient(timeout=15) as c:
-                await c.post(url, json={"response_type": "ephemeral", "text": text[:3900]})
+                await c.post(url, json={"response_type": "ephemeral", "text": clean[:3900]})
         except Exception as e:  # noqa: BLE001
             log.warning("slack respond: %s", type(e).__name__)
 

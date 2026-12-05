@@ -28,9 +28,11 @@ Please read this before running the bot; several protections are intentionally n
   instruction to the agent plus the absence of production from the allow-list, not a sandbox. Do not keep production
   credentials, ssh keys or VPN access on the machine that runs the bot.
 - **Chat content flows through third parties.** Everything the bot tells you (task titles, summaries, questions,
-  screenshots, files you ask for) and everything you tell it travels through Slack. Agents are instructed never
-  to send code, diffs, secrets or customer data, and `send_file` / `send_photo` refuse secret-like paths, but there is no
-  outbound content scanner. Jira ticket text, PR comments and Slack messages from other people are treated as data, but
+  screenshots, files you ask for) and everything you tell it travels through Slack (or stays local in the web UI). Agents are instructed never
+  to send code, diffs, secrets or customer data. Every outbound message, caption and Slack post passes through one redaction step
+  (token formats, private keys, `password=`/`token=` assignments; `friday/chat/guard.py`, `friday/handoff.py`), and `send_file` /
+  `send_photo` only read from the outbox or the bot's inbox. Redaction is pattern based, not a content classifier, and file contents
+  are not scanned. See [docs/SECURITY_CONTROLS.md](docs/SECURITY_CONTROLS.md). Jira ticket text, PR comments and Slack messages from other people are treated as data, but
   prompt injection through them is possible.
 - **Access control.** Only the resolved Slack owner can steer the bot; others get
   read-only `status` / `help` at most. The local portal binds to 127.0.0.1, checks the `Host` header and serves only the web UI

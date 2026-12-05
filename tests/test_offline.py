@@ -66,8 +66,13 @@ from claude_agent_sdk import ResultMessage  # noqa: E402
 
 from friday import bot as botmod  # noqa: E402
 from friday import config  # noqa: E402
+config.AUDIT_PATH = _FIX / "audit.jsonl"      # never the checkout state/audit.jsonl
+config.OUTBOX_DIR = _FIX / "outbox"
+config.SEND_STAGE_DIR = _FIX / "send-stage"
 config.RESTORE_BRANCH = ""   # no test redeploys anything; the restore test switches it on with a fake deploy
 from friday import prs  # noqa: E402
+from friday import handoff as _handoff0  # noqa: E402
+_REAL_SLACK_CALL = _handoff0.slack_call      # earlier tests replace handoff.slack_call and never restore it
 from friday.db import Store  # noqa: E402
 from friday.digest import render_digest  # noqa: E402
 from friday.safety.gate import needs_gate  # noqa: E402
@@ -129,7 +134,7 @@ def new_bot(tmp: Path):
     b.find_holders = lambda sid, path: []   # never run ps/lsof against the real machine
     b.deploys = []
 
-    async def no_ssh_deploy(env, comp, branch):
+    async def no_ssh_deploy(env, comp, branch, tid=None):
         b.deploys.append((env, comp, branch))
         return 0, ""
     b.run_deploy = no_ssh_deploy            # never run deploy.sh over SSH
@@ -636,40 +641,46 @@ async def test_overnight_quit_rules():
 
 @test
 async def test_send_path_and_tools():
-    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory(dir=botmod.HOME) as inside:
-        png = Path(d) / "s.png"
-        png.write_bytes(b"\x89PNG" + b"0" * 100)
-        assert botmod.check_send_path(str(png)) == png.resolve()           # system temp dir
-        ok_inside = Path(inside) / "shot.png"
-        ok_inside.write_bytes(b"x")
-        assert botmod.check_send_path(str(ok_inside))                      # the bot checkout
-        for bad, why in ((str(Path.home() / ".ssh" / "id_rsa"), "outside/secret"), ("relative.png", "relative"),
-                         ("/etc/hosts", "outside roots"), (str(Path(botmod.HOME) / ".env"), ".env")):
+    with tempfile.TemporaryDirectory() as d:
+        outb = Path(d) / "outbox"
+        outb.mkdir()
+        orig_out = config.OUTBOX_DIR
+        config.OUTBOX_DIR = outb                                           # only the outbox (and the inbox) may be sent from
+        try:
+            png = outb / "s.png"
+            png.write_bytes(b"\x89PNG" + b"0" * 100)
+            assert botmod.check_send_path(str(png)) == png.resolve()
+            elsewhere = Path(d) / "elsewhere.png"                           # a temp dir is no longer a send root
+            elsewhere.write_bytes(b"x")
+            for bad, why in ((str(Path.home() / ".ssh" / "id_rsa"), "outside/secret"), ("relative.png", "relative"),
+                             ("/etc/hosts", "outside roots"), (str(Path(botmod.HOME) / ".env"), ".env"), (str(elsewhere), "outside the outbox")):
+                try:
+                    botmod.check_send_path(bad)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"should refuse {bad} ({why})")
+            big = outb / "big.png"
+            with big.open("wb") as f:
+                f.truncate(botmod.MAX_SEND_BYTES)
             try:
-                botmod.check_send_path(bad)
+                botmod.check_send_path(str(big))
+                raise AssertionError("10MB file accepted")
             except ValueError:
                 pass
-            else:
-                raise AssertionError(f"should refuse {bad} ({why})")
-        big = Path(d) / "big.png"
-        with big.open("wb") as f:
-            f.truncate(botmod.MAX_SEND_BYTES)
-        try:
-            botmod.check_send_path(str(big))
-            raise AssertionError("10MB file accepted")
-        except ValueError:
-            pass
-        # the tool body (send_media) via a fake chat
-        b = new_bot(Path(d))
-        b.store.create_task("ABC-5", "jira", "five", status="working")
-        r = await b.send_media({"path": str(png), "caption": "login page"}, True, "ABC-5")
-        assert r["content"][0]["text"] == "sent" and "PHOTO s.png login page — ABC-5" in b.tg.last()
-        assert b.store.msg_task(b.tg.sent[-1][0]) == ("ABC-5", "photo")
-        r = await b.send_media({"path": str(Path(d) / "x.txt")}, False, "ABC-5")
-        assert r.get("is_error")
-        (Path(d) / "x.txt").write_text("hi")
-        assert (await b.send_media({"path": str(Path(d) / "x.txt")}, True, "ABC-5")).get("is_error")  # not an image
-        assert (await b.send_media({"path": str(Path(d) / "x.txt")}, False, "ABC-5"))["content"][0]["text"] == "sent"
+            # the tool body (send_media) via a fake chat
+            b = new_bot(Path(d))
+            b.store.create_task("ABC-5", "jira", "five", status="working")
+            r = await b.send_media({"path": str(png), "caption": "login page"}, True, "ABC-5")
+            assert r["content"][0]["text"] == "sent" and "PHOTO s.png login page — ABC-5" in b.tg.last()
+            assert b.store.msg_task(b.tg.sent[-1][0]) == ("ABC-5", "photo")
+            r = await b.send_media({"path": str(outb / "x.txt")}, False, "ABC-5")
+            assert r.get("is_error")
+            (outb / "x.txt").write_text("hi")
+            assert (await b.send_media({"path": str(outb / "x.txt")}, True, "ABC-5")).get("is_error")  # not an image
+            assert (await b.send_media({"path": str(outb / "x.txt")}, False, "ABC-5"))["content"][0]["text"] == "sent"
+        finally:
+            config.OUTBOX_DIR = orig_out
 
 
 @test
@@ -2111,7 +2122,7 @@ async def test_slot_release_redeploys_main_unless_someone_is_waiting():
             assert any("redeployed main" in e["text"] for e in b.store.recent_events("T-1", 5))
             assert "back on `main`" in b.tg.last()
             # a failed redeploy still frees the slot and tells him
-            async def boom(env, comp, branch):
+            async def boom(env, comp, branch, tid=None):
                 return 1, "ssh: connection refused"
             b.run_deploy = boom
             b.store.claim_lock(tgt, "T-1")
@@ -4969,7 +4980,7 @@ async def test_mention_callback_routes_through_bot():
 async def test_claudetrace_events_redaction_and_paging():
     from friday import claudetrace as ct
     ents = [{"type": "queue-operation"}, {"type": "user", "timestamp": "2026-11-14T08:00:00Z", "message": {"content": "do the thing"}},
-            {"type": "assistant", "timestamp": "2026-11-14T08:00:01Z", "message": {"content": [{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "On it. token=xxxxxxxxxxxx"}]}},
+            {"type": "assistant", "timestamp": "2026-11-14T08:00:01Z", "message": {"content": [{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "On it. token=xxxxxx123456"}]}},
             {"type": "assistant", "timestamp": "2026-11-14T08:00:02Z", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls -la"}}]}},
             {"type": "user", "timestamp": "2026-11-14T08:00:03Z", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "a\nb xoxb-000-000-xxxxxxxxxxxxxxxxxxxxxxxx", "is_error": True}]}},
             {"type": "assistant", "isSidechain": True, "message": {"content": [{"type": "text", "text": "sub"}]}}]
@@ -6295,6 +6306,29 @@ def test_config_migrate_cli_write_merges_existing_backs_up_and_validates():
 
 
 @test
+def test_config_migrate_never_writes_or_prints_a_secret_even_in_a_non_secret_variable():
+    import subprocess
+    from friday import config_migrate
+    tok = "gh" + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4"                        # built at run time (push protection)
+    items = config_migrate.env_derived({"WORKBOT_OWNER_NAME": tok, "WORKBOT_SLACK_OWNER": f"password=hunter2{tok[-6:]}",
+                                        "WORKBOT_QUIT_HOUR": "18"})
+    assert [src for _, src, _ in items] == ["WORKBOT_QUIT_HOUR"], items        # a token pasted into a plain setting stays in .env
+    assert not any(k.startswith("security.") for k, _, _ in items)             # the audit / outbox settings have no legacy variable
+    dd, env = _migrate_env({"WORKBOT_OWNER_NAME": tok, "WORKBOT_QUIT_HOUR": "18"})
+    target = dd / "friday.toml"
+    for extra in ([], ["--write"]):
+        out = subprocess.run([sys.executable, "-m", "friday", "config", "migrate", "--path", str(target), *extra],
+                             cwd=str(botmod.HOME), env=env, capture_output=True, text=True, timeout=120)
+        assert out.returncode == 0 and tok not in out.stdout + out.stderr, (out.stdout, out.stderr)
+    assert tok not in target.read_text() and "quit_hour = 18" in target.read_text()
+    # a malformed value is reported by variable name, with anything secret-looking redacted
+    dd, env = _migrate_env({"WORKBOT_QUIT_HOUR": tok})
+    out = subprocess.run([sys.executable, "-m", "friday", "config", "migrate", "--path", str(dd / "friday.toml")],
+                         cwd=str(botmod.HOME), env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 1 and "WORKBOT_QUIT_HOUR" in out.stderr and tok not in out.stdout + out.stderr, out.stderr
+
+
+@test
 def test_config_migrate_to_toml_quotes_non_bare_table_keys():
     from friday import config_migrate
     data = {"orchid": {"repos": {"acme.com": {
@@ -6419,7 +6453,8 @@ async def test_chat_adapter_selection_through_the_registry():
     holder = types.SimpleNamespace(store=types.SimpleNamespace(chat_head_rev=lambda: 0), slackio=None)
     sl = chat_registry.build("slack", holder)
     web = chat_registry.build("web", holder)
-    assert type(sl).__name__ == "SlackChat" and type(web).__name__ == "WebChat"
+    assert type(sl).__name__ == "Guarded" and type(sl.inner).__name__ == "SlackChat"        # every adapter is wrapped
+    assert type(web).__name__ == "Guarded" and type(web.inner).__name__ == "WebChat"
     assert isinstance(sl, ChatAdapter) and isinstance(web, ChatAdapter)
     assert sl.chat_id == config.CHAT_ID
     try:
@@ -6433,7 +6468,7 @@ async def test_chat_adapter_selection_through_the_registry():
     sys.modules["fake_chat_plugin"] = plugin
     chat_registry.register("fakechat", "fake_chat_plugin:make")
     try:
-        assert chat_registry.build("fakechat", holder) is _FAKECHAT
+        assert chat_registry.build("fakechat", holder).inner is _FAKECHAT
         assert _load('[chat]\nadapter = "fakechat"\n').chat.adapter == "fakechat"
     finally:
         chat_registry._ADAPTERS.pop("fakechat")
@@ -6470,12 +6505,16 @@ async def test_allowed_repos_and_paths_from_policy():
             config.ALLOWED_REPOS = frozenset()                            # empty = today's behaviour: any repo
             assert "approved" in await b.propose_plan(b.make_session("T-A3"), ["gamma"], "x")
             try:
-                botmod.check_send_path("/etc/hosts")                      # outside every default root
+                botmod.check_send_path("/etc/hosts")                      # outside the outbox
                 raise AssertionError("/etc/hosts must be refused by default")
             except ValueError as e:
-                assert "path must be under" in str(e)
-            config.ALLOWED_PATHS = (Path("/etc"),)                        # workspace.allowed_paths adds a root
-            assert botmod.check_send_path("/etc/hosts") == Path("/etc/hosts").resolve()
+                assert "outbox" in str(e)
+            config.ALLOWED_PATHS = (Path("/etc"),)                        # workspace.allowed_paths no longer widens what can be sent
+            try:
+                botmod.check_send_path("/etc/hosts")
+                raise AssertionError("allowed_paths must not widen the outbox")
+            except ValueError:
+                pass
         finally:
             config.ALLOWED_REPOS, config.ALLOWED_PATHS = orig_repos, orig_paths
 
@@ -10344,7 +10383,7 @@ def test_web_adapter_is_registered_selectable_and_implements_the_protocol():
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         a = registry.build("web", b)
-        assert isinstance(a, WebChat) and isinstance(a, ChatAdapter)
+        assert type(a).__name__ == "Guarded" and isinstance(a.inner, WebChat) and isinstance(a, ChatAdapter)   # wrapped like every adapter
         assert isinstance(a.last_ok, float) and a.chat_id == (config.CHAT_ID or 1)
         assert not hasattr(a, "feed_message")          # the teammate's typing loop treats feed_message as "Slack" and pings only with an origin
 
@@ -11624,8 +11663,14 @@ async def test_web_draft_ticket_uses_the_model_falls_back_and_redacts_secrets():
 
 @test
 async def test_web_create_ticket_requires_confirm_validates_audits_and_refuses_double_clicks():
+    from friday import audit as au
     from friday.web import webui
     with tempfile.TemporaryDirectory() as d:
+        old_audit = config.AUDIT_PATH
+        config.AUDIT_PATH = Path(d) / "audit.jsonl"           # the audit module (friday/audit.py), never the checkout's state/
+
+        def creates():
+            return [r for r in au.read(1000, "action") if r["what"].startswith("jira_create_ticket")]
         b, p = await _ticket_server(Path(d))
         rec = TwgRecorder()
         fields = {"project": "ABC", "issue_type": "Bug", "summary": "Export CSV uses the wrong delimiter", "description": "Semicolons appear.",
@@ -11645,7 +11690,7 @@ async def test_web_create_ticket_requires_confirm_validates_audits_and_refuses_d
                     assert (await post({"confirm": True, "fields": {**fields, missing: ""}}))[0] == 400, missing
                 assert (await post({"confirm": True}))[0] == 400 and (await post({"confirm": True, "fields": {**fields, "parent": "nope"}}))[0] == 400
                 assert rec.calls == []                                   # none of the rejected calls reached twg
-            b.store.kv_set_json("web:audit", [])
+            assert creates() == []                                       # nor were they audited as attempts
             rec2 = TwgRecorder()
             with WithTwg(rec2):
                 code, _, out = await post({"confirm": True, "fields": fields, "task": "ABC-101"})
@@ -11658,10 +11703,13 @@ async def test_web_create_ticket_requires_confirm_validates_audits_and_refuses_d
                 assert "--description=Semicolons appear.\n\n## Acceptance criteria\n- [ ] Uses commas\n- [ ] Header kept" in c
                 assert "--priority=High" in c and "--labels=export,regression" in c
                 assert json.loads(next(x for x in c if x.startswith("--fields-json=")).split("=", 1)[1]) == {"components": [{"name": "dashboard-web"}]}
-                audit = b.store.kv_json("web:audit")
-                assert len(audit) == 1 and audit[0]["ok"] is True and audit[0]["key"] == "ABC-200" and audit[0]["project"] == "ABC" and audit[0]["task"] == "ABC-101"
-                assert audit[0]["actor"] == "owner" and audit[0]["action"] == "jira.create_ticket" and audit[0]["source"] == "web-ui" and audit[0]["at"]
-                assert "Semicolons appear" not in json.dumps(audit) and "Uses commas" not in json.dumps(audit)
+                recs = creates()
+                assert [r["what"] for r in recs] == ["jira_create_ticket_attempt", "jira_create_ticket"], recs
+                att, done = recs
+                assert att["task"] == "ABC-101" and att["project"] == "ABC" and att["issue_type"] == "Bug" and att["actor"] == "owner"
+                assert done["ok"] is True and done["key"] == "ABC-200" and done["project"] == "ABC" and done["task"] == "ABC-101"
+                assert done["actor"] == "owner" and done["source"] == "web-ui" and done["ts"] and done["summary"] == fields["summary"]
+                assert "Semicolons appear" not in json.dumps(recs) and "Uses commas" not in json.dumps(recs)
                 assert any(e["kind"] == "ticket" and "ABC-200" in e["text"] for e in b.store.recent_events("ABC-101", 5))
                 # a double click: identical project + summary within the window
                 code, _, out = await post({"confirm": True, "fields": fields, "task": "ABC-101"})
@@ -11693,22 +11741,22 @@ async def test_web_create_ticket_requires_confirm_validates_audits_and_refuses_d
                 finally:
                     webui.DUP_WINDOW = old
             # failure: 502, redacted, audited, and a retry is allowed
-            b.store.kv_set_json("web:audit", [])
+            config.AUDIT_PATH.unlink()
             with WithTwg(TwgRecorder(fail=RuntimeError("twg jira workitem create failed: nope token=abcdef1234567890abcd"))):
                 code, _, out = await post({"confirm": True, "fields": {**fields, "summary": "Will fail"}, "task": "ABC-101"})
                 r = json.loads(out)
                 assert code == 502 and r["ok"] is False and "abcdef1234567890abcd" not in out.decode() and "Traceback" not in out.decode()
-                audit = b.store.kv_json("web:audit")
-                assert len(audit) == 1 and audit[0]["ok"] is False and audit[0]["key"] == "" and audit[0]["summary"] == "Will fail"
-                assert "abcdef1234567890abcd" not in json.dumps(audit)
+                recs = creates()
+                assert [r["what"] for r in recs] == ["jira_create_ticket_attempt", "jira_create_ticket"], recs
+                assert recs[1]["ok"] is False and "key" not in recs[1] and recs[1]["summary"] == "Will fail" and recs[1]["task"] == "ABC-101"
+                assert recs[1]["error"] and "abcdef1234567890abcd" not in config.AUDIT_PATH.read_text()
             with WithTwg(TwgRecorder(lambda a: {"data": {"nokey": 1}})):
                 assert (await post({"confirm": True, "fields": {**fields, "summary": "Will fail"}}))[0] == 502        # a failed create does not block the retry
-            # the audit list is capped
-            b.store.kv_set_json("web:audit", [{"n": i} for i in range(webui.AUDIT_MAX + 50)])
-            with WithTwg(TwgRecorder()):
-                assert (await post({"confirm": True, "fields": {**fields, "summary": "One more"}}))[0] == 200
-            assert len(b.store.kv_json("web:audit")) == webui.AUDIT_MAX
+            # the old stopgap list in the store is gone: the audit log is the one record
+            assert b.store.kv_json("web:audit") is None and not hasattr(webui, "AUDIT_MAX")
+            assert all(r["actor"] == "owner" for r in creates())
         finally:
+            config.AUDIT_PATH = old_audit
             await p.stop()
 
 
@@ -11783,6 +11831,1560 @@ def test_ticketdraft_prompt_asks_for_plain_prose_and_imperative_criteria():
     from friday.web import ticketdraft as td
     low = td.SYSTEM.lower()
     assert "plain prose" in low and "no bold" in low and "imperative" in low and "json" in low
+
+
+# ───────────────────────── SOC 2 controls: redaction, outbox, audit log, permissions ─────────────────────────
+from friday import audit as _audit  # noqa: E402
+from friday import harden as _harden  # noqa: E402
+from friday.chat import guard as _guard  # noqa: E402
+
+_GH = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4"
+_XOX = "xo" + "xb-1234567890-abcdefghijklmnop"       # split so secret scanners do not flag the fixture
+_AWS = "AKIA" + "ABCDEFGHIJKLMNOP"
+_JWT = ".".join(("ey" + "JhbGciOiJIUzI1NiJ9", "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0", "abcdefghijk12345"))   # assembled at run time (push protection)
+_PEM_HEAD, _PEM_TAIL = "-----BEGIN RSA " + "PRIVATE KEY-----", "-----END RSA " + "PRIVATE KEY-----"
+_AWS_SECRET = "wJalrXUtnFEMI" + "/K7MDENG"
+_HEX40 = "9944b09199c62bcf" + "9418ad846dd0e4bbdfc6ee4b"                                          # a 40-hex API token shape
+_B64CRED = "dXNlcjpwYXNz" + "d29yZDEyMzQ1Ng=="                                                     # base64 of a user:password pair
+_DIRTY = (f"gh {_GH} slack {_XOX} aws {_AWS} jwt {_JWT}\nAuthorization: Bearer abcdef0123456789abcdef\nDB_PASSWORD=hunter2hunter2\n"
+          f"export AWS_SECRET_ACCESS_KEY={_AWS_SECRET}\n{_PEM_HEAD}\nMIIabc\n{_PEM_TAIL}\npassword: s3cretvalue")
+_LEAKS = (_GH, _XOX, _AWS, _JWT, "abcdef0123456789abcdef", "hunter2hunter2", "wJalrXUtnFEMI", "MIIabc", "s3cretvalue")
+
+
+def _assert_clean(text: str) -> None:
+    for leak in _LEAKS:
+        assert leak not in text, (leak, text)
+
+
+class _Audited:
+    """Point the audit log at a temp file for one test (never the checkout's state/)."""
+    def __init__(self, d, keep_text=False):
+        self.p, self.keep = Path(d) / "audit.jsonl", keep_text
+
+    def __enter__(self):
+        self.old = (config.AUDIT_PATH, config.AUDIT_KEEP_TEXT)
+        config.AUDIT_PATH, config.AUDIT_KEEP_TEXT = self.p, self.keep
+        return self
+
+    def __exit__(self, *a):
+        config.AUDIT_PATH, config.AUDIT_KEEP_TEXT = self.old
+
+
+class _RecAdapter:
+    """A chat adapter that records exactly what the wrapper hands it."""
+    chat_id = 7
+    last_ok = 0.0
+
+    def __init__(self, bot=None):
+        self.out = []
+
+    async def send_ids(self, text, buttons=None):
+        self.out.append(("send_ids", text))
+        return [1]
+
+    async def send(self, text, buttons=None):
+        self.out.append(("send", text))
+        return 2
+
+    async def send_photo(self, path, caption=""):
+        self.out.append(("photo", caption, path.name))
+        return 3
+
+    async def send_file(self, path, caption=""):
+        self.out.append(("file", caption, path.name))
+        return 4
+
+    async def edit(self, message_id, text):
+        self.out.append(("edit", text))
+
+    async def typing(self): pass
+    async def answer_callback(self, *a, **k): pass
+    async def download_file(self, *a, **k): return None
+    async def updates(self, *a, **k): return []
+
+
+class _FakeHttp:
+    """httpx.AsyncClient stand-in: records the JSON of every Slack call / response_url post."""
+    posts: list = []
+
+    def __init__(self, *a, **k): pass
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): return False
+
+    async def post(self, url, headers=None, json=None, **k):
+        _FakeHttp.posts.append((url, json))
+        return types.SimpleNamespace(json=lambda: {"ok": True, "ts": "1.2", "channel": "C1"}, status_code=200)
+
+    async def get(self, url, headers=None, params=None, **k):
+        _FakeHttp.posts.append((url, params))
+        return types.SimpleNamespace(json=lambda: {"ok": True}, status_code=200)
+
+
+@test
+def test_redaction_covers_the_common_secret_formats_and_keeps_plain_text():
+    from friday.claudetrace import redact
+    out = redact(_DIRTY)
+    _assert_clean(out)
+    assert out.count("[redacted]") >= 8
+    for plain in ("PR https://github.com/o/r/pull/12 is ready, 3 tests passed", "the token count is 5", "see ABC-123 and state/outbox/shot.png"):
+        assert redact(plain) == plain, plain
+    assert redact(redact(_DIRTY)) == out                                   # idempotent: the wrapper and slack_call may both run
+    assert "Authorization: [redacted]" in redact("Authorization: Bearer abcdef0123456789abcdef")
+    assert redact("DB_PASSWORD=hunter2hunter2") == "DB_PASSWORD=[redacted]" and redact('{"api_key": "abcdefgh12"}') == '{"api_key": "[redacted]"}'
+
+
+@test
+async def test_every_chat_adapter_is_wrapped_and_all_outbound_text_is_redacted():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        outb = Path(d) / "outbox"
+        outb.mkdir()
+        shot = outb / "shot.png"
+        shot.write_bytes(b"\x89PNG")
+        plugin = types.ModuleType("fake_rec_plugin")
+        plugin.make = lambda bot: _RecAdapter(bot)
+        sys.modules["fake_rec_plugin"] = plugin
+        chat_registry.register("recchat", "fake_rec_plugin:make")             # any adapter, also one registered later (the web adapter)
+        old = config.OUTBOX_DIR
+        config.OUTBOX_DIR = outb
+        try:
+            tg = chat_registry.build("recchat", types.SimpleNamespace(inbox_dir=Path(d) / "inbox"))
+            assert type(tg).__name__ == "Guarded" and _guard.wrap(tg, "x") is tg
+            await tg.send(_DIRTY)
+            await tg.send_ids(_DIRTY, [[("ok", "x")]])
+            await tg.edit(5, _DIRTY)
+            await tg.send_photo(shot, _DIRTY)
+            await tg.send_file(shot, _DIRTY)
+            kinds = [o[0] for o in tg.inner.out]
+            assert kinds == ["send", "send_ids", "edit", "photo", "file"], kinds
+            for o in tg.inner.out:
+                _assert_clean(" ".join(str(x) for x in o))
+            assert tg.chat_id == 7 and tg.inner.out[0][1].startswith("gh [redacted]")
+            tg.last_ok = 5.0
+            assert tg.inner.last_ok == 5.0 and isinstance(tg, ChatAdapter)
+        finally:
+            config.OUTBOX_DIR = old
+            chat_registry._ADAPTERS.pop("recchat")
+            sys.modules.pop("fake_rec_plugin", None)
+
+
+@test
+async def test_slack_posts_that_bypass_the_adapter_are_redacted_and_audited():
+    from friday import handoff
+    from friday.chat import slackio
+    from friday.chat.slackchat import SlackChat
+    import httpx
+    with tempfile.TemporaryDirectory() as d, _Audited(d) as au:
+        b = sio_bot(d)
+        _FakeHttp.posts = []
+        with patched((httpx, "AsyncClient", _FakeHttp), (config, "SLACK_BOT_TOKEN", "test-bot-token"), (handoff, "slack_call", _REAL_SLACK_CALL)):
+            assert await b.slackio.post("C1", _DIRTY, "9.9")                                  # channel / thread reply
+            await handoff.slack_call("chat.update", {"channel": "C1", "ts": "1.1", "text": _DIRTY,
+                                                     "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": _DIRTY}}]}, post=True)
+            await handoff.slack_call("chat.postMessage", {"channel": "C1", "text": _DIRTY}, post=True)    # hand-off style direct post
+            await handoff.slack_call("files.completeUploadExternal", {"files": [{"id": "F1", "title": "t"}], "channel_id": "C1",
+                                                                      "initial_comment": _DIRTY}, post=True)
+            await b.slackio.respond(slackio.HOOKS + "T/B/x", _DIRTY)                             # slash-command response
+            chat = SlackChat(b)
+            chat._dm = "D1"
+            await chat.edit(100 * 1_000_000, _DIRTY)                                           # the adapter edit path too
+            await handoff.slack_call("conversations.history", {"channel": "C1", "latest": "token=untouchedvalue1"})
+        sent = [(u, j) for u, j in _FakeHttp.posts]
+        assert len(sent) >= 7
+        for url, payload in sent:
+            if "conversations.history" in url:
+                assert payload["latest"] == "token=untouchedvalue1"                              # reads are not rewritten
+                continue
+            _assert_clean(json.dumps(payload))
+        assert any(j and "[redacted]" in json.dumps(j) for _, j in sent)
+        recs = _audit.read(50, "message")                                                        # the direct calls are audited (adapter calls by the wrapper)
+        assert [r["what"] for r in recs][:3] == ["chat.postMessage", "chat.update", "chat.postMessage"] and all(r["redacted"] for r in recs[:3])
+
+
+def work_rules_text():
+    from friday.prompts import work_rules
+    return work_rules().replace(str(config.OUTBOX_DIR), "outbox")
+
+
+@test
+async def test_files_outside_the_outbox_are_refused_traversal_and_symlinks_included():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        outb = Path(d) / "outbox"
+        outb.mkdir()
+        secret = Path(d) / "secret-notes.txt"
+        secret.write_text("private")
+        good = outb / "ok.txt"
+        good.write_text("hello")
+        (outb / "link.txt").symlink_to(secret)                                               # a link inside the outbox pointing out
+        dirty_name = f"{d}/outbox/../secret-notes.txt"                                       # traversal out of the outbox
+        old = config.OUTBOX_DIR
+        config.OUTBOX_DIR = outb
+        try:
+            b = new_bot(Path(d))
+            b.tg = _guard.wrap(_RecAdapter(), "rec", b)
+            b.store.create_task("ABC-5", "jira", "five", status="working")
+            for bad in (dirty_name, str(outb / "link.txt"), str(secret), "/etc/hosts", "outbox/ok.txt"):
+                r = await b.send_media({"path": bad}, False, "ABC-5")
+                assert r.get("is_error") and "not sent" in r["content"][0]["text"], bad
+            assert not [o for o in b.tg.inner.out if o[0] == "file"]
+            assert any("refused to send a file" in o[1] for o in b.tg.inner.out if o[0] == "send")      # the owner is told
+            refused = _audit.read(50, "file_refused")
+            assert len(refused) == 5 and all(r["name"] for r in refused)
+            assert "private" not in json.dumps(refused)
+            ok = await b.send_media({"path": str(good)}, False, "ABC-5")
+            assert ok["content"][0]["text"] == "sent" and [o for o in b.tg.inner.out if o[0] == "file"][0][2] == "ok.txt"
+            # the adapter wrapper refuses on its own too, whoever calls it
+            assert await b.tg.send_file(secret, "x") is None and await b.tg.send_file(outb / "link.txt", "x") is None
+            sent = _audit.read(50, "file")
+            assert len(sent) == 1 and sent[0]["name"] == "ok.txt" and sent[0]["size"] == 5 and len(sent[0]["sha256"]) == 64
+        finally:
+            config.OUTBOX_DIR = old
+        assert "outbox" in work_rules_text() and "send_photo" in work_rules_text()
+
+
+@test
+async def test_audit_log_records_messages_without_text_files_and_actions_with_who_and_task():
+    with tempfile.TemporaryDirectory() as d, _Audited(d) as au:
+        b = new_bot(Path(d))
+        b.tg = _guard.wrap(_RecAdapter(), "rec", b)
+        await b.tg.send(_DIRTY)
+        await b.tg.send("plain words")
+        recs = _audit.read(10, "message")
+        assert [r["redacted"] for r in recs] == [True, False] and recs[0]["adapter"] == "rec" and recs[0]["dest"] == "7"
+        red = __import__("friday.claudetrace", fromlist=["redact"]).redact(_DIRTY)
+        assert recs[0]["length"] == len(red) and recs[0]["sha256"] == _audit.sha(red) and "text" not in recs[0]
+        assert _DIRTY not in au.p.read_text() and "hunter2" not in au.p.read_text()
+        assert au.p.stat().st_mode & 0o777 == 0o600
+        config.AUDIT_KEEP_TEXT = True                                                         # the flag keeps the *redacted* text only
+        await b.tg.send(_DIRTY)
+        kept = _audit.read(1, "message")[0]
+        assert kept["text"] == red
+        config.AUDIT_KEEP_TEXT = False
+        # state-changing actions: who and which task
+        b.store.create_task("ABC-5", "jira", "five", status="review")
+        b.store.create_task("ABC-6", "jira", "six", status="review")
+        await b.on_message({"text": "/skip ABC-6"})                                           # the owner
+        with _audit.as_actor("model"):
+            assert b.claim_deploy("dev1:alice", "ABC-5").startswith("ok")
+            await b.release_own("ABC-5", "dev1:alice")
+        _audit.set_actor("schedule")
+        b.enqueue_turn("ABC-5", "work", "go", 0)
+        t = b.turns[-1]
+        assert t.by == "schedule"
+        b.turns.remove(t)
+        fut = asyncio.ensure_future(b.approve("gh pr merge", "merge #1", "ABC-5"))
+        await asyncio.sleep(0.05)
+        cid = next(iter(b.pending))
+        await b.resolve_card(cid, True)
+        assert await fut is True
+        acts = [(r["what"], r.get("task"), r["actor"]) for r in _audit.read(100, "action")]
+        for want in (("command", None, "owner"), ("task_skip", "ABC-6", "owner"), ("deploy_claim", "ABC-5", "model"),
+                     ("deploy_release", "ABC-5", "model"), ("task_queued", "ABC-5", "schedule"),
+                     ("approval_requested", "ABC-5", "schedule"), ("approval_decision", "ABC-5", "owner")):
+            assert want in acts, (want, acts)
+        rendered = _audit.render(_audit.read(100))
+        assert "task_skip ABC-6 by owner" in rendered and "REDACTED" in rendered
+        await b.on_message({"text": "/audit 3"})
+        assert b.tg.inner.out[-1][0] == "send" and b.tg.inner.out[-1][1].startswith("🧾 Audit log")
+
+
+@test
+def test_audit_retention_prunes_old_records_and_keeps_the_file_private():
+    with tempfile.TemporaryDirectory() as d, _Audited(d) as au:
+        now = dt.datetime(2026, 12, 5, 12, 0, tzinfo=dt.timezone.utc)
+        rows = [{"ts": (now - dt.timedelta(days=n)).isoformat(timespec="seconds"), "kind": "action", "what": f"old{n}", "actor": "system"}
+                for n in (200, 91, 90, 89, 1)]
+        au.p.write_text("".join(json.dumps(r) + "\n" for r in rows) + "not json\n")
+        os.chmod(au.p, 0o644)
+        assert config.AUDIT_RETENTION_DAYS == 90                                              # the default
+        assert _audit.prune(now=now) == 2
+        left = [r["what"] for r in _audit.read(10)]
+        assert left == ["old90", "old89", "old1"], left
+        assert au.p.stat().st_mode & 0o777 == 0o600 and _audit.prune(now=now) == 0
+        _audit.write("action", what="fresh", actor="owner")
+        assert _audit.read(1)[0]["what"] == "fresh"
+        assert _audit.prune(days=0, now=now + dt.timedelta(days=1)) >= 4                      # a shorter retention drops more
+    from friday.settings import load_settings  # noqa: F401
+    assert _load('[security]\naudit_retention_days = 30\naudit_keep_text = true\noutbox_dir = "~/out"\n').security.audit_retention_days == 30
+
+
+@test
+async def test_audit_api_is_a_web_ui_endpoint_behind_its_guard_and_filters():
+    from friday.web import portal
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        _audit.write("action", what="task_skip", task="ABC-1", actor="owner")
+        _audit.message("rec", 7, "hi", "hi")
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            assert (await whttp(p.port, "GET", "/api/web/audit", origin="http://evil.example"))[0] == 403        # cross-site
+            assert (await whttp(p.port, "GET", "/api/web/audit", headers={"Sec-Fetch-Site": "cross-site"}))[0] == 403
+            assert (await whttp(p.port, "GET", "/api/web/audit", host="evil.example"))[0] == 403                # DNS rebinding
+            assert (await whttp(p.port, "GET", "/api/audit"))[0] == 404                                        # the old portal route is gone
+            code, _, body = await whttp(p.port, "GET", "/api/web/audit?n=10", origin=f"http://127.0.0.1:{p.port}")
+            recs = json.loads(body)["records"]
+            assert code == 200 and [r["kind"] for r in recs] == ["action", "message"]
+            recs = json.loads((await whttp(p.port, "GET", "/api/web/audit?kind=action"))[2])["records"]
+            assert len(recs) == 1 and recs[0]["what"] == "task_skip"
+            assert (await whttp(p.port, "GET", "/api/web/audit?n=x"))[0] == 400
+            assert (await whttp(p.port, "POST", "/api/web/audit", body={}))[0] != 200                       # read-only
+        finally:
+            await p.stop()
+
+
+@test
+async def test_permissions_are_tightened_in_the_state_dir_only_and_new_files_start_private():
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as outside:
+        root = Path(d).resolve() / "state"
+        (root / "tmp" / "inbox").mkdir(parents=True)
+        (root / "outbox").mkdir()
+        (root / "web" / "files").mkdir(parents=True)
+        stranger = Path(outside) / "stranger.txt"
+        stranger.write_text("not ours")
+        os.chmod(stranger, 0o644)
+        files = [root / n for n in ("workbot.db", "workbot.db-wal", "workbot.db-shm", "portal.token", "audit.jsonl")]
+        files += [root / "tmp" / "inbox" / "img.png", root / "outbox" / "shot.png", root / "web" / "files" / ("ab" * 16)]
+        for f in files:
+            f.write_text("x")
+            os.chmod(f, 0o644)
+        (root / "outbox" / "escape").symlink_to(stranger)                                   # a link must never be followed out of the state dir
+        for dd in (root, root / "tmp", root / "tmp" / "inbox", root / "outbox", root / "web", root / "web" / "files"):
+            os.chmod(dd, 0o755)
+        old = config.OUTBOX_DIR
+        config.OUTBOX_DIR = root / "outbox"
+        try:
+            fixed = _harden.tighten(root)
+            assert len(fixed) >= 10, fixed
+            for f in files:
+                assert f.stat().st_mode & 0o777 == 0o600, f
+            for dd in (root, root / "tmp", root / "tmp" / "inbox", root / "outbox", root / "web", root / "web" / "files"):
+                assert dd.stat().st_mode & 0o777 == 0o700, dd
+            assert stranger.stat().st_mode & 0o777 == 0o644                                     # outside the state dir: untouched
+            assert _harden.tighten(root) == []                                                   # nothing left to fix
+            bin_ = root / "tmp" / "inbox2"
+            _harden.ensure_dir(bin_, root)
+            assert bin_.stat().st_mode & 0o777 == 0o700
+        finally:
+            config.OUTBOX_DIR = old
+        st = Store(root / "new.db")                                                             # a new database and its WAL / SHM files start 0600
+        st.kv_set("a", "b")
+        for suffix in ("", "-wal", "-shm"):
+            f = Path(str(root / "new.db") + suffix)
+            if f.exists():
+                assert f.stat().st_mode & 0o777 == 0o600, f
+        st.close()
+
+
+@test
+def test_review_follow_ups_trailing_newline_gate_key_teammate_settle_and_stop_following():
+    # orchid: a trailing newline is rejected by both validators
+    from friday.executors import orchid as om
+    assert om._https("https://example.com/pr/1") and om._https("https://example.com/pr/1\n") is None
+    assert om._EVENT_ID.fullmatch("evt-1") and om._EVENT_ID.fullmatch("evt-1\n") is None
+    from friday.chat import slackio
+    # slack: "stop following, friday" counts as addressing the bot even where others have spoken
+    assert slackio.names_bot("ok stop following, friday") and slackio.names_bot("please stop, Friday.")
+    assert not slackio.names_bot("see you, friday") and not slackio.names_bot("friday standup moved")
+
+
+@orchid_test
+async def test_orchid_bridge_looks_a_gate_up_by_its_truncated_key_before_the_cap():
+    from friday.executors import orchid_bridge as ob
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, "ABC-7")
+        try:
+            with patch:
+                await orchid_handoff(b)
+                t = f"{OTID}-r1"
+                long_gate = "g" * 70
+                for i in range(ob.GATES_MAX - 1):
+                    fake.push("gate_result", t, {"gate": f"gate{i}", "status": "passed"})
+                fake.push("gate_result", t, {"gate": long_gate, "status": "not_run"})
+                await b.orchid.poll_once()
+                assert len(b.store.kv_json(f"orchid:view:{OTID}")["gates"]) == ob.GATES_MAX
+                fake.push("gate_result", t, {"gate": long_gate, "status": "failed"})
+                await b.orchid.poll_once()
+                gates = b.store.kv_json(f"orchid:view:{OTID}")["gates"]
+                assert gates["g" * 60] == "failed" and len(gates) == ob.GATES_MAX             # updated at the cap, not dropped
+        finally:
+            fake.stop()
+
+
+@test
+async def test_teammate_settles_a_chat_entry_only_when_every_part_was_sent():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        t = teammate.Teammate(b)
+        drops = []
+        t._pend_drop = lambda batch: drops.append(len(batch))
+
+        class Parts:
+            def __init__(self, n, sent):
+                self.n, self.sent = n, sent
+            def part_count(self, text): return self.n
+            async def send_ids(self, text, buttons=None): return list(range(self.sent))
+
+        batch = [{"text": "q"}]
+        b.tg = Parts(3, 2)                                                                      # 3 parts expected, 2 went out
+        assert await t._deliver("long reply", batch) is False and drops == []
+        b.tg = Parts(3, 3)
+        assert await t._deliver("long reply", batch) is True and drops == [1]
+        b.tg = Parts(1, 1)
+        assert await t._deliver("short", batch) is True and drops == [1, 1]
+        b.tg = FakeTG()                                                                         # an adapter without part_count: one part, as before
+        assert await t._deliver("x", batch) is True and drops == [1, 1, 1]
+
+
+# ───────────────────────── SOC 2 review round 2 (PR #20): every repro of the review ─────────────────────────
+def _acts(n: int = 300) -> list[tuple]:
+    return [(r["what"], r.get("task"), r["actor"]) for r in _audit.read(n, "action")]
+
+
+@test
+async def test_approval_button_taps_are_audited_for_p_and_g_cards():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        for tap, want in (("y", True), ("n", False)):
+            fut = asyncio.ensure_future(b.approve("gh pr merge", "merge #1", "ABC-5"))
+            await asyncio.sleep(0.05)
+            pid = next(iter(b.pending))
+            await b.on_callback({"id": "c1", "data": f"{pid}:{tap}", "message": {"message_id": 9, "text": "card"}})   # the button, not resolve_card
+            assert await fut is want
+        gfut = asyncio.get_running_loop().create_future()
+        b.pending["g9"], b.card_info["g9"] = gfut, ("ABC-6", "plan", "plan: two repos")
+        await b.on_callback({"id": "c2", "data": "g9:hold", "message": {"message_id": 9, "text": "plan"}})
+        assert await gfut == "hold"
+        rows = [r for r in _audit.read(50, "action") if r["what"] == "approval_decision"]
+        assert [(r["task"], r["actor"], r["decision"], r["via"]) for r in rows] == [
+            ("ABC-5", "owner", "allowed", "button"), ("ABC-5", "owner", "denied", "button"), ("ABC-6", "owner", "hold", "button")], rows
+
+
+@test
+async def test_spawn_keeps_the_audit_actor_and_drops_the_capture_buffer():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        seen = []
+
+        async def probe():
+            seen.append((_audit.current_actor(), b._capture.get()))
+        with _audit.as_actor("owner"):
+            tok = b._capture.set(["a teammate tool's buffer"])
+            try:
+                t1 = b.spawn(probe())
+            finally:
+                b._capture.reset(tok)
+        await t1
+        assert seen == [("owner", None)], seen                                                 # the actor survives, the buffer does not
+        # an owner photo sent as a reply to a task message queues the turn as the owner
+        src = Path(d) / "in.bin"
+        src.write_bytes(b"png")
+        b.tg = FakeVoiceTG(src)
+        b.inbox_dir = Path(d) / "inbox"
+        b.store.create_task("ABC-9", "jira", "nine", status="review")
+        mid = await b.say("ABC-9", "report", kind="report")
+        _audit.set_actor("system")
+        await b.on_message({"message_id": 5, "photo": [{"file_id": "p1", "file_size": 3}], "caption": "look", "reply_to_message": {"message_id": mid}})
+        await asyncio.gather(*list(b.bg))
+        assert b.turns[-1].task_id == "ABC-9" and b.turns[-1].by == "owner", b.turns[-1].by
+
+
+@test
+async def test_handoff_pr_ready_is_audited_with_the_task_and_the_owner():
+    from friday import handoff
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        b.store.create_task("ABC-5", "jira", "five", status="review")
+        b.store.kv_set_json("prs:ABC-5", ["https://github.com/o/r/pull/5"])
+
+        async def draft_state(u):
+            return ("OPEN", True)
+
+        async def mark_ready(u):
+            return None
+
+        async def ok(*a, **k):
+            return (handoff.DONE, "ok")
+
+        async def keep(links):
+            return links, []
+
+        async def key(*a):
+            return "ABC-5"
+        with patched((prs, "draft_state", draft_state), (prs, "mark_ready", mark_ready), (handoff, "step_jira", ok), (handoff, "step_slack", ok),
+                     (handoff, "drop_closed", keep), (handoff, "ticket_key", key)):
+            with _audit.as_actor("owner"):
+                assert b.start_handoff("ABC-5") == "started"
+            await asyncio.gather(*list(b.bg))
+        assert ("handoff", "ABC-5", "owner") in _acts() and ("pr_ready", "ABC-5", "owner") in _acts(), _acts()
+
+
+@test
+def test_outbox_deny_list_ignores_case_and_hard_links_are_refused():
+    from friday import outbox
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        outb = Path(d) / "outbox"
+        (outb / ".SSH").mkdir(parents=True)
+        (outb / ".AWS").mkdir()
+        secret = Path(d) / "secret.txt"
+        secret.write_text("private")
+        bad = [outb / ".ENV", outb / ".ENV.local", outb / ".SSH" / "id_rsa", outb / ".AWS" / "credentials", outb / "SERVER.PEM", outb / "App.DB"]
+        for f in bad:
+            f.write_text("x")
+            try:
+                outbox.check(str(f), [outb])
+            except ValueError as e:
+                assert "secret-like" in str(e), (f, e)
+            else:
+                raise AssertionError(f"{f} must be refused")
+        (outb / "ok.txt").write_text("fine")
+        assert outbox.check(str(outb / "ok.txt"), [outb]).name == "ok.txt"
+        os.link(secret, outb / "hl.txt")                                                          # a hard link to a file outside the outbox
+        for fn in (outbox.check, outbox.read_checked):
+            try:
+                fn(str(outb / "hl.txt"), [outb])
+            except ValueError as e:
+                assert "hard-linked" in str(e)
+            else:
+                raise AssertionError("a hard link must be refused")
+
+
+class _ReadingAdapter(_RecAdapter):
+    """Reads the file it is handed, then changes the original while the 'upload' is still running."""
+    def __init__(self, original):
+        super().__init__()
+        self.original, self.got = original, None
+
+    async def send_file(self, path, caption=""):
+        self.got = (path, path.read_bytes())
+        self.original.write_bytes(b"changed after the check")
+        return 4
+
+
+@test
+async def test_the_audit_hash_is_of_the_bytes_that_were_sent_and_the_copy_is_removed():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        outb = Path(d) / "outbox"
+        outb.mkdir()
+        f = outb / "report.txt"
+        f.write_bytes(b"original bytes")
+        old = config.OUTBOX_DIR
+        config.OUTBOX_DIR = outb
+        try:
+            ad = _ReadingAdapter(f)
+            g = _guard.wrap(ad, "rec", types.SimpleNamespace(inbox_dir=Path(d) / "inbox"))
+            assert await g.send_file(f, "") == 4
+        finally:
+            config.OUTBOX_DIR = old
+        sent = _audit.read(5, "file")[0]
+        assert ad.got[1] == b"original bytes" and sent["sha256"] == _audit.sha(b"original bytes") == _audit.sha(ad.got[1]) and sent["size"] == 14
+        assert ad.got[0] != f and ad.got[0].name == "report.txt" and not ad.got[0].exists()            # a private copy, gone after the send
+        assert not list(Path(config.SEND_STAGE_DIR).iterdir())
+
+
+@test
+def test_redaction_closes_the_quote_url_and_key_name_bypasses_and_keeps_counters():
+    from friday.claudetrace import redact
+    cases = {
+        "DB_PASSWORD='mysecretpassword'": "mysecretpassword",
+        'DB_PASSWORD="my secret pass"': "secret pass",
+        "https://user:p@ssword123@example.com/path": "ssword123",
+        "SIGNING_KEY=abcdef123456": "abcdef123456",
+        "ENCRYPTION_KEY=abcdef123456": "abcdef123456",
+        "AUTH_KEY=abcdef123456": "abcdef123456",
+        "MY_SERVICE_KEY: 'abc def ghi'": "abc def ghi",
+        'password="unterminatedsecret': "unterminatedsecret",
+    }
+    for text, leak in cases.items():
+        out = redact(text)
+        assert leak not in out and "[redacted]" in out, (text, out)
+        assert redact(out) == out, out                                                         # idempotent
+    assert redact("https://user:p@ssword123@example.com/path").endswith("example.com/path")      # the host is kept
+    for plain in ("max_tokens=100000", "max_tokens: 4096", "input_tokens=1200", "primary_key=customer_id_x", "sort_key=created_at_desc",
+                  "see https://example.com:8080/x?mail=a@b.com", "ssh://git@github.com/o/r", "the key is in the vault"):
+        assert redact(plain) == plain, plain
+    assert redact("token=abc123456xyz") == "token=[redacted]" and redact("max_tokens=sk-abcdefghijklmnopqrstuvwxyz").count("[redacted]") == 1
+
+
+@test
+async def test_upload_notes_are_redacted_and_audited():
+    from friday import handoff
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        fs = FakeSlack()
+        b.store.create_task("ABC-5", "jira", "x", status="pr_open")
+        b.store.kv_set("lastreport:ABC-5", f"Did it.\n\n## Testing\nDB_PASSWORD=hunter2hunter2 and {_GH} ran fine\n")
+        rec = {"channel": "C0123456", "ts": "1.2", "label": "ABC-5"}
+        with slack_env(fs, SLACK_TEST_NOTES=True):
+            assert await handoff.upload_notes(b.store, "ABC-5", rec) is True
+        body = fs.uploads[0][1]
+        assert b"hunter2hunter2" not in body and _GH.encode() not in body and b"ran fine" in body
+        sent = _audit.read(5, "file")
+        assert len(sent) == 1 and sent[0]["adapter"] == "slack" and sent[0]["name"] == "ABC-5-testing.md" and sent[0]["dest"] == "C0123456"
+        assert sent[0]["size"] == len(body) and sent[0]["sha256"] == _audit.sha(body)
+
+
+@test
+async def test_block_kit_only_posts_respond_and_answer_callback_are_audited_and_redacted():
+    from friday import handoff
+    from friday.chat import slackio
+    import httpx
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = sio_bot(d)
+        _FakeHttp.posts = []
+        blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": _DIRTY}}]
+        with patched((httpx, "AsyncClient", _FakeHttp), (config, "SLACK_BOT_TOKEN", "test-bot-token"), (handoff, "slack_call", _REAL_SLACK_CALL)):
+            await handoff.slack_call("chat.postMessage", {"channel": "C1", "blocks": blocks}, post=True)       # no text at all
+            await b.slackio.respond(slackio.HOOKS + "T/B/x", _DIRTY)
+        for _, payload in _FakeHttp.posts:
+            _assert_clean(json.dumps(payload))
+        recs = _audit.read(10, "message")
+        assert [(r["what"], r["redacted"]) for r in recs] == [("chat.postMessage", True), ("slash-response", True)], recs
+        ad = types.SimpleNamespace(got=None)
+
+        class CbAdapter(_RecAdapter):
+            async def answer_callback(self, cb_id, text=""):
+                ad.got = (cb_id, text)
+        g = _guard.wrap(CbAdapter(), "rec", b)
+        await g.answer_callback("cb1", f"ok token={_GH}")
+        assert ad.got[0] == "cb1" and _GH not in ad.got[1] and "[redacted]" in ad.got[1]
+        assert _audit.read(1, "message")[0]["what"] == "callback"
+
+
+@orchid_test
+async def test_orchid_bridge_jira_comments_and_moves_are_audited():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, "ABC-7", start_status="In Progress", pr_status="PR Reviewing", done_status="PR Reviewing")
+        try:
+            with patch:
+                await orchid_handoff(b)
+                push_flow(fake)
+                await b.orchid.poll_once()
+                await b.orchid.br.idle()
+                acts = _acts()
+                assert [a for a in acts if a[0] == "orchid_jira_comment"] and [a for a in acts if a[0] == "orchid_jira_status"]
+                assert all(a[1] == OTID for a in acts if a[0].startswith("orchid_jira"))
+                assert len([a for a in acts if a[0] == "orchid_jira_comment"]) == len(fj.comments) == 3
+                assert len([a for a in acts if a[0] == "orchid_jira_status"]) >= len(fj.moves) == 2        # every status call, also the no-op one
+        finally:
+            fake.stop()
+
+
+@test
+async def test_pause_overnight_triage_skip_dismiss_housekeeping_and_releases_are_audited():
+    from friday import morning
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        b.store.create_task("ABC-5", "jira", "five", status="review")
+        b.store.create_task("ABC-6", "jira", "six", status="review")
+        await b.set_paused(True)
+        await b.set_paused(False)
+        b.set_overnight(True)
+        cb = lambda data: b.on_callback({"id": "c", "data": data, "message": {"message_id": 1, "text": "x"}})   # noqa: E731
+        _audit.set_actor("system")
+        await cb("t:ABC-77:skip")                                                                  # triage skip (an unknown ticket)
+        await cb("k:ABC-6:dismiss")
+        assert b.claim_deploy("dev1:alice", "ABC-5").startswith("ok")
+        await cb("k:ABC-5:tested")                                                                 # releases the slot
+        b.work_dir = Path(d) / "w"
+        wt = b.work_dir / "wt-a"
+        wt.mkdir(parents=True)
+        b.store.kv_set_json("hk_worktrees", [str(wt)])
+        killed = []
+        with patched((morning, "remove_worktree", lambda p, force=False: (True, "")),
+                     (morning, "leftover_dev_servers", lambda held, busy: [{"port": 3001, "pid": 4242, "cwd": "/x"}]),
+                     (botmod.os, "kill", lambda pid, sig: killed.append((pid, sig)))):
+            await cb("hk:rm")
+            await cb("hk:stop:3001:4242")
+        assert killed == [(4242, 15)]
+        acts = _acts()
+        for want in (("pause", None, "owner"), ("unpause", None, "owner"), ("overnight", None, "owner"), ("task_skip", "ABC-77", "owner"),
+                     ("task_skip", "ABC-6", "owner"), ("deploy_release", "ABC-5", "owner"), ("housekeeping_remove_worktree", None, "owner"),
+                     ("housekeeping_stop_process", None, "owner")):
+            if want[0] in ("pause", "unpause", "overnight"):
+                want = (want[0], None, "system")                                                   # set directly: no owner entry point in this test
+            assert want in acts, (want, acts)
+        rel = [r for r in _audit.read(50, "action") if r["what"] == "deploy_release"]
+        assert rel and rel[-1]["why"] == "tested" and rel[-1]["target"].endswith(":alice")
+        assert [r for r in _audit.read(50, "action") if r["what"] == "task_skip"][0]["via"] == "triage"
+
+
+@test
+async def test_run_deploy_audit_carries_the_task_id():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+
+        class Proc:
+            returncode = 0
+
+            async def communicate(self):
+                return b"deployed\n", None
+
+        async def fake_exec(*a, **k):
+            return Proc()
+        with patched((asyncio, "create_subprocess_exec", fake_exec)):
+            assert await botmod.Bot.run_deploy(b, "dev1", "alice", "main", "ABC-5") == (0, "deployed")
+        assert [r for r in _audit.read(5, "action") if r["what"] == "deploy"][0]["task"] == "ABC-5"
+        seen = []
+
+        async def stub(env, comp, branch, tid=None):
+            seen.append(tid)
+            return 0, ""
+        b.run_deploy = stub
+        await b._restore("dev1:alice", ("dev1", "alice"), "main", "ABC-5", "done")
+        assert seen == ["ABC-5"]                                                                   # the restore passes its task on
+
+
+@test
+def test_audit_since_compares_times_and_the_log_is_never_opened_through_a_symlink():
+    with tempfile.TemporaryDirectory() as d, _Audited(d) as au:
+        rows = [{"ts": "2026-12-05T10:00:00+00:00", "kind": "action", "what": "at", "actor": "system"},
+                {"ts": "2026-12-05T09:59:59Z", "kind": "action", "what": "before", "actor": "system"},
+                {"ts": "2026-12-05T10:00:01Z", "kind": "action", "what": "after", "actor": "system"},
+                {"ts": "2026-12-05T15:30:00+05:30", "kind": "action", "what": "later-zone", "actor": "system"}]
+        au.p.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        for since in ("2026-12-05T10:00:00Z", "2026-12-05T10:00:00+00:00", "2026-12-05T10:00:00 00:00"):    # the last is a `+` decoded by a query string
+            got = [r["what"] for r in _audit.read(10, since=since)]
+            assert got == ["at", "after", "later-zone"], (since, got)
+        try:
+            _audit.read(10, since="yesterday")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("an unparseable since must be an error, not a silent match")
+        assert _audit.prune(days=0, now=dt.datetime(2026, 12, 5, 10, 0, 0, tzinfo=dt.timezone.utc)) == 1   # prune parses times too: only "before" is older
+        # a symlinked log is not followed by write, read or prune
+        target = Path(d) / "elsewhere.jsonl"
+        target.write_text(json.dumps({"ts": "2020-01-01T00:00:00+00:00", "kind": "action", "what": "old", "actor": "system"}) + "\n")
+        au.p.unlink()
+        au.p.symlink_to(target)
+        before = target.read_text()
+        _audit.write("action", what="x", actor="owner")
+        assert _audit.prune(days=1) == 0 and target.read_text() == before and au.p.is_symlink()
+        assert _audit.read(10) == []
+
+
+@test
+async def test_audit_api_rejects_an_unparseable_since():
+    from friday.web import portal
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        _audit.write("action", what="task_skip", task="ABC-1", actor="owner")
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            assert (await whttp(p.port, "GET", "/api/web/audit?since=yesterday"))[0] == 400
+            code, _, body = await whttp(p.port, "GET", "/api/web/audit?since=2000-01-01T00:00:00Z")
+            assert code == 200 and len(json.loads(body)["records"]) == 1
+        finally:
+            await p.stop()
+
+
+@test
+def test_a_custom_outbox_dir_is_tightened_alone_and_the_home_directory_is_left_alone():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d).resolve() / "state"
+        root.mkdir()
+        out = Path(d).resolve() / "elsewhere" / "out"
+        out.mkdir(parents=True)
+        for dd_ in (out.parent, out):
+            os.chmod(dd_, 0o755)
+        inside = out / "a.txt"
+        inside.write_text("x")
+        os.chmod(inside, 0o644)
+        old = config.OUTBOX_DIR
+        try:
+            config.OUTBOX_DIR = out
+            fixed = _harden.tighten(root)
+            assert out.stat().st_mode & 0o777 == 0o700 and any("outbox_dir" in f for f in fixed)
+            assert out.parent.stat().st_mode & 0o777 == 0o755 and inside.stat().st_mode & 0o777 == 0o644      # only that directory
+            home = Path(d).resolve() / "home"
+            home.mkdir()
+            os.chmod(home, 0o755)
+            config.OUTBOX_DIR = home
+            with patched((Path, "home", staticmethod(lambda: home))):
+                _harden.tighten(root)
+            assert home.stat().st_mode & 0o777 == 0o755
+        finally:
+            config.OUTBOX_DIR = old
+
+
+@test
+def test_manifest_turns_mcp_off_and_the_controls_doc_matches_the_code():
+    root = Path(botmod.HOME)
+    manifest = (root / "docs" / "slack-app-manifest.yml").read_text()
+    assert "is_mcp_enabled: false" in manifest and "is_mcp_enabled: true" not in manifest
+    doc = (root / "docs" / "SECURITY_CONTROLS.md").read_text()
+    assert "is_mcp_enabled: true" not in doc and "WORKBOT_SLACK_TEST_NOTES" in doc and "outbox_dir" in doc and "hard link" in doc
+    assert "answer_callback" in doc and "O_NOFOLLOW" in doc.replace("no-follow", "O_NOFOLLOW")
+
+
+@test
+def test_redaction_covers_unterminated_and_escaped_quotes():
+    from friday.claudetrace import redact
+    for text, leak in (('DB_PASSWORD="my secret pass', "secret pass"), ("DB_PASSWORD='a secret pass", "secret pass"),
+                       ('DB_PASSWORD="supersecret pass', "pass"), ('{"password": "my secret pass\n"host": "db"}', "secret pass"),
+                       ('{"password": "abc\\"defghijklmnop"}', "defghijklmnop")):
+        out = redact(text)
+        assert "[redacted]" in out and leak not in out.replace("DB_PASSWORD", "").replace('"password"', ""), (text, out)
+        assert redact(out) == out, (text, out)                                          # idempotent
+    assert redact('DB_PASSWORD="supersecret pass') == 'DB_PASSWORD="[redacted]"'      # nothing of the value is left, including the tail after the space
+    assert redact('{"password": "abc\\"defghijklmnop"}') == '{"password": "[redacted]"}'                  # a backslash-escaped quote does not end the value
+    assert redact('{"password": "my secret pass\n"host": "db"}').endswith('\n"host": "db"}')          # an unterminated value stops at the end of its line
+    assert redact('password="a b c" user=bob') == 'password="[redacted]" user=bob'                    # a terminated one still stops at its quote
+    assert redact('token: "abcd\\\\" and then') == 'token: "[redacted]" and then'                          # an escaped backslash before the quote does close it
+
+
+@test
+def test_redaction_of_authorization_headers_with_any_scheme():
+    from friday.claudetrace import redact
+    secret = _HEX40
+    for text in (f"Authorization: Token {secret}", f'Authorization: Token "{secret}"', "Authorization: HMAC abcdef1234567890", "Authorization: OAuth abcdef1234567890",
+                 "Authorization: SSWS 00abcdef1234567890", "Authorization: ApiKey mysecret123456", "Proxy-Authorization: Negotiate abcdefghijklmnop",
+                 "Authorization: Bearer abc12345", "Authorization: Basic dXNlcjpwYXNz", f'{{"Authorization": "Token {secret}", "Host": "x"}}',
+                 "Authorization: abcdef1234567890"):
+        out = redact(text)
+        for tail in (secret, "abcdef1234567890", "00abcdef", "mysecret123456", "abcdefghijklmnop", "abc12345", "dXNlcjpwYXNz"):
+            assert tail not in out, (text, out)
+        assert "[redacted]" in out and redact(out) == out, (text, out)
+    assert redact("Authorization: ApiKey mysecret123456") == "Authorization: ApiKey [redacted]"             # the scheme word may stay
+    assert redact(f'{{"Authorization": "Token {secret}", "Host": "x"}}') == '{"Authorization": "Token [redacted]", "Host": "x"}'
+    assert redact("Authorization: Bearer abcdef0123456789abcdef") == "Authorization: [redacted]"           # Bearer / Basic keep working
+    assert redact(f"Authorization: Basic {_B64CRED}") == "Authorization: [redacted]"
+
+
+@test
+def test_redaction_of_cookies_session_ids_and_pass_keys_without_prose_false_positives():
+    from friday.claudetrace import redact
+    assert redact("Cookie: sid=abc123; theme=dark\nHost: x") == "Cookie: [redacted]\nHost: x"
+    assert redact("Set-Cookie: session=abcdef123; HttpOnly; Secure") == "Set-Cookie: [redacted]"
+    assert redact('{"Cookie": "a=b; c=d", "X": "y"}') == '{"Cookie": "[redacted]", "X": "y"}'
+    assert redact("session_id=abcdef123456") == "session_id=[redacted]" and redact('"sessionId": "abcdef123456"') == '"sessionId": "[redacted]"'
+    assert redact("DB_PASS=hunter2hunter2") == "DB_PASS=[redacted]" and redact("db.pass = hunter2hunter2") == "db.pass = [redacted]"
+    assert redact('{"pass": "hunter2hunter2"}') == '{"pass": "[redacted]"}' and redact("pass=hunter2hunter2") == "pass=[redacted]"
+    for plain in ("the tests pass: everything is green", "we need to pass the review before we bypass the check", "build passed=12345678 compass=northeast",
+                  "the cookie jar is full and Cookies are tasty", "the session id is shown in the footer", "say \"hi\" and pass it on", "max_tokens=100000",
+                  "pass: hunter2hunter2 is a prose-looking line and is left alone", "Authorization: ok", "Authorization header missing"):
+        assert redact(plain) == plain, plain
+
+
+@test
+def test_redaction_of_long_google_keys_and_rotating_slack_tokens():
+    from friday.claudetrace import redact
+    assert redact("key AIza" + "A" * 39 + " end") == "key [redacted] end"
+    assert redact("key AIza" + "Ab3_-" * 12 + " end") == "key [redacted] end"                    # longer than the usual 39 characters: no tail
+    _X = "xo" + "x"                                                  # built at run time so the fixtures are not literal token-looking strings (push protection)
+    for tok in (_X + "e." + "xo" + "xp-1-Mi0yNDk4NzY1NDMyMTA5ODc2NTQzMjE", _X + "e." + "xo" + "xb-1-AbCdEfGhIjKlMnOpQrStUv", _X + "e-1-abcdefghijklmnopqrstuvwxyz", _X + "e.abcdefghij-klmnopqrst_uvwxyz"):
+        assert redact(f"token {tok} done") == "token [redacted] done", tok
+
+
+@test
+async def test_send_stage_parent_directory_is_private_too():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        outb = Path(d) / "outbox"
+        outb.mkdir()
+        f = outb / "r.txt"
+        f.write_bytes(b"x")
+        old = (config.OUTBOX_DIR, config.SEND_STAGE_DIR)
+        config.OUTBOX_DIR, config.SEND_STAGE_DIR = outb, Path(d) / "state" / "tmp" / "send"
+        old_mask = os.umask(0o022)
+        try:
+            g = _guard.wrap(_RecAdapter(), "rec", types.SimpleNamespace(inbox_dir=Path(d) / "inbox"))
+            assert await g.send_file(f, "") == 4
+        finally:
+            os.umask(old_mask)
+            config.OUTBOX_DIR, config.SEND_STAGE_DIR = old
+        assert (Path(d) / "state" / "tmp" / "send").stat().st_mode & 0o777 == 0o700
+        assert (Path(d) / "state" / "tmp").stat().st_mode & 0o777 == 0o700
+
+
+@test
+async def test_a_queued_turn_runs_with_its_own_audit_actor():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        seen = []
+
+        async def fake_slot(sess, turn):
+            seen.append(_audit.current_actor())
+        b.run_slot = fake_slot  # type: ignore[assignment]
+        with _audit.as_actor("schedule"):
+            b.enqueue_turn("A-1", "work", None, 0)
+        turn = [t for t in b.turns if t.task_id == "A-1"][0]
+        assert turn.by == "schedule" and _audit.current_actor() == "system"
+        sess = b.start_turn(turn)
+        await sess.task
+        assert seen == ["schedule"] and _audit.current_actor() == "system", seen
+
+
+@test
+async def test_slack_chat_upload_redacts_the_filename_sent_to_get_upload_url():
+    from friday import handoff
+    from friday.chat import slackchat as sc
+    calls = []
+
+    async def fake(method, params=None, *, post=False):
+        calls.append((method, dict(params or {})))
+        return {"ok": True, "upload_url": "https://up.example/x", "file_id": "F1"}
+
+    async def fake_up(url, data):
+        return None
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / ("ghp_" + "x" * 36 + ".txt")
+        f.write_bytes(b"hello")
+        chat = sc.SlackChat(types.SimpleNamespace(store=None, slackio=None))
+        chat._dm = "D1"
+        with patched((handoff, "slack_call", fake), (handoff, "_upload_bytes", fake_up)):
+            assert await chat._upload(f, "cap") is not None
+    names = [p["filename"] for m, p in calls if m == "files.getUploadURLExternal"]
+    assert names == ["[redacted].txt"], names
+
+
+@test
+async def test_audit_api_rejects_an_unknown_kind():
+    from friday.web import portal
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        _audit.write("action", what="task_skip", task="ABC-1", actor="owner")
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            assert (await whttp(p.port, "GET", "/api/web/audit?kind=bogus"))[0] == 400
+            for k in ("message", "file", "file_refused", "action"):
+                assert (await whttp(p.port, "GET", f"/api/web/audit?kind={k}"))[0] == 200, k
+        finally:
+            await p.stop()
+
+
+# ───────────────────────── redaction scanner: required cases, linear time, property test ─────────────────────────
+_REDACT_PERF_SCRIPT = r'''
+import base64, json, random, sys, time
+from friday.claudetrace import redact
+N = 1_000_000
+rnd = random.Random(7)
+js = "".join(rnd.choice(["var a=b.c(d,'e');", "function f(g){return g&&h[\"key\"]}", "x.token=y;", "if(p){q=\"r\"}", "z=`s${t}`;", "u\\\"v\\\\w"])
+             for _ in range(N // 12))
+b64 = base64.b64encode(rnd.randbytes(N * 3 // 4)).decode()
+cases = {
+    "a": "a" * N, "_authorization": "_authorization" * (N // 14), "authorization:": "authorization:" * (N // 14),
+    "quotes": '"' * N, "backslashes": "\\" * N, "escaped quotes": '\\"' * (N // 2), "pass:": "pass:" * (N // 5),
+    "Cookie: ": "Cookie: " * (N // 8), "x=": "x=" * (N // 2), "unclosed quotes": ('password="' + "a b " * 50) * (N // 210),
+    "unclosed single": "token='abc " * (N // 11), "base64": b64, "minified js": js[:N],
+    'token="': 'token="' * (N // 7), '"key":"': '"key":"' * (N // 7), "authorization:\\n": "authorization:\n" * (N // 15),
+    "password=\\\"": 'password=\\"' * (N // 11), " authorization: Bearer ": " authorization: Bearer " * (N // 23),
+    ' "authorization: x': ' "authorization: x' * (N // 18), "x_key:\"1\"": 'x_key:"1"' * (N // 9),
+    "  token: x\\n": "  token: x\n" * (N // 11), "password: Optional[x] ": " password: Optional[x]" * (N // 22),
+    "token = f(": "token = f(" * (N // 10), "long key": ("p" * 119 + "key=") * (N // 123), "eyJ": "eyJ" * (N // 3),
+    "https://a:": "https://a:" * (N // 10), "x_token%3D": "x_token%3D" * (N // 10), "secret: \"\"\\n": 'secret: ""\n' * (N // 11),
+    "cookie:1*300:": ("x " + ("cookie:" + "1" * 300 + ":") * 3250)[:N],
+    "authorization:1*300:": ("x " + ("authorization:" + "1" * 300 + ":") * 3250)[:N],
+    "cookie:1*299 ": ("x " + ("cookie:" + "1" * 299 + " ") * 3300)[:N], "token=a1(": "token=a1(" * (N // 9),
+    "api%5Fkey=": "api%5Fkey=" * (N // 10), "x=b\"": 'token=b"' * (N // 8), "password = \"\"\"": 'password = """' * (N // 14),
+    "Cookie: Str": "\nCookie: Str" * (N // 12), "`token=`": "`token=`" * (N // 8), "a://b:c@": "a://b:c@" * (N // 8),
+    "password: |\n": "password: |\n" * (N // 12), "(max_tokens=1)": "(max_tokens=1)" * (N // 14),
+    # round 5: a header in escaped text whose end is far away (or whose quote was never escaped the same way), already redacted
+    " \\'Authorization: Bearer sk-": (" \\'Authorization: Bearer " + "s" + "k-" + "a" * 24 + "\\'") * 18000,
+    " \\'Authorization: Token ghp_": (" \\'Authorization: Token " + "gh" + "p_" + "A" * 30 + "\\'") * 16666,
+    "\\\\\\nAuthorization: Token": ("\\\\\\nAuthorization: Token " + "gh" + "p_" + "A" * 30 + " ") * 16666,
+    " \\\\\\\"Authorization: Token": (" \\\\\\\"Authorization: Token " + "gh" + "p_" + "A" * 30 + "\\\\\\\"") * 15625,
+    " \\'Cookie: [redacted]": " \\'Cookie: [redacted]" * (N // 21), "\\\"Cookie: sid=1": "\\\"Cookie: sid=1" * (N // 14),
+    "--password x ": "--password x " * (N // 13), "redis://:": "redis://:" * (N // 9),
+}
+out = {}
+for name, text in cases.items():
+    t = time.perf_counter()
+    redact(text)
+    out[name] = time.perf_counter() - t
+print(json.dumps(out))
+'''
+
+
+@test
+def test_redaction_is_linear_time_on_pathological_inputs():
+    import subprocess
+    # In a subprocess with a timeout: a regression to backtracking (31 s on 4 KB once) fails here instead of hanging the suite.
+    r = subprocess.run([sys.executable, "-c", _REDACT_PERF_SCRIPT], capture_output=True, text=True, timeout=180, check=False,
+                       cwd=str(Path(__file__).resolve().parent.parent))
+    assert r.returncode == 0, r.stderr[-2000:]
+    times = json.loads(r.stdout.strip().splitlines()[-1])
+    slow = {k: round(v, 3) for k, v in times.items() if v >= 0.5}
+    assert not slow, slow
+    worst = max(times.items(), key=lambda kv: kv[1])
+    print(f"     redact 1 MB worst case: {worst[0]!r} {worst[1]:.3f}s")
+
+
+@test
+def test_redaction_scanner_required_cases():
+    from friday.claudetrace import redact
+    tok = _HEX40
+    cases = [   # (text, secret parts that must be gone, text that must stay)
+        ("tests pass: DB_PASSWORD=my_super_secret_123", ["my_super_secret_123"], ["tests pass: DB_PASSWORD="]),
+        ('tests pass: DB_PASSWORD="my secret pass"', ["my secret pass", "secret"], ["tests pass: DB_PASSWORD="]),
+        ("https://api.example.com/items?sort_key=created_at&api_key=super_secret_value_12345", ["super_secret_value_12345"],
+         ["https://api.example.com/items?sort_key=created_at&api_key="]),
+        ("https://x.example/a?api_key=super_secret_value_12345&page=2;b,c", ["super_secret_value_12345"], ["&page=2;b,c"]),
+        ('cache_key=foo:password="my secret pass"', ["secret pass"], ["cache_key=foo:password="]),
+        (f'proxyAuthorization="Token {tok}"', [tok], ['proxyAuthorization="Token ']),
+        ('{"proxyAuthorization": "mysecret123456"}', ["mysecret123456"], ['{"proxyAuthorization": "']),
+        (f'{{"Authorization":\n  "Token {tok}"}}', [tok], ['{"Authorization":\n  "Token ']),
+        ("API_KEY='abc\\' API_SECRET='super_secret_value_here'", ["super_secret_value_here"], ["API_SECRET="]),
+        ('curl -d "{\\"password\\": \\"my secret pass\\", \\"user\\": \\"admin\\"}"', ["secret pass"], ['\\"user\\": \\"admin\\"}"']),
+        ("DB_PASSWORD=$'my_super_secret_password'", ["my_super_secret_password"], ["DB_PASSWORD=$'"]),
+        ("const api_secret = `my super secret`", ["super secret"], ["const api_secret = `"]),
+        ('DB_PASSWORD="\nmy_very_secret_password\n"', ["my_very_secret_password"], []),
+        ('DB_PASSWORD="first_line_secret\nsecond_line_secret"', ["first_line_secret", "second_line_secret"], []),
+        ('DB_PASSWORD="abc\\\nsuper_secret_tail"', ["super_secret_tail"], []),
+        ('DB_PASSWORD="secret123\\\r\nnext_line=harmless"', ["secret123"], ["\r\nnext_line=harmless"]),
+        ("X-Api-Key: abcdef123456", ["abcdef123456"], ["X-Api-Key: "]),
+        ("  - Authorization: SSWS 00abcdef1234567890", ["00abcdef1234567890"], ["  - Authorization: SSWS "]),
+        (f"key AIza{'Zx9_-' * 9} end", ["Zx9_-Zx9"], ["key ", " end"]),
+        (f"t {'github_' + 'pat_'}{'A1b2C3d4' * 4} {'gh' + 's_'}{'A1b2C3d4' * 4} {'gh' + 'o_'}{'A1b2C3d4' * 4} end", ["A1b2C3d4"], ["t ", " end"]),
+        (f"{'xa' + 'pp-'}1-A0B1C2D3E4-123-abcdef {'sk-' + 'ant-'}api03-{'Ab9' * 10} {'sk-' + 'proj-'}{'Ab9' * 10}", ["A0B1C2D3E4", "Ab9Ab9"], []),
+        (f"aws {'AS' + 'IA'}ABCDEFGHIJKLMNOP done", ["ABCDEFGHIJKLMNOP"], ["aws ", " done"]),
+        (f"jwt {_JWT} done", [_JWT.split('.')[2]], ["jwt ", " done"]),
+        (f"{_PEM_HEAD}\nMIIEtruncatedkeymaterial", ["MIIEtruncated"], []),
+        ("https://user:p@ssword123@example.com/path", ["ssword123"], ["https://user:", "@example.com/path"]),
+        ("token_type=bearer\tproxyAuthorization=$'Qz7sQQVtUHEGoWS7K'", ["Qz7sQQVtUHEGoWS7K"], ["token_type=bearer\tproxyAuthorization="]),
+        ("max_tokens=4096\\r\\nDB_PASSWORD=hunter2hunter2\\n", ["hunter2hunter2"], ["max_tokens=4096\\r\\nDB_PASSWORD=", "\\n"]),
+    ]
+    for text, gone, kept in cases:
+        out = redact(text)
+        assert "[redacted]" in out, (text, out)
+        for g in gone:
+            assert g not in out, (text, out, g)
+        for k in kept:
+            assert k in out, (text, out, k)
+        assert redact(out) == out, (text, out)                                  # idempotent
+    assert redact('DB_PASSWORD="secret123\\\r\nnext_line=harmless"') == 'DB_PASSWORD="[redacted]"\r\nnext_line=harmless"'
+    # a quote that never closes is redacted to the end of the text, at most 4096 characters, and scanning then resumes
+    long = 'password="' + "s3cr3t " * 1000 + "\nAPI_TOKEN=zzz_second_secret_999"
+    out = redact(long)
+    assert out.startswith('password="[redacted]') and "zzz_second_secret_999" not in out and len(out) < len(long), out[:80]
+
+
+@test
+def test_redaction_leaves_prose_and_code_literals_alone():
+    from friday.claudetrace import redact
+    for plain in ("The request failed with authorization: insufficient permissions for this resource.",
+                  "Needs authorization: ask the owner before merging", "authorization: str | None = None",
+                  "authorization = True  # allow the owner", '{"authorization": null, "status": 403, "message": "forbidden"}',
+                  '{"cookie": null, "user": "alice"}', "Note on cookie: the browser drops SameSite=Lax on POST", "tests pass: all 325",
+                  "sort_key=created_at", "cache_key=foo", "password = getpass()", "token = os.environ[\"TOKEN\"]", "max_tokens=100000",
+                  "api_key: Optional[str] = None", "password_file=/etc/app/pw.txt", "token_type=bearer"):
+        assert redact(plain) == plain, plain
+    # mid-sentence, a value that looks like a credential is still redacted
+    assert "abc123def456ghi789" not in redact("the header was authorization: abc123def456ghi789 for that call")
+    assert redact("authorization: str | None = 'abcdefgh1234'") == "authorization: str | None = '[redacted]'"
+
+
+def _fuzz_doc(rnd, n_frags):
+    """Random benign and secret fragments joined by random separators. Returns (text, secret values, benign fragments)."""
+    import string
+    import urllib.parse
+    alnum = string.ascii_letters + string.digits
+
+    def val():
+        return "Q" + rnd.choice("xyz") + str(rnd.randint(0, 9)) + "".join(rnd.choice(alnum) for _ in range(rnd.randint(13, 21)))
+
+    def spaced():
+        return " ".join(val() for _ in range(rnd.randint(2, 3)))
+    benign = ["the build finished in 3 minutes", "sort_key=created_at", "cache_key=foo", "tests pass: all 325", "count=42",
+              "Needs authorization: ask the owner before merging", '{"authorization": null, "status": 403}', "see ABC-123",
+              "Note on cookie: the browser drops SameSite=Lax on POST", "max_tokens=4096", "token_type=bearer", "ok",
+              "see `api_key=` and `cookie:` in the docs", "(max_tokens=100000)", 'session_id=kw.get("session_id")', "def f(password=getpass()):",
+              "http://localhost:8080?login=alice@example.com", "the task text can hold a secret: redacted like the rest",
+              '{"model": model, "max_tokens": max_tokens}', "session_id=self.session_id"]
+    keys = ["DB_PASSWORD", "api_key", "API_SECRET", "github_token", "proxyAuthorization", "client-secret", "x.api.key", "sessionId", "DB_PASS"]
+    parts, secrets, benigns = [], [], []
+    for _ in range(n_frags):
+        if rnd.random() < 0.5:
+            b = rnd.choice(benign)
+            parts.append(b)
+            benigns.append(b)
+            continue
+        k, v = rnd.choice(keys), val()
+        shape = rnd.randrange(18)
+        if shape == 0:
+            frag = f"{k}={v}"
+        elif shape == 1:
+            frag = f'{k}="{v}"'
+        elif shape == 2:
+            frag = f"{k}='{v}'"
+        elif shape == 3:
+            frag = f'"{k}": "{v}"'
+        elif shape == 4:
+            frag = json.dumps({k: v})[1:-1].replace('"', '\\"')                    # JSON inside a JSON string
+        elif shape == 5:
+            frag = "https://h.example/p?page=2&" + urllib.parse.quote(f"{k}={v}")  # URL-encoded
+        elif shape == 6:
+            frag = f"https://h.example/p?sort_key=created_at&{k}={v}&page=2"
+        elif shape == 7:
+            frag = f"\nAuthorization: Bearer {v}\n"
+        elif shape == 8:
+            frag = f"\nCookie: sid={v}; theme=dark\n"
+        elif shape == 9:
+            v = spaced()
+            frag = f'{k}="{v}"'
+        elif shape == 10:
+            v = spaced()
+            frag = f'{k}="' + v.replace(" ", rnd.choice(["\n", "\r\n"]), 1) + '"'     # a quoted value across a line break
+        elif shape == 12:
+            q = rnd.choice(['"', "'"])
+            frag = f"{k} = {rnd.choice(['b', 'r', 'rb', 'Br', 'f', 'u'])}{q}{v}{q}"                   # Python string prefixes
+        elif shape == 13:
+            q = rnd.choice(['"' * 3, "'" * 3])
+            v = spaced()
+            frag = f"{k} = {q}{v.replace(' ', rnd.choice([' ', chr(10)]), 1)}{q}"            # triple-quoted, maybe across lines
+        elif shape == 14:
+            name = rnd.choice(["ThemeMode", "OptanonConsent", "SessionId", "String", "Str", "Optional"])
+            frag = f"\n{rnd.choice(['Cookie', 'Set-Cookie', 'cookie'])}: {name}={rnd.choice(['dark', '1', 'short'])}; PHPSESSID={v}\n"
+        elif shape == 15:
+            frag = f"{rnd.choice(['auth=bearer', 'token_type=bearer', 'auth: Bearer'])} {k} {rnd.choice(['=', ':', ':=', '=>'])} \"{v}\""
+        elif shape == 16:
+            frag = f'curl -H "Cookie: {rnd.choice(["ThemeMode", "Str"])}=1; sid={v}" https://h.example'
+        elif shape == 17:
+            frag = f'{k} = SecretStr("{v}")'
+        else:
+            frag = f'{k}=$\'{v}\''
+        parts.append(frag)
+        secrets.extend(v.split())
+    seps = [" ", "\n", "\r\n", ", ", "; ", "\t", " | "]
+    text = parts[0] + "".join(rnd.choice(seps) + p for p in parts[1:])
+    return text, secrets, benigns
+
+
+@test
+def test_redaction_property_random_documents():
+    import random
+
+    from friday.claudetrace import redact
+    rnd = random.Random(20261205)
+    for i in range(400):
+        text, secrets, benigns = _fuzz_doc(rnd, rnd.randint(1, 12))
+        wrap = rnd.randrange(3)
+        if wrap == 1:
+            text = json.dumps(text)                                                   # the whole thing JSON-escaped
+            benigns = [json.dumps(b)[1:-1] for b in benigns]
+        out = redact(text)
+        for s in secrets:
+            assert s not in out, (i, s, text, out)
+        for b in benigns:
+            assert b in out, (i, b, text, out)
+        assert redact(out) == out, (i, text, out)
+    text, secrets, _ = _fuzz_doc(random.Random(1), 6000)                              # ~200 KB of the same mix: time bound
+    t = time.perf_counter()
+    out = redact(text)
+    took = time.perf_counter() - t
+    assert took < 0.5, took
+    assert not [s for s in secrets if s in out]
+
+
+# ───────────────────────── audit actors across a real slot loop ─────────────────────────
+@test
+async def test_run_slot_keeps_each_turns_actor_through_background_waits_and_audits_every_start():
+    with tempfile.TemporaryDirectory() as d, _Audited(d) as au:
+        b, real = await bg_bot(Path(d))
+        old_poll, old_grace = botmod.BG_POLL, botmod.BG_GRACE
+        botmod.BG_POLL, botmod.BG_GRACE = 0.05, 0.2
+        real_qc = QueueClient.__init__
+
+        def on_query(prompt, n):
+            if n == 1:      # turn A starts a background agent
+                return [AssistantMessage([TextBlock(f"Agent started.\n{TRAILER}")], "m"),
+                        sysmsg(TaskStartedMessage, subtype="task_started", task_id="ag1", description="long job", uuid="u", session_id="s",
+                               task_type="local_agent"),
+                        own_result(text=f"Agent started.\n{TRAILER}")]
+            return [AssistantMessage([TextBlock(f"Second turn done.\n{TRAILER}")], "m"), own_result(cost=0.6, text=f"Second turn done.\n{TRAILER}")]
+
+        def init(self, options):
+            real_qc(self, options)
+            self.on_query = on_query
+        QueueClient.__init__ = init
+        probes = []
+        real_execute, real_wait, real_follow = b.execute, b.wait_background, b.finish_followup
+
+        async def execute(sess, turn):
+            _audit.action("probe_execute", sess.tid)
+            probes.append(("execute", _audit.current_actor()))
+            return await real_execute(sess, turn)
+
+        async def wait_background(sess):
+            probes.append(("wait", _audit.current_actor()))
+            return await real_wait(sess)
+
+        async def finish_followup(sess, out):
+            _audit.action("probe_followup", sess.tid)
+            probes.append(("followup", _audit.current_actor()))
+            return await real_follow(sess, out)
+        b.execute, b.wait_background, b.finish_followup = execute, wait_background, finish_followup
+
+        async def until(cond):
+            for _ in range(200):
+                if cond():
+                    return
+                await asyncio.sleep(0.025)
+            raise AssertionError("timed out")
+        try:
+            with _audit.as_actor("schedule"):
+                b.enqueue_turn("T-1", "work", None, 0)
+            sess = b.start_turn(b.pick_turn())                    # the real run_slot
+            await until(lambda: sess.bg_waiting)
+            cl = QueueClient.instances[0]
+            # a follow-up the CLI runs while the agent is still going: still turn A's (schedule's)
+            cl.q.put_nowait(AssistantMessage([TextBlock(f"Progress.\n{TRAILER}")], "m"))
+            cl.q.put_nowait(own_result(cost=0.55, text=f"Progress update on the job.\n{TRAILER}", origin={"kind": "task-notification"}))
+            await until(lambda: ("followup", "schedule") in probes)
+            with _audit.as_actor("owner"):
+                b.enqueue_turn("T-1", "work", "second", 0)        # turn B, queued by the owner, picked up by the waiting slot
+            await until(lambda: len(cl.prompts) == 2 and sess.bg_waiting and probes[-1] == ("wait", "owner"))
+            for m in (sysmsg(TaskUpdatedMessage, subtype="task_updated", task_id="ag1", patch={"status": "completed"}, status="completed"),
+                      sysmsg(TaskNotificationMessage, subtype="task_notification", task_id="ag1", status="completed", output_file="/o", summary="done",
+                             uuid="u3", session_id="s"),
+                      AssistantMessage([TextBlock(f"The agent finished.\n{TRAILER}")], "m"),
+                      own_result(cost=0.9, text=f"The agent finished.\n{TRAILER}", origin={"kind": "task-notification"})):
+                cl.q.put_nowait(m)
+            await asyncio.wait_for(sess.task, 10)
+        finally:
+            botmod.ClaudeSDKClient = real
+            botmod.BG_POLL, botmod.BG_GRACE = old_poll, old_grace
+            QueueClient.__init__ = real_qc
+        assert probes == [("execute", "schedule"), ("wait", "schedule"), ("followup", "schedule"),
+                          ("execute", "owner"), ("wait", "owner"), ("followup", "owner")], probes
+        recs = [json.loads(x) for x in au.p.read_text().splitlines()]
+        acts = [(r["what"], r["actor"]) for r in recs if r["kind"] == "action"]
+        starts = [a for a in acts if a[0] == "task_start"]
+        assert starts == [("task_start", "schedule"), ("task_start", "owner")], acts      # every turn picked up in the loop is audited
+        assert [a for a in acts if a[0].startswith("probe_")] == [("probe_execute", "schedule"), ("probe_followup", "schedule"),
+                                                                     ("probe_execute", "owner"), ("probe_followup", "owner")], acts
+        assert [a for a in acts if a[0] == "task_queued"] == [("task_queued", "schedule"), ("task_queued", "owner")], acts
+        assert all(r["actor"] in _audit.ACTORS for r in recs if r["kind"] == "action")
+        assert _audit.current_actor() == "system"                                         # nothing leaked into the caller
+
+
+@test
+async def test_model_tools_scope_the_model_actor_and_restored_turns_keep_who_queued_them():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        b.store.create_task("R-1", "adhoc", "r1", {}, status="queued")
+        b.store.create_task("R-2", "adhoc", "r2", {}, status="review")
+        b.store.create_task("R-3", "adhoc", "r3", {}, status="queued")
+        with _audit.as_actor("model"):
+            b.enqueue_turn("R-1", "work", "p", 0)
+        with _audit.as_actor("owner"):
+            b.enqueue_turn("R-2", "ship", None, 0, not_before=time.time() + 3600)       # parked: persisted with its actor
+        b.store.set_status("R-3", "queued")
+        b.store.kv_set_json("pending:R-3", {"kind": "work", "prompt": "old"})           # written before `by` was stored
+        b2 = botmod.Bot(tg=FakeTG(), store=b.store, force=True)
+        b2.restore_queue()
+        by = {t.task_id: t.by for t in b2.turns}
+        assert by == {"R-1": "model", "R-2": "owner", "R-3": "system"}, by
+    src = Path(botmod.__file__).read_text()
+    for name in ("claim_deploy", "release_deploy", "propose_plan"):
+        body = src.split(f"async def {name}(args: dict)", 1)[1].split("@tool(", 1)[0]
+        assert 'with audit.as_actor("model")' in body and "set_actor" not in body, name
+
+
+@test
+async def test_files_are_staged_and_audited_under_the_redacted_name():
+    with tempfile.TemporaryDirectory() as d, _Audited(d) as au:
+        outb = Path(d) / "outbox"
+        outb.mkdir()
+        f = outb / f"{_GH}.txt"
+        f.write_bytes(b"hello")
+        old = (config.OUTBOX_DIR, config.SEND_STAGE_DIR)
+        config.OUTBOX_DIR, config.SEND_STAGE_DIR = outb, Path(d) / "state" / "tmp" / "send"
+        try:
+            ad = _RecAdapter()
+            g = _guard.wrap(ad, "rec", types.SimpleNamespace(inbox_dir=Path(d) / "inbox"))
+            assert await g.send_file(f, "") == 4 and await g.send_photo(f, "") == 3
+            assert await g.send_file(Path(d) / f"{_GH}.pem", "") is None                    # refused: outside the outbox
+        finally:
+            config.OUTBOX_DIR, config.SEND_STAGE_DIR = old
+        assert [o[-1] for o in ad.out] == ["[redacted].txt", "[redacted].txt"], ad.out
+        recs = [json.loads(x) for x in au.p.read_text().splitlines()]
+        names = [r["name"] for r in recs if r["kind"] in ("file", "file_refused")]
+        assert names == ["[redacted].txt", "[redacted].txt", "[redacted].pem"], recs
+        assert _GH not in au.p.read_text()
+    assert _guard._safe_name("a/b\\c") == "a_b_c" and _guard._safe_name("..") == "file"
+    assert len(_guard._safe_name("x" * 400 + ".txt").encode()) <= 200 and _guard._safe_name("x" * 400 + ".txt").endswith(".txt")
+
+
+# ───────────────────────── redaction, round 4: leaks, code and prose, the repository corpus ─────────────────────────
+@test
+def test_redaction_round4_leaks_are_redacted():
+    from friday.claudetrace import redact
+    h = _HEX40
+    cases = [   # (text, parts that must be gone, exact output or None)
+        (f"Cookie: ThemeMode=dark; PHPSESSID={h}", [h, "ThemeMode"], "Cookie: [redacted]"),
+        (f'curl -H "Cookie: OptanonConsent=1; sid={h}" https://x.example', [h], 'curl -H "Cookie: [redacted]" https://x.example'),
+        (f"Set-Cookie: SessionId=short; cf_clearance={h}", [h], "Set-Cookie: [redacted]"),
+        (f"Cookie: String=dark; sid={h}", [h], "Cookie: [redacted]"),
+        (f"  > cookie: Str; sid={h}", [h], "  > cookie: [redacted]"),
+        (json.dumps(f"a\nCookie: ThemeMode=dark; PHPSESSID={h}\nb"), [h], '"a\\nCookie: [redacted]\\nb"'),
+        (f'auth=bearer aws_secret_access_key = "{_AWS_SECRET}"', [_AWS_SECRET], 'auth=bearer aws_secret_access_key = "[redacted]"'),
+        (f'token_type=bearer proxyAuthorization = "{_AWS_SECRET}"', [_AWS_SECRET], 'token_type=bearer proxyAuthorization = "[redacted]"'),
+        (f"auth: Bearer client_secret := '{_AWS_SECRET}'", [_AWS_SECRET], "auth: Bearer client_secret := '[redacted]'"),
+        ('SECRET_KEY = b"my_super_secret_signing_key"', ["my_super_secret"], 'SECRET_KEY = b"[redacted]"'),
+        ("password = b'my_super_secret_pw'", ["my_super_secret"], "password = b'[redacted]'"),
+        ('api_token = r"my_raw_secret\\value"', ["my_raw_secret"], 'api_token = r"[redacted]"'),
+        ('api_token = Rb"my_raw_secret_value"', ["my_raw_secret"], 'api_token = Rb"[redacted]"'),
+        ('password = """my secret\nsecond line"""\nx = 1', ["my secret", "second line"], 'password = """[redacted]"""\nx = 1'),
+        ("password = '''my secret pw'''", ["my secret"], "password = '''[redacted]'''"),
+        ('password = f"""unclosed secret', ["unclosed secret"], 'password = f"""[redacted]"""'),
+        ('password = SecretStr("hunter2hunter2")', ["hunter2hunter2"], 'password = SecretStr("[redacted]")'),
+        ("PROXY_AUTH=user:pass1234", ["pass1234"], "PROXY_AUTH=[redacted]"),
+        ('basic_auth = "user:pw1234"', ["pw1234"], 'basic_auth = "[redacted]"'),
+        ("https://h.example/?api%5Fkey=abcdef123456&x=1", ["abcdef123456"], "https://h.example/?api%5Fkey=[redacted]&x=1"),
+        ("password: |\n  my secret line\n  second\nnext: 1", ["my secret", "second"], "password: |\n  [redacted]\nnext: 1"),
+        ("password:\n  hunter2hunter2\nuser: bob", ["hunter2hunter2"], "password:\n  [redacted]\nuser: bob"),
+        ("DB_PASSWORD=supersecret", ["supersecret"], "DB_PASSWORD=[redacted]"),          # .env: a literal, whatever it looks like
+        ("mysql --password=supersecret -h db", ["supersecret"], "mysql --password=[redacted] -h db"),
+        ("session_id=abcdef123456", ["abcdef123456"], "session_id=[redacted]"),
+        ("pass=hunter2hunter2", ["hunter2hunter2"], "pass=[redacted]"),
+        ("db.pass = hunter2hunter2", ["hunter2hunter2"], "db.pass = [redacted]"),
+        ("token: Qx3abcDEFghiJKL0", ["Qx3abcDEFghiJKL0"], "token: [redacted]"),
+        ("the token: Qx3abcDEFghiJKL0 was rotated", ["Qx3abcDEFghiJKL0"], "the token: [redacted] was rotated"),
+    ]
+    for text, gone, exact in cases:
+        out = redact(text)
+        for g in gone:
+            assert g not in out, (text, out, g)
+        if exact is not None:
+            assert out == exact, (text, out)
+        assert redact(out) == out, (text, out)                                  # idempotent
+
+
+# ───────────────────────── redaction, round 5: escaped header ends, DSNs, CLI flags, block scalars ─────────────────────────
+@test
+def test_redaction_round5_escaped_headers_end_at_their_own_quote_and_dsns_are_covered():
+    from friday.claudetrace import redact
+    h = _HEX40
+    cases = [   # (text, parts that must be gone, exact output)
+        ("'curl -H \\'Cookie: sid=abcdef123456\\' https://api.example.com/v1/users'", ["abcdef123456"],
+         "'curl -H \\'Cookie: [redacted]\\' https://api.example.com/v1/users'"),
+        ('{"outer": "{\\"cmd\\": \\"curl -H \\\\\\"Cookie: sid=abcdef123456\\\\\\" https://api.example.com\\", \\"ok\\": true}"}', ["abcdef123456"],
+         '{"outer": "{\\"cmd\\": \\"curl -H \\\\\\"Cookie: [redacted]\\\\\\" https://api.example.com\\", \\"ok\\": true}"}'),
+        (f"a\\\\\\nCookie: sid={h} \\nnext", [h], "a\\\\\\nCookie: [redacted] \\nnext"),                # \\ then an escaped line break
+        (f"x \\\\'Cookie: sid={h}\\\\' y", [h], "x \\\\'Cookie: [redacted]\\\\' y"),
+        (f'"curl -H \\"Cookie: sid={h}\\\\nX: 1\\" z"', [h], '"curl -H \\"Cookie: [redacted]\\\\nX: 1\\" z"'),  # a line break of that string
+        ("postgresql+asyncpg://user:s3cr3tpw@127.0.0.1:5432/app", ["s3cr3tpw"], "postgresql+asyncpg://user:[redacted]@127.0.0.1:5432/app"),
+        ("postgresql+psycopg2://admin:s3cr3tpw@db.internal:5432/prod", ["s3cr3tpw"], "postgresql+psycopg2://admin:[redacted]@db.internal:5432/prod"),
+        ("redis://:my_redis_pass@redis.local:6379/0", ["my_redis_pass"], "redis://:[redacted]@redis.local:6379/0"),
+        ("rediss://:s3cr3tpw@redis.internal:6379/0", ["s3cr3tpw"], "rediss://:[redacted]@redis.internal:6379/0"),
+        ("mysql --password hunter2hunter2 -h db", ["hunter2hunter2"], "mysql --password [redacted] -h db"),
+        ("cli --token 9f8e7d6c5b4a39281706 --verbose", ["9f8e7d6c5b4a39281706"], "cli --token [redacted] --verbose"),
+        ("cli --api-key 'my key value' x", ["my key value"], "cli --api-key '[redacted]' x"),
+        ("https://h.example/?api%5Fkey=abcdef123456?x=1", ["abcdef123456"], "https://h.example/?api%5Fkey=[redacted]?x=1"),
+        ("(see api%5Fkey=abcdef123456)", ["abcdef123456"], "(see api%5Fkey=[redacted])"),
+    ]
+    for text, gone, exact in cases:
+        out = redact(text)
+        for g in gone:
+            assert g not in out, (text, out, g)
+        assert out == exact, (text, out)
+        assert redact(out) == out, (text, out)
+    for plain in ("http://localhost:8080?login=alice@example.com", '{"api":"http://localhost:8080","email":"alice@example.com"}',
+                  "git push --token-file ~/.config/gh/token", "use --password to set it", "pass --token $TOKEN here", "--auth required",
+                  "run `--password` with care", "--no-password --verbose", "--token <your token>"):
+        assert redact(plain) == plain, (plain, redact(plain))
+    # a YAML block scalar longer than the quoted-value cap: replaced whole, so a second pass changes nothing
+    y = "password: |\n" + "".join(f"  line {i} of the secret value\n" for i in range(400)) + "next: 1"
+    once = redact(y)
+    assert once == "password: |\n  [redacted]\nnext: 1", once[:200]
+    assert redact(once) == once
+
+
+_REDACT_FUZZ_SCRIPT = r'''
+import json, random, sys, time
+from friday.claudetrace import redact
+cred = "Qx3" + "abcDEF" * 3 + "9z"
+shapes = ["Authorization: Bearer {v}", "Authorization: Token {v}", "Cookie: sid={v}; theme=dark", "Set-Cookie: a={v}", "password = {q}{v}{q}",
+          "token: {v}", "api_key={v}", "--password {v}", "secret: |\n  {v}\n", "https://u:{v}@h.example/x", "proxyAuthorization = {q}{v}{q}",
+          "DB_PASSWORD={v}", "client_secret := {q}{v}{q}"]
+pre = ["", " ", "\n", '"', "'", ' \\"', " \\'", " \\\\\\\"", "\\n", "\\\\\\n", "curl -H \"", "curl -H \\'", "-H '"]
+post = ["", " ", "\n", '"', "'", '\\"', "\\'", "\\\\\\\"", "\\n", " https://x.example/y", ", \"ok\": true}"]
+values = [cred, "[redacted]", "x", "Bearer [redacted]", "$TOKEN", "a" * 40]
+worst, slow, broken = 0.0, [], []
+for seed in range(int(sys.argv[1]) if len(sys.argv) > 1 else 24):
+    r = random.Random(seed)
+    unit = "".join(r.choice(pre) + r.choice(shapes).format(v=r.choice(values), q=r.choice(['"', "'", ""])) + r.choice(post)
+                   for _ in range(r.randint(1, 4)))
+    for _ in range(r.randint(0, 3)):                                   # 0-3 levels of JSON encoding
+        unit = json.dumps(unit)[1:-1]
+    doc = (unit * (250_000 // max(1, len(unit)) + 1))[:250_000]
+    for label, text in (("raw", doc), ("redacted", None)):
+        if text is None:
+            text = out
+        t = time.perf_counter()
+        out = redact(text)
+        dt = time.perf_counter() - t
+        worst = max(worst, dt)
+        if dt >= 0.25:
+            slow.append((seed, label, round(dt, 3), unit[:120]))
+    if redact(out) != out:
+        broken.append((seed, unit[:120]))
+print(json.dumps({"worst": worst, "slow": slow, "broken": broken}))
+'''
+
+
+@test
+def test_redaction_stays_fast_on_random_nested_escapes_headers_and_redacted_values():
+    # Any unbounded search shows up here: random header / assignment shapes, quoted, escaped 0-3 times, with credentials, already
+    # redacted values and placeholders, repeated to 250 KB; each pass (and the pass over its own output) must take under 0.25 s.
+    import subprocess
+    r = subprocess.run([sys.executable, "-c", _REDACT_FUZZ_SCRIPT, "24"], capture_output=True, text=True, timeout=300, check=False,
+                       cwd=str(Path(__file__).resolve().parent.parent))
+    assert r.returncode == 0, r.stderr[-2000:]
+    res = json.loads(r.stdout.strip().splitlines()[-1])
+    assert not res["slow"], res["slow"][:5]
+    assert not res["broken"], res["broken"][:5]
+    print(f"     redact 250 KB nested-escape fuzz worst case: {res['worst']:.3f}s")
+
+
+@test
+async def test_guard_redacts_button_labels_and_the_web_sidebar_redacts_open_questions():
+    from friday.chat.guard import Guarded
+    from friday.web import webui
+    got = {}
+
+    class Fake:
+        chat_id = 1
+        last_ok = 0.0
+
+        async def send_ids(self, text, buttons=None):
+            got["ids"] = buttons
+            return [1]
+
+        async def send(self, text, buttons=None):
+            got["send"] = buttons
+            return 1
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        g = Guarded(Fake(), "web")
+        await g.send("hi", [[(f"approve {_GH}", "ok:1"), ("no", "no:1")]])
+        await g.send_ids("hi", [[[f"use {_GH}", "x:2"]]])
+    assert got["send"] == [[("approve [redacted]", "ok:1"), ("no", "no:1")]], got
+    assert got["ids"] == [[["use [redacted]", "x:2"]]], got
+
+    class Done:
+        def done(self):
+            return False
+
+    class B:
+        ask_order = ["q1"]
+        ask_info = {"q1": ("T-1", f"paste the token {_GH}?")}
+        card_info = {"c1": ("T-2", "confirm", f"token={_GH}")}
+        pending = {"q1": Done(), "c1": Done()}
+    needs = webui._needs(B())
+    assert len(needs) == 2 and _GH not in json.dumps(needs), needs
+
+
+@test
+def test_redaction_round4_code_and_prose_are_left_alone():
+    from friday.claudetrace import redact
+    for plain in (
+        "see `api_key=` / `cookie:` / `password=`/`secret=`/`token=` and `Authorization: Bearer|Basic`",
+        "assignments such as `password=`/`token=` (`friday/chat/guard.py`, `friday/handoff.py`), and more `code`",
+        '{"api":"http://localhost:8080","email":"alice@example.com"}', "http://localhost:8080?login=alice@example.com",
+        "(max_tokens=100000)", "f(max_tokens=max_tokens)", '{"model": model, "max_tokens": max_tokens}',
+        "input_tokens=usage.input, output_tokens=usage.output, cache_read_tokens=usage.cache_read)", "[cache_write_tokens=1200]",
+        'session_id=kw.get("session_id")', "def f(password=getpass()):", "self.start(bot, sess, session_id=session_id,",
+        "await self._connect(session_id=new_id)", "RateLimitEvent(session_id=self.session_id))", "session_id=run.tid, result=up.text",
+        "const n={kind:t,token:++this.reqToken};", 'headers={"Authorization": f"Bearer {config.SLACK_BOT_TOKEN}"}',
+        "headers: { Authorization: `Bearer ${tok}` }", '{headers:{Authorization:"Bearer "+tok},cache:"no-store"}',
+        "# task text can hold a secret: redacted like every other outbound text",
+        "The server URL and token are secrets: FRIDAY_T3_URL, FRIDAY_T3_TOKEN.", "callers that hold a URL/token: log the type only",
+        "the values are secrets: never logged", "<user> ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 1",
+        'fetch(u, {cache: "no-store", credentials: "omit"})', "POSTs need `Authorization: Bearer $(cat state/portal.token)`",
+        "requires `Authorization: Bearer <state/portal.token>` for writes", "# $ per million tokens: (input, output).",
+        "`scheme://user:password@` in URLs", "def f(token: str, retries=3):", 'OUTBOX_KEY, LEDGER_KEY = "orchid:bridge:outbox", "x:y"',
+        "authorization: str | None = None", "    authorization: str,", "api_key: Optional[str] = None", "focusKey=\"chat\"",
+        'password = os.environ["DB_PASSWORD"]', "token = self._token", "api_key = key", "password=None", "token: t3_token,",
+        "secret = sha256(data).hexdigest()", "DB_PASSWORD=$DB_PASSWORD", 'token: "${{ secrets.GITHUB_TOKEN }}"', 'password = "..."',
+        "Cookie: $COOKIE", "Authorization: <token>", "MozPrintableKey:\"Unidentified\"",
+    ):
+        assert redact(plain) == plain, (plain, redact(plain))
+
+
+def _corpus_allowlist() -> dict[str, list[tuple[str, str]]]:
+    """Intentional example secrets in the repository (placeholders and demo fixtures): (text, what redact makes of it), per file.
+    Built at run time so no fixture here looks like a token."""
+    xb, xa = "xo" + "xb-replace-me", "xa" + "pp-replace-me"
+    return {
+        ".env.example": [(f"WORKBOT_SLACK_BOT_TOKEN={xb}", "WORKBOT_SLACK_BOT_TOKEN=[redacted]"),
+                         (f"WORKBOT_SLACK_APP_TOKEN={xa}", "WORKBOT_SLACK_APP_TOKEN=[redacted]"),
+                         ("FRIDAY_T3_TOKEN=replace-me", "FRIDAY_T3_TOKEN=[redacted]")],
+        "friday/selftest.py": [('session_id="fake-session-1"', 'session_id="[redacted]"')],
+        "scripts/web_demo.py": [('session_id="demo-sess"', 'session_id="[redacted]"'),
+                                ("# token=" + "abcdef1234567890abcd", "# token=[redacted]")],
+    }
+
+
+@test
+def test_redaction_leaves_the_repository_text_unchanged_except_its_example_secrets():
+    # The guard against over-redaction: every tracked text file (code, docs, the web bundle, CI config) goes through redact()
+    # unchanged, except the short list of intentional example secrets above. Test fixtures (tests/, *.test.ts) are skipped.
+    import subprocess
+
+    from friday.claudetrace import redact
+    rootdir = Path(__file__).resolve().parent.parent
+    r = subprocess.run(["git", "ls-files", "-z"], cwd=rootdir, capture_output=True, check=False)
+    if r.returncode != 0:
+        print("     corpus: not a git checkout, skipped")
+        return
+    allow = _corpus_allowlist()
+    checked, changed = 0, []
+    for rel in r.stdout.decode().split("\0"):
+        if not rel or rel.startswith("tests/") or ".test." in rel:
+            continue
+        try:
+            text = (rootdir / rel).read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue                                                    # images and other binary files
+        expected = text
+        for before, after in allow.get(rel, []):
+            assert before in text, (rel, before)                        # the allowlist stays honest
+            expected = expected.replace(before, after)
+        out = redact(text)
+        checked += 1
+        if out != expected:
+            a, b = expected.splitlines(), out.splitlines()
+            bad = next(((x, y) for x, y in zip(a, b) if x != y), (len(a), len(b)))
+            changed.append((rel, bad))
+    assert checked > 50, checked
+    assert not changed, changed[:10]
+    print(f"     corpus: {checked} tracked text files, unchanged apart from {sum(len(v) for v in allow.values())} example secrets")
+
+
+@test
+async def test_web_chat_output_goes_through_the_guard_redaction_outbox_and_audit():
+    from friday.chat import registry
+    from friday.chat.webchat import WebChat
+    with tempfile.TemporaryDirectory() as d, _Audited(d) as au:
+        dd = Path(d)
+        b = new_bot(dd)
+        outb = dd / "outbox"
+        outb.mkdir()
+        f = outb / f"{_GH}.txt"
+        f.write_bytes(b"hello")
+        old = (config.OUTBOX_DIR, config.SEND_STAGE_DIR)
+        config.OUTBOX_DIR, config.SEND_STAGE_DIR = outb, dd / "state" / "tmp" / "send"
+        try:
+            a = registry.build("web", b)
+            assert type(a).__name__ == "Guarded" and isinstance(a.inner, WebChat)
+            a.inner.files_dir = dd / "web-files"
+            b.tg = a
+            await a.send(_DIRTY)
+            ids = await a.send_ids(_DIRTY, [[("ok", "x")]])
+            await a.edit(ids[-1], _DIRTY)
+            assert await a.send_file(f, _DIRTY) and await a.send_photo(f, "")
+            assert await a.send_file(dd / f"{_GH}.pem", "") is None                    # outside the outbox: refused
+        finally:
+            config.OUTBOX_DIR, config.SEND_STAGE_DIR = old
+        rows = b.store.chat_history(limit=50)
+        assert len(rows) == 4, rows
+        dump = json.dumps(rows)
+        _assert_clean(dump)
+        assert [r["attach"]["name"] for r in rows if r.get("attach")] == ["[redacted].txt", "[redacted].txt"], rows
+        _assert_clean(au.p.read_text())
+        assert _GH not in au.p.read_text()
 
 
 if __name__ == "__main__":

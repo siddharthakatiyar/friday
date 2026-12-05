@@ -15,7 +15,7 @@ from friday import settings as _settings
 HOME = Path(__file__).resolve().parent.parent
 STATE_DIR = HOME / "state"
 LOG_DIR = HOME / "logs"
-STATE_DIR.mkdir(exist_ok=True)
+STATE_DIR.mkdir(mode=0o700, exist_ok=True)
 LOG_DIR.mkdir(exist_ok=True)
 
 _settings.load_env()
@@ -84,6 +84,11 @@ SLACK_APP_TOKEN = os.environ.get("WORKBOT_SLACK_APP_TOKEN", "")                #
 SLACK_OWNER = _S.chat.slack.owner_id                                           # the owner's Slack user ID; unset = look up SLACK_OWNER_NAME
 SLACK_TARGET = _S.chat.slack.handoff_target                                    # "channel" (default) | "dm" (DM the reviewer)
 SLACK_CUSTOM_NAME = _S.chat.slack.custom_name
+AUDIT_PATH = STATE_DIR / "audit.jsonl"                                         # append-only audit log (friday/audit.py), mode 0600
+AUDIT_RETENTION_DAYS = _S.security.audit_retention_days
+AUDIT_KEEP_TEXT = _S.security.audit_keep_text                                  # keep the redacted text of outbound messages in the audit log
+OUTBOX_DIR = Path(_S.security.outbox_dir).expanduser() if _S.security.outbox_dir else STATE_DIR / "outbox"   # files may only be sent from here or the inbox
+SEND_STAGE_DIR = STATE_DIR / "tmp" / "send"                                    # private per-send copies of files going to a chat (friday/chat/guard.py), removed after each send
 
 # priorities (higher runs first)
 PRIO_SHIP = 100
