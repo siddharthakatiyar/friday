@@ -83,6 +83,9 @@ class Telegram:
                 return None
         return None
 
+    def part_count(self, text: str) -> int:
+        return len(tgformat.html_chunks(text or "(empty)"))
+
     async def send_ids(self, text: str, buttons: list[list[tuple[str, str]]] | None = None) -> list[int]:
         """Send (chunked at 3900 chars); returns every message_id sent. Buttons go on the last chunk."""
         chunks = tgformat.html_chunks(text or "(empty)")

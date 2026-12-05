@@ -28,34 +28,28 @@ features:
     suggested_prompts: []
 oauth_config:
   scopes:
+    # Every scope below is used by code that exists today (friday/handoff.py, friday/chat/*). Scopes for features that are not built
+    # (users:read.email, usergroups:read, mpim:*, dnd:read, canvases:write, lists:write, pins:write) were removed: add them back
+    # only together with the feature. docs/SECURITY_CONTROLS.md lists the same reasons.
     bot:
-      - app_mentions:read
-      - assistant:write
-      - channels:history
-      - channels:join
-      - channels:read
-      - chat:write
-      - chat:write.customize
-      - chat:write.public
-      - commands
-      - files:read
-      - files:write
-      - groups:history
-      - groups:read
-      - im:history
-      - im:write
-      - reactions:read
-      - reactions:write
-      - users:read
-      # planned features, taken now so one reinstall covers them (each needs its feature to be built):
-      - users:read.email      # identity map: match Slack users to Jira and GitHub people
-      - usergroups:read       # route work to a team or on-call group
-      - mpim:history          # read group DMs the bot is in
-      - mpim:read
-      - dnd:read              # do not ping people in do-not-disturb
-      - canvases:write        # status pages in Slack
-      - lists:write
-      - pins:write            # pin a summary in a channel
+      - app_mentions:read     # the app_mention event: someone tags the bot in a channel
+      - assistant:write       # assistant.threads.setStatus / setSuggestedPrompts (the "working on it" status and the prompts in the app's thread)
+      - channels:history      # message.channels events (follow a thread after one tag) and conversations.history / replies for thread context
+      - channels:join         # conversations.join: join the hand-off channel when the bot is not in it yet
+      - channels:read         # conversations.list: resolve the hand-off channel name to its ID; users.conversations for the mention scan
+      - chat:write            # chat.postMessage / chat.update: every post and edit
+      - chat:write.customize  # the hand-off post's per-task display name (username override in friday/handoff.py; chat.custom_name, on by default)
+      - chat:write.public     # post in the public hand-off channel without being a member of it
+      - commands              # the /workbot slash command (read-only status and help)
+      - files:read            # download images and documents the owner shares (files.slack.com, with the bot token)
+      - files:write           # files.getUploadURLExternal / completeUploadExternal: screenshots and files sent from the outbox
+      - groups:history        # message.groups events and thread context in private channels the bot is in
+      - groups:read           # conversations.list for private channels (hand-off channel lookup)
+      - im:history            # message.im events: the owner's DMs, and thread context there
+      - im:write              # conversations.open: open the owner's DM and the reviewer's DM
+      - reactions:read        # reactions.get: see the reviewer's reaction on a hand-off post
+      - reactions:write       # reactions.add / reactions.remove: the "eyes" working signal and hand-off status marks
+      - users:read            # users.info / users.list: find the owner and the reviewer by name, show names in thread context
   pkce_enabled: false
 settings:
   event_subscriptions:
@@ -69,6 +63,6 @@ settings:
     is_enabled: true
   org_deploy_enabled: false
   socket_mode_enabled: true
-  is_mcp_enabled: true
+  is_mcp_enabled: false     # the bot offers no Slack MCP server (its `workbot` / `team` MCP servers are in-process, inside the agent SDK session)
   token_rotation_enabled: false
   app_level_token_rotation_enabled: false

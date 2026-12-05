@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from friday import config, handoff
+from friday.claudetrace import redact
 
 log = logging.getLogger("workbot")
 
@@ -220,6 +221,10 @@ class SlackChat:
             return None
 
     # ── output (the Telegram interface) ──
+    def part_count(self, text: str) -> int:
+        """How many messages send_ids(text) posts (the teammate settles a queue entry only when all of them went out)."""
+        return len(chunks(to_mrkdwn(text)))
+
     async def send_ids(self, text: str, buttons: list[list[tuple[str, str]]] | None = None) -> list[int]:
         ch = await self.dm()
         parts = chunks(to_mrkdwn(text))
@@ -242,7 +247,7 @@ class SlackChat:
         try:
             data = path.read_bytes()
             ch = await self.dm()
-            d = await handoff.slack_call("files.getUploadURLExternal", {"filename": path.name, "length": len(data)}, post=False)
+            d = await handoff.slack_call("files.getUploadURLExternal", {"filename": redact(path.name), "length": len(data)}, post=False)
             await handoff._upload_bytes(d["upload_url"], data)
             await handoff.slack_call("files.completeUploadExternal", {"files": [{"id": d["file_id"], "title": path.name}], "channel_id": ch,
                                                                       "initial_comment": clip(to_mrkdwn(caption), 1000)}, post=True)

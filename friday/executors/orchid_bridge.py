@@ -27,7 +27,7 @@ import logging
 import time
 from typing import Any, Callable
 
-from friday import jira
+from friday import audit, jira
 from friday.executors.orchid import _s
 from friday.settings import OrchidBridgeCfg
 
@@ -112,8 +112,9 @@ class EventBridge:
         v.update(orchid_task=b["task_id"], revision=b["revision"], key=self.label(tid), state=b.get("state") or v.get("state") or "",
                  updated=ev.get("timestamp") or "")
         if typ == "gate_result" and isinstance(p.get("gate"), str):
-            if p["gate"] in v["gates"] or len(v["gates"]) < GATES_MAX:
-                v["gates"][_s(p["gate"], 60)] = _s(p.get("status", "?"), 20)
+            gate = _s(p["gate"], 60)                                   # the stored key is the truncated one: look that up
+            if gate in v["gates"] or len(v["gates"]) < GATES_MAX:
+                v["gates"][gate] = _s(p.get("status", "?"), 20)
         if up.cost_usd is not None and up.cost_usd > float(v.get("cost") or 0):
             v["cost"] = up.cost_usd
         if up.prs:
@@ -243,10 +244,12 @@ class EventBridge:
                     self._store_entry(e, False)
                     await asyncio.wait_for(jira.add_comment(key, f"{key} (F.R.I.D.A.Y.): {e['text']}\n{e['marker']}"), STEP_TIMEOUT)
                     e["commented"] = True
+                    audit.action("orchid_jira_comment", tid, key=key, kind=e.get("kind"), length=len(str(e["text"])))
                 self._store_entry(e, False)                  # recorded before the status move, which can be cancelled or crash
             if not e["moved"]:
                 await asyncio.wait_for(jira.set_status(key, e["status"]), STEP_TIMEOUT)
                 e["moved"] = True
+                audit.action("orchid_jira_status", tid, key=key, status=e["status"])
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001

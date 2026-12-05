@@ -72,6 +72,14 @@ class Runtime:
 
 
 @dataclass(frozen=True)
+class Security:
+    """`[security]`: the audit log and the file outbox (docs/SECURITY_CONTROLS.md)."""
+    audit_retention_days: int = 90                        # audit records older than this are pruned daily
+    audit_keep_text: bool = False                         # true = also keep the redacted text of every outbound message (default: length + hash only)
+    outbox_dir: str = ""                                  # the only place (besides the bot's inbox) files may be sent from; "" = state/outbox
+
+
+@dataclass(frozen=True)
 class T3:
     """`[providers.t3]`, read only when `providers.executor = "t3"`. The server URL and token are secrets: FRIDAY_T3_URL, FRIDAY_T3_TOKEN."""
     instance: str = ""                                    # T3 provider instance id the tasks are pinned to (with providers.model)
@@ -228,6 +236,7 @@ class Settings:
     workspace: Workspace = field(default_factory=Workspace)
     dev: Dev = field(default_factory=Dev)
     runtime: Runtime = field(default_factory=Runtime)
+    security: Security = field(default_factory=Security)
     providers: Providers = field(default_factory=Providers)
     chat: Chat = field(default_factory=Chat)
     jira: Jira = field(default_factory=Jira)
@@ -279,6 +288,9 @@ _FIELDS: tuple[_F, ...] = (
     _F(("runtime", "parallel"), "int", "WORKBOT_PARALLEL", lo=0),
     _F(("runtime", "portal_port"), "int", "WORKBOT_PORTAL_PORT", lo=1, hi=65535),
     _F(("runtime", "learn"), "bool", "WORKBOT_LEARN", parse=_falsy_words),
+    _F(("security", "audit_retention_days"), "int", lo=1, hi=3650),
+    _F(("security", "audit_keep_text"), "bool"),
+    _F(("security", "outbox_dir"), "str"),
     _F(("providers", "executor"), "str", "WORKBOT_EXECUTOR", choices=KNOWN_EXECUTORS),
     _F(("providers", "model"), "str"),
     _F(("providers", "effort"), "str", choices=EFFORTS),
@@ -556,7 +568,7 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
     elif chat.adapter not in chat_registry.names():
         raise SettingsError(f"{path}: chat.adapter must be one of {list(chat_registry.names())}, got {chat.adapter!r}")
     s = Settings(owner=build(Owner, ("owner",)), workspace=build(Workspace, ("workspace",)), dev=build(Dev, ("dev",)),
-                 runtime=build(Runtime, ("runtime",)), providers=build(Providers, ("providers",)), chat=chat,
+                 runtime=build(Runtime, ("runtime",)), security=build(Security, ("security",)), providers=build(Providers, ("providers",)), chat=chat,
                  jira=build(Jira, ("jira",)), github=build(Github, ("github",)), orchid=build(Orchid, ("orchid",)), contextos=build(ContextOS, ("contextos",)),
                  source=f"friday.toml: {path}" if path else "environment",
                  config_dir=path.parent if path else None, notes=tuple(notes))

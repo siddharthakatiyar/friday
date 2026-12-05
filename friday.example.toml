@@ -34,6 +34,11 @@ parallel = 0                  # concurrent task sessions; 0 = no limit
 portal_port = 47821           # 127.0.0.1 only
 learn = true                  # write lessons to state/notes after tasks
 
+[security]
+audit_retention_days = 90     # state/audit.jsonl records older than this are pruned daily
+audit_keep_text = false       # true = also keep the redacted text of every outbound message (default: length + hash only)
+# outbox_dir = ""             # files may only be sent to chat from here or the bot's inbox; default state/outbox
+
 [providers]                   # pinned onto a task and its sessions when it starts
 executor = "local_claude"     # local_claude (Claude Agent SDK on this machine) | t3 (optional, docs/T3.md)
 model = "claude-sonnet-5-5"

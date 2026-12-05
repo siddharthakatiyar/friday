@@ -151,6 +151,7 @@ the bot at startup with the key named, and it never falls back to something loos
 | `[workspace]` | `dir`, `allowed_repos`, `allowed_paths` | `WORKBOT_CWD`; the two lists are new (empty = no extra limit) |
 | `[dev]` | `deploy_dir`, `policy_file` or inline `[dev.policy]`, `restore_branch`, `restore_timeout` | `WORKBOT_DEPLOY_DIR`, `WORKBOT_DEV_POLICY`, `WORKBOT_RESTORE_BRANCH`, `_RESTORE_TIMEOUT` |
 | `[runtime]` | `always_on`, `quit_hour`, `start_hour`, `parallel`, `portal_port`, `learn` | `WORKBOT_ALWAYS_ON`, `_QUIT_HOUR`, `_START_HOUR`, `_PARALLEL`, `_PORTAL_PORT`, `_LEARN` |
+| `[security]` | `audit_retention_days` (90), `audit_keep_text` (false), `outbox_dir` (state/outbox) | none. The audit log and the file outbox, see [docs/SECURITY_CONTROLS.md](docs/SECURITY_CONTROLS.md) |
 | `[providers]`, `[providers.t3]` | `executor` (`local_claude`, or the optional `t3`, see [docs/T3.md](docs/T3.md)), `model`, `effort`; `api_calls`, `api_provider`, `api_anthropic_model`, `api_deepseek_model`, `api_cache_ttl`; `t3`: `instance`, `project_id`, `routine_approvals` | `WORKBOT_EXECUTOR`; model and effort were constants. Pinned on a task when it starts. The `api_*` keys are the small direct API calls below (off by default) |
 | `[orchid]`, `[orchid.repos.<name>]` | optional, off by default ([docs/ORCHID.md](docs/ORCHID.md)): `enabled`, `url`, `token_file` (a path), `poll_seconds`, `retry_seconds`, `attempts`, `wall_clock_seconds`, `usd`; one table per repository allowed to go to Orchid | none. The token stays in a file, never in friday.toml |
 | `[contextos]` | optional, off by default ([docs/CONTEXTOS.md](docs/CONTEXTOS.md)): `promote_on_merge`, `propose_lessons`, `binary`, `timeout_seconds` | off. Runs `contextos task promote` after a merge and proposes recorded lessons with `contextos remember --proposed`, best effort |
@@ -160,8 +161,8 @@ the bot at startup with the key named, and it never falls back to something loos
 | `[jira]` | `project`, `jql`, `board_jql`, `site`, `board_column`, `poll_seconds`, `review_move`, `review_status`, `reviewer_id` | `WORKBOT_JQL`, `WORKBOT_JIRA_*` |
 | `[github]` | `accounts`, `alt_user`, `org` | `WORKBOT_GH_*` |
 
-`workspace.allowed_repos` (repo directory names) limits what `propose_plan` will approve, and `workspace.allowed_paths` adds
-directories files may be sent from; both default to empty, which keeps today's behaviour.
+`workspace.allowed_repos` (repo directory names) limits what `propose_plan` will approve. `workspace.allowed_paths` no longer
+widens what can be sent: `send_photo` / `send_file` only read from the outbox (`security.outbox_dir`, default `state/outbox`) and the bot's inbox.
 
 **Migrating.** With no `friday.toml` everything works as before from the `WORKBOT_*` variables below, and the bot logs one
 deprecation note per variable that is set. With a `friday.toml`, a key it sets wins (the matching variable is reported as
