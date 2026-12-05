@@ -1,5 +1,5 @@
 """Chat adapter registry: name -> where its factory lives. Importing this loads no chat code, so `friday.settings` can
-validate `chat.adapter` without pulling in Telegram or Slack."""
+validate `chat.adapter` without pulling in Telegram, Slack or the web UI."""
 from __future__ import annotations
 
 import importlib
@@ -9,6 +9,7 @@ from typing import Any
 _ADAPTERS: dict[str, str] = {
     "telegram": "friday.chat.tgapi:make_adapter",
     "slack": "friday.chat.slackchat:make_adapter",
+    "web": "friday.chat.webchat:make_adapter",
 }
 
 
