@@ -1,16 +1,18 @@
 /* "On my desk": what she is holding right now. A quiet right-hand rail: what waits on the owner, what she is running, what is out for review. */
 import { EMPTY } from "./copy";
 import { deskEmpty, deskOf, kindWord, type Desk as DeskData } from "./deskData";
+import { api } from "./api";
 import { Icon } from "./icons";
 import { useShell } from "./shellctx";
 import { Linkify, TicketActions } from "./TicketCtx";
+import { errText, useNotify } from "./ui";
 
 function Seg({ percent }: { percent: number }) {
   const n = 20, f = Math.round((percent / 100) * n);
   return <div className="segs" role="img" aria-label={`${percent} percent`}>{Array.from({ length: n }, (_, i) => <i key={i} className={`${i < f ? "f" : ""} ${i === f ? "h" : ""}`} />)}</div>;
 }
 
-export function DeskView({ desk, go }: { desk: DeskData; go: (id: string) => void }) {
+export function DeskView({ desk, go, onUnreview }: { desk: DeskData; go: (id: string) => void; onUnreview?: (id: string) => void }) {
   return (
     <aside className="desk" aria-label="On my desk">
       <div className="desk-h"><span className="eyebrow plain">Work briefing</span><h2>On my <em>desk</em></h2></div>
@@ -48,7 +50,13 @@ export function DeskView({ desk, go }: { desk: DeskData; go: (id: string) => voi
             <div className="ditem" key={r.task}>
               <div className="dtitle">{r.title}</div>
               <p>{r.handedOff ? "Handed off. I’m watching for comments." : `${r.prs === 1 ? "A pull request is" : `${r.prs} pull requests are`} up. I’m watching CI.`}</p>
-              <div className="dlinks"><button type="button" className="tklink" onClick={() => go(r.task)}>{r.task}<Icon name="chev" size={11} /></button><TicketActions id={r.task} /></div>
+              <div className="dlinks">
+                <button type="button" className="tklink" onClick={() => go(r.task)}>{r.task}<Icon name="chev" size={11} /></button>
+                <span className="tkact">
+                  <TicketActions id={r.task} />
+                  {onUnreview && <button type="button" onClick={(e) => { e.stopPropagation(); onUnreview(r.task); }} title="Move back to in progress" aria-label={`Move ${r.task} back to in progress`}><Icon name="back" size={13} /></button>}
+                </span>
+              </div>
             </div>
           ))}
         </section>
@@ -59,5 +67,12 @@ export function DeskView({ desk, go }: { desk: DeskData; go: (id: string) => voi
 
 export function Desk() {
   const { state, go } = useShell();
-  return <DeskView desk={deskOf(state)} go={(id) => go({ kind: "task", id })} />;
+  const notify = useNotify();
+  async function unreview(id: string) {
+    try {
+      const r = await api.act("unreview", id);
+      notify(r.message, r.ok ? "info" : "error");
+    } catch (e) { notify(errText(e), "error"); }
+  }
+  return <DeskView desk={deskOf(state)} go={(id) => go({ kind: "task", id })} onUnreview={(id) => void unreview(id)} />;
 }

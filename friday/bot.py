@@ -2505,6 +2505,23 @@ class Bot:
         self.store.add_event(tid, "note", "reopened from the web UI")
         return ""
 
+    async def unreview_task(self, tid: str) -> str:
+        """Move a task that is out for review (a PR open or handed off) back to in progress: clear the handed-off state and set
+        status `review` (not `pr_open`), so it stops showing as "out for review". A later PR merge still closes it: `review` is in
+        PR_CLOSE_STATUSES, so `check_prs` -> `close_if_all_prs_merged` keeps watching it. Returns '' or why not."""
+        row = self.store.get(tid)
+        if row is None:
+            return "unknown task"
+        if row["status"] in CLOSED:
+            return f"it is already {row['status']}"
+        if tid in self.slots or any(t.task_id == tid and t.kind != "chat" for t in self.turns):
+            return "it is running: stop it first"
+        self.store.kv_set(f"handoff:{tid}", None)      # the handed-off flag lives in kv handoff:<tid> (friday/handoff.py)
+        audit.action("task_unreview", tid)
+        self.store.set_status(tid, "review")
+        self.store.add_event(tid, "note", "moved back to in progress by the owner")
+        return ""
+
     async def done_task(self, tid: str) -> bool:
         row = self.store.get(tid)
         if row is None:

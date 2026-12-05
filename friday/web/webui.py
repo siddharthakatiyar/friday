@@ -167,11 +167,18 @@ def web_state(bot: Any) -> dict:
                     "slots_used": len(bot.slots), "slots_total": bot.parallel if bot.parallel < 1000 else None, "teammate": "thinking" if bot.team.turn_active else "idle"}}
 
 
-def actions_for(row: Any, running: bool, has_pr: bool) -> list[str]:
+def actions_for(row: Any, running: bool, has_pr: bool, handed_off: bool = False) -> list[str]:
     if row["status"] in ("done", "skipped"):
         return ["reopen"]
     out = ["stop"] if running else ["start", "done", "skip"]
-    return out + (["handoff"] if has_pr and not running else [])
+    if has_pr and not running:
+        out.append("handoff")
+    # "Back to in progress" is for a task that is actually out for review: a PR open (pr_open) or handed off. A work turn
+    # ending `review` on a task with a PR becomes `pr_open` (docs/ARCHITECTURE.md), so `review`/`working` tasks that merely
+    # still have a PR are already in progress and must not get it.
+    if not running and (row["status"] == "pr_open" or handed_off):
+        out.append("unreview")
+    return out
 
 
 def clean_events(rows: list[Any]) -> list[dict]:
@@ -195,7 +202,7 @@ def task_detail(bot: Any, row: Any) -> dict:
             "repo": row["repo"] or "", "branch": row["branch"] or "", "pr": pr_header(row, urls), "prs": urls,
             "percent": view["percent"], "note": view["note"], "why_waiting": view["why_waiting"], "spent": view["spent"], "cost": view["cost"],
             "summary": trace.redact(view["summary"]), "steps": view["steps"], "handed_off": view["handed_off"],
-            "actions": actions_for(row, view["running"], bool(urls)), "events": clean_events(ev), "messages": msgs,
+            "actions": actions_for(row, view["running"], bool(urls), view["handed_off"]), "events": clean_events(ev), "messages": msgs,
             "session": bool(row["session_id"])}
 
 

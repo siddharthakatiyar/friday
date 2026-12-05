@@ -5225,6 +5225,73 @@ async def test_portal_actions():
 
 
 @test
+def test_unreview_appears_in_actions_for_reviewable_tasks():
+    from friday.web import webui
+    row = lambda status: {"status": status}  # noqa: E731
+    # offered only for a task that is out for review: a PR open (pr_open) or handed off
+    assert "unreview" in webui.actions_for(row("pr_open"), False, True)
+    assert "unreview" in webui.actions_for(row("pr_open"), False, False, handed_off=True)
+    assert "unreview" in webui.actions_for(row("review"), False, True, handed_off=True)
+    # a work turn ending `review` on a task with a PR becomes pr_open, so a plain review/working task with a PR is already in progress
+    assert "unreview" not in webui.actions_for(row("review"), False, True)
+    assert "unreview" not in webui.actions_for(row("review"), False, False)
+    assert "unreview" not in webui.actions_for(row("working"), False, True)
+    # never while running, or once settled
+    assert "unreview" not in webui.actions_for(row("pr_open"), True, True)
+    assert "unreview" not in webui.actions_for(row("pr_open"), True, False, handed_off=True)
+    assert webui.actions_for(row("done"), False, True) == ["reopen"]
+    assert webui.actions_for(row("skipped"), False, True) == ["reopen"]
+    # still lists handoff for a PR task, and unreview after it
+    assert webui.actions_for(row("pr_open"), False, True) == ["start", "done", "skip", "handoff", "unreview"]
+
+
+@test
+async def test_unreview_moves_a_handed_off_task_back_to_in_progress():
+    from friday import audit
+    from friday.web import portal, webui
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = new_bot(dd)
+        st = b.store
+        st.create_task("T-9", "adhoc", "handed off", status="pr_open"); st.update("T-9", pr_url="https://github.com/o/r/pull/7")
+        st.kv_set_json("handoff:T-9", {"steps": {"ready": {"status": "done"}, "slack": {"status": "done"}}})
+        assert portal.task_view(b, st.get("T-9"), dt.datetime.now())["handed_off"] is True
+        old = config.AUDIT_PATH
+        config.AUDIT_PATH = dd / "audit.jsonl"
+        try:
+            with audit.as_actor("owner"):
+                assert await b.unreview_task("T-9") == ""
+            recs = [r for r in audit.read(20, "action") if r["what"] == "task_unreview"]
+        finally:
+            config.AUDIT_PATH = old
+        row = st.get("T-9")
+        assert row["status"] == "review"                                        # back in progress, not pr_open
+        assert portal.task_view(b, row, dt.datetime.now())["handed_off"] is False
+        assert webui.light_task(b, row, set())["handed_off"] is False
+        assert any(e["kind"] == "note" and e["text"] == "moved back to in progress by the owner" for e in st.recent_events("T-9", 5))
+        assert [(r["task"], r["actor"]) for r in recs] == [("T-9", "owner")], recs
+
+
+@test
+async def test_unreview_refuses_a_running_or_settled_task():
+    from friday.web import portal
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d); b = new_bot(dd)
+        b.store.create_task("T-10", "adhoc", "running", status="pr_open"); b.store.update("T-10", pr_url="https://github.com/o/r/pull/8")
+        b.slots["T-10"] = object()                                              # running
+        p = portal.Portal(b, port=0); b.portal = p
+        j = await p.act({"action": "unreview", "task": "T-10"})
+        assert j == {"ok": False, "message": "T-10 is running: stop it first"}
+        b.slots.clear()
+        b.store.create_task("T-11", "adhoc", "done", status="done"); b.store.update("T-11", pr_url="https://github.com/o/r/pull/9")
+        j = await p.act({"action": "unreview", "task": "T-11"})
+        assert j == {"ok": False, "message": "it is already done"}
+        assert b.store.get("T-11")["status"] == "done"
+        # an unknown task resolves to no match
+        assert (await p.act({"action": "unreview", "task": "NOPE"}))["message"] == "no task matches"
+
+
+@test
 async def test_gh_retries_with_the_other_account_for_reads_and_writes():
     seen = []
 
