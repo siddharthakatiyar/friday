@@ -39,7 +39,9 @@ import httpx
 from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
 
 from friday import config
-from friday.settings import Orchid, OrchidRepo
+from friday.executors import orchid_compile as oc
+from friday.executors import orchid_routing as routing
+from friday.settings import Orchid, OrchidRepo, OrchidRouting
 
 log = logging.getLogger("workbot")
 
@@ -101,6 +103,7 @@ class OrchidConfig:
     wall_clock_seconds: int = 7200
     usd: float = 0.0
     repos: tuple[OrchidRepo, ...] = ()
+    routing: OrchidRouting | None = None      # None = the allowlist alone routes; a table = rules + the owner's confirmation card
 
     @classmethod
     def load(cls, settings: Orchid | None = None) -> "OrchidConfig":
@@ -109,7 +112,7 @@ class OrchidConfig:
             raise ValueError("orchid.enabled is false (see docs/ORCHID.md)")
         if not o.token_file:
             raise ValueError("orchid.enabled = true needs orchid.token_file")
-        cfg = cls(o.url.rstrip("/"), o.token_file, o.poll_seconds, o.retry_seconds, o.attempts, o.wall_clock_seconds, o.usd, o.repos)
+        cfg = cls(o.url.rstrip("/"), o.token_file, o.poll_seconds, o.retry_seconds, o.attempts, o.wall_clock_seconds, o.usd, o.repos, o.routing)
         _check_base_url(cfg.url)
         return cfg
 
@@ -429,13 +432,19 @@ class OrchidExecutor:
     async def submit_task(self, bot: Any, tid: str, extra: str = "") -> tuple[OrchidRun, bool]:
         """Submit (or idempotently resubmit) the task. Records the binding in kv. Raises the OrchidError family."""
         task = bot.store.get(tid)
-        repo = self.cfg.repo(repo_name(task)) if task is not None else None
+        conf = load_confirmed(bot.store, tid)
+        repo = self.cfg.repo(conf["repo"] if conf else repo_name(task)) if task is not None else None
         if task is None or repo is None:
             raise OrchidAPIError(400, "not_routed", f"{tid} is not in the Orchid allowlist")
+        if self.cfg.routing is not None and conf is None:
+            raise OrchidRefused(f"{tid} was not confirmed by the owner (tap Start on its Orchid card)")     # defence in depth: route() gates first
         bound = load_binding(bot.store, tid)
         revision = bound["revision"] + 1 if bound and bound.get("ended") else (bound["revision"] if bound else 1)
         details = bot.store.details(tid)
-        sub = build_submission(tid, task["title"], str(details.get("description") or ""), repo, self.cfg, revision, extra)
+        if conf:                                          # exactly what the owner saw on the card, with this revision
+            sub = oc.with_revision(conf["submission"], revision, extra)
+        else:
+            sub = build_submission(tid, task["title"], str(details.get("description") or ""), repo, self.cfg, revision, extra)
         doc, created = await self.client.submit(sub)
         got = str(doc.get("task_id") or orchid_task_id(tid, revision))
         if not TASK_ID_RE.match(got):
@@ -519,6 +528,13 @@ def repo_name(task: Any) -> str:
     return Path(str(r)).name if r else ""
 
 
+def load_confirmed(store: Any, tid: str) -> dict | None:
+    """The submission the owner confirmed on the Orchid card: {repo, digest, submission}. None until they tap Start."""
+    c = store.kv_json(f"orchid:confirmed:{tid}", None)
+    ok = isinstance(c, dict) and isinstance(c.get("repo"), str) and isinstance(c.get("submission"), dict) and not oc.validate_submission(c["submission"])
+    return c if ok else None
+
+
 def revisable(b: dict) -> bool:
     """A task Orchid still owns (running, or finished DONE: Orchid accepts `revise` there). A cancelled or failed one is over."""
     return not b.get("ended") or b.get("state") == "DONE"
@@ -551,8 +567,23 @@ class OrchidBridge:
 
     # ── routing ──
     def repo_for(self, task: Any) -> OrchidRepo | None:
-        """The routing rule: a task goes to Orchid only when it has a repo and that repo is under `[orchid.repos]`. Everything else stays local."""
-        return self.cfg.repo(repo_name(task)) if task is not None else None
+        """The routing rule. Without `[orchid.routing]`: a task goes to Orchid only when it has a repo and that repo is under
+        `[orchid.repos]`. With it: a task the owner confirmed stays with Orchid, otherwise the rules decide (routing.decide).
+        Everything else stays local."""
+        if task is None:
+            return None
+        if self.cfg.routing is None:
+            return self.cfg.repo(repo_name(task))
+        conf = load_confirmed(self.bot.store, task["id"])
+        if conf:
+            return self.cfg.repo(conf["repo"])
+        dec, inp = self.decision(task)
+        return self.cfg.repo(inp.repo) if dec.target == "orchid" else None
+
+    def decision(self, task: Any) -> tuple[routing.Decision, routing.RouteInput]:
+        store = self.bot.store
+        inp = routing.route_input(task, store.details(task["id"]), repo=repo_name(task), override=store.kv_get(f"orchid:route:{task['id']}") or "")
+        return routing.decide(self.cfg.routing, [r.name for r in self.cfg.repos], inp), inp
 
     def held_reason(self, tid: str) -> str | None:
         return self.bot.store.kv_get(f"orchid:held:{tid}") or None
@@ -566,6 +597,11 @@ class OrchidBridge:
             return False                                     # only a task Orchid owns is kept out of the local fix/ship path
         if bound is None and not routed:
             return False
+        if routed and bound is None and self.cfg.routing is not None and load_confirmed(store, tid) is None:
+            if turn.kind in ("work", "chat"):                # nothing is submitted without the owner's tap: show the card instead
+                await self.offer(tid, note=turn.prompt if turn.kind == "chat" else "")
+                return True
+            return False
         if turn.kind == "ship":
             store.set_status(tid, "review", priority=0)
             await self.bot.say(tid, "Orchid owns this task's branch and draft PR, so I'm not shipping it from here.", kind="status")
@@ -575,6 +611,123 @@ class OrchidBridge:
             return True
         await self.handoff(turn, task)
         return True
+
+    # ── the confirmation card: compile, show, and submit only on the owner's Start ──
+    def awaiting(self, tid: str) -> bool:
+        """A task whose Orchid card is open: routed by the rules, not yet confirmed, not yet handed over."""
+        task = self.bot.store.get(tid)
+        return (self.cfg.routing is not None and task is not None and load_binding(self.bot.store, tid) is None
+                and load_confirmed(self.bot.store, tid) is None and self.repo_for(task) is not None)
+
+    def compile(self, tid: str) -> tuple[oc.Compiled, routing.Decision] | None:
+        store = self.bot.store
+        task = store.get(tid)
+        if task is None or self.cfg.routing is None:
+            return None
+        dec, inp = self.decision(task)
+        repo = self.cfg.repo(inp.repo)
+        if repo is None or dec.target != "orchid":       # e.g. Keep local was chosen: an older card's Start must not confirm it
+            return None
+        d = dict(store.details(tid))
+        if d.get("extra_context"):
+            d["description"] = f"{d.get('description') or ''}\n\nContext from the owner:\n{d['extra_context']}"
+        amend = oc.Amend.from_json(store.kv_json(f"orchid:amend:{tid}", None))
+        return oc.compile_ticket(tid, task["title"], d, repo, self.cfg, amend=amend, require_narrow=self.cfg.routing.require_narrow_scope), dec
+
+    async def offer(self, tid: str, *, note: str = "", notice: str = "") -> bool:
+        """Post the compiled submission as a card (Start / Edit scope / Keep local). Submits nothing. False: it does not route to Orchid."""
+        store = self.bot.store
+        task = store.get(tid)
+        if task is None:
+            return False
+        if note.strip():
+            store.merge_details(tid, extra_context=oc.clean_block(note, 4000))
+        await self.bot.ensure_details(task)
+        got = self.compile(tid)
+        if got is None:
+            return False
+        c, dec = got
+        store.set_status(tid, "triaged", priority=0)
+        store.add_event(tid, "note", f"orchid confirmation card shown (contract {c.digest}, {dec.reason})")
+        await self.bot.say(tid, (notice + "\n\n" if notice else "") + oc.card_text(tid, c, reason=dec.reason), oc.card_buttons(tid, c), kind="orchid_card")
+        return True
+
+    async def gate(self, tid: str, context: str = "") -> bool:
+        """Called before a ticket is queued (the triage Start button, /work). True: it routes to Orchid and the card was shown instead,
+        so the caller must not queue it. False: queue it as usual (not routed, already confirmed, or Orchid already owns it)."""
+        store = self.bot.store
+        task = store.get(tid)
+        if task is None or self.cfg.routing is None or load_binding(store, tid) is not None or load_confirmed(store, tid) is not None:
+            return False
+        if self.repo_for(task) is None:
+            return False
+        return await self.offer(tid)
+
+    async def on_tap(self, data: str) -> tuple[str, bool]:
+        """`o:<task>:<start|scope|local>:<digest>` -> (label for the tap, edit the card with it). Only `start` can reach Orchid."""
+        parts = data.split(":")
+        if len(parts) < 3 or parts[0] != "o":
+            return "unknown", False
+        tid, action, digest = parts[1], parts[2], (parts[3] if len(parts) > 3 else "")
+        store = self.bot.store
+        task = store.get(tid)
+        if task is None or self.cfg.routing is None:
+            return "unknown task", False
+        if load_binding(store, tid) is not None or load_confirmed(store, tid) is not None:
+            return "already handed to Orchid", False
+        if action == "local":
+            store.kv_set(f"orchid:route:{tid}", "local")
+            await self.bot.enqueue(tid)
+            return "🏠 keeping it local", True
+        if action == "scope":
+            await self.bot.say(tid, "✏️ Reply to the card above with one or more lines: `allow: path, path` replaces the allowed paths, "
+                                    "`add: path` adds one, `deny: path` prohibits one, `criteria: text` adds an acceptance criterion, "
+                                    "`reset` drops every change. Paths are repository-relative (globs allowed).", kind="orchid_card")
+            return "✏️ reply to the card", False
+        if action != "start":
+            return "unknown action", False
+        got = self.compile(tid)
+        if got is None:
+            return "no longer routed to Orchid", False
+        c, _ = got
+        if c.digest != digest:                                # what is on screen is not what would be sent
+            await self.offer(tid, notice="The task changed since that card, so here is the current one. Nothing was sent.")
+            return "card was out of date, new one sent", False
+        if not c.startable:
+            return "needs you first, see the card", False
+        store.kv_set_json(f"orchid:confirmed:{tid}", {"repo": self.decision(task)[1].repo, "digest": c.digest,
+                                                       "submission": c.submission, "at": time.time()})
+        store.add_event(tid, "note", f"owner confirmed the Orchid contract {c.digest}")
+        await self.bot.enqueue(tid)
+        return "▶️ starting on Orchid", True
+
+    async def amend(self, tid: str, text: str) -> None:
+        """A reply to the card: parse it (data, not commands), merge it into the task's amendments and show the recompiled card."""
+        store = self.bot.store
+        new, problems = oc.parse_amend(text)
+        if new is None:
+            store.kv_set(f"orchid:amend:{tid}", None)
+        elif not new.empty():
+            store.kv_set_json(f"orchid:amend:{tid}", oc.Amend.from_json(store.kv_json(f"orchid:amend:{tid}", None)).merged(new).to_json())
+        notice = ("I couldn't use: " + "; ".join(problems[:4])) if problems else ("Amendments cleared." if new is None else "Updated.")
+        if new is not None and new.empty() and problems:
+            notice += " Use `allow:`, `add:`, `deny:`, `criteria:` or `reset`."
+        await self.offer(tid, notice=notice)
+
+    def set_override(self, tid: str, value: str) -> str:
+        """`/route TASK orchid|local|auto`: the owner's explicit choice, above every rule. Returns a line for the owner."""
+        store = self.bot.store
+        if store.get(tid) is None:
+            return f"I don't have a task called {tid}."
+        v = value.strip().lower()
+        if v not in ("orchid", "local", "auto"):
+            return "Usage: /route TASK orchid|local|auto"
+        if load_binding(store, tid) is not None:
+            return f"{tid} already belongs to Orchid; use /stop or Skip to cancel it."
+        store.kv_set(f"orchid:route:{tid}", None if v == "auto" else v)
+        if v != "local":
+            store.kv_set(f"orchid:confirmed:{tid}", None)       # a changed route needs a fresh confirmation
+        return f"{tid} routing: {v}." + (" It still needs your Start on the Orchid card." if v == "orchid" and self.cfg.routing is not None else "")
 
     async def handoff(self, turn: Any, task: Any) -> None:
         tid, store = turn.task_id, self.bot.store

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Orchid routing rules, ticket compiler and confirmation card (roadmap Phase 2, off by default, docs/ORCHID.md). `[orchid.routing]` with
+  `[[orchid.routing.rules]]` (repo, ticket labels, Jira type, triage size, first match wins) replaces the plain `[orchid.repos]` allowlist as the router;
+  without the table behaviour is unchanged, and an empty table routes nothing. `friday/executors/orchid_routing.py` is pure and tested, with an explicit owner
+  override (`/route TASK orchid|local|auto`, or Keep local on the card). A rule-routed ticket is compiled (`orchid_compile.py`) into a `task_submission`:
+  goal, requirements and acceptance criteria from the ticket as untrusted data, scope only from paths the ticket names inside the repo's configured
+  `owned_files` (else the configured default, flagged for the owner; `require_narrow_scope` makes narrowing mandatory), repo, base and tests from the repo
+  entry, validated against the Execution API schema. The Slack/Telegram card shows it with Start / Edit scope / Keep local; Edit scope is reply-to-amend
+  (`allow:`, `add:`, `deny:`, `criteria:`, `reset`). Only Start submits, and it submits exactly the contract on the card (a stale card is refused).
 - Optional `OrchidExecutor` (`friday/executors/orchid.py`, docs/ORCHID.md, roadmap 3.2 A and C): hands a task to Orchid through its Execution API v1
   (`orchidctl serve`, bearer token from a file). Off by default: `[orchid] enabled = true` in friday.toml, and only repositories under
   `[orchid.repos.<name>]` are routed (the default is none). It submits the task contract (`POST /v1/tasks`, idempotency key = task id +
@@ -16,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   status, PRs, cost and messages in the task's thread, and sends `/stop` and Skip as Orchid's `cancel`. Events Orchid does not emit yet are handled
   when they arrive; malformed or unknown ones are skipped. If Orchid is unreachable, rejects the token or fails, a routed task stays `queued` with the
   reason shown and is never run locally. Tests use a fake Orchid server built from Orchid's contract examples (`tests/fixtures/orchid/`).
-  Deferred: answering approvals and questions from chat, ticket compiler (see docs/ORCHID.md).
+  Deferred: answering approvals and questions from chat (see docs/ORCHID.md).
 - Orchid `revise` (roadmap 3.2 C): for a task Orchid owns, PR review comments and CI failures (what the PR watcher already detects) and follow-up
   messages are sent to Orchid as `revise {feedback}` instead of starting a local fix session, one idempotency key per feedback item, the text cleaned,
   capped and labelled, passed as untrusted data. A finished (`DONE`) Orchid task is revised in place. PR feedback Orchid cannot take yet (task still

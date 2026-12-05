@@ -68,6 +68,20 @@ api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x
 # owned_files = ["src/**", "tests/**"]
 # prohibited_files = [".github/**"]
 # required_tests = [{ test_id = "unit", command = ["npm", "test"], timeout_seconds = 600 }]
+#
+# Optional routing rules + confirmation card (docs/ORCHID.md). Without this table the allowlist above routes alone, as before. With it, a task
+# goes to Orchid only if a rule says so AND its repo is under [orchid.repos] AND you tap Start on the compiled-contract card. Nothing matching = local.
+# [orchid.routing]
+# default = "local"                      # what no rule matching does ("local" | "orchid")
+# require_narrow_scope = false           # true: no Start button until you narrow the scope yourself (reply `allow: path, path` to the card)
+# [[orchid.routing.rules]]               # first match wins; every condition set must hold; an unknown size never matches max_size
+# route = "local"
+# labels = ["security"]                  # ticket has any of these labels (case-insensitive)
+# [[orchid.routing.rules]]
+# route = "orchid"
+# repos = ["acme-api"]                   # repo directory names
+# types = ["Bug", "Task"]                # Jira issue types
+# max_size = "M"                         # triage size estimate: S, M or L, at most this
 
 # Optional: after a task's PR merges, run `contextos task promote <task> --merge-commit <sha> --yes` (docs/CONTEXTOS.md). Off by default; best effort.
 # `propose_lessons` also proposes each recorded lesson via `contextos remember --proposed` (text on stdin, needs the task's repo).
