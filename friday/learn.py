@@ -208,6 +208,8 @@ class Learner:
             if add_note(sc, it.get("note", ""), tid, self.root):
                 added += 1
                 self.store.add_event(tid, "note", f"learned [{sc}]: {clean(it.get('note', ''))[:200]}")
+                from friday import contextos
+                contextos.propose_lesson(self.bot, tid, clean(it.get("note", "")))      # additive and best effort (off by default)
         log.info("learn %s: %d new lesson(s)", tid, added)
         return added
 

@@ -32,17 +32,25 @@ contextos task promote <task-id> --merge-commit <sha> --yes --json
 * ContextOS does the verifying (evidence re-checked against the merged code, project scope only, never group scope or user decisions). F.R.I.D.A.Y. does
   not interpret the records.
 
-## 2. Lessons as proposed ContextOS facts (not implemented: ContextOS has no CLI for it)
+## 2. Lessons as proposed ContextOS facts (implemented)
 
-The plan was: when `learn.py` records a lesson, also write it to ContextOS as a **proposed** fact with `category: lesson` and provenance `agent`, keeping the
-local `state/notes/*.md` as they are.
+```toml
+[contextos]
+propose_lessons = true          # default false; binary and timeout_seconds are shared with promote_on_merge
+```
 
-Checked against ContextOS `main`: its CLI (`task`, `review`, `import`, `export`, `group`, `repo`, `verify`, `pack`, …) has **no command that adds a fact**.
-Writing facts is MCP-only (`ctx_remember`, plus the deprecated `learn_fact`), and it needs evidence references and view generations obtained from
-`ctx_scope`. `contextos import --by-identity` accepts only evidence-free `user` provenance decisions, not agent proposals. A lesson has no source evidence and
-is not a user decision, so none of the existing paths fits, and inventing a CLI shape here would be a guess.
+When `learn.py` records a new lesson (the same ones that go to `state/notes/*.md`) for a task that has a known repository checkout, F.R.I.D.A.Y. also
+proposes it to ContextOS, in the background:
 
-So `learn.py` is unchanged: lessons stay in `state/notes/` and in the first prompt of a new task. This is the one piece of the plan that waits on ContextOS.
-What ContextOS would need: a CLI (or HTTP) write such as `contextos remember --category lesson --status proposed --provenance agent --task-id <id>
---text …` that accepts evidence-free, project-scope **proposed** facts (reviewable with `contextos review`). When it exists, the hook is a few lines in
-`Learner.reflect` after `add_note` returns true, behind a new `[contextos]` key.
+```
+contextos remember --project <repo path> --category lesson --proposed --author friday --task-id <task-id> --json     (lesson text on stdin)
+```
+
+* The text goes on **stdin**, never on the command line; the process is started from an argument list, never a shell, and is bound by `timeout_seconds`.
+  The text is the cleaned, secret-redacted lesson, capped at ContextOS's 16 KiB limit.
+* `--project` is the task's repo path (ContextOS `--view` takes only an exact view id). `--task-id` is the F.R.I.D.A.Y. task id. ContextOS writes straight to
+  its home; no daemon is needed. Agent facts are always **proposed**: a human accepts them with `contextos review accept`.
+* **Additive.** The local notes and the first-prompt lessons are unchanged. A lesson with no known repo (or a repo directory that is gone) is skipped.
+* **Best effort.** A missing binary, a timeout, a non-zero exit (ContextOS prints `{"error": ...}`) or output that is not a result is logged and told to the
+  task's thread **at most once per task** (*I couldn't propose a lesson to ContextOS (reason). The local notes are unaffected*). A success posts nothing; an
+  `existing` / duplicate disposition is logged as already known and is not an error. Nothing is retried and nothing blocks the turn.

@@ -5,7 +5,8 @@ One hook today: when a task's PR merges, ask ContextOS to promote that task's pr
 the bot runs it in the background, a missing binary or a failing command is logged and told to the task's thread once, and the
 result is a short digest (promoted and dropped counts). Nothing is written by F.R.I.D.A.Y. itself; ContextOS does the verifying.
 
-Lessons (`learn.py`) are NOT written to ContextOS: its CLI has no command that adds a proposed fact (see docs/CONTEXTOS.md)."""
+Second hook (`[contextos] propose_lessons`): when `learn.py` records a lesson for a task with a known repo checkout, also propose it to ContextOS
+(`contextos remember --category lesson --proposed ...`, text on stdin). Additive and best effort; the local notes are unchanged."""
 from __future__ import annotations
 
 import asyncio
@@ -28,12 +29,12 @@ def enabled() -> bool:
     return bool(config.CONTEXTOS.promote_on_merge)
 
 
-async def run_cli(binary: str, args: list[str], *, cwd: str | None, timeout: float) -> tuple[int, str, str]:
-    """Run the ContextOS CLI with an argument list (no shell). FileNotFoundError is left to the caller."""
-    proc = await asyncio.create_subprocess_exec(binary, *args, cwd=cwd, stdin=asyncio.subprocess.DEVNULL,
+async def run_cli(binary: str, args: list[str], *, cwd: str | None, timeout: float, stdin: bytes | None = None) -> tuple[int, str, str]:
+    """Run the ContextOS CLI with an argument list (no shell), `stdin` (if any) on its standard input. FileNotFoundError is left to the caller."""
+    proc = await asyncio.create_subprocess_exec(binary, *args, cwd=cwd, stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
                                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        out, err = await asyncio.wait_for(proc.communicate(stdin), timeout=timeout)
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
@@ -138,3 +139,78 @@ async def _promote(bot: Any, tid: str, urls: list[str]) -> None:
     if promoted or dropped:
         await bot.say(tid, f"🧠 ContextOS: {promoted} promoted to project knowledge, {dropped} dropped "
                            "(their evidence no longer holds in the merged code).", kind="status")
+
+
+# ───────────────────────── lessons as proposed facts ─────────────────────────
+
+MAX_LESSON_BYTES = 16 * 1024                                        # ContextOS's limit on a fact's text
+
+
+def propose_enabled() -> bool:
+    return bool(config.CONTEXTOS.propose_lessons)
+
+
+def cap_text(text: str) -> bytes:
+    """The lesson as UTF-8, at most 16 KiB, never cut inside a character."""
+    return text.encode("utf-8")[:MAX_LESSON_BYTES].decode("utf-8", errors="ignore").encode("utf-8")
+
+
+def lesson_args(repo: str, tid: str) -> list[str]:
+    """The argument list (the text goes on stdin). `--project` takes the repo path; the F.R.I.D.A.Y. task id is the ContextOS task id."""
+    return ["remember", "--project", repo, "--category", "lesson", "--proposed", "--author", "friday", "--task-id", tid, "--json"]
+
+
+def parse_remember(out: str) -> dict[str, Any] | None:
+    try:
+        d = json.loads(out)
+    except ValueError:
+        return None
+    return d if isinstance(d, dict) and not d.get("error") and d.get("id") else None
+
+
+def propose_lesson(bot: Any, tid: str, text: str) -> None:
+    """Hand a recorded lesson to ContextOS in the background. Does nothing when off, without text, or without a known repo checkout.
+    Never raises, never blocks."""
+    if not propose_enabled() or not (text or "").strip():
+        return
+    try:
+        task = bot.store.get(tid)
+        repo = str(task["repo"] or "") if task is not None else ""
+        if not repo or not Path(repo).is_dir():
+            return
+        bot.spawn(_propose(bot, tid, repo, text))
+    except Exception as e:  # noqa: BLE001
+        log.warning("contextos lesson %s: %s", tid, type(e).__name__)
+
+
+async def _propose(bot: Any, tid: str, repo: str, text: str) -> None:
+    cfg = config.CONTEXTOS
+    try:
+        try:
+            rc, out, err = await run_cli(cfg.binary, lesson_args(repo, tid), cwd=repo, timeout=cfg.timeout_seconds, stdin=cap_text(text))
+        except FileNotFoundError:
+            raise RuntimeError(f"{cfg.binary!r} was not found") from None
+        except asyncio.TimeoutError:
+            raise RuntimeError(f"timed out after {cfg.timeout_seconds}s") from None
+        if rc != 0:
+            raise RuntimeError(f"exit {rc}: {short((err or out).strip().splitlines()[-1] if (err or out).strip() else 'no output', 120)}")
+        d = parse_remember(out)
+        if d is None:
+            raise RuntimeError("its output was not a remember result")
+        if d.get("existing"):
+            log.info("contextos lesson %s: already known (%s)", tid, d.get("disposition") or "existing")
+        else:
+            log.info("contextos lesson %s: proposed %s", tid, str(d["id"])[:12])
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        why = str(e) if isinstance(e, RuntimeError) else type(e).__name__
+        log.warning("contextos lesson %s failed: %s", tid, why)
+        try:
+            bot.store.add_event(tid, "note", f"contextos lesson not proposed: {short(why, 120)}")
+            key = f"contextos:lesson-told:{tid}"
+            if not bot.store.kv_get(key):                           # at most one notice per task
+                bot.store.kv_set(key, "1")
+                await bot.say(tid, f"ℹ️ I couldn't propose a lesson to ContextOS ({short(why, 160)}). The local notes are unaffected.", kind="status")
+        except Exception as e2:  # noqa: BLE001
+            log.warning("contextos lesson %s: notice failed: %s", tid, type(e2).__name__)
