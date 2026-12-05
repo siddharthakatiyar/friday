@@ -310,7 +310,7 @@ class Portal:
         row = self.bot.store.resolve(raw)
         return row["id"] if row else None
 
-    ACTIONS = ("start", "stop", "done", "reopen", "skip", "handoff", "pause", "unpause")
+    ACTIONS = ("start", "stop", "done", "reopen", "skip", "handoff", "unreview", "pause", "unpause")
 
     async def act(self, data: dict) -> dict:
         """Dashboard buttons. start = queue or resume work; stop = interrupt the running turn; done / reopen / skip change the task's
@@ -344,6 +344,11 @@ class Portal:
         if action == "handoff":
             r = bot.start_handoff(tid)
             return {"ok": r == "started", "message": "hand-off started: the result comes in the chat" if r == "started" else r}
+        if action == "unreview":
+            if running:
+                return {"ok": False, "message": f"{tid} is running: stop it first"}
+            why = await bot.unreview_task(tid)
+            return {"ok": not why, "message": f"{tid} moved back to in progress" if not why else why}
         if action == "start":
             if running:
                 return {"ok": False, "message": f"{tid} is already {row['status']}"}

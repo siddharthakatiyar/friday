@@ -619,7 +619,7 @@ The old dashboard at `/`, the Jira page `/jira` and the trace page `/trace`, wit
 
 The portal has no token or signing key: the web UI has no login (7.1b). (`state/portal.token`, `load_token`, session tokens and the `web_tickets` table were removed with it; an old file is ignored.) The chat `/trace` command links to `Portal.task_url(tid)` = `http://127.0.0.1:<port>/ui/#/task/<id>`, with nothing secret in it.
 
-`Portal.act` semantics: `pause|unpause` act on the whole bot; `stop` interrupts a running task; `done` -> `done_task` (refuses while running); `reopen` -> `reopen_task` (done/skipped -> `pr_open` if it has PRs else `review`); `skip` refused while running; `handoff` -> `start_handoff`; `start` -> `enqueue` (untouched `triaged`) or `resume_task`, refused while running or for done/skipped.
+`Portal.act` semantics: `pause|unpause` act on the whole bot; `stop` interrupts a running task; `done` -> `done_task` (refuses while running); `reopen` -> `reopen_task` (done/skipped -> `pr_open` if it has PRs else `review`); `skip` refused while running; `handoff` -> `start_handoff`; `unreview` -> `unreview_task` (a `pr_open`/handed-off task back to `review`, its hand-off state cleared; refuses while running or settled — a later PR merge still closes it, since `review` is in `PR_CLOSE_STATUSES`); `start` -> `enqueue` (untouched `triaged`) or `resume_task`, refused while running or for done/skipped.
 
 ### 7.1b Browser UI routes (`friday/web/webui.py`)
 

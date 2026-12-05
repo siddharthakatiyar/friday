@@ -18,9 +18,10 @@ type Item =
   | { key: string; t: number; type: "bot"; id: number; text: string; attach?: string; buttons: [string, string][][] | null }
   | { key: string; t: number; type: "trace"; ev: TraceEvent };
 
-const ACTION: Record<string, { label: string; tone?: string; confirm?: string; icon?: "play" | "stop" | "check" | "refresh" }> = {
+const ACTION: Record<string, { label: string; tone?: string; confirm?: string; icon?: "play" | "stop" | "check" | "refresh" | "back" }> = {
   start: { label: "Start", tone: "pri", icon: "play" }, stop: { label: "Stop", tone: "danger", icon: "stop" }, done: { label: "Mark done", confirm: "Mark this task done?", icon: "check" },
   skip: { label: "Skip", confirm: "Skip this task?" }, reopen: { label: "Reopen", icon: "refresh" }, handoff: { label: "Hand off for review", tone: "pri" },
+  unreview: { label: "Back to in progress", icon: "back" },
 };
 
 const prNum = (u: string): string => /\/pull\/(\d+)/.exec(u)?.[1] ?? "";

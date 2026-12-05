@@ -45,4 +45,16 @@ describe("what is on her desk", () => {
     expect(deskOf(state([t({ id: "ABC-9", status: "error", needs: true })])).calls[0]).toMatchObject({ task: "ABC-9", kind: "error" });
     expect(deskOf(null)).toEqual({ calls: [], running: [], review: [] });
   });
+  it("lists only PR-open and handed-off tasks as out for review, not ones moved back to in progress", () => {
+    const d = deskOf(state([
+      t({ id: "A-1", status: "pr_open", prs: 1 }),
+      t({ id: "A-2", status: "review", prs: 1 }),                               // moved back to in progress
+      t({ id: "A-3", status: "review", prs: 1, handed_off: true }),             // still handed off
+      t({ id: "A-4", status: "done", prs: 1, handed_off: true }),               // settled, even though its hand-off record lingers
+      t({ id: "A-5", status: "pr_open", prs: 1, needs: true }),                 // waits on the owner: "Needs you" only
+    ]));
+    expect(d.review.map((r) => r.task)).toEqual(["A-1", "A-3"]);
+    expect(d.calls.map((c) => c.task)).toContain("A-5");
+    expect(d.review.find((r) => r.task === "A-3")?.handedOff).toBe(true);
+  });
 });

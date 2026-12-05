@@ -19,7 +19,11 @@ export function deskOf(state: State | null): Desk {
   // a task that waits on the owner without a pending card (a triaged question, an error) still belongs on the desk
   for (const t of state.tasks) if (groupOf(t) === "needs" && !calls.some((c) => c.task === t.id)) calls.push({ task: t.id, title: t.title || t.id, kind: t.status === "error" ? "error" : "question", text: "" });
   const running = state.tasks.filter((t: Task) => t.running && groupOf(t) !== "settled").map((t) => ({ task: t.id, title: t.title || t.id, percent: t.percent, repo: t.repo, branch: t.branch }));
-  const review = state.tasks.filter((t) => t.prs > 0 && !t.running && groupOf(t) !== "needs" && !["done", "skipped"].includes(t.status)).map((t) => ({ task: t.id, title: t.title || t.id, prs: t.prs, handedOff: t.handed_off }));
+  // "Out for review" = a PR open (pr_open) or a hand-off the bot is watching for comments. A task moved back to in progress is
+  // status `review` with handed_off cleared, so it leaves this rail (and groupOf puts it under "In progress"). A settled
+  // (done/skipped) task never shows here even if its hand-off record still says handed off, and one that waits on the owner (a
+  // question or a card such as "CI failed, want me to fix it?") shows under "Needs you" only.
+  const review = state.tasks.filter((t) => !t.running && groupOf(t) !== "needs" && !["done", "skipped"].includes(t.status) && (t.status === "pr_open" || t.handed_off)).map((t) => ({ task: t.id, title: t.title || t.id, prs: t.prs, handedOff: t.handed_off }));
   return { calls, running, review };
 }
 
