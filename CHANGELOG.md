@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (SOC 2 controls, [docs/SECURITY_CONTROLS.md](docs/SECURITY_CONTROLS.md))
+
+- Outbound redaction. `claudetrace.redact` now also covers Slack `xox*`/`xapp-` tokens and webhook URLs, AWS/Google keys, `Authorization: Bearer|Basic`,
+  `user:password@` URLs, private-key blocks and `password=`/`secret=`/`token=`/`api_key=` assignments including .env-style names (`DB_PASSWORD=...`).
+  `chat.registry.build` wraps every adapter (any registered one, so also `web`) in `chat.guard.Guarded`, which redacts send, send_ids, edit and captions;
+  `handoff.slack_call` redacts every Slack payload that publishes text (hand-off posts, channel and thread replies, assistant status, upload captions),
+  `slackio.respond` and `jira.add_comment` redact too.
+- `send_photo` / `send_file` only read from the outbox (`security.outbox_dir`, default `state/outbox`) or the bot's inbox. The path is resolved (symlinks,
+  `..`) before the check; a refused path is logged, audited and reported to the owner. The tool descriptions and the work prompts tell the model to copy
+  the file into the outbox first. **`workspace.allowed_paths` no longer widens what can be sent**, and the temp dir, `/tmp` and the workspace are no longer send roots.
+- Audit log `state/audit.jsonl` (0600, append-only apart from retention): every outbound message (adapter, destination, length, hash of the redacted text,
+  whether redaction changed it; the text only with `security.audit_keep_text`), every file sent or refused, and every state-changing action with who triggered it
+  (owner, model, schedule, system) and the task id. `security.audit_retention_days` (default 90), pruned at startup and daily. `GET /api/audit` (bearer token) and `/audit [n]`.
+- File permissions: `state/` is created 0700; the database (and its `-wal`/`-shm`), `portal.token`, the audit log, the inbox and the outbox are 0600 files in 0700
+  directories, and `friday/harden.py` tightens anything looser at startup (only under the state dir) and logs what it changed.
+- `docs/slack-app-manifest.yml`: removed the scopes for features that are not built (`users:read.email`, `usergroups:read`, `mpim:history`, `mpim:read`,
+  `dnd:read`, `canvases:write`, `lists:write`, `pins:write`) and documented why each remaining scope is needed. `chat:write.customize` stays: the hand-off post
+  sets a per-task display name (`chat.custom_name`). Reinstall the app to drop the removed scopes.
+- Follow-ups: `orchid._EVENT_ID` / `_https` use `fullmatch` (a trailing newline is rejected); the Orchid bridge looks a gate up by its truncated key before
+  the `GATES_MAX` check; `Teammate._deliver` settles a chat-destined entry only when every part was sent (`part_count` on the adapters); the Slack bot-name
+  matcher also recognises "stop following, friday" in a thread where others have spoken.
+
 ### Fixed
 
 - Files other than images (a PDF in a Slack DM, a Telegram document) are no longer silently dropped. `SlackChat.feed_message` passes them on as a `document`

@@ -1,0 +1,118 @@
+"""One choke point for everything the bot says or sends to a chat: `registry.build` wraps every adapter in `Guarded`.
+
+  - text (send, send_ids, edit, captions) is passed through `claudetrace.redact` before the adapter sees it;
+  - send_photo / send_file only read files from the outbox or the bot's inbox (friday/outbox.py), whatever the caller passes;
+  - every message and file is written to the audit log (friday/audit.py): length + hash of the redacted text, never the text itself
+    unless `security.audit_keep_text` is on.
+
+Generic on purpose: it knows only the ChatAdapter interface, so any adapter (telegram, slack, web, ...) is covered without its own code.
+Attribute reads and everything else (typing, updates, download_file, ...) pass straight through."""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+from friday import audit, outbox
+from friday.claudetrace import redact
+
+log = logging.getLogger("workbot")
+
+
+class Guarded:
+    def __init__(self, inner: Any, name: str, bot: Any = None) -> None:
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_name", name)
+        object.__setattr__(self, "_bot", bot)
+
+    # transparent for everything not overridden below (reads and writes: bot code sets `tg.last_ok`-style fields)
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._inner, item)
+
+    def __setattr__(self, key: str, value: Any) -> None:
+        setattr(self._inner, key, value)
+
+    @property
+    def inner(self) -> Any:
+        return self._inner
+
+    # the rest of the ChatAdapter interface, explicit so `isinstance(x, ChatAdapter)` holds (a runtime Protocol check does not call __getattr__)
+    @property
+    def chat_id(self) -> int:
+        return self._inner.chat_id
+
+    @property
+    def last_ok(self) -> float:
+        return self._inner.last_ok
+
+    @last_ok.setter
+    def last_ok(self, value: float) -> None:
+        self._inner.last_ok = value
+
+    async def typing(self, *a: Any, **k: Any) -> Any:
+        return await self._inner.typing(*a, **k)
+
+    async def answer_callback(self, *a: Any, **k: Any) -> Any:
+        return await self._inner.answer_callback(*a, **k)
+
+    async def download_file(self, *a: Any, **k: Any) -> Any:
+        return await self._inner.download_file(*a, **k)
+
+    async def updates(self, *a: Any, **k: Any) -> Any:
+        return await self._inner.updates(*a, **k)
+
+    def _dest(self) -> str:
+        return str(getattr(self._inner, "chat_id", "") or "owner")
+
+    def _clean(self, text: str, what: str, task: str | None = None) -> str:
+        out = redact(text or "")
+        audit.message(self._name, self._dest(), text or "", out, task=task, what=what)
+        return out
+
+    def part_count(self, text: str) -> int:
+        """How many messages `send_ids(text)` will produce (1 when the adapter cannot say)."""
+        fn = getattr(self._inner, "part_count", None)
+        return int(fn(redact(text or ""))) if callable(fn) else 1
+
+    async def send_ids(self, text: str, buttons: Any = None) -> list[int]:
+        with audit.in_adapter():
+            return await self._inner.send_ids(self._clean(text, "send"), buttons)
+
+    async def send(self, text: str, buttons: Any = None) -> int | None:
+        with audit.in_adapter():
+            return await self._inner.send(self._clean(text, "send"), buttons)
+
+    async def edit(self, message_id: int, text: str) -> None:
+        with audit.in_adapter():
+            return await self._inner.edit(message_id, self._clean(text, "edit"))
+
+    def _file_ok(self, path: Path) -> Path | None:
+        extra = [Path(self._bot.inbox_dir)] if getattr(self._bot, "inbox_dir", None) else []
+        try:
+            return outbox.check(str(path), outbox.roots(extra))
+        except ValueError as e:
+            log.warning("file send refused (%s): %s", Path(str(path)).name[:80], e)
+            audit.file_refused(self._name, self._dest(), str(path), str(e))
+            return None
+
+    async def _file(self, method: str, path: Path, caption: str) -> int | None:
+        p = self._file_ok(path)
+        if p is None:
+            return None
+        cap = redact(caption or "")
+        with audit.in_adapter():
+            mid = await getattr(self._inner, method)(p, cap)
+        audit.file_sent(self._name, self._dest(), p, len(cap), ok=bool(mid))
+        if cap:
+            audit.message(self._name, self._dest(), caption, cap, what="caption")
+        return mid
+
+    async def send_photo(self, path: Path, caption: str = "") -> int | None:
+        return await self._file("send_photo", path, caption)
+
+    async def send_file(self, path: Path, caption: str = "") -> int | None:
+        return await self._file("send_file", path, caption)
+
+
+def wrap(adapter: Any, name: str, bot: Any = None) -> Any:
+    return adapter if isinstance(adapter, Guarded) else Guarded(adapter, name, bot)

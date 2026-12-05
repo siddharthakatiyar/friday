@@ -68,8 +68,12 @@ from claude_agent_sdk import ResultMessage  # noqa: E402
 
 from friday import bot as botmod  # noqa: E402
 from friday import config  # noqa: E402
+config.AUDIT_PATH = _FIX / "audit.jsonl"      # never the checkout state/audit.jsonl
+config.OUTBOX_DIR = _FIX / "outbox"
 config.RESTORE_BRANCH = ""   # no test redeploys anything; the restore test switches it on with a fake deploy
 from friday import prs  # noqa: E402
+from friday import handoff as _handoff0  # noqa: E402
+_REAL_SLACK_CALL = _handoff0.slack_call      # earlier tests replace handoff.slack_call and never restore it
 from friday.db import Store  # noqa: E402
 from friday.digest import render_digest  # noqa: E402
 from friday.safety.gate import needs_gate  # noqa: E402
@@ -636,40 +640,46 @@ async def test_overnight_quit_rules():
 
 @test
 async def test_send_path_and_tools():
-    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory(dir=botmod.HOME) as inside:
-        png = Path(d) / "s.png"
-        png.write_bytes(b"\x89PNG" + b"0" * 100)
-        assert botmod.check_send_path(str(png)) == png.resolve()           # system temp dir
-        ok_inside = Path(inside) / "shot.png"
-        ok_inside.write_bytes(b"x")
-        assert botmod.check_send_path(str(ok_inside))                      # the bot checkout
-        for bad, why in ((str(Path.home() / ".ssh" / "id_rsa"), "outside/secret"), ("relative.png", "relative"),
-                         ("/etc/hosts", "outside roots"), (str(Path(botmod.HOME) / ".env"), ".env")):
+    with tempfile.TemporaryDirectory() as d:
+        outb = Path(d) / "outbox"
+        outb.mkdir()
+        orig_out = config.OUTBOX_DIR
+        config.OUTBOX_DIR = outb                                           # only the outbox (and the inbox) may be sent from
+        try:
+            png = outb / "s.png"
+            png.write_bytes(b"\x89PNG" + b"0" * 100)
+            assert botmod.check_send_path(str(png)) == png.resolve()
+            elsewhere = Path(d) / "elsewhere.png"                           # a temp dir is no longer a send root
+            elsewhere.write_bytes(b"x")
+            for bad, why in ((str(Path.home() / ".ssh" / "id_rsa"), "outside/secret"), ("relative.png", "relative"),
+                             ("/etc/hosts", "outside roots"), (str(Path(botmod.HOME) / ".env"), ".env"), (str(elsewhere), "outside the outbox")):
+                try:
+                    botmod.check_send_path(bad)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"should refuse {bad} ({why})")
+            big = outb / "big.png"
+            with big.open("wb") as f:
+                f.truncate(botmod.MAX_SEND_BYTES)
             try:
-                botmod.check_send_path(bad)
+                botmod.check_send_path(str(big))
+                raise AssertionError("10MB file accepted")
             except ValueError:
                 pass
-            else:
-                raise AssertionError(f"should refuse {bad} ({why})")
-        big = Path(d) / "big.png"
-        with big.open("wb") as f:
-            f.truncate(botmod.MAX_SEND_BYTES)
-        try:
-            botmod.check_send_path(str(big))
-            raise AssertionError("10MB file accepted")
-        except ValueError:
-            pass
-        # the tool body (send_media) via a fake telegram
-        b = new_bot(Path(d))
-        b.store.create_task("ABC-5", "jira", "five", status="working")
-        r = await b.send_media({"path": str(png), "caption": "login page"}, True, "ABC-5")
-        assert r["content"][0]["text"] == "sent" and "PHOTO s.png login page — ABC-5" in b.tg.last()
-        assert b.store.msg_task(b.tg.sent[-1][0]) == ("ABC-5", "photo")
-        r = await b.send_media({"path": str(Path(d) / "x.txt")}, False, "ABC-5")
-        assert r.get("is_error")
-        (Path(d) / "x.txt").write_text("hi")
-        assert (await b.send_media({"path": str(Path(d) / "x.txt")}, True, "ABC-5")).get("is_error")  # not an image
-        assert (await b.send_media({"path": str(Path(d) / "x.txt")}, False, "ABC-5"))["content"][0]["text"] == "sent"
+            # the tool body (send_media) via a fake telegram
+            b = new_bot(Path(d))
+            b.store.create_task("ABC-5", "jira", "five", status="working")
+            r = await b.send_media({"path": str(png), "caption": "login page"}, True, "ABC-5")
+            assert r["content"][0]["text"] == "sent" and "PHOTO s.png login page — ABC-5" in b.tg.last()
+            assert b.store.msg_task(b.tg.sent[-1][0]) == ("ABC-5", "photo")
+            r = await b.send_media({"path": str(outb / "x.txt")}, False, "ABC-5")
+            assert r.get("is_error")
+            (outb / "x.txt").write_text("hi")
+            assert (await b.send_media({"path": str(outb / "x.txt")}, True, "ABC-5")).get("is_error")  # not an image
+            assert (await b.send_media({"path": str(outb / "x.txt")}, False, "ABC-5"))["content"][0]["text"] == "sent"
+        finally:
+            config.OUTBOX_DIR = orig_out
 
 
 @test
@@ -6175,7 +6185,7 @@ async def test_chat_adapter_selection_through_the_registry():
     holder = types.SimpleNamespace(store=None, slackio=None)
     tg = chat_registry.build("telegram", holder)
     sl = chat_registry.build("slack", holder)
-    assert type(tg).__name__ == "Telegram" and type(sl).__name__ == "SlackChat"
+    assert type(tg).__name__ == "Guarded" and type(tg.inner).__name__ == "Telegram" and type(sl.inner).__name__ == "SlackChat"   # every adapter is wrapped
     assert isinstance(tg, ChatAdapter) and isinstance(sl, ChatAdapter)
     assert tg.chat_id == config.CHAT_ID
     try:
@@ -6189,7 +6199,7 @@ async def test_chat_adapter_selection_through_the_registry():
     sys.modules["fake_chat_plugin"] = plugin
     chat_registry.register("fakechat", "fake_chat_plugin:make")
     try:
-        assert chat_registry.build("fakechat", holder) is _FAKECHAT
+        assert chat_registry.build("fakechat", holder).inner is _FAKECHAT
         assert _load('[chat]\nadapter = "fakechat"\n').chat.adapter == "fakechat"
     finally:
         chat_registry._ADAPTERS.pop("fakechat")
@@ -6226,12 +6236,16 @@ async def test_allowed_repos_and_paths_from_policy():
             config.ALLOWED_REPOS = frozenset()                            # empty = today's behaviour: any repo
             assert "approved" in await b.propose_plan(b.make_session("T-A3"), ["gamma"], "x")
             try:
-                botmod.check_send_path("/etc/hosts")                      # outside every default root
+                botmod.check_send_path("/etc/hosts")                      # outside the outbox
                 raise AssertionError("/etc/hosts must be refused by default")
             except ValueError as e:
-                assert "path must be under" in str(e)
-            config.ALLOWED_PATHS = (Path("/etc"),)                        # workspace.allowed_paths adds a root
-            assert botmod.check_send_path("/etc/hosts") == Path("/etc/hosts").resolve()
+                assert "outbox" in str(e)
+            config.ALLOWED_PATHS = (Path("/etc"),)                        # workspace.allowed_paths no longer widens what can be sent
+            try:
+                botmod.check_send_path("/etc/hosts")
+                raise AssertionError("allowed_paths must not widen the outbox")
+            except ValueError:
+                pass
         finally:
             config.ALLOWED_REPOS, config.ALLOWED_PATHS = orig_repos, orig_paths
 
@@ -10037,6 +10051,406 @@ async def test_orchid_bridge_a_crash_right_after_the_jira_write_does_not_comment
                 assert fj.moves == [(OTID, "In Progress")] and not b.store.kv_json("orchid:bridge:outbox")
         finally:
             fake.stop()
+
+
+# ───────────────────────── SOC 2 controls: redaction, outbox, audit log, permissions ─────────────────────────
+from friday import audit as _audit  # noqa: E402
+from friday import harden as _harden  # noqa: E402
+from friday.chat import guard as _guard  # noqa: E402
+
+_GH = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4"
+_XOX = "xo" + "xb-1234567890-abcdefghijklmnop"       # split so secret scanners do not flag the fixture
+_AWS = "AKIA" + "ABCDEFGHIJKLMNOP"
+_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk12345"
+_DIRTY = (f"gh {_GH} slack {_XOX} aws {_AWS} jwt {_JWT}\nAuthorization: Bearer abcdef0123456789abcdef\nDB_PASSWORD=hunter2hunter2\n"
+          "export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG\n-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----\npassword: s3cretvalue")
+_LEAKS = (_GH, _XOX, _AWS, _JWT, "abcdef0123456789abcdef", "hunter2hunter2", "wJalrXUtnFEMI", "MIIabc", "s3cretvalue")
+
+
+def _assert_clean(text: str) -> None:
+    for leak in _LEAKS:
+        assert leak not in text, (leak, text)
+
+
+class _Audited:
+    """Point the audit log at a temp file for one test (never the checkout's state/)."""
+    def __init__(self, d, keep_text=False):
+        self.p, self.keep = Path(d) / "audit.jsonl", keep_text
+
+    def __enter__(self):
+        self.old = (config.AUDIT_PATH, config.AUDIT_KEEP_TEXT)
+        config.AUDIT_PATH, config.AUDIT_KEEP_TEXT = self.p, self.keep
+        return self
+
+    def __exit__(self, *a):
+        config.AUDIT_PATH, config.AUDIT_KEEP_TEXT = self.old
+
+
+class _RecAdapter:
+    """A chat adapter that records exactly what the wrapper hands it."""
+    chat_id = 7
+    last_ok = 0.0
+
+    def __init__(self, bot=None):
+        self.out = []
+
+    async def send_ids(self, text, buttons=None):
+        self.out.append(("send_ids", text))
+        return [1]
+
+    async def send(self, text, buttons=None):
+        self.out.append(("send", text))
+        return 2
+
+    async def send_photo(self, path, caption=""):
+        self.out.append(("photo", caption, path.name))
+        return 3
+
+    async def send_file(self, path, caption=""):
+        self.out.append(("file", caption, path.name))
+        return 4
+
+    async def edit(self, message_id, text):
+        self.out.append(("edit", text))
+
+    async def typing(self): pass
+    async def answer_callback(self, *a, **k): pass
+    async def download_file(self, *a, **k): return None
+    async def updates(self, *a, **k): return []
+
+
+class _FakeHttp:
+    """httpx.AsyncClient stand-in: records the JSON of every Slack call / response_url post."""
+    posts: list = []
+
+    def __init__(self, *a, **k): pass
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): return False
+
+    async def post(self, url, headers=None, json=None, **k):
+        _FakeHttp.posts.append((url, json))
+        return types.SimpleNamespace(json=lambda: {"ok": True, "ts": "1.2", "channel": "C1"}, status_code=200)
+
+    async def get(self, url, headers=None, params=None, **k):
+        _FakeHttp.posts.append((url, params))
+        return types.SimpleNamespace(json=lambda: {"ok": True}, status_code=200)
+
+
+@test
+def test_redaction_covers_the_common_secret_formats_and_keeps_plain_text():
+    from friday.claudetrace import redact
+    out = redact(_DIRTY)
+    _assert_clean(out)
+    assert out.count("[redacted]") >= 8
+    for plain in ("PR https://github.com/o/r/pull/12 is ready, 3 tests passed", "the token count is 5", "see ABC-123 and state/outbox/shot.png"):
+        assert redact(plain) == plain, plain
+    assert redact(redact(_DIRTY)) == out                                   # idempotent: the wrapper and slack_call may both run
+    assert "Authorization: [redacted]" in redact("Authorization: Bearer abcdef0123456789abcdef")
+    assert redact("DB_PASSWORD=hunter2hunter2") == "DB_PASSWORD=[redacted]" and redact('{"api_key": "abcdefgh12"}') == '{"api_key": "[redacted]"}'
+
+
+@test
+async def test_every_chat_adapter_is_wrapped_and_all_outbound_text_is_redacted():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        outb = Path(d) / "outbox"
+        outb.mkdir()
+        shot = outb / "shot.png"
+        shot.write_bytes(b"\x89PNG")
+        plugin = types.ModuleType("fake_rec_plugin")
+        plugin.make = lambda bot: _RecAdapter(bot)
+        sys.modules["fake_rec_plugin"] = plugin
+        chat_registry.register("recchat", "fake_rec_plugin:make")             # any adapter, also one registered later (the web adapter)
+        old = config.OUTBOX_DIR
+        config.OUTBOX_DIR = outb
+        try:
+            tg = chat_registry.build("recchat", types.SimpleNamespace(inbox_dir=Path(d) / "inbox"))
+            assert type(tg).__name__ == "Guarded" and _guard.wrap(tg, "x") is tg
+            await tg.send(_DIRTY)
+            await tg.send_ids(_DIRTY, [[("ok", "x")]])
+            await tg.edit(5, _DIRTY)
+            await tg.send_photo(shot, _DIRTY)
+            await tg.send_file(shot, _DIRTY)
+            kinds = [o[0] for o in tg.inner.out]
+            assert kinds == ["send", "send_ids", "edit", "photo", "file"], kinds
+            for o in tg.inner.out:
+                _assert_clean(" ".join(str(x) for x in o))
+            assert tg.chat_id == 7 and tg.inner.out[0][1].startswith("gh [redacted]")
+            tg.last_ok = 5.0
+            assert tg.inner.last_ok == 5.0 and isinstance(tg, ChatAdapter)
+        finally:
+            config.OUTBOX_DIR = old
+            chat_registry._ADAPTERS.pop("recchat")
+            sys.modules.pop("fake_rec_plugin", None)
+
+
+@test
+async def test_slack_posts_that_bypass_the_adapter_are_redacted_and_audited():
+    from friday import handoff
+    from friday.chat import slackio
+    from friday.chat.slackchat import SlackChat
+    import httpx
+    with tempfile.TemporaryDirectory() as d, _Audited(d) as au:
+        b = sio_bot(d)
+        _FakeHttp.posts = []
+        with patched((httpx, "AsyncClient", _FakeHttp), (config, "SLACK_BOT_TOKEN", "test-bot-token"), (handoff, "slack_call", _REAL_SLACK_CALL)):
+            assert await b.slackio.post("C1", _DIRTY, "9.9")                                  # channel / thread reply
+            await handoff.slack_call("chat.update", {"channel": "C1", "ts": "1.1", "text": _DIRTY,
+                                                     "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": _DIRTY}}]}, post=True)
+            await handoff.slack_call("chat.postMessage", {"channel": "C1", "text": _DIRTY}, post=True)    # hand-off style direct post
+            await handoff.slack_call("files.completeUploadExternal", {"files": [{"id": "F1", "title": "t"}], "channel_id": "C1",
+                                                                      "initial_comment": _DIRTY}, post=True)
+            await b.slackio.respond(slackio.HOOKS + "T/B/x", _DIRTY)                             # slash-command response
+            chat = SlackChat(b)
+            chat._dm = "D1"
+            await chat.edit(100 * 1_000_000, _DIRTY)                                           # the adapter edit path too
+            await handoff.slack_call("conversations.history", {"channel": "C1", "latest": "token=untouchedvalue1"})
+        sent = [(u, j) for u, j in _FakeHttp.posts]
+        assert len(sent) >= 7
+        for url, payload in sent:
+            if "conversations.history" in url:
+                assert payload["latest"] == "token=untouchedvalue1"                              # reads are not rewritten
+                continue
+            _assert_clean(json.dumps(payload))
+        assert any(j and "[redacted]" in json.dumps(j) for _, j in sent)
+        recs = _audit.read(50, "message")                                                        # the direct calls are audited (adapter calls by the wrapper)
+        assert [r["what"] for r in recs][:3] == ["chat.postMessage", "chat.update", "chat.postMessage"] and all(r["redacted"] for r in recs[:3])
+
+
+def work_rules_text():
+    from friday.prompts import work_rules
+    return work_rules().replace(str(config.OUTBOX_DIR), "outbox")
+
+
+@test
+async def test_files_outside_the_outbox_are_refused_traversal_and_symlinks_included():
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        outb = Path(d) / "outbox"
+        outb.mkdir()
+        secret = Path(d) / "secret-notes.txt"
+        secret.write_text("private")
+        good = outb / "ok.txt"
+        good.write_text("hello")
+        (outb / "link.txt").symlink_to(secret)                                               # a link inside the outbox pointing out
+        dirty_name = f"{d}/outbox/../secret-notes.txt"                                       # traversal out of the outbox
+        old = config.OUTBOX_DIR
+        config.OUTBOX_DIR = outb
+        try:
+            b = new_bot(Path(d))
+            b.tg = _guard.wrap(_RecAdapter(), "rec", b)
+            b.store.create_task("ABC-5", "jira", "five", status="working")
+            for bad in (dirty_name, str(outb / "link.txt"), str(secret), "/etc/hosts", "outbox/ok.txt"):
+                r = await b.send_media({"path": bad}, False, "ABC-5")
+                assert r.get("is_error") and "not sent" in r["content"][0]["text"], bad
+            assert not [o for o in b.tg.inner.out if o[0] == "file"]
+            assert any("refused to send a file" in o[1] for o in b.tg.inner.out if o[0] == "send")      # the owner is told
+            refused = _audit.read(50, "file_refused")
+            assert len(refused) == 5 and all(r["name"] for r in refused)
+            assert "private" not in json.dumps(refused)
+            ok = await b.send_media({"path": str(good)}, False, "ABC-5")
+            assert ok["content"][0]["text"] == "sent" and [o for o in b.tg.inner.out if o[0] == "file"][0][2] == "ok.txt"
+            # the adapter wrapper refuses on its own too, whoever calls it
+            assert await b.tg.send_file(secret, "x") is None and await b.tg.send_file(outb / "link.txt", "x") is None
+            sent = _audit.read(50, "file")
+            assert len(sent) == 1 and sent[0]["name"] == "ok.txt" and sent[0]["size"] == 5 and len(sent[0]["sha256"]) == 64
+        finally:
+            config.OUTBOX_DIR = old
+        assert "outbox" in work_rules_text() and "send_photo" in work_rules_text()
+
+
+@test
+async def test_audit_log_records_messages_without_text_files_and_actions_with_who_and_task():
+    with tempfile.TemporaryDirectory() as d, _Audited(d) as au:
+        b = new_bot(Path(d))
+        b.tg = _guard.wrap(_RecAdapter(), "rec", b)
+        await b.tg.send(_DIRTY)
+        await b.tg.send("plain words")
+        recs = _audit.read(10, "message")
+        assert [r["redacted"] for r in recs] == [True, False] and recs[0]["adapter"] == "rec" and recs[0]["dest"] == "7"
+        red = __import__("friday.claudetrace", fromlist=["redact"]).redact(_DIRTY)
+        assert recs[0]["length"] == len(red) and recs[0]["sha256"] == _audit.sha(red) and "text" not in recs[0]
+        assert _DIRTY not in au.p.read_text() and "hunter2" not in au.p.read_text()
+        assert au.p.stat().st_mode & 0o777 == 0o600
+        config.AUDIT_KEEP_TEXT = True                                                         # the flag keeps the *redacted* text only
+        await b.tg.send(_DIRTY)
+        kept = _audit.read(1, "message")[0]
+        assert kept["text"] == red
+        config.AUDIT_KEEP_TEXT = False
+        # state-changing actions: who and which task
+        b.store.create_task("ABC-5", "jira", "five", status="review")
+        b.store.create_task("ABC-6", "jira", "six", status="review")
+        await b.on_message({"text": "/skip ABC-6"})                                           # the owner
+        with _audit.as_actor("model"):
+            assert b.claim_deploy("dev1:alice", "ABC-5").startswith("ok")
+            await b.release_own("ABC-5", "dev1:alice")
+        _audit.set_actor("schedule")
+        b.enqueue_turn("ABC-5", "work", "go", 0)
+        t = b.turns[-1]
+        assert t.by == "schedule"
+        b.turns.remove(t)
+        fut = asyncio.ensure_future(b.approve("gh pr merge", "merge #1", "ABC-5"))
+        await asyncio.sleep(0.05)
+        cid = next(iter(b.pending))
+        await b.resolve_card(cid, True)
+        assert await fut is True
+        acts = [(r["what"], r.get("task"), r["actor"]) for r in _audit.read(100, "action")]
+        for want in (("command", None, "owner"), ("task_skip", "ABC-6", "owner"), ("deploy_claim", "ABC-5", "model"),
+                     ("deploy_release", "ABC-5", "model"), ("task_queued", "ABC-5", "schedule"),
+                     ("approval_requested", "ABC-5", "schedule"), ("approval_decision", "ABC-5", "owner")):
+            assert want in acts, (want, acts)
+        rendered = _audit.render(_audit.read(100))
+        assert "task_skip ABC-6 by owner" in rendered and "REDACTED" in rendered
+        await b.on_message({"text": "/audit 3"})
+        assert b.tg.inner.out[-1][0] == "send" and b.tg.inner.out[-1][1].startswith("🧾 Audit log")
+
+
+@test
+def test_audit_retention_prunes_old_records_and_keeps_the_file_private():
+    with tempfile.TemporaryDirectory() as d, _Audited(d) as au:
+        now = dt.datetime(2026, 12, 5, 12, 0, tzinfo=dt.timezone.utc)
+        rows = [{"ts": (now - dt.timedelta(days=n)).isoformat(timespec="seconds"), "kind": "action", "what": f"old{n}", "actor": "system"}
+                for n in (200, 91, 90, 89, 1)]
+        au.p.write_text("".join(json.dumps(r) + "\n" for r in rows) + "not json\n")
+        os.chmod(au.p, 0o644)
+        assert config.AUDIT_RETENTION_DAYS == 90                                              # the default
+        assert _audit.prune(now=now) == 2
+        left = [r["what"] for r in _audit.read(10)]
+        assert left == ["old90", "old89", "old1"], left
+        assert au.p.stat().st_mode & 0o777 == 0o600 and _audit.prune(now=now) == 0
+        _audit.write("action", what="fresh", actor="owner")
+        assert _audit.read(1)[0]["what"] == "fresh"
+        assert _audit.prune(days=0, now=now + dt.timedelta(days=1)) >= 4                      # a shorter retention drops more
+    from friday.settings import load_settings  # noqa: F401
+    assert _load('[security]\naudit_retention_days = 30\naudit_keep_text = true\noutbox_dir = "~/out"\n').security.audit_retention_days == 30
+
+
+@test
+async def test_audit_api_needs_the_bearer_token_and_filters():
+    from friday.web import portal
+    with tempfile.TemporaryDirectory() as d, _Audited(d):
+        b = new_bot(Path(d))
+        _audit.write("action", what="task_skip", task="ABC-1", actor="owner")
+        _audit.message("rec", 7, "hi", "hi")
+        p = portal.Portal(b, port=0, token_path=Path(d) / "portal.token")
+        await p.start()
+        try:
+            tok = (Path(d) / "portal.token").read_text().strip()
+            assert (await http(p.port, "GET", "/api/audit"))[0] == 401
+            assert (await http(p.port, "GET", "/api/audit", token="x" * 64))[0] == 401
+            assert (await http(p.port, "GET", "/api/audit", token=p.trace_token()))[0] == 401          # the read-only trace key is not enough
+            code, body = await http(p.port, "GET", "/api/audit?n=10", token=tok)
+            recs = json.loads(body)["records"]
+            assert code == 200 and [r["kind"] for r in recs] == ["action", "message"]
+            recs = json.loads((await http(p.port, "GET", "/api/audit?kind=action", token=tok))[1])["records"]
+            assert len(recs) == 1 and recs[0]["what"] == "task_skip"
+            assert (await http(p.port, "GET", "/api/audit?n=x", token=tok))[0] == 400
+            assert (await http(p.port, "POST", "/api/audit", {}, token=tok))[0] == 405
+        finally:
+            await p.stop()
+
+
+@test
+async def test_permissions_are_tightened_in_the_state_dir_only_and_new_files_start_private():
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as outside:
+        root = Path(d).resolve() / "state"
+        (root / "tmp" / "inbox").mkdir(parents=True)
+        (root / "outbox").mkdir()
+        stranger = Path(outside) / "stranger.txt"
+        stranger.write_text("not ours")
+        os.chmod(stranger, 0o644)
+        files = [root / n for n in ("workbot.db", "workbot.db-wal", "workbot.db-shm", "portal.token", "audit.jsonl")]
+        files += [root / "tmp" / "inbox" / "img.png", root / "outbox" / "shot.png"]
+        for f in files:
+            f.write_text("x")
+            os.chmod(f, 0o644)
+        (root / "outbox" / "escape").symlink_to(stranger)                                   # a link must never be followed out of the state dir
+        for dd in (root, root / "tmp", root / "tmp" / "inbox", root / "outbox"):
+            os.chmod(dd, 0o755)
+        old = config.OUTBOX_DIR
+        config.OUTBOX_DIR = root / "outbox"
+        try:
+            fixed = _harden.tighten(root)
+            assert len(fixed) >= 10, fixed
+            for f in files:
+                assert f.stat().st_mode & 0o777 == 0o600, f
+            for dd in (root, root / "tmp", root / "tmp" / "inbox", root / "outbox"):
+                assert dd.stat().st_mode & 0o777 == 0o700, dd
+            assert stranger.stat().st_mode & 0o777 == 0o644                                     # outside the state dir: untouched
+            assert _harden.tighten(root) == []                                                   # nothing left to fix
+            bin_ = root / "tmp" / "inbox2"
+            _harden.ensure_dir(bin_, root)
+            assert bin_.stat().st_mode & 0o777 == 0o700
+        finally:
+            config.OUTBOX_DIR = old
+        st = Store(root / "new.db")                                                             # a new database and its WAL / SHM files start 0600
+        st.kv_set("a", "b")
+        for suffix in ("", "-wal", "-shm"):
+            f = Path(str(root / "new.db") + suffix)
+            if f.exists():
+                assert f.stat().st_mode & 0o777 == 0o600, f
+        st.close()
+        from friday.web import portal
+        tok = portal.load_token(root / "fresh.token")
+        assert (root / "fresh.token").stat().st_mode & 0o777 == 0o600 and len(tok) == 64
+
+
+@test
+def test_review_follow_ups_trailing_newline_gate_key_teammate_settle_and_stop_following():
+    # orchid: a trailing newline is rejected by both validators
+    from friday.executors import orchid as om
+    assert om._https("https://example.com/pr/1") and om._https("https://example.com/pr/1\n") is None
+    assert om._EVENT_ID.fullmatch("evt-1") and om._EVENT_ID.fullmatch("evt-1\n") is None
+    from friday.chat import slackio
+    # slack: "stop following, friday" counts as addressing the bot even where others have spoken
+    assert slackio.names_bot("ok stop following, friday") and slackio.names_bot("please stop, Friday.")
+    assert not slackio.names_bot("see you, friday") and not slackio.names_bot("friday standup moved")
+
+
+@orchid_test
+async def test_orchid_bridge_looks_a_gate_up_by_its_truncated_key_before_the_cap():
+    from friday.executors import orchid_bridge as ob
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, "ABC-7")
+        try:
+            with patch:
+                await orchid_handoff(b)
+                t = f"{OTID}-r1"
+                long_gate = "g" * 70
+                for i in range(ob.GATES_MAX - 1):
+                    fake.push("gate_result", t, {"gate": f"gate{i}", "status": "passed"})
+                fake.push("gate_result", t, {"gate": long_gate, "status": "not_run"})
+                await b.orchid.poll_once()
+                assert len(b.store.kv_json(f"orchid:view:{OTID}")["gates"]) == ob.GATES_MAX
+                fake.push("gate_result", t, {"gate": long_gate, "status": "failed"})
+                await b.orchid.poll_once()
+                gates = b.store.kv_json(f"orchid:view:{OTID}")["gates"]
+                assert gates["g" * 60] == "failed" and len(gates) == ob.GATES_MAX             # updated at the cap, not dropped
+        finally:
+            fake.stop()
+
+
+@test
+async def test_teammate_settles_a_chat_entry_only_when_every_part_was_sent():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        t = teammate.Teammate(b)
+        drops = []
+        t._pend_drop = lambda batch: drops.append(len(batch))
+
+        class Parts:
+            def __init__(self, n, sent):
+                self.n, self.sent = n, sent
+            def part_count(self, text): return self.n
+            async def send_ids(self, text, buttons=None): return list(range(self.sent))
+
+        batch = [{"text": "q"}]
+        b.tg = Parts(3, 2)                                                                      # 3 parts expected, 2 went out
+        assert await t._deliver("long reply", batch) is False and drops == []
+        b.tg = Parts(3, 3)
+        assert await t._deliver("long reply", batch) is True and drops == [1]
+        b.tg = Parts(1, 1)
+        assert await t._deliver("short", batch) is True and drops == [1, 1]
+        b.tg = FakeTG()                                                                         # an adapter without part_count: one part, as before
+        assert await t._deliver("x", batch) is True and drops == [1, 1, 1]
 
 
 if __name__ == "__main__":

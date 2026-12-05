@@ -112,8 +112,9 @@ class EventBridge:
         v.update(orchid_task=b["task_id"], revision=b["revision"], key=self.label(tid), state=b.get("state") or v.get("state") or "",
                  updated=ev.get("timestamp") or "")
         if typ == "gate_result" and isinstance(p.get("gate"), str):
-            if p["gate"] in v["gates"] or len(v["gates"]) < GATES_MAX:
-                v["gates"][_s(p["gate"], 60)] = _s(p.get("status", "?"), 20)
+            gate = _s(p["gate"], 60)                                   # the stored key is the truncated one: look that up
+            if gate in v["gates"] or len(v["gates"]) < GATES_MAX:
+                v["gates"][gate] = _s(p.get("status", "?"), 20)
         if up.cost_usd is not None and up.cost_usd > float(v.get("cost") or 0):
             v["cost"] = up.cost_usd
         if up.prs:

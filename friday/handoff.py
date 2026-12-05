@@ -12,7 +12,8 @@ from typing import Any
 
 import httpx
 
-from friday import config, jira, prs
+from friday import audit, config, jira, prs
+from friday.claudetrace import redact
 from friday.config import short
 
 log = logging.getLogger("workbot")
@@ -37,9 +38,30 @@ def missing_links(text: str, links: list[str]) -> list[str]:
 
 # ── Slack (bot token, httpx) ──
 
+_PUBLISHES = ("chat.post", "chat.update", "chat.schedule", "chat.meMessage", "assistant.", "views.", "files.completeUploadExternal")
+
+
+def scrub_params(obj: Any) -> Any:
+    """Every string in an outgoing Slack payload (text, blocks, captions, prompts) through `claudetrace.redact`."""
+    if isinstance(obj, str):
+        return redact(obj)
+    if isinstance(obj, list):
+        return [scrub_params(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: scrub_params(v) for k, v in obj.items()}
+    return obj
+
+
 async def slack_call(method: str, params: dict | None = None, *, post: bool = False) -> dict:
     """One Slack Web API call. Raises RuntimeError(slack error code) when ok=false; transport errors surface as
-    their type name only."""
+    their type name only. Anything that publishes text (chat.postMessage / chat.update / ..., upload captions) is redacted here, so
+    the posts that never pass through the chat adapter (hand-off, channel replies, mentions) are covered too, and audited."""
+    if params and method.startswith(_PUBLISHES):
+        clean = scrub_params(params)
+        if not audit.nested() and isinstance(params.get("text") or params.get("initial_comment"), str):
+            key = "text" if isinstance(params.get("text"), str) else "initial_comment"
+            audit.message("slack", params.get("channel") or params.get("channel_id") or "", params[key], clean[key], what=method)
+        params = clean
     hdr = {"Authorization": f"Bearer {config.SLACK_BOT_TOKEN}"}
     try:
         async with httpx.AsyncClient(timeout=20) as c:
@@ -420,6 +442,7 @@ async def step_ready(links: list[str]) -> tuple[str, str]:
                 already += 1
             else:
                 await prs.mark_ready(u)
+                audit.action("pr_ready", url=u)
                 readied.append(u)
         except Exception as e:  # noqa: BLE001
             log.warning("handoff ready: %s", type(e).__name__)

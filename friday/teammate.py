@@ -29,7 +29,7 @@ from claude_agent_sdk import (
 )
 
 from friday import attach as attach_mod
-from friday import config, layers
+from friday import audit, config, layers
 from friday import prs
 from friday.config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
 from friday.prompts import team_rules
@@ -676,6 +676,7 @@ def build_team_mcp(bot: Any):
     for name, (desc, schema, fn) in fns.items():
         def mk(name=name, desc=desc, schema=schema, fn=fn):
             async def run(args: dict) -> str:
+                audit.set_actor("model")                      # the teammate's tools act on the owner's behalf, but chosen by the model
                 try:
                     with bot.capture_output() as buf:
                         out = await fn(args or {})
@@ -899,11 +900,13 @@ class Teammate:
                 origin, text, sent_parts=batch[0].get("sent_parts", 0), on_post=posted if settle else None,
             )
         ids = await self._send_chat(text)
-        if settle and ids:
+        counter = getattr(self.bot.tg, "part_count", None)
+        complete = bool(ids) and len(ids) >= (int(counter(text)) if callable(counter) else 1)
+        if settle and complete:                              # a partly sent reply stays queued, so the retry sends it all again
             self._pend_drop(batch)
         for mid in ids:
             self.bot.store.map_msg(mid, TEAM_ID, "team")
-        return bool(ids)
+        return complete
 
     async def _clear_reactions(self, batch: list[dict], *, recover: bool = False) -> None:
         if sio := getattr(self.bot, "slackio", None):

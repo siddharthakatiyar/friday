@@ -66,6 +66,7 @@ except config.DevPolicyError as _e:
     sys.exit(f"workbot: refusing to start: {_e}")
 
 from friday import attach
+from friday import audit, harden, outbox
 from friday import contextos
 from friday import claudetrace as trace
 from friday import availability
@@ -109,17 +110,15 @@ REPORT_LEAD = {
     "error": "❌ I ran into an error", "interrupted": "⚠️ I got interrupted", "shipping": "🚀 Shipping", "working": "🚧 Still working",
 }
 TITLE_PHRASE = {"outward-facing action": "it acts as you outside this laptop (a post, a merge or a PR)"}
-SEND_ROOTS_EXTRA = ("/tmp",)
 OWNER = config.OWNER_NAME                                   # WORKBOT_OWNER_NAME ("the owner" when unset)
-SEND_ROOTS_TEXT = ", ".join([config.tilde(config.WORK_DIR), config.tilde(config.HOME), *map(config.tilde, config.ALLOWED_PATHS)]) + " or the temp dir"
+SEND_ROOTS_TEXT = config.tilde(config.OUTBOX_DIR)
 EX_TARGETS = ", ".join(targets.example_targets()) or "<env>:<component>"
 FRONT_PORTS = "/".join(str(p) for p in targets.FRONTENDS.values()) or "a configured frontend port"
-MAX_SEND_BYTES = 10 * 1024 * 1024
+MAX_SEND_BYTES = outbox.MAX_SEND_BYTES
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-DENY_SUFFIX = {".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3", ".env"}
-DENY_PARTS = {".ssh", ".aws", ".git", ".gnupg"}
 INBOX_DIR = STATE_DIR / "tmp" / "inbox"  # photos / images he sends (deleted after INBOX_KEEP_DAYS in morning housekeeping)
 INBOX_KEEP_DAYS = 7
+AUDITED_COMMANDS = {"/task", "/work", "/skip", "/done", "/stop", "/pause", "/resume", "/quit", "/release", "/overnight", "/route", "/attach", "/new", "/triage", "/live"}
 DOC_EXT_DENY = {".exe", ".dll", ".bat", ".cmd", ".com", ".scr", ".msi", ".app", ".dmg", ".pkg", ".jar", ".apk", ".so", ".dylib", ".sh", ".command"}
 _CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
@@ -214,22 +213,9 @@ def describe_tool(name: str, inp: dict) -> str:
 
 
 def check_send_path(path_str: str, roots: list[Path] | None = None) -> Path:
-    """Validate a file the agent wants to send to Telegram. Raises ValueError with a reason."""
-    if roots is None:
-        roots = [WORK_DIR, HOME, Path(tempfile.gettempdir()), *map(Path, SEND_ROOTS_EXTRA), *config.ALLOWED_PATHS]
-    p = Path(path_str).expanduser()
-    if not p.is_absolute():
-        raise ValueError("path must be absolute")
-    p = p.resolve()
-    if not p.is_file():
-        raise ValueError("not a file")
-    if not any(p == r.resolve() or r.resolve() in p.parents for r in roots):
-        raise ValueError(f"path must be under {SEND_ROOTS_TEXT}")
-    if p.name.startswith(".env") or p.suffix.lower() in DENY_SUFFIX or DENY_PARTS & set(p.parts):
-        raise ValueError("refusing to send secret-like or database files")
-    if p.stat().st_size >= MAX_SEND_BYTES:
-        raise ValueError("file must be < 10MB")
-    return p
+    """Validate a file the agent wants to send to the chat: only from the outbox or the bot's inbox (friday/outbox.py).
+    Raises ValueError with a reason."""
+    return outbox.check(path_str, roots if roots is not None else [config.OUTBOX_DIR, INBOX_DIR])
 
 
 @dataclass
@@ -241,6 +227,7 @@ class Turn:
     seq: int = 0
     not_before: float = 0.0     # epoch seconds: don't start before (rate-limit re-queue)
     queued_at: float = field(default_factory=time.time)
+    by: str = field(default_factory=audit.current_actor)     # who queued it (owner | model | schedule | system), for the audit log
 
 
 @dataclass
@@ -539,8 +526,9 @@ class Bot:
 
         @tool(
             "send_photo",
-            f"Send an image (png/jpg/gif/webp, < 10MB, from under {SEND_ROOTS_TEXT}) to "
-            f"{OWNER} on Telegram, e.g. a screenshot of a page you just deployed. Only dev data; no secrets.",
+            f"Send an image (png/jpg/gif/webp, < 10MB) to {OWNER} in the chat, e.g. a screenshot of a page you just deployed. "
+            f"The file MUST be inside the outbox {SEND_ROOTS_TEXT}: copy it there first (mkdir -p, cp), then pass that absolute path. "
+            "Anything outside it is refused. Only dev data; no secrets.",
             file_schema,
         )
         async def send_photo(args: dict) -> dict:
@@ -548,8 +536,8 @@ class Bot:
 
         @tool(
             "send_file",
-            f"Send a file (< 10MB, from under {SEND_ROOTS_TEXT}) to {OWNER} on "
-            "Telegram. Only dev data; never secrets or customer data.",
+            f"Send a file (< 10MB) to {OWNER} in the chat. The file MUST be inside the outbox {SEND_ROOTS_TEXT}: copy it there first "
+            "(mkdir -p, cp), then pass that absolute path. Anything outside it is refused. Only dev data; never secrets or customer data.",
             file_schema,
         )
         async def send_file(args: dict) -> dict:
@@ -564,6 +552,7 @@ class Bot:
             {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
         )
         async def claim_deploy(args: dict) -> dict:
+            audit.set_actor("model")
             return {"content": [{"type": "text", "text": bot.claim_deploy(args.get("target", ""), sess.tid)}]}
 
         @tool(
@@ -573,6 +562,7 @@ class Bot:
             {"type": "object", "properties": {"target": {"type": "string"}}},
         )
         async def release_deploy(args: dict) -> dict:
+            audit.set_actor("model")
             return {"content": [{"type": "text", "text": await bot.release_own(sess.tid, args.get("target", ""))}]}
 
         @tool("deploy_status", "List the current deploy locks (target, holder task, since) and who is waiting.", {})
@@ -597,6 +587,7 @@ class Bot:
             },
         )
         async def propose_plan(args: dict) -> dict:
+            audit.set_actor("model")
             text = await bot.propose_plan(sess, args.get("repos") or [], args.get("summary", ""))
             return {"content": [{"type": "text", "text": text}]}
 
@@ -625,11 +616,17 @@ class Bot:
                    propose_plan, report_progress])
 
     async def send_media(self, args: dict, as_photo: bool, tid: str = "chat") -> dict:
+        raw = args.get("path", "")
         try:
-            p = check_send_path(args.get("path", ""))
+            p = check_send_path(raw, [config.OUTBOX_DIR, self.inbox_dir])
             if as_photo and p.suffix.lower() not in IMAGE_EXT:
                 raise ValueError("send_photo needs a png/jpg/gif/webp; use send_file for other types")
         except ValueError as e:
+            log.warning("send_%s refused for %s: %s (%s)", "photo" if as_photo else "file", tid, e, Path(str(raw)).name[:80])
+            audit.file_refused(config.CHAT, "owner", str(raw), str(e))
+            if tid != "chat":
+                self.store.add_event(tid, "note", f"file not sent: {e}")
+            await self.tg.send(f"🚫 I refused to send a file{'' if tid in NO_TAG else f' for {tid}'}: {e}")
             return {"content": [{"type": "text", "text": f"not sent: {e}"}], "is_error": True}
         cap = args.get("caption", "").strip() if tid in NO_TAG else f"{args.get('caption', '')} — {tid}".strip(" —")
         mid = await (self.tg.send_photo(p, cap) if as_photo else self.tg.send_file(p, cap))
@@ -646,6 +643,7 @@ class Bot:
         if target is None:
             return f"error: {why}"
         ok, holder, since = self.store.claim_lock(target, tid)
+        audit.action("deploy_claim", tid, target=target, granted=ok)
         if ok:
             if tid != "chat":
                 self.store.add_event(tid, "note", f"deploy slot claimed: {target}")
@@ -682,6 +680,7 @@ class Bot:
             held = [target]
         for t in held:
             self.store.release_lock(t)
+            audit.action("deploy_release", tid, target=t)
             if tid not in NO_TAG:
                 self.store.add_event(tid, "note", f"deploy slot {t} released by the agent")
             await self.handoff_target(t, f"{tid} finished with it")
@@ -718,6 +717,7 @@ class Bot:
     async def run_deploy(self, env: str, comp: str, branch: str) -> tuple[int, str]:
         """deploy-scripts deploy.sh <env> <component> <branch> build, with a timeout; returns (exit code, last output lines)."""
         script = targets.DEPLOY_DIR / "deploy.sh"
+        audit.action("deploy", env=env, component=comp, branch=branch)
         proc = await asyncio.create_subprocess_exec(
             str(script), env, comp, branch, "build", cwd=str(targets.DEPLOY_DIR),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.STDOUT)
@@ -861,6 +861,7 @@ class Bot:
         self.pending[pid] = fut
         self.card_info[pid] = (tid, "approval", f"{title}: {short(detail, 200)}")
         text = f"🔐 I need your OK before I do this: {TITLE_PHRASE.get(title, title)}\n\n{detail[:1500]}"
+        audit.action("approval_requested", tid, card=pid, title=title)
         mid = await self.say(tid, text, [[("✅ Allow", f"{pid}:y"), ("❌ Deny", f"{pid}:n")]], kind="approval")
         self.card_text[pid] = (mid, text)
         ok = False
@@ -869,6 +870,7 @@ class Bot:
             ok = bool(await asyncio.wait_for(fut, PERM_TIMEOUT))
             return ok
         except asyncio.TimeoutError:
+            audit.action("approval_decision", tid, actor="system", card=pid, decision="timeout (denied)", title=title)
             if mid:
                 await self.tg.edit(mid, text + "\n\n⌛ No answer, so I said no.")
             return False
@@ -908,6 +910,7 @@ class Bot:
         if fut is None or fut.done() or cid not in self.card_info:
             return None
         tid = self.card_info[cid][0]
+        audit.action("approval_decision", tid, actor="owner", card=cid, decision="allowed" if allow else "denied", title=self.card_info[cid][2][:120])
         await self._mark_card(cid, "✅ allowed in chat" if allow else "❌ denied in chat")
         if not fut.done():
             fut.set_result(("go" if allow else "hold") if cid.startswith("g") else bool(allow))
@@ -1927,6 +1930,8 @@ class Bot:
                 self.store.kv_set_json(f"parked:{tid}", {"kind": kind, "prompt": prompt, "priority": priority,
                                                           "not_before": not_before})
         self.turns.append(t)
+        if kind != "chat":
+            audit.action("task_queued", tid, turn=kind)
         self.wake.set()
         return t
 
@@ -2212,6 +2217,8 @@ class Bot:
 
     def start_turn(self, turn: Turn) -> "Session":
         self.turns.remove(turn)
+        if turn.kind != "chat":
+            audit.action("task_start", turn.task_id, actor=turn.by, turn=turn.kind)
         sess = self.make_session(turn.task_id)
         self.slots[turn.task_id] = sess
         sess.task = asyncio.create_task(self.run_slot(sess, turn))
@@ -2475,6 +2482,7 @@ class Bot:
         if row["status"] not in ("done", "skipped"):
             return f"it is already {row['status']}"
         self.store.update(tid, done_at=None)
+        audit.action("task_reopen", tid)
         self.store.set_status(tid, "pr_open" if self.store.pr_urls(tid) else "review")
         self.store.add_event(tid, "note", "reopened from the dashboard")
         return ""
@@ -2491,12 +2499,14 @@ class Bot:
         self.turns = [t for t in self.turns if t.task_id != tid or t.kind == "chat"]
         self.store.kv_set(f"pending:{tid}", None)
         self.store.set_status(tid, "done", priority=0)
+        audit.action("task_done", tid)
         self.store.add_event(tid, "note", "marked done")
         await self.release_task(tid, "done")
         await self.say(tid, "✅ Closed it.", kind="status")
         return True
 
     async def skip_task(self, key: str) -> None:
+        audit.action("task_skip", key)
         self.turns = [t for t in self.turns if t.task_id != key or t.kind == "chat"]
         if self.store.get(key) is None:
             self.store.create_task(key, "jira", "", {}, status="skipped")
@@ -2516,6 +2526,7 @@ class Bot:
         if holder is None:
             return f"Nobody holds {target}. Held right now:\n" + (self.lock_summary() or "none")
         self.store.release_lock(target)
+        audit.action("deploy_release", holder, target=target, manual=True)
         self.store.add_event(holder, "note", f"deploy slot {target} released manually")
         await self.handoff_target(target, "manual release")
         return f"🔓 Freed {target} (it was held by {holder})."
@@ -2539,6 +2550,7 @@ class Bot:
         if tid in self.handing_off:
             return "already handing off"
         self.handing_off.add(tid)
+        audit.action("handoff", tid)
         self.spawn(self._handoff(tid))
         return "started"
 
@@ -2561,6 +2573,7 @@ class Bot:
         # on 2026-11-12 and the PRs then needed a card each). Only an untouched ticket or a ship already queued can't.
         if row["status"] in ("triaged", "shipping") or any(t.task_id == tid and t.kind == "ship" for t in self.turns):
             return f"can't ship from status {row['status']}"
+        audit.action("ship", tid)
         self.store.add_event(tid, "note", "🚀 Ship: push + draft PR(s) authorised for this turn only" + (f" ({short(note, 200)})" if note else ""))
         await self.release_task(tid, "shipped")
         t = self.enqueue_turn(tid, "ship", ship_prompt(row) + (f"\n\n{config.owner_cap()}'s instructions for this ship: {note}" if note else ""),
@@ -2575,6 +2588,7 @@ class Bot:
         if row["status"] not in ("pr_open", "review", "error"):
             return f"can't fix from status {row['status']}"
         feedback = self.store.kv_get(f"pr_feedback:{tid}") or "(no stored details: read the PR yourself with gh pr view / gh pr checks)"
+        audit.action("fix", tid)
         self.store.add_event(tid, "note", "🔧 Fix tapped")
         t = self.enqueue_turn(tid, "fix", fix_prompt(row, feedback), PRIO_FIX)
         await self.say(tid, f"🔧 I'll fix this next (number {self.position(t)} in line).", kind="status")
@@ -2852,6 +2866,7 @@ class Bot:
         return short(t, 4000) if t else None     # the whole message (Telegram caps text at 4096); a 400-char cut hid numbered points
 
     async def on_message(self, msg: dict) -> None:
+        audit.set_actor("owner")                               # only the owner's chat reaches here (other Slack users get read-only status elsewhere)
         if msg.get("voice") or msg.get("audio"):
             await self.tg.send("🎙 Voice notes aren't supported, please type it.")
             return
@@ -2999,6 +3014,7 @@ class Bot:
                 "redo them:\n" + "\n".join(lines) + ")\n\n")
 
     async def on_callback(self, cb: dict) -> None:
+        audit.set_actor("owner")
         data = cb.get("data", "")
         cb_id = cb["id"]
         mid = (cb.get("message") or {}).get("message_id")
@@ -3143,6 +3159,8 @@ class Bot:
         cmd, _, arg = text.partition(" ")
         cmd = cmd.split("@")[0].lower()
         arg = arg.strip()
+        if cmd in AUDITED_COMMANDS:
+            audit.action("command", cmd=cmd, arg=arg[:80])
         if cmd in ("/start", "/help"):
             await self.tg.send(
                 "Just talk to me normally, by text, like you would to a teammate on Slack (English, Hindi or Hinglish). "
@@ -3150,7 +3168,7 @@ class Bot:
                 "Reply to one of my task messages to talk to that task directly. The commands below are only shortcuts.\n\n"
                 "/task <desc> – new ad-hoc task (queued right away)\n/tasks – open tasks + buttons\n"
                 "/focus ID – note which task you mean by \"it\"\n/attach ID <session-uuid> – bind an existing Claude Code session to a task\n/resume ID [extra] – continue a task's session\n"
-                "/done ID – close a task\n/log ID – last events\n"
+                "/done ID – close a task\n/log ID – last events\n/audit [n] – the last n audit records (messages, files, actions)\n"
                 "/status – what's running, queued, locked, usage limit\n/digest – summary now\n/overnight – keep working past sign-off until the queue drains\n"
                 "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work KEY [context] – queue a ticket\n/route KEY orchid|local|auto – where a ticket runs (only with [orchid.routing])\n/skip KEY – drop a ticket\n"
                 "/queue – show queue\n"
@@ -3216,6 +3234,12 @@ class Bot:
             else:
                 n = await self.learner.reflect(row["id"], force=True)
                 await self.tg.send(f"📓 {row['id']}: {n} new lesson(s)." if n else f"📓 {row['id']}: nothing worth writing down.")
+        elif cmd == "/audit":
+            try:
+                n = int(arg.split()[0]) if arg else 20
+            except ValueError:
+                n = 20
+            await self.tg.send("🧾 Audit log (newest last)\n" + audit.render(audit.read(min(max(n, 1), 60))))
         elif cmd == "/log" and arg:
             tid = arg.split()[0].upper()
             ev = self.store.recent_events(tid, 10)
@@ -3312,6 +3336,8 @@ class Bot:
         """Interrupt running task sessions (one, or all when want is None); returns the task ids interrupted."""
         live = [o for o in self.slots.values() if o.client and (o.busy or o.turn or o.bg_waiting) and (want is None or o.tid == want)]
         remote = await self.orchid.cancel_active(want) if self.orchid is not None else []   # /stop reaches tasks Orchid is running
+        for t in dict.fromkeys([o.tid for o in live] + remote):
+            audit.action("task_stop", t)
         for o in live:
             o.stop_requested = True
             if o.bg:
@@ -3402,8 +3428,11 @@ class Bot:
         ping = getattr(self.tg, "typing", None)
         if ping:
             await ping()
+        harden.ensure_dir(self.inbox_dir, self.inbox_dir)
         dest = self.inbox_dir / f"img-{msg.get('message_id', 0)}-{uuid.uuid4().hex[:8]}{ext}"
         got = await self.tg.download_file(file_id, dest)
+        if got:
+            harden.private_file(got)
         caption = (msg.get("caption") or "").strip()
         if not got:
             await self.tg.send("📷 I couldn't download that picture (too big, or Telegram refused). Could you send it again?")
@@ -3436,10 +3465,13 @@ class Bot:
         ping = getattr(self.tg, "typing", None)
         if ping:
             await ping()
+        harden.ensure_dir(self.inbox_dir, self.inbox_dir)
         dest = self.inbox_dir / f"doc-{msg.get('message_id', 0)}-{uuid.uuid4().hex[:8]}{ext}"
         got = None
         try:
             got = await self.tg.download_file(file_id, dest, max_bytes=cap)
+            if got:
+                harden.private_file(got)
         finally:
             if not got:
                 dest.unlink(missing_ok=True)       # a refused or oversize download can leave a partial file
@@ -3715,6 +3747,9 @@ class Bot:
                 await asyncio.sleep(30)
             first = False
             now = dt.datetime.now()
+            if self.store.kv_get("audit_prune_date") != now.date().isoformat():          # retention: once a day
+                self.store.kv_set("audit_prune_date", now.date().isoformat())
+                await asyncio.to_thread(audit.prune)
             home = self.home_ok()
             if was_home and not home:
                 log.info("left home network: pausing new work")
@@ -3775,6 +3810,10 @@ class Bot:
             await self.tg.send(f"📥 I'm back, and I've restored the {n} task(s) I had queued.")
 
     async def run(self) -> None:
+        audit.set_actor("schedule")                  # watchers and loops started below act on their own schedule; owner / model entry points set theirs
+        harden.ensure_dir(config.OUTBOX_DIR)
+        harden.tighten()                             # state dir, db (+wal/shm), token, audit log, inbox/outbox: 0700 dirs, 0600 files
+        audit.prune()
         n = self.store.import_state_json(STATE_DIR / "state.json")
         if n:
             log.info("imported %d task(s) from state.json", n)
@@ -3785,8 +3824,9 @@ class Bot:
         except Exception:
             log.exception("attached-session repo derivation failed")
         try:
-            self.portal = portal.Portal(self)
-            await self.portal.start()
+            with audit.as_actor("owner"):            # portal requests (bearer token, or a click on the dashboard) are the owner's: connections inherit this
+                self.portal = portal.Portal(self)
+                await self.portal.start()
         except Exception as e:     # a busy port must never take the bot down
             log.warning("portal not started (%s)", type(e).__name__)
             self.portal = None

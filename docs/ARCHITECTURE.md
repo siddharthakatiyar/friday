@@ -366,7 +366,7 @@ Per-task keys (`<tid>` = task id):
 
 ### 3.3 `state/` and `logs/`
 
-`state/` is git-ignored. Files: `workbot.db` (+ `-wal`, `-shm`), `workbot.lock` (flock, single instance), `portal.token` (bearer token, mode 0600, created on first start), `state.json` (legacy status file, imported once), `notes/*.md` (learned lessons), `tmp/inbox/` (images the owner sent, deleted after 7 days), `workbot.sock` (present on disk, no reference in any `.py`; **unverified**, probably stale). `logs/`: `workbot.log` (also stderr stream), `launchd.out.log/err.log`, `wakeup.log`, `wakeup.launchd.*.log`. Repo root has `FORCE_ON`/`FORCE_OFF` marker files (git-ignored).
+`state/` is git-ignored. Files: `workbot.db` (+ `-wal`, `-shm`), `workbot.lock` (flock, single instance), `portal.token` (bearer token, mode 0600, created on first start), `state.json` (legacy status file, imported once), `notes/*.md` (learned lessons), `audit.jsonl` (audit log, 0600), `outbox/` (the only place `send_file` reads from, besides the inbox), `tmp/inbox/` (images the owner sent, deleted after 7 days), `workbot.sock` (present on disk, no reference in any `.py`; **unverified**, probably stale). `logs/`: `workbot.log` (also stderr stream), `launchd.out.log/err.log`, `wakeup.log`, `wakeup.launchd.*.log`. Repo root has `FORCE_ON`/`FORCE_OFF` marker files (git-ignored).
 
 ---
 
@@ -517,8 +517,10 @@ Plan approval no longer blocks edits; see 2.14 and 4.4. The only enforced repo r
 
 ### 5.5 Outbound file and message checks
 
-- `send_photo` / `send_file` (`Bot.send_media`, `check_send_path`): absolute path; must be an existing file; resolved path under `WORK_DIR`, the repo dir (`HOME`), the system temp dir, or `/tmp`; refuses names starting `.env`, suffixes `.pem .key .p12 .pfx .db .sqlite .sqlite3 .env`, any path part `.ssh .aws .git .gnupg`; size < 10 MB; `send_photo` also needs `png/jpg/jpeg/gif/webp`. The blocklist is narrow. Captions get the task id suffix.
-- Chat output goes through a third party (Slack or Telegram); the agent prompts forbid code, diffs, secrets and customer data. There is no outbound scrubbing or audit log in the code (`claudetrace.redact` is applied only to transcript views and learned notes).
+- `send_photo` / `send_file` (`Bot.send_media`, `check_send_path` -> `friday/outbox.py`): absolute path; the path is resolved (symlinks, `..`) and must then be an existing file under the outbox (`security.outbox_dir`, default `state/outbox`) or the bot's inbox (`state/tmp/inbox`); refuses names starting `.env`, suffixes `.pem .key .p12 .pfx .db .sqlite .sqlite3 .env`, any path part `.ssh .aws .git .gnupg`; size < 10 MB; `send_photo` also needs `png/jpg/jpeg/gif/webp`. A refusal is logged, audited and shown to the owner. The same check runs again in the adapter wrapper (`friday/chat/guard.py`). Captions get the task id suffix.
+- Chat output goes through a third party (Slack or Telegram). `chat.registry.build` wraps every adapter in `chat.guard.Guarded`: send, send_ids, edit and captions are passed through `claudetrace.redact` (token formats, private keys, `Authorization: Bearer`, `password=`/`token=` and .env-style secret assignments) and written to the audit log (`friday/audit.py`: length, sha256 of the redacted text, whether redaction changed it). Slack calls that do not go through the adapter (`handoff.slack_call`: hand-off posts, channel and thread replies, mention cards) and `slackio.respond` are redacted at that function; `jira.add_comment` too.
+- Audit log `state/audit.jsonl` (0600, append-only apart from the daily retention prune, `security.audit_retention_days`, default 90): outbound messages, files sent or refused, and state-changing actions (task queued / start / stop / skip / done / reopen, approvals, hand-offs, PRs marked ready, ship / fix, Orchid submit / revise, deploy claim / release / run) with who triggered them (owner, model, schedule, system) and the task id. Read with `/audit [n]` or `GET /api/audit?n=&kind=&since=` (bearer portal token).
+- Permissions: `friday/harden.py` runs at startup and tightens `state/` (0700), `workbot.db` and its `-wal`/`-shm`, `portal.token`, `audit.jsonl`, `workbot.lock`, `tmp/`, the inbox and the outbox (dirs 0700, files 0600), under the state dir only, and logs what it changed.
 - Slack file download (`SlackChat.download_file`): only `https://files.slack.com/` URLs, bot token header, no redirects, 20 MB cap. Telegram download: `getFile` with 20 MB cap.
 
 ### 5.6 Chat allowlist and other access control
@@ -609,6 +611,7 @@ Access rules evaluated first: `Host` header must be `127.0.0.1`, `localhost` or 
 | `GET /api/jira/item?key=` | none | One ticket with description and up to 50 comments; key must match `[A-Z][A-Z0-9]+-\d+` (400 otherwise); adds `task{status, prs}` and `prs[]` states. 502 on a Jira failure. |
 | `GET /trace?task=X[&from=ISO]` | none (page only) | Live transcript viewer (`TRACE_HTML`, inline). |
 | `GET /api/trace?id=&since=&from=` | Bearer: the portal token OR the read-only trace key | Events from the task's session transcript via `claudetrace.page` (redacted). 401 with `WWW-Authenticate` otherwise. |
+| `GET /api/audit?n=&kind=&since=` | Bearer: the portal token only | The newest `n` (default 100, max 1000) audit records (`friday/audit.py`), optionally one `kind` (`message`, `file`, `file_refused`, `action`) or after an ISO time. |
 | `POST /api/say {task, text, buttons?}` | Bearer portal token | Posts through `Bot.say(kind="report")` so replies route to the task; `buttons:"task"` attaches the task's normal buttons; returns `{ref, task}`. |
 | `POST /api/text {text, task?}` | Bearer portal token | Sends text as the owner: with `task` -> `queue_chat`; leading `/` -> `on_command`; else `deliver_text(via="api")` (teammate). |
 | `POST /api/act {action, task?}` | Bearer token OR same-origin dashboard click | Whitelisted actions `start stop done reopen skip handoff pause unpause`. |

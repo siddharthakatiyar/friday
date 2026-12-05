@@ -15,14 +15,22 @@ MAX_TEXT = 4000          # per event, after redaction
 MAX_EVENTS = 400         # per request
 
 _SECRETS = [
-    re.compile(r"xox[abprs]-[A-Za-z0-9-]{10,}"), re.compile(r"xapp-[A-Za-z0-9-]{10,}"),
-    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
-    re.compile(r"sk-[A-Za-z0-9_-]{20,}"), re.compile(r"AKIA[0-9A-Z]{16}"),
-    re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),          # JWT
-    re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"),                                      # Telegram bot token
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S),
+    re.compile(r"xox[a-z]-[A-Za-z0-9-]{10,}"), re.compile(r"xapp-[A-Za-z0-9-]{10,}"),                 # Slack bot / user / app tokens
+    re.compile(r"https://hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9/_-]{10,}"),     # Slack webhook URLs
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),         # GitHub
+    re.compile(r"sk-[A-Za-z0-9_-]{20,}"),                                                            # OpenAI / Anthropic style keys
+    re.compile(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA)[0-9A-Z]{16}\b"),                                    # AWS access key ids
+    re.compile(r"AIza[0-9A-Za-z_-]{35}"),                                                            # Google API keys
+    re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),                       # JWT
+    re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"),                                                 # Telegram bot token
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"),                                           # Authorization: Bearer <token>
+    re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/]{16,}={0,2}"),                                          # Authorization: Basic <b64>
+    re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,12}://[^\s/:@]{1,64}:[^\s/@]{3,}@"),                       # user:password@ in a URL
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S),
 ]
-_ASSIGN = re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)(\"?\s*[:=]\s*\"?)(?:Bearer\s+)?[^\s\"',;]{6,}")
+# KEY=value / "key": "value" for secret-looking names, including .env style (DB_PASSWORD=..., AWS_SECRET_ACCESS_KEY=...).
+_ASSIGN = re.compile(r"(?i)([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization)"
+                     r"[A-Za-z0-9_.-]*)(\"?\s*[:=]\s*\"?)(?:Bearer\s+|Basic\s+)?[^\s\"',;]{6,}")
 
 
 def redact(text: str) -> str:

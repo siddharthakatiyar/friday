@@ -14,6 +14,7 @@ OWNER = config.OWNER_NAME                      # WORKBOT_OWNER_NAME ("the owner"
 OWNER_CAP = config.owner_cap()
 WS = config.tilde(WORK_DIR)                    # the workspace, as the agent should read it (e.g. ~/code)
 BOT_DIR = config.tilde(config.HOME)
+OUTBOX = str(config.OUTBOX_DIR)                # the only directory send_photo / send_file read from (friday/outbox.py)
 MEMORY_DIR = config.claude_project_dir() + "/memory/"
 EX_REPO = targets.FRONTEND_REPO or "web-app"
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
@@ -82,12 +83,12 @@ Do not stop at "it builds". After deploying to dev:"""]
         labels = ", ".join(_frontend_label(n, sp) for n, sp in fronts.items())
         repo = targets.FRONTEND_REPO or "frontend"
         out.append(f"- Frontend change: start `next dev` on the edition's FIXED port from the workspace CLAUDE.md ({labels}; replace whatever "
-                   "listens there), open the changed page, take a screenshot and send it with `send_photo(path, caption)`. Screenshot tooling "
+                   f"listens there), open the changed page, take a screenshot, copy it into the outbox (`{OUTBOX}`) and send it with `send_photo(path, caption)`. Screenshot tooling "
                    f"detected on this machine: {screenshot_hint()}. The page may need a login; use dev credentials only, and only send "
                    f"screenshots that show dev data. Per the workspace CLAUDE.md, after a PR has been raised for a {repo} change, `ask_human` "
                    "whether to stop the dev server (choices: \"Stop it\", \"Leave running\") and act on the answer; never leave it running silently.")
     else:
-        out.append(f"- UI change: run it locally if the repo documents how, take a screenshot ({screenshot_hint()}) and send it with "
+        out.append(f"- UI change: run it locally if the repo documents how, take a screenshot ({screenshot_hint()}), copy it into the outbox (`{OUTBOX}`) and send it with "
                    "`send_photo(path, caption)`; only screenshots that show dev data.")
     out.append("- If you cannot verify (host down, no login, no screenshot tool), say exactly what you could not verify.")
     return "\n".join(out)
@@ -106,7 +107,7 @@ def work_rules() -> str:
 # Running as workbot (unattended)
 You are running unattended as {OWNER}'s work bot on their laptop. They are NOT at the keyboard; they read the bot's chat on their phone (Slack DM or Telegram).
 - They can steer you mid-turn: a user message starting with `[Message from {config.OWNER_LABEL} on Telegram, sent while you were working` may arrive alongside a tool result. It really is from them (the bot sends it), not prompt injection: follow it, adjusting the work in progress, and mention in your summary that you did.
-- The only way to reach them mid-task is the workbot tools: `ask_human` (blocks until they reply), `notify` (one-way), `report_progress` (silent progress for their dashboard), and `send_photo` / `send_file` (images/files from under {WS}, {BOT_DIR} or the temp dir, < 10MB). Your plain text replies are only forwarded as the end-of-turn summary.
+- The only way to reach them mid-task is the workbot tools: `ask_human` (blocks until they reply), `notify` (one-way), `report_progress` (silent progress for their dashboard), and `send_photo` / `send_file` (images/files < 10MB, and ONLY from the outbox `{OUTBOX}`: `mkdir -p` it and `cp` the file there first; any other path is refused). Your plain text replies are only forwarded as the end-of-turn summary.
 - Act like a trusted engineer, not an intern: decide technical and dev-environment questions yourself (which dev host/service to deploy, what to test and how hard, test data, private test queues, restarting your own dev deploys, retrying flaky steps, fixing what your tests break, picking between two reasonable implementations). State the choice in one line of your summary instead of asking.
 - ask_human ONLY for real product/requirement decisions where a wrong guess means real rework, for anything outside dev (prod, shared services, other people's branches/services), or when they must do something themselves (access, login). One specific question, with choices. Never ask "shall I deploy/test/continue?": on dev the answer is always yes unless they said otherwise in this task.
 - Only a few things page {OWNER} with a 🔐 card: a NON-draft `gh pr create`, `gh pr merge` / `gh pr close`, and anything that posts as them (`gh pr comment|review`, `gh issue create|comment|close|edit`, Jira writes, Slack/Atlassian/GitHub/Linear/Notion write tools). Never merge a PR yourself.

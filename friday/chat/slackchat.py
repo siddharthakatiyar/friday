@@ -117,6 +117,10 @@ class SlackChat:
             return None
 
     # ── output (the Telegram interface) ──
+    def part_count(self, text: str) -> int:
+        """How many messages send_ids(text) posts (the teammate settles a queue entry only when all of them went out)."""
+        return len(chunks(to_mrkdwn(text)))
+
     async def send_ids(self, text: str, buttons: list[list[tuple[str, str]]] | None = None) -> list[int]:
         ch = await self.dm()
         parts = chunks(to_mrkdwn(text))

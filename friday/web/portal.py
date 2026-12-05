@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlsplit
 from friday import attach
 from friday import claudetrace as trace
 from friday import config
+from friday import audit
 from friday.config import PORTAL_PORT, PORTAL_TOKEN_PATH, short
 
 log = logging.getLogger("workbot")
@@ -378,6 +379,15 @@ class Portal:
                     return self._resp(401, json.dumps({"error": "bearer token required"}).encode(),
                                       extra='WWW-Authenticate: Bearer realm="workbot"\r\n')
                 return self._json(200, self.trace_api(q))
+            if path == "/api/audit":      # the audit log (friday/audit.py): bearer token required; ?n=50&kind=message|file|file_refused|action&since=<ISO time>
+                if not self.authed(headers):
+                    return self._resp(401, json.dumps({"error": "bearer token required"}).encode(),
+                                      extra='WWW-Authenticate: Bearer realm="workbot"\r\n')
+                try:
+                    n = int((q.get("n") or ["100"])[0])
+                except ValueError:
+                    return self._json(400, {"error": "bad n"})
+                return self._json(200, {"records": audit.read(n, (q.get("kind") or [None])[0], (q.get("since") or [None])[0])})
             return self._json(404, {"error": "not found"})
         if method == "POST" and path in ("/api/say", "/api/text"):
             if not self.authed(headers):
@@ -400,7 +410,7 @@ class Portal:
             except ValueError:
                 return self._json(400, {"error": "bad json"})
             return self._json(200, await self.act(data))
-        if path in ("/", "/jira", "/api/jira", "/api/jira/item", "/api/state", "/api/running", "/api/say", "/api/text", "/trace", "/api/trace", "/api/act"):
+        if path in ("/", "/jira", "/api/jira", "/api/jira/item", "/api/state", "/api/running", "/api/say", "/api/text", "/trace", "/api/trace", "/api/act", "/api/audit"):
             return self._json(405, {"error": "method not allowed"})
         return self._json(404, {"error": "not found"})
 
