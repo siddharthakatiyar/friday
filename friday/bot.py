@@ -272,6 +272,7 @@ class Session:
         self.busy = False
         self.stop_requested = False
         self.orchid_taken = False                # the plan step just revealed a repo Orchid owns: this turn was handed over
+        self.plan_pending = False                # a work turn whose repo is still unknown: no mutating tool before propose_plan
         self.last_activity = ""
         self.last_activity_at = 0.0
         self.permission_mode: str | None = None      # reported by the CLI's init message
@@ -480,6 +481,10 @@ class Bot:
         "mcp__workbot__claim_deploy", "mcp__workbot__release_deploy", "mcp__workbot__deploy_status", "mcp__workbot__propose_plan",
         "mcp__workbot__report_progress",
     )
+
+    # Tools a work turn may not use before propose_plan has resolved the task's repo (a batched propose_plan + Bash must not
+    # let Bash make changes before the plan step decided local vs Orchid).
+    PLAN_GATE_TOOLS = {"Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"}
 
     # ── workbot tools exposed to the agent (one MCP server per session, bound to that session's task) ──
     def _build_mcp(self, sess: "Session"):
@@ -788,6 +793,7 @@ class Bot:
                     f"{', '.join(sorted(config.ALLOWED_REPOS))}). Change nothing there; use ask_human if the owner should widen it.")
         if self.approved_repos(tid):          # /attach'ed or otherwise pre-approved: never asks
             self.add_approved(tid, names)
+            sess.plan_pending = False
             return f"approved: you may change {', '.join(sorted(self.approved_repos(tid)))}. Go ahead."
         busy_msg = await self.wait_repos_free(sess, names)
         if busy_msg:
@@ -797,18 +803,35 @@ class Bot:
             self.store.add_event(tid, "note", f"plan proposed: repos={', '.join(names)} :: {short(summary, 300)}")
         if len(names) == 1:
             self.add_approved(tid, names)
+            # plan_pending stays set across the awaited route call below: a batched sibling Bash/Write is still denied
+            # until local vs Orchid is decided
             if await self.orchid_after_plan(sess, names):
-                return (f"⛔ {names[0]} is handled by Orchid, so I've sent this task there and I'm stopping here. "
+                if self.orchid is not None and self.orchid.awaiting(tid):
+                    return (f"⛔ {names[0]} routes to Orchid, so I've shown its confirmation card (nothing is sent until the "
+                            "owner taps Start) and I'm stopping here. Do not change anything in this turn.")
+                return (f"⛔ {names[0]} is handled by Orchid, so I've passed this task to it and I'm stopping here. "
                         "Do not change anything in this turn.")
+            sess.plan_pending = False
             return f"approved: you may change {names[0]}. Go ahead."
         # Multi-repo plans no longer wait for a Go tap (2026-11-12: "it should not ask very basic things"). He is told,
         # and can still say stop/hold; nothing outward-facing happens without the ship/PR rules anyway.
         self.add_approved(tid, names)
+        sess.plan_pending = False
         if tid != "chat":
             self.store.add_event(tid, "approval", f"multi-repo plan auto-approved: {', '.join(names)}")
         await self.say(tid, f"📋 Going ahead in {len(names)} repos: {', '.join(names)}.\n\n{summary[:800]}\n\n(Say stop if you want me to hold.)",
                        kind="status")
         return f"approved: you may change {', '.join(names)}. Go ahead."
+
+    def fold_queued_chat(self, tid: str, sess: "Session") -> str:
+        """Remove queued chat turns and mid-turn steers for `tid` and return them as one text block. A takeover folds them
+        into the hand-off / confirmation card instead of run_slot popping them right after (which would drop them as a
+        refused revise, or repost the card)."""
+        parts = [t.prompt.strip() for t in self.turns if t.task_id == tid and t.kind == "chat" and (t.prompt or "").strip()]
+        parts += [s.strip() for s in sess.steers if (s or "").strip()]
+        self.turns = [t for t in self.turns if not (t.task_id == tid and t.kind == "chat")]
+        sess.steers = []
+        return "\n\n".join(parts)
 
     async def orchid_after_plan(self, sess: "Session", names: list[str]) -> bool:
         """A plan step just made the task's repo known. If that single repo is one Orchid owns (or the `[orchid.routing]`
@@ -820,10 +843,18 @@ class Bot:
         if task is None or self.orchid.repo_for(task) is None:
             return False
         sess.stop_requested = True
-        sess.orchid_taken = True
+        sess.orchid_taken = True                               # set before any await: the PreToolUse gate denies everything now
+        extra = self.fold_queued_chat(sess.tid, sess)          # never drop the owner's message(s) that arrived mid-plan
+        # The local Claude session is dead once this task is Orchid's: clear it (and the plan approval) so nothing later
+        # resumes or terminal-holds the dead session. The provider this turn pinned (pin_provider is write-once) is
+        # unpinned: the hand-off pins Orchid; with a card, Start pins Orchid and Keep local pins the local executor.
+        self.store.update(sess.tid, session_id=None)
+        self.store.repin_provider(sess.tid, None, None)
+        for k in ("approved_repos", "plan_proposed"):
+            self.store.kv_set(f"{k}:{sess.tid}", None)
         turn = sess.turn or Turn(sess.tid, "work", None, 0)
         try:
-            await self.orchid.route(sess, turn, task)
+            await self.orchid.route(sess, turn, task, extra)
         except Exception as e:
             log.exception("orchid takeover after plan failed for %s", sess.tid)
             self.store.set_status(sess.tid, "error")
@@ -970,10 +1001,15 @@ class Bot:
 
     async def gate_hook(self, sess: "Session", inp: dict, tool_use_id: str | None, ctx: Any) -> dict:
         name = inp.get("tool_name", "")
-        if sess.orchid_taken and not name.startswith("mcp__workbot__"):
-            # the plan step just handed this task to Orchid: no local tool may change anything in this turn
+        if sess.orchid_taken and name != "mcp__workbot__report_progress":
+            # the plan step just handed this task to Orchid: only progress reporting is left, nothing may change
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                            "permissionDecisionReason": "This task was just handed to Orchid. End the turn now; do not change anything."}}
+        if sess.plan_pending and name in self.PLAN_GATE_TOOLS:
+            # the repo is still unknown: a batched Bash/Write beside propose_plan must not change anything before the plan
+            # step decides local vs Orchid
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": "Call propose_plan first to declare the repo(s), then change files."}}
         tin = inp.get("tool_input") or {}
         tid = sess.tid
         row = self.store.get(tid) if tid != "chat" else None
@@ -1628,6 +1664,10 @@ class Bot:
             return
         sess.kind, sess.turn, sess.stop_requested = turn.kind, turn, False
         sess.orchid_taken = False
+        # A task turn whose repo is still unknown and that Orchid might take: no mutating tool until propose_plan resolves it
+        # (a batched Bash/Write beside propose_plan must not make changes before the local-vs-Orchid decision).
+        sess.plan_pending = bool(turn.kind in ("work", "chat") and task and not task["repo"]
+                                 and self.orchid is not None and self.orchid.cfg.repos)
         prev = task["status"] if task else None
         if task is not None and self.orchid is not None:
             try:
@@ -1643,8 +1683,9 @@ class Bot:
                 sess.turn = None
                 return
         fresh = bool(task) and not (task["session_id"] or task["started_at"])
+        probe_prov = self.turn_provider(turn)
         try:
-            self.avail_probe(self.turn_provider(turn))
+            self.avail_probe(probe_prov)
             if task:
                 self.store.pin_provider(tid, self.executor.provider, self.executor.model)
                 self.store.kv_set(f"parked:{tid}", None)
@@ -1672,7 +1713,7 @@ class Bot:
             seed = seed_context(task, self.store.details(tid), self.store.recent_events(tid, 10)) if (
                 task and mode == "seeded") else ""
             out = await self.run_prompt(sess, seed + prompt)
-            if mode == "resumed" and sess.leaf_used and self.resume_failed(out):
+            if mode == "resumed" and sess.leaf_used and self.resume_failed(out) and not sess.orchid_taken:
                 log.warning("resume at a leaf of %s produced nothing; retrying with a plain resume", tid)
                 if task:
                     self.store.add_event(tid, "note", "resume at the chosen leaf produced nothing; retried with a plain resume")
@@ -1680,7 +1721,7 @@ class Bot:
                 await self._connect(sess, resume=task["session_id"] if task else self.chat_session_id)
                 sess.leaf_used = False
                 out = await self.run_prompt(sess, seed + prompt)
-            if mode == "resumed" and self.resume_failed(out):
+            if mode == "resumed" and self.resume_failed(out) and not sess.orchid_taken:
                 log.warning("resumed %s produced no output (%s); retrying with a fresh seeded session", tid, short(out.text, 120))
                 if task:
                     self.store.add_event(tid, "note", "resumed session unusable; retried with fresh seeded session")
@@ -1705,7 +1746,8 @@ class Bot:
                     await self.report_empty(sess, turn, task, prev, out)
                     return
             if sess.orchid_taken:
-                return         # the plan step revealed a repo Orchid owns: already handed over (or card shown); nothing local to record
+                await self.close_takeover(sess, tid, probe_prov, out)
+                return
             await self.finish_turn(sess, turn, task, prev, out)
         except Exception as e:
             log.exception("execute failed for %s", tid)
@@ -1718,6 +1760,27 @@ class Bot:
                            self.task_buttons(tid, "error") if task else None)
         finally:
             sess.turn = None
+
+    async def close_takeover(self, sess: "Session", tid: str, probe_prov: str, out: Outcome) -> None:
+        """The plan step handed this turn to Orchid (or showed its card). Close out what finish_turn would have done for the
+        local turn without touching the status Orchid set: the availability probe this turn may have held is settled (a
+        skipped finish_probe would leave the key in `_probing` and block every later probe), and owner messages that
+        reached the queue after the takeover (re-queued steers, chats queued meanwhile) are passed on instead of being
+        picked up by run_slot as a refused revise or a second card."""
+        if self.is_rate_limited(out):
+            self.park_for_limit()                    # records the limit, which also ends the probe
+        else:
+            self.avail_ok(probe_prov)
+        self.store.kv_set(f"netfail:{tid}", None)
+        self.store.update(tid, session_id=None)      # nothing may resume the interrupted local session
+        late = self.fold_queued_chat(tid, sess)
+        if late and self.orchid is not None:
+            try:
+                await self.orchid.pass_on(tid, late)
+            except Exception as e:
+                log.exception("passing late messages to orchid failed for %s", tid)
+                self.orchid.stash_extra(tid, late)
+                self.store.add_event(tid, "error", f"orchid: {type(e).__name__}: {short(e, 300)}")
 
     async def report_empty(self, sess: "Session", turn: Turn, task, prev: str | None, out: Outcome) -> None:
         """A turn came back empty twice: say plainly that the message was NOT worked on (never a silent trip to review)."""
@@ -2131,7 +2194,14 @@ class Bot:
         if not self.live_enabled():
             return
         tid = live["tid"]
-        head = (f"🛑 {tid} turn stopped at " if live["sess"].stop_requested else f"✅ {tid} turn finished at ") + f"{self.live_now():%H:%M}"
+        if live["sess"].orchid_taken:
+            card = self.orchid is not None and self.orchid.awaiting(tid)
+            head = (f"📋 {tid} waiting for Start on the Orchid card ({self.live_now():%H:%M})" if card
+                    else f"🚀 {tid} passed to Orchid at {self.live_now():%H:%M}")
+        elif live["sess"].stop_requested:
+            head = f"🛑 {tid} turn stopped at {self.live_now():%H:%M}"
+        else:
+            head = f"✅ {tid} turn finished at {self.live_now():%H:%M}"
         try:
             await asyncio.wait_for(self.live_edit(live, head), timeout=10)
         except Exception as e:
@@ -3021,6 +3091,8 @@ class Bot:
         sess = self.slots.get(tid)
         if sess is None or sess.client is None or not sess.in_prompt or sess.turn is None or self.rl_paused():
             return False
+        if sess.orchid_taken:
+            return False                 # the running step was just handed to Orchid: queue it; the takeover passes it on
         msg = STEER_PREFIX + text
         sess.steers.append(msg)          # before the await: run_prompt may see the result while this write is in flight
         try:

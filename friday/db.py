@@ -299,6 +299,15 @@ class Store:
             (provider, model, now_str(), id),
         )
 
+    def repin_provider(self, id: str, provider: str | None, model: str | None) -> None:
+        """Force provider/model for a task that changed executor (a local turn handed off to Orchid); None unpins it so the
+        next start pins whichever executor really runs it. The write-once `pin_provider` must not keep the old local
+        provider on a task Orchid now owns."""
+        self.db.execute(
+            "UPDATE tasks SET provider=?, model=?, updated_at=? WHERE id=?",
+            (provider, model, now_str(), id),
+        )
+
     def record_session(self, session_id: str | None, task_id: str, provider: str, model: str) -> None:
         """Insert one session row. An existing session id is left as it was written (INSERT OR IGNORE)."""
         if not session_id or task_id in ("chat", "TEAM"):

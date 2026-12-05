@@ -9167,6 +9167,214 @@ async def test_orchid_new_adhoc_task_sets_the_repo_from_a_known_hint():
             fake.stop()
 
 
+def _kv_blob(b):
+    return json.dumps([dict(r) for r in b.store.db.execute("SELECT * FROM kv")])
+
+
+def _takeover_bot(b, cli):
+    """Drive the real run_slot/_execute path with a stand-in CLI: `cli(sess)` plays the model's turn (tool calls through the
+    real PreToolUse gate and the real propose_plan) inside a run_prompt that keeps run_prompt's bookkeeping."""
+    from friday import availability as av
+    interrupts = []
+
+    async def ensure(sess, task):
+        sess.client = FakeClient(object())
+        b._store_session_id(sess.tid, "local-sid")       # what the real ensure_session records for a fresh session
+        return "fresh"
+
+    async def rp(sess, prompt):
+        sess.busy, sess.in_prompt, sess.steers = True, True, []
+        try:
+            return await cli(sess)
+        finally:
+            sess.busy, sess.in_prompt = False, False
+            for t in sess.steers:                         # as run_prompt does: unread steers become queued chat turns
+                b.enqueue_turn(sess.tid, "chat", t, botmod.PRIO_CHAT)
+            sess.steers = []
+
+    async def interrupt(client):
+        interrupts.append(client)
+    b.ensure_session, b.run_prompt = ensure, rp  # type: ignore[assignment]
+    b.executor.interrupt = interrupt  # type: ignore[assignment]
+    b.live_enabled = lambda: False  # type: ignore[assignment]
+    # the Claude provider's wait has just run out: this turn is its availability probe
+    prov = b.executor.provider
+    b.avail.observe(prov, b.account_for(prov), av.Signal(av.State.LIMITED, None, "turn-error", "rate limited"))
+    rec = b.avail.get(prov, b.account_for(prov))
+    rec.wake_at = time.time() - 1
+    b.avail._put(rec)
+    return interrupts
+
+
+async def _run_slot(b, turn):
+    sess = b.make_session(turn.task_id)
+    b.slots[turn.task_id] = sess
+    await b.run_slot(sess, turn)
+    await asyncio.gather(*list(b.bg), return_exceptions=True)
+    return sess
+
+
+async def _hook(sess, name, **tin):
+    r = await sess.gate_hook({"tool_name": name, "tool_input": tin, "cwd": "/x"}, "i", None)
+    return (r.get("hookSpecificOutput") or {}).get("permissionDecision", "allow")
+
+
+@orchid_test
+async def test_orchid_takeover_through_run_slot_repins_settles_the_probe_and_keeps_every_message():
+    """Review of #36: the takeover goes through the real slot. The provider this turn pinned is replaced by Orchid's, the
+    availability probe is settled, queued chats / steers / messages sent after the takeover all reach Orchid (none is
+    dropped as a refused revise, no second submission), and the dead local session is forgotten."""
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d, repos=(SAND_REPO,), repo=None)
+        try:
+            b.store.update(OTID, repo="")
+            seen = {}
+            real_route = b.orchid.route
+
+            async def route_spy(sess, turn, task, extra=""):
+                if sess.orchid_taken:                    # the awaited hand-off: a batched sibling is still denied meanwhile
+                    seen["during"] = await _hook(sess, "Write", file_path="/x/a.py")
+                return await real_route(sess, turn, task, extra)
+            b.orchid.route = route_spy  # type: ignore[assignment]
+
+            async def cli(sess):
+                seen["bash_before"] = await _hook(sess, "Bash", command="git worktree add ../wt")
+                seen["edit_before"] = await _hook(sess, "Edit", file_path="/x/a.py")
+                seen["read_before"] = await _hook(sess, "Read", file_path="/x/a.py")
+                sess.steers.append(botmod.STEER_PREFIX + "use pytest please")      # a steer sent before the plan step
+                res = await b.propose_plan(sess, ["orchid-sandbox"], "add subtract()")
+                seen["res"] = res
+                seen["late"] = await b.queue_chat(OTID, "late: also update the README")
+                seen["bash_after"] = await _hook(sess, "Bash", command="git commit")
+                seen["workbot_after"] = await _hook(sess, "mcp__workbot__ask_human", question="?")
+                seen["progress_after"] = await _hook(sess, "mcp__workbot__report_progress", text="x")
+                return botmod.Outcome(result("local-sid"), "stopping", True)
+
+            interrupts = _takeover_bot(b, cli)
+            b.enqueue_turn(OTID, "chat", "queued: keep the old API too", botmod.PRIO_CHAT)   # queued while the plan ran
+            await _run_slot(b, orchid_turn(b))
+
+            assert seen["bash_before"] == seen["edit_before"] == "deny" and seen["read_before"] == "allow"
+            assert seen["during"] == "deny"
+            assert seen["bash_after"] == seen["workbot_after"] == "deny" and seen["progress_after"] == "allow"
+            assert "passed this task" in seen["res"] and "approved" not in seen["res"]
+            assert seen["late"] == "queued" and interrupts
+            # one submission, carrying the queued chat and the steer; the late message went as a (durable) revise
+            assert len(posts(fake)) == 1
+            sub = json.dumps(posts(fake)[0][2])
+            assert "keep the old API too" in sub and "use pytest please" in sub
+            acts = json.dumps([r for r in fake.requests if r[1].endswith("/actions")])
+            assert "update the README" in acts or "update the README" in _kv_blob(b)
+            assert not any("did not take the feedback" in t or "ready to confirm" in t for t in texts(b))
+            assert not [t for t in b.turns if t.task_id == OTID]
+            row = b.store.get(OTID)
+            assert row["provider"] == "orchid" and b.turn_provider(orchid_turn(b)) == "orchid"
+            assert row["session_id"] is None and b.approved_repos(OTID) == set() and row["status"] == "working"
+            assert b.avail._probing == set()
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_takeover_with_routing_shows_one_card_and_carries_later_messages_to_start():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d, repos=(SAND_REPO,), repo=None)
+        cfg = _dc.replace(cfg, routing=OrchidRouting((OrchidRule("orchid", repos=("orchid-sandbox",)),)))
+        b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+        try:
+            b.store.update(OTID, repo="")
+            seen = {}
+
+            async def cli(sess):
+                seen["res"] = await b.propose_plan(sess, ["orchid-sandbox"], "add subtract()")
+                await b.queue_chat(OTID, "late: name it minus()")
+                return botmod.Outcome(result("local-sid"), "stopping", True)
+
+            _takeover_bot(b, cli)
+            b.enqueue_turn(OTID, "chat", "queued: keep the old API too", botmod.PRIO_CHAT)
+            await _run_slot(b, orchid_turn(b))
+            assert "confirmation card" in seen["res"] and "passed" not in seen["res"]
+            cards = [t for t in texts(b) if "ready to confirm" in t]
+            assert len(cards) == 1 and posts(fake) == []                         # one card, nothing submitted
+            assert "keep the old API too" in json.dumps(dict(b.store.details(OTID)))
+            assert any("Kept your message" in t and "Start" in t for t in texts(b))
+            row = b.store.get(OTID)
+            assert not row["provider"] and row["session_id"] is None and not [t for t in b.turns if t.task_id == OTID]
+            assert b.avail._probing == set()
+            # Start: the confirmed contract goes out with the message that arrived after the card, pinned to Orchid
+            await tap(b, last_card(b)[1][0][0][1])
+            t = next(t for t in b.turns if t.task_id == OTID)
+            b.turns.remove(t)
+            await b._execute(b.make_session(OTID), t)
+            assert len(posts(fake)) == 1 and "name it minus()" in json.dumps(posts(fake)[0][2])
+            assert b.store.get(OTID)["provider"] == "orchid" and b.store.kv_get(f"orchid:extra:{OTID}") is None
+        finally:
+            fake.stop()
+    with tempfile.TemporaryDirectory() as d:                                       # Keep local: the kept message goes to the local session
+        fake, cfg, b, tokfile = orchid_setup(d, repos=(SAND_REPO,), repo=None)
+        cfg = _dc.replace(cfg, routing=OrchidRouting((OrchidRule("orchid", repos=("orchid-sandbox",)),)))
+        b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+        try:
+            b.store.update(OTID, repo="")
+
+            async def cli(sess):
+                await b.propose_plan(sess, ["orchid-sandbox"], "add subtract()")
+                await b.queue_chat(OTID, "late: name it minus()")
+                return botmod.Outcome(result("local-sid"), "stopping", True)
+            _takeover_bot(b, cli)
+            await _run_slot(b, orchid_turn(b))
+            local = next(data for row in last_card(b)[1] for _, data in row if ":local" in data)
+            await tap(b, local)
+            assert any(t.kind == "chat" and "name it minus()" in (t.prompt or "") for t in b.turns if t.task_id == OTID)
+            assert b.store.kv_get(f"orchid:extra:{OTID}") is None and posts(fake) == []
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_plan_gate_denies_mutating_tools_until_the_plan_decides_local():
+    """Orchid on, repo still empty: mutating tools wait for propose_plan; once it keeps the task local they work again.
+    With [orchid] off, or the repo already known, the plan gate never applies."""
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d, repos=(SAND_REPO,), repo=None)
+        try:
+            b.store.update(OTID, repo="")
+            seen = {}
+
+            async def cli(sess):
+                seen["before"] = await _hook(sess, "MultiEdit", file_path="/x/a.py")
+                seen["nb"] = await _hook(sess, "NotebookEdit", notebook_path="/x/a.ipynb")
+                seen["grep"] = await _hook(sess, "Grep", pattern="x")
+                seen["res"] = await b.propose_plan(sess, ["some-other-repo"], "x")
+                seen["after"] = await _hook(sess, "Edit", file_path="/x/a.py")
+                return botmod.Outcome(result("local-sid"), "done\nWORKBOT: repo=some-other-repo state=review", True)
+            _takeover_bot(b, cli)
+            b.review_pass = None  # type: ignore[assignment]
+            await _run_slot(b, orchid_turn(b))
+            assert seen["before"] == seen["nb"] == "deny" and seen["grep"] == "allow"
+            assert "approved" in seen["res"] and seen["after"] == "allow" and posts(fake) == []
+            assert b.store.get(OTID)["provider"] == b.executor.provider
+        finally:
+            fake.stop()
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-24", "adhoc", "x", {"description": "x"}, status="triaged")
+        sess = b.make_session("T-24")
+        seen = []
+
+        async def ensure(sess, task):
+            sess.client = FakeClient(object())
+            return "fresh"
+
+        async def rp(sess, prompt):
+            seen.append(await _hook(sess, "Bash", command="ls"))
+            return botmod.Outcome(result("s"), "done", True)
+        b.ensure_session, b.run_prompt = ensure, rp  # type: ignore[assignment]
+        b.review_pass = None  # type: ignore[assignment]
+        await b._execute(sess, botmod.Turn("T-24", "work", None, 0))
+        assert seen == ["allow"] and not sess.plan_pending
+
+
 def _slack_pdf_event(**kw):
     return {"ts": "100.000001", "channel": "D1", "text": "JSV-1583. use this to update the endpoints we audit.",
             "files": [{"name": "Logging.pdf", "mimetype": "application/pdf", "size": 1234,

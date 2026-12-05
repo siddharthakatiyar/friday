@@ -624,8 +624,9 @@ class OrchidBridge:
     def held_reason(self, tid: str) -> str | None:
         return self.bot.store.kv_get(f"orchid:held:{tid}") or None
 
-    async def route(self, sess: Any, turn: Any, task: Any) -> bool:
-        """True when this turn was handled here (handed over, held, forwarded or refused): the caller must not run it locally."""
+    async def route(self, sess: Any, turn: Any, task: Any, extra: str = "") -> bool:
+        """True when this turn was handled here (handed over, held, forwarded or refused): the caller must not run it locally.
+        `extra` is owner text folded into the hand-off / card / revise (queued messages a takeover must not drop)."""
         tid, store = turn.task_id, self.bot.store
         bound = load_binding(store, tid)
         routed = self.repo_for(task) is not None
@@ -635,7 +636,8 @@ class OrchidBridge:
             return False
         if routed and bound is None and self.cfg.routing is not None and load_confirmed(store, tid) is None:
             if turn.kind in ("work", "chat"):                # nothing is submitted without the owner's tap: show the card instead
-                await self.offer(tid, note=turn.prompt if turn.kind == "chat" else "")
+                note = (turn.prompt if turn.kind == "chat" else "") or ""
+                await self.offer(tid, note=f"{note}\n\n{extra}".strip() if extra else note)
                 return True
             return False
         if turn.kind == "ship":
@@ -643,9 +645,10 @@ class OrchidBridge:
             await self.bot.say(tid, "Orchid owns this task's branch and draft PR, so I'm not shipping it from here.", kind="status")
             return True
         if bound is not None and revisable(bound) and turn.kind in ("chat", "fix"):
-            await self.revise(tid, bound, turn.prompt or "")
+            fb = (turn.prompt or "")
+            await self.revise(tid, bound, f"{fb}\n\n{extra}".strip() if extra else fb)
             return True
-        await self.handoff(turn, task)
+        await self.handoff(turn, task, extra)
         return True
 
     # ── the confirmation card: compile, show, and submit only on the owner's Start ──
@@ -714,6 +717,8 @@ class OrchidBridge:
         if action == "local":
             store.kv_set(f"orchid:route:{tid}", "local")
             await self.bot.enqueue(tid)
+            if kept := self.take_extra(tid):                 # messages kept for the submission now go to the local session
+                self.bot.enqueue_turn(tid, "chat", kept, config.PRIO_CHAT)
             return "🏠 keeping it local", True
         if action == "scope":
             await self.bot.say(tid, "✏️ Reply to the card above with one or more lines: `allow: path, path` replaces the allowed paths, "
@@ -765,16 +770,46 @@ class OrchidBridge:
             store.kv_set(f"orchid:confirmed:{tid}", None)       # a changed route needs a fresh confirmation
         return f"{tid} routing: {v}." + (" It still needs your Start on the Orchid card." if v == "orchid" and self.cfg.routing is not None else "")
 
-    async def handoff(self, turn: Any, task: Any) -> None:
+    # ── owner text that must reach Orchid with the next submission (folded at a takeover, kept across a hold) ──
+    def stash_extra(self, tid: str, text: str) -> None:
+        text = (text or "").strip()
+        if text:
+            store = self.bot.store
+            cur = store.kv_get(f"orchid:extra:{tid}") or ""
+            store.kv_set(f"orchid:extra:{tid}", f"{cur}\n\n{text}".strip())
+
+    def take_extra(self, tid: str) -> str:
+        store = self.bot.store
+        cur = store.kv_get(f"orchid:extra:{tid}") or ""
+        store.kv_set(f"orchid:extra:{tid}", None)
+        return cur
+
+    async def pass_on(self, tid: str, text: str) -> None:
+        """Owner messages that arrived while a local turn was being handed to Orchid. A task Orchid already holds gets them as a
+        durable revise (kept and retried while Orchid cannot revise yet); otherwise (card open, hand-off held) they are kept and
+        sent with the submission. Never re-offers the card and never drops them."""
+        bound = load_binding(self.bot.store, tid)
+        if bound is not None and revisable(bound):
+            await self.revise(tid, bound, text, durable=True)
+            return
+        self.stash_extra(tid, text)
+        self.bot.store.add_event(tid, "note", "owner message kept for the Orchid submission")
+        await self.bot.say(tid, "📝 Kept your message; it goes to Orchid with this task" +
+                           (" when you tap Start on the card." if self.awaiting(tid) else "."), kind="status")
+
+    async def handoff(self, turn: Any, task: Any, extra: str = "") -> None:
         tid, store = turn.task_id, self.bot.store
-        extra = turn.prompt if turn.kind == "chat" and turn.prompt else ""
+        mine = extra or (turn.prompt if turn.kind == "chat" and turn.prompt else "")
+        extra = "\n\n".join(x for x in (self.take_extra(tid), mine.strip()) if x)
         try:
             await self.bot.ensure_details(task)
             run, created = await self.ex.submit_task(self.bot, tid, extra)
         except (OrchidUnreachable, OrchidAuthError, OrchidProtocolError) as e:
+            self.stash_extra(tid, extra)                     # the retry after the hold must still carry it
             await self.hold(turn, str(e))
             return
         except OrchidAPIError as e:
+            self.stash_extra(tid, extra)
             self.bot.store.set_status(tid, "error", priority=0)
             store.kv_set(f"orchid:held:{tid}", None)
             detail = ("\n" + "\n".join(f"• {d}" for d in e.details)) if e.details else ""
@@ -785,7 +820,8 @@ class OrchidBridge:
         for k in ("pending", "interrupted_from", "not_before", "parked"):
             store.kv_set(f"{k}:{tid}", None)
         store.kv_set(f"orchid:held:{tid}", None)
-        store.pin_provider(tid, self.ex.provider, self.ex.model)
+        store.repin_provider(tid, self.ex.provider, self.ex.model)   # the task is Orchid's now, whatever ran it before
+        store.update(tid, session_id=None)                           # the local Claude session is dead once Orchid owns the task
         store.set_status(tid, "working", priority=0)
         store.add_event(tid, "note", f"handed to Orchid as {run.task_id}" + ("" if created else " (already there: idempotent resubmit)"))
         await self.bot.say(tid, f"🚀 Handed to Orchid as {run.task_id}" + ("" if created else " (it was already there)")
