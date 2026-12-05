@@ -28,6 +28,7 @@ import time
 from typing import Any, Callable
 
 from friday import jira
+from friday.executors.orchid import _s
 from friday.settings import OrchidBridgeCfg
 
 log = logging.getLogger("workbot")
@@ -35,6 +36,7 @@ log = logging.getLogger("workbot")
 PROGRESS_TYPES = frozenset({"accepted", "state_changed", "gate_result", "artifact", "pr_updated"})   # rate-limited
 BLOCKING_STATES = ("BLOCKED", "ESCALATED")
 SEEN_MAX = 300
+GATES_MAX = 30
 LEDGER_MAX = 500
 STEP_TIMEOUT = 60                       # one Jira call
 OUTBOX_KEY, LEDGER_KEY = "orchid:bridge:outbox", "orchid:bridge:done"
@@ -110,7 +112,8 @@ class EventBridge:
         v.update(orchid_task=b["task_id"], revision=b["revision"], key=self.label(tid), state=b.get("state") or v.get("state") or "",
                  updated=ev.get("timestamp") or "")
         if typ == "gate_result" and isinstance(p.get("gate"), str):
-            v["gates"][cap(p["gate"], 60)] = cap(p.get("status", "?"), 20)
+            if p["gate"] in v["gates"] or len(v["gates"]) < GATES_MAX:
+                v["gates"][_s(p["gate"], 60)] = _s(p.get("status", "?"), 20)
         if up.cost_usd is not None and up.cost_usd > float(v.get("cost") or 0):
             v["cost"] = up.cost_usd
         if up.prs:
@@ -175,7 +178,7 @@ class EventBridge:
         who = f"Orchid task {v['orchid_task']}, revision {v['revision']}"
         detail = {"started": "started work on it", "pr": f"opened a draft PR: {up.prs[0] if up.prs else ''}",
                   "blocked": f"is blocked or needs the owner: {self._reason(ev)}", "failed": f"failed: {self._reason(ev)}",
-                  "done": f"finished: {cap(str(p.get('summary', '')), self.cfg.max_text)}"}[ms]
+                  "done": f"finished: {cap(_s(p.get('summary', ''), self.cfg.max_text), self.cfg.max_text)}"}[ms]
         gates = ", ".join(f"{g} {s}" for g, s in v["gates"].items())
         extra = (f" Gates: {gates}." if ms == "done" and gates else "") + (f" Cost so far: ${v['cost']:.2f}." if ms == "done" and v.get("cost") else "")
         status = {"started": self.cfg.start_status, "pr": self.cfg.pr_status, "blocked": self.cfg.blocked_status, "failed": self.cfg.blocked_status,
@@ -186,7 +189,6 @@ class EventBridge:
         return True
 
     def _reason(self, ev: dict) -> str:
-        from friday.executors.orchid import _s
         p = ev["payload"]
         return cap(_s(p.get("reason") or p.get("summary") or p.get("text") or p.get("to") or "no reason given", self.cfg.max_text), self.cfg.max_text)
 
@@ -233,11 +235,15 @@ class EventBridge:
             return True
         try:
             if not e["commented"]:
-                if e["attempts"] and e["marker"] in await asyncio.wait_for(jira.comments_text(key), STEP_TIMEOUT):
+                # `posting` is stored BEFORE the write: a restart after a possible post (crash, cancel) looks for the marker first.
+                if (e["attempts"] or e.get("posting")) and e["marker"] in await asyncio.wait_for(jira.comments_text(key), STEP_TIMEOUT):
                     e["commented"] = True                    # an earlier attempt got through before we recorded it
                 else:
+                    e["posting"] = True
+                    self._store_entry(e, False)
                     await asyncio.wait_for(jira.add_comment(key, f"{key} (F.R.I.D.A.Y.): {e['text']}\n{e['marker']}"), STEP_TIMEOUT)
                     e["commented"] = True
+                self._store_entry(e, False)                  # recorded before the status move, which can be cancelled or crash
             if not e["moved"]:
                 await asyncio.wait_for(jira.set_status(key, e["status"]), STEP_TIMEOUT)
                 e["moved"] = True
@@ -260,10 +266,14 @@ class EventBridge:
         return False
 
     def _store_entry(self, e: dict, finished: bool) -> None:
-        box = [x for x in (self.store.kv_json(OUTBOX_KEY, []) or []) if x["id"] != e["id"]]
+        """Persist the entry in place (its order in the outbox is kept), or move it to the ledger when finished."""
+        old = self.store.kv_json(OUTBOX_KEY, []) or []
         if finished:
+            box = [x for x in old if x["id"] != e["id"]]
             ledger = (self.store.kv_json(LEDGER_KEY, []) or []) + [e["id"]]
             self.store.kv_set_json(LEDGER_KEY, ledger[-LEDGER_MAX:])
         else:
-            box.append(e)
+            box = [e if x["id"] == e["id"] else x for x in old]
+            if not any(x["id"] == e["id"] for x in old):
+                box.append(e)
         self.store.kv_set_json(OUTBOX_KEY, box)

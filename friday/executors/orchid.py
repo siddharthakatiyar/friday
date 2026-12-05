@@ -295,14 +295,38 @@ def revise_key(task_id: str, feedback: str) -> str:
     return f"friday-revise-{task_id}-{hashlib.sha256(feedback.encode()).hexdigest()[:24]}"
 
 
+_NEUTRAL = str.maketrans({"`": "'", "[": "(", "]": ")", "{": "(", "}": ")", "<": "‹", ">": "›", "&": "+", "|": "¦", "~": "-", "!": "ǃ"})
+
+
 def _s(v: Any, n: int = 300) -> str:
-    """Text from an event payload, one line, capped. It is untrusted: no backticks (the Slack converter would pass a code span through
-    unescaped) and no square brackets (markdown links, Jira `[~user]` mentions); the chat adapter escapes `<`, `>` and `&`."""
-    return " ".join(_CTRL.sub(" ", str(v)).replace("`", "'").replace("[", "(").replace("]", ")").split())[:n]
+    """Text from an event payload, one line, capped. It is untrusted and must be inert in Slack mrkdwn and in a Jira comment: no backticks,
+    square brackets or `{}` (Jira `[~user]`, `[text|url]`, `{code}`, `{noformat}`, markdown links), no `|`, `~`, `!` (`!image!`, `[a|b]`), no
+    `<`, `>`, `&` (Slack `<!channel>`, `<@U…>`, `<url|text>`; replaced here, not only escaped by the adapter, so this does not depend on it),
+    and no `://` (so no bare URL is auto-linked)."""
+    t = _CTRL.sub(" ", str(v)).translate(_NEUTRAL).replace("://", ":\u200b//")
+    return " ".join(t.split())[:n]
 
 
 def _https(v: Any) -> str | None:
-    return v if isinstance(v, str) and re.match(r"^https://\S+$", v) else None
+    return v if isinstance(v, str) and re.match(r"^https://[^\s`<>\[\]{}|!~*]+$", v) else None
+
+
+_EVENT_ID = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
+
+
+def clean_payload(v: Any, key: str = "", depth: int = 0) -> Any:
+    """Every string in an event payload, at any depth, through `_s` (capped at 2000 here; fields are capped again where used). The only
+    exception is a `url`, which is kept only if it is a plain https URL with none of the characters above, else dropped. Done once where an
+    event is parsed, so a field added to a later mapping cannot reach a message or a Jira comment unsanitized."""
+    if isinstance(v, str):
+        return _https(v) if key == "url" else _s(v, 2000)
+    if isinstance(v, dict) and depth < 4:
+        return {_s(k, 80): clean_payload(x, str(k), depth + 1) for k, x in list(v.items())[:50]}
+    if isinstance(v, list) and depth < 4:
+        return [clean_payload(x, key, depth + 1) for x in v[:50]]
+    if v is None or isinstance(v, (bool, int, float)):
+        return v
+    return None
 
 
 def validate_event(ev: Any) -> dict | None:
@@ -314,7 +338,11 @@ def validate_event(ev: Any) -> dict | None:
         return None
     if not all(isinstance(ev.get(k), str) and ev[k] for k in ("type", "task_id")) or not isinstance(ev.get("payload"), dict):
         return None
-    return ev
+    out = dict(ev)
+    out["payload"] = clean_payload(ev["payload"])
+    out["id"] = ev["id"] if isinstance(ev.get("id"), str) and _EVENT_ID.match(ev["id"]) else ""      # it is written into a Jira marker
+    out["timestamp"] = _s(ev.get("timestamp") or "", 40)
+    return out
 
 
 def map_event(ev: Mapping[str, Any]) -> Update:
@@ -344,11 +372,11 @@ def map_event(ev: Mapping[str, Any]) -> Update:
                 return Update(text=None, state=to)          # the `done` event carries the summary; this one only records the state
             return Update(note=f"orchid state {to!r}: not mapped", state=to)
         if typ == "gate_result":
-            st = str(p["status"])
+            st = _s(p["status"], 20)
             icon = {"passed": "✅", "failed": "❌", "blocked": "⛔", "not_run": "▫️"}.get(st, "•")
             return Update(text=f"{icon} Orchid gate {_s(p['gate'], 60)}: {st.replace('_', ' ')}")
         if typ == "approval_required":
-            decisions = "/".join(str(d) for d in p.get("decisions", []))
+            decisions = "/".join(_s(d, 30) for d in (p.get("decisions") if isinstance(p.get("decisions"), list) else []))
             return Update(status="waiting", needs_human=True, text=(
                 f"✋ Orchid needs a decision on gate {_s(p['gate'], 60)} ({decisions}): {_s(p['summary'], 600)}\n"
                 "Answering from here is not wired yet; decide it in Orchid."))

@@ -8973,7 +8973,7 @@ async def test_orchid_bridge_treats_event_text_as_untrusted_data():
                     slack = _to_mrkdwn(t)
                     assert "<!channel>" not in slack and "<!here>" not in slack and "<!everyone>" not in slack and "<@U0123ABC>" not in slack
                     assert "evil.example|" not in slack and "<https://evil" not in slack and "](" not in slack
-                    assert "&lt;!channel&gt;" in slack or "channel" not in t
+                    assert "<!" not in t and "<@" not in t                      # neutralized in the text itself, not only by the adapter
                 assert len(fj.comments) == 1
                 c = fj.comments[0][1]
                 assert len(c) < 700 and "](" not in c and "[~" not in c and "`" not in c      # the plain Jira comment carries no link or mention syntax
@@ -9003,6 +9003,116 @@ async def test_orchid_bridge_ticket_key_is_in_every_message_and_blocked_is_comme
                 await b.orchid.poll_once()
                 await b.orchid.br.idle()
                 assert len(fj.comments) == 3 and "started work" in fj.comments[1][1]        # resumed (the first 'started' of the revision), then the new block
+        finally:
+            fake.stop()
+
+
+HOSTILE = ("<!channel> <@U0123ABC> <!here> [~admin] [x|https://evil.example/a] {code}boom{code} {noformat}x{noformat} "
+           "!https://evil.example/i.png! `<!everyone>` *bold* _it_ ~gone~ www.evil.example https://evil.example/x &amp;")
+
+
+def assert_inert(t, where):
+    slack = _to_mrkdwn(t)
+    for bad in ("<!", "<@", "<http", "[~", "|", "{code}", "{noformat}", "!http", "![", "://", "`", "[x", "evil.example/a]"):
+        assert bad not in slack and bad not in t, (where, bad, t)
+
+
+@test
+def test_orchid_events_are_sanitized_once_where_they_are_parsed_for_every_field_of_every_type():
+    H = HOSTILE
+    payloads = {
+        "accepted": {"revision": 1, "note": H},
+        "state_changed": {"from": H, "to": "BLOCKED", "reason": H},
+        "gate_result": {"gate": H, "status": H},
+        "approval_required": {"gate": H, "decisions": [H, H], "summary": H},
+        "question": {"text": H, "options": [H, H]},
+        "artifact": {"kind": H, "bytes": 3, "url": "https://evil.example/`<!channel>`"},
+        "pr_opened": {"url": "https://evil.example/x|y>", "draft": True, "branch": H},
+        "pr_updated": {"url": "https://evil.example/x[~a]", "head_sha": H},
+        "blocked": {"reason": H, "retry_at": H},
+        "failed": {"reason": H, "retryable": True},
+        "done": {"summary": H},
+    }
+    for typ, p in payloads.items():
+        ev = orchidmod.validate_event({"sequence": 1, "id": H, "type": typ, "task_id": "t-r1", "timestamp": H, "payload": p})
+        assert ev is not None and ev["id"] == "", typ                                   # a hostile event id is dropped (it goes into a Jira marker)
+        assert_inert(ev["timestamp"], typ + " timestamp")
+        flat = json.dumps(ev["payload"], ensure_ascii=False)
+        for bad in ("<!", "<@", "[~", "{code}", "{noformat}", "!https", "`"):
+            assert bad not in flat, (typ, bad, flat)
+        up = orchidmod.map_event(ev)
+        if up.text:
+            assert_inert(up.text, typ)
+        for u in up.prs:
+            assert_inert(u, typ + " pr")
+    assert orchidmod.clean_payload({"url": "https://evil.example/x|y"}) == {"url": None}
+    assert orchidmod.clean_payload({"url": PR_URL}) == {"url": PR_URL}
+
+
+@orchid_test
+async def test_orchid_bridge_slack_and_jira_output_carries_no_markup_from_any_payload_field():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, max_text=400)
+        try:
+            with patch:
+                await orchid_handoff(b)
+                t = f"{OTID}-r1"
+                fake.push("gate_result", t, {"gate": HOSTILE, "status": "failed"})
+                fake.push("approval_required", t, {"gate": HOSTILE, "decisions": ["approve", "reject"], "summary": HOSTILE})
+                fake.push("pr_opened", t, {"url": "https://evil.example/`<!channel>`", "number": 9, "branch": "task/x", "head_sha": SHA, "draft": True})
+                fake.push("blocked", t, {"reason": HOSTILE, "retry_at": "2026-01-01T00:00:00Z"})
+                fake.push("done", t, {"summary": HOSTILE})
+                await b.orchid.poll_once()
+                await b.orchid.br.idle()
+                assert fj.comments, "the milestones should have been commented"
+                for tx in texts(b):
+                    assert_inert(tx, "slack")
+                for _, c in fj.comments:
+                    body = c.rsplit("\n[orchid:", 1)[0]
+                    assert_inert(body, "jira")
+                done = [c for _, c in fj.comments if "finished" in c]
+                assert done and "Gates:" in done[0]
+                assert_inert(json.dumps(b.store.kv_json(f"orchid:view:{OTID}")["gates"]), "dashboard")
+        finally:
+            fake.stop()
+
+
+class Crash(BaseException):
+    """The process dying: not an Exception, so nothing in the bridge's error handling swallows it."""
+
+
+@orchid_test
+async def test_orchid_bridge_a_crash_right_after_the_jira_write_does_not_comment_twice():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, start_status="In Progress")
+        try:
+            with patch:
+                await orchid_handoff(b)
+                fake.push("state_changed", f"{OTID}-r1", {"from": "READY", "to": "RUNNING"})
+
+                async def die(key, status):
+                    raise Crash                                                  # the process dies after add_comment succeeded
+                patch2 = patched((_jira, "set_status", die))
+                with patch2:
+                    try:
+                        await b.orchid.poll_once()
+                        await b.orchid.br.idle()
+                    except BaseException:
+                        pass
+                    try:
+                        await b.orchid.br.flush_jira()
+                    except BaseException:
+                        pass
+                assert len(fj.comments) == 1
+                entry = b.store.kv_json("orchid:bridge:outbox")[0]
+                assert entry["commented"] is True and entry["attempts"] == 0          # recorded before the status move
+                # and a crash before even `commented` was stored: the `posting` flag makes the restart look for the marker first
+                entry.update(commented=False, posting=True)
+                b.store.kv_set_json("orchid:bridge:outbox", [entry])
+                b2 = restart(b, cfg, clock)
+                await b2.br.flush_jira()
+                assert len(fj.comments) == 1, fj.comments
+                assert fj.moves == [(OTID, "In Progress")] and not b.store.kv_json("orchid:bridge:outbox")
         finally:
             fake.stop()
 
