@@ -336,6 +336,7 @@ class Store:
             extra["done_at"] = now_str()
         if status in ("done", "skipped"):
             self.kv_set(f"notes:{id}", None)   # the task's frozen lessons block (bot.task_notes) is no longer needed
+            self.kv_set(f"orchid:extra:{id}", None)   # owner text stashed for a hand-off that will not happen now
         self.update(id, status=status, **extra)
 
     def merge_details(self, id: str, **kw: Any) -> dict:

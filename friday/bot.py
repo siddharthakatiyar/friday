@@ -828,7 +828,7 @@ class Bot:
         into the hand-off / confirmation card instead of run_slot popping them right after (which would drop them as a
         refused revise, or repost the card)."""
         parts = [t.prompt.strip() for t in self.turns if t.task_id == tid and t.kind == "chat" and (t.prompt or "").strip()]
-        parts += [s.strip() for s in sess.steers if (s or "").strip()]
+        parts += [s.removeprefix(STEER_PREFIX).strip() for s in sess.steers if (s or "").removeprefix(STEER_PREFIX).strip()]
         self.turns = [t for t in self.turns if not (t.task_id == tid and t.kind == "chat")]
         sess.steers = []
         return "\n\n".join(parts)
