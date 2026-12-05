@@ -97,7 +97,7 @@ class Providers:
 
 @dataclass(frozen=True)
 class Slack:
-    enabled: bool = False                                 # run any Slack background loop / post at all (defaults to chat.adapter == "slack")
+    enabled: bool = False                                 # run any Slack background loop / post at all (defaults to chat.adapter == "slack"; "slack" requires true)
     owner_id: str = ""
     owner_name: str = ""
     reviewer_id: str = ""
@@ -412,7 +412,7 @@ def _from_legacy(f: _F, raw: str) -> Any:
         else:
             raise AssertionError(f.kind)
     except ValueError:
-        raise SettingsError(f"{f.env} (for {key}) is not a valid {f.kind}: {raw!r}") from None
+        raise SettingsError(f"{f.env} (for {key}) is not a valid {f.kind}") from None
     try:
         return _check(f, v, "")
     except SettingsError as e:
@@ -709,6 +709,8 @@ def _cross_check(s: Settings, path: str) -> None:
             raise SettingsError(f"{path}: orchid.enabled = true needs orchid.token_file (a path; the token itself never goes in friday.toml)")
     if s.dev.policy_file and s.dev.policy is not None:
         raise SettingsError(f"{path}: set either dev.policy_file or [dev.policy], not both")
+    if s.chat.adapter == "slack" and not s.chat.slack.enabled:
+        raise SettingsError(f"{path}: chat.adapter = \"slack\" needs chat.slack.enabled = true (set chat.adapter = \"web\" to turn Slack off)")
     if s.chat.adapter == "slack" and not (s.chat.slack.owner_id or s.chat.slack.owner_name):
         raise SettingsError(f"{path}: chat.adapter = \"slack\" needs chat.slack.owner_id or chat.slack.owner_name")
     if s.providers.executor == "t3" and not (s.providers.t3.instance and s.providers.t3.project_id):

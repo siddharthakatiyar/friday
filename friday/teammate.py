@@ -906,6 +906,12 @@ class Teammate:
         return bool(ids)
 
     async def _clear_reactions(self, batch: list[dict], *, recover: bool = False) -> None:
+        if not config.SLACK_ENABLED:
+            # Slack is off: a stale Slack-origin pending entry can never be delivered or have its 👀 cleared. Drop it
+            # quietly so a restart doesn't retry it (and its reactions.remove) forever.
+            if recover:
+                self._pend_drop([e for e in batch if e.get("origin")])
+            return
         if sio := getattr(self.bot, "slackio", None):
             for message in batch:
                 if origin := message.get("origin"):
