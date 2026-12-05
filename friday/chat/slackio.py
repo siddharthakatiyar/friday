@@ -109,11 +109,16 @@ class SlackIO:
 
     # ── output ──
     async def post(self, channel: str, text: str, thread_ts: str | None = None) -> None:
-        try:
-            await handoff.slack_call("chat.postMessage", {"channel": channel, "text": text[:3900], "unfurl_links": False,
-                                                           **({"thread_ts": thread_ts} if thread_ts else {})}, post=True)
-        except Exception as e:  # noqa: BLE001
-            log.warning("slack post: %s", type(e).__name__)
+        """Channel and thread posts. The bot writes light markdown (**bold**, [x](url), # headings), which Slack does not
+        render: convert it to mrkdwn as the DM path does, and split long text into several posts instead of truncating it."""
+        from friday.chat.slackchat import chunks, to_mrkdwn
+        for part in chunks(to_mrkdwn(text)):
+            try:
+                await handoff.slack_call("chat.postMessage", {"channel": channel, "text": part, "unfurl_links": False,
+                                                               **({"thread_ts": thread_ts} if thread_ts else {})}, post=True)
+            except Exception as e:  # noqa: BLE001
+                log.warning("slack post: %s", type(e).__name__)
+                return
 
     async def respond(self, url: str, text: str) -> None:
         if not url.startswith(HOOKS):
