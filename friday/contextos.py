@@ -1,6 +1,7 @@
-"""Optional ContextOS hooks (docs/CONTEXTOS.md). Off by default (`[contextos] promote_on_merge = false`).
+"""Optional ContextOS hooks (docs/CONTEXTOS.md). Both hooks are off by default
+(`[contextos] promote_on_merge = false`, `propose_lessons = false`).
 
-One hook today: when a task's PR merges, ask ContextOS to promote that task's proposed knowledge
+First hook (`promote_on_merge`): when a task's PR merges, ask ContextOS to promote that task's proposed knowledge
 (`contextos task promote <task-id> --merge-commit <sha> --yes --json`). It is best effort and never blocks the hand-off:
 the bot runs it in the background, a missing binary or a failing command is logged and told to the task's thread once, and the
 result is a short digest (promoted and dropped counts). Nothing is written by F.R.I.D.A.Y. itself; ContextOS does the verifying.
