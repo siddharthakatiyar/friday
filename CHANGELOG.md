@@ -68,7 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - A teammate reply to a Slack thread or channel message is posted in that thread only, no longer also in the owner's DM. If Slack refuses the post,
-  it falls back to the chat with a note.
+  the bot retries the reply in the thread and alerts the owner privately.
 
 - One prompt-layer renderer (`friday/layers.py`, roadmap 7.5): L0 static, L1 repo, L2 task, L3 conversation, L4 volatile tail, always in
   that order, with tool definitions sorted and canonical JSON. The direct API calls build their requests through it (new optional

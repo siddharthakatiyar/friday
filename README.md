@@ -45,20 +45,21 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
   The bot scopes are listed in [docs/slack-app-manifest.yml](docs/slack-app-manifest.yml); after adding one, reinstall the app.
   - *Conversation experience.* While a turn runs, the DM / assistant thread shows "is thinking…" (`assistant.threads.setStatus`, needs
     `assistant:write`) and a channel message gets a 👀 reaction (`reactions:write`), removed when the reply posts or the turn fails; a failure
-    there is only logged. A thread conversation is answered **in the thread only**; the DM carries task updates and conversations started in it.
+    to remove the reaction is retried. A thread conversation is answered **in the thread only**. If posting to a channel thread fails, the bot
+    alerts the owner in the DM and retries the same reply in the thread.
   - *Never left hanging.* Every message addressed to the bot (DM, tag, followed thread) gets a reply. If a turn errors, times out, stalls or comes back
     empty it says so, in the same place ("I couldn't finish that (reason). Please send it again"). Unanswered messages are kept in the DB, so after a
-    restart a recent one is run once more and an old one gets an honest "please send it again". The one exception is a message that is itself a
-    final message (an FYI, "thanks"): the model then answers with exactly `NO_REPLY`, which the bot honours (and logs); silence any other way
-    is turned into a short fallback reply.
+    restart a recent request is run once more and an old one gets a resend notice. The pending queue holds up to 100 entries. A prepared reply
+    can be retried for up to 24 hours without rerunning the request. The bot accepts the exact `NO_REPLY` marker only for clear acknowledgments
+    or informational messages. Questions and direct requests always get a reply or a fallback.
   - *Tag once, then follow.* When you tag the bot in a channel thread it keeps following that thread (`engage_minutes`, default 120 idle minutes,
     `0` = tag every time) without another tag, and decides per message whether it is for it: it names the bot ("friday, ..."), or nobody
-    else spoke since the last exchange and there is no other @-mention. It stays quiet on side talk and whenever unsure. "thanks" / "that's all"
+    else spoke since the last exchange. A message that @-mentions a human counts as side talk and pauses untagged follow-ups until the bot is named again. "thanks" / "that's all"
     ends it quietly, "stop following this thread" ends it with a note. Only you can instruct; someone else is answered (status / help /
     "I only take instructions from ...") only when they name the bot, or ask `status` / `help` right after the bot spoke. The followed-thread set
     is stored in the DB, so it survives a restart. This needs the `message.channels` and `message.groups` events: **Slack app settings →
     Event Subscriptions → Subscribe to bot events**, add both (the manifest has them, with `channels:history` and `groups:history`, which are
-    already listed), then **reinstall the app**. Without them nothing changes: the bot works with tags only, as before.
+    already listed), then **reinstall the app**. Slack delivers untagged public-channel follow-ups through `message.channels` and private-channel follow-ups through `message.groups`. Without the corresponding event, tag the bot for each message.
 - **Housekeeping.** Evening digest, 09:00 Jira triage, `git fetch` of workspace repos, stale-worktree cleanup, leftover `next dev`
   servers (asks first), lessons learned per repo (`state/notes`).
 - **Always on.** 24x7 by default; usage-aware pausing (pauses at the Claude usage limit, resumes at the reset); a 07:00 wake-up

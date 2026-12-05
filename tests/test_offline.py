@@ -4450,11 +4450,40 @@ def test_slack_pr_view_state_mapping():
     assert v["state"] == "open" and v["feedback"] == 2
 
 
+ORIGIN = {"channel": "C9", "thread_ts": "7.7", "ts": "7.7"}
+
+
+async def slack_turn(b, make_out, origin=ORIGIN, text="please look at ABC-12", tools=0):
+    """One real Teammate turn with a scripted model outcome (a callable returning an Outcome, or raising)."""
+    t = teammate.Teammate(b)
+
+    async def attempt(batch):
+        await asyncio.sleep(0.08)                       # long enough for the typing loop to fire
+        for i in range(tools):
+            t.sess.calls.append((f"tool{i}", {}))
+        return make_out(t)
+    t.attempt = attempt                                 # type: ignore[assignment]
+    t.submit(text, via="slack", origin=origin)
+    batch, t.pending = t.pending, []
+    old, teammate.TYPING_EVERY = teammate.TYPING_EVERY, 0.02
+    try:
+        await t.run_turn(batch)
+    finally:
+        teammate.TYPING_EVERY = old
+    return t
+
+
+def said(fs, ch="C9"):
+    return [p["text"] for p in fs.of("chat.postMessage") if p["channel"] == ch]
+
+
 def sio_bot(d):
     from friday.chat import slackio
     b = new_bot(Path(d))
     b.team_in = []
-    b.team.submit = lambda text, via="text", quote=None, path=None, origin=None: b.team_in.append((text, via, origin))
+    def record_submit(text, via="text", quote=None, path=None, origin=None, *, context=None):
+        b.team_in.append((f"{context}\n\nThe owner's request:\n{text}" if context else text, via, origin))
+    b.team.submit = record_submit
     b.slackio = slackio.SlackIO(b)
     b.store.kv_set("slack:bot_user", "UBOT")
     b.store.create_task("ABC-12", "jira", "Fix the thing", status="pr_open")
@@ -4515,7 +4544,7 @@ async def test_slackio_access_control_owner_routed_others_read_only():
             return {"type": "events_api", "envelope_id": f"e{next(ids)}", "payload": {"event_id": f"Ev{next(ids)}", "event": e}}
         with slack_env(fs, SLACK_OWNER="UOWNER"):
             assert await sio.handle(ev("UOWNER", "please deploy ABC-12")) == "owner"
-            assert b.team_in == [("please deploy ABC-12", "slack", {"channel": "D1", "thread_ts": None, "ts": "7.7"})]
+            assert b.team_in == [("please deploy ABC-12", "slack", {"channel": "D1", "thread_ts": None, "ts": "7.7", "dm": True})]
             assert await sio.handle(ev("UOWNER", "<@UBOT> run tests", "app_mention", "C9")) == "owner"
             assert b.team_in[-1][2] == {"channel": "C9", "thread_ts": "7.7", "ts": "7.7"} and b.team_in[-1][0] == "run tests"
             n = len(b.team_in)
@@ -4571,16 +4600,16 @@ async def test_slackio_slash_command_access_and_teammate_reply_mirrored_to_origi
             assert b.team_in[-1][2] == {"channel": "D777", "thread_ts": None}                    # answer goes to his DM, not the channel
             assert await sio.handle({"type": "slash_commands", "envelope_id": "s", "payload": {"command": "/other", "user_id": "UOWNER"}}) == "ignored"
             await slackio.SlackIO(b).respond("https://evil.example/x", "t")                      # only hooks.slack.com URLs are ever used (no network here)
-            t = teammate.Teammate(b)                                                             # a Slack-origin turn is answered in Slack only
-            t.origins = [{"channel": "D1", "thread_ts": "3.3"}]
+            def answer(text):
+                return lambda t: t.outcome_cls(result(text=text), text, True)
+
             n_tg = len(b.tg.sent)
-            await t.send("done, deployed")
-            assert len(b.tg.sent) == n_tg                                                        # not also copied to the chat/DM
+            await slack_turn(b, answer("done, deployed"), origin={"channel": "D1", "thread_ts": "3.3"})
+            assert len(b.tg.sent) == n_tg
             p = fs.of("chat.postMessage")[-1]
             assert p["channel"] == "D1" and p["thread_ts"] == "3.3" and p["text"] == "done, deployed"
-            t.origins = []
             n = len(fs.calls)
-            await t.send("telegram only")
+            await slack_turn(b, answer("telegram only"), origin=None)
             assert len(fs.calls) == n and b.tg.sent[-1][1] == "telegram only"
             real = teammate.Teammate(b)
             real.submit("hi", via="slack", origin={"channel": "D1", "thread_ts": None})
@@ -8693,33 +8722,6 @@ async def test_orchid_without_routing_table_behaves_as_before_and_submit_needs_t
 
 
 # ── Slack conversation experience: working indicators, no DM duplicates, never hanging, tag once then follow ──
-ORIGIN = {"channel": "C9", "thread_ts": "7.7", "ts": "7.7"}
-
-
-async def slack_turn(b, make_out, origin=ORIGIN, text="please look at ABC-12", tools=0):
-    """One real Teammate turn with a scripted model outcome (a callable returning an Outcome, or raising)."""
-    t = teammate.Teammate(b)
-
-    async def attempt(batch):
-        await asyncio.sleep(0.08)                       # long enough for the typing loop to fire
-        for i in range(tools):
-            t.sess.calls.append((f"tool{i}", {}))
-        return make_out(t)
-    t.attempt = attempt                                 # type: ignore[assignment]
-    t.submit(text, via="slack", origin=origin)
-    batch, t.pending = t.pending, []
-    old, teammate.TYPING_EVERY = teammate.TYPING_EVERY, 0.02
-    try:
-        await t.run_turn(batch)
-    finally:
-        teammate.TYPING_EVERY = old
-    return t
-
-
-def said(fs, ch="C9"):
-    return [p["text"] for p in fs.of("chat.postMessage") if p["channel"] == ch]
-
-
 @test
 async def test_slack_channel_turn_shows_eyes_while_working_and_removes_it_after_the_reply():
     with tempfile.TemporaryDirectory() as d:
@@ -8751,32 +8753,29 @@ async def test_slack_channel_turn_shows_eyes_while_working_and_removes_it_after_
 @test
 async def test_slack_dm_thread_shows_assistant_status_until_the_reply_posts():
     from friday.chat import slackchat
+    origin = {"channel": "D1", "thread_ts": "5.0", "ts": "5.5", "dm": True}
     with tempfile.TemporaryDirectory() as d:
         b = sio_bot(d); fs = FakeSlack()
-        b.store.kv_set("slack:chat_dm", "D1")
-        chat = slackchat.SlackChat(b)
-        b.tg = chat
+        b.tg = slackchat.SlackChat(b)
         with slack_env(fs, SLACK_OWNER="UOWNER"):
-            await chat.typing()
-            assert not fs.of("assistant.threads.setStatus")                    # nothing to attach a status to yet
-            chat.feed_message({"channel": "D1", "ts": "5.5", "thread_ts": "5.0", "text": "hi"})
-            await chat.typing()
-            await chat.typing()                                                # refreshed only every STATUS_EVERY seconds
-            st = fs.of("assistant.threads.setStatus")
-            assert st == [{"channel_id": "D1", "thread_ts": "5.0", "status": "is thinking…"}], st
-            await chat.send("Here you go")                                     # the reply: status cleared first, then posted
-            order = [(m, p.get("status")) for m, p in fs.calls if m in ("assistant.threads.setStatus", "chat.postMessage")]
-            assert order[-2:] == [("assistant.threads.setStatus", ""), ("chat.postMessage", None)] and not chat.status_on
-            # a full teammate turn: set while it works, cleared when it ends even with no reply (NO_REPLY)
+            await b.tg.typing()
+            assert not fs.of("assistant.threads.setStatus")
+            await slack_turn(b, lambda t: t.outcome_cls(result(text="Here you go"), "Here you go", True), origin=origin)
+            order = [m for m, _ in fs.calls]
+            assert order == ["assistant.threads.setStatus", "chat.postMessage", "assistant.threads.setStatus"]
+            statuses = fs.of("assistant.threads.setStatus")
+            assert statuses == [
+                {"channel_id": "D1", "thread_ts": "5.0", "status": "is thinking…"},
+                {"channel_id": "D1", "thread_ts": "5.0", "status": ""},
+            ]
+            assert fs.of("chat.postMessage")[0]["thread_ts"] == "5.0" and not b.tg.status_on
             fs.calls.clear()
-            await slack_turn(b, lambda t: t.outcome_cls(result(text="NO_REPLY"), "NO_REPLY", True), origin=None)
-            sts = [p["status"] for p in fs.of("assistant.threads.setStatus")]
-            assert sts[0] == "is thinking…" and sts[-1] == "" and not chat.status_on, sts
-            # failures (not an assistant thread, missing assistant:write) are silent
+            await slack_turn(b, lambda t: t.outcome_cls(result(text="NO_REPLY"), "NO_REPLY", True), origin=origin, text="thanks")
+            assert [p["status"] for p in fs.of("assistant.threads.setStatus")] == ["is thinking…", ""]
+            assert not fs.of("chat.postMessage") and not b.tg.status_on
             fs.errors["assistant.threads.setStatus"] = "missing_scope"
-            chat._status_at = 0.0
-            await chat.typing()
-            assert not chat.status_on
+            await slack_turn(b, lambda t: t.outcome_cls(result(text="Still delivered"), "Still delivered", True), origin=origin)
+            assert said(fs, "D1") == ["Still delivered"] and not b.tg.status_on
 
 
 @test
@@ -8791,23 +8790,10 @@ async def test_thread_conversation_is_answered_in_the_thread_only_not_in_the_dm(
             # a conversation started in the DM / chat (no Slack origin) is answered there
             await slack_turn(b, lambda t: t.outcome_cls(result(text="Hello"), "Hello", True), origin=None)
             assert b.tg.sent[-1][1] == "Hello" and len(fs.of("chat.postMessage")) == 1
-            # two threads batched into one turn: each gets the reply, still nothing in the DM
-            t = teammate.Teammate(b)
-            t.submit("a", via="slack", origin=ORIGIN)
-            t.submit("b", via="slack", origin={"channel": "C8", "thread_ts": "3.3", "ts": "3.4"})
-            t.submit("c", via="slack", origin=ORIGIN)
-
-            async def attempt(batch): return t.outcome_cls(result(text="both"), "both", True)
-            t.attempt = attempt                                                  # type: ignore[assignment]
-            batch, t.pending = t.pending, []
-            n = len(b.tg.sent)
-            await t.run_turn(batch)
-            assert said(fs, "C8") == ["both"] and said(fs)[-1] == "both" and len(b.tg.sent) == n
-            # only if Slack refuses every post does the reply fall back to the chat, flagged
             fs.errors["chat.postMessage"] = "channel_not_found"
-            await slack_turn(b, lambda t: t.outcome_cls(result(text="lost?"), "lost?", True))
-            assert b.tg.sent[-1][1].endswith("lost?") and "couldn't post" in b.tg.sent[-1][1]
-
+            t = await slack_turn(b, lambda t: t.outcome_cls(result(text="lost?"), "lost?", True))
+            assert "couldn't post" in b.tg.sent[-1][1] and not t.replied
+            assert [e["reply"] for e in t._pend_load()] == ["lost?"]
 
 @test
 async def test_every_addressed_message_gets_a_reply_on_error_timeout_stall_or_empty():
@@ -8841,7 +8827,7 @@ async def test_no_reply_marker_is_honoured_and_only_the_exact_marker():
     with tempfile.TemporaryDirectory() as d:
         b = sio_bot(d); fs = FakeSlack()
         with slack_env(fs, SLACK_OWNER="UOWNER"):
-            for text in ("NO_REPLY", "  NO_REPLY.\n"):
+            for text in ("NO_REPLY", "  NO_REPLY\n"):
                 t = await slack_turn(b, lambda t, x=text: t.outcome_cls(result(text=x), x, True), text="fyi: deploy is done, nothing needed")
                 assert t.no_reply and not said(fs) and b.tg.sent == [] and not t._pend_load()
             assert fs.of("reactions.add") and not b.slackio.reacting   # the 👀 still came and went
@@ -8865,13 +8851,12 @@ async def test_pending_messages_survive_a_restart_and_are_answered():
             t2 = teammate.Teammate(b)
             await t2.recover()
             assert [m["text"].endswith(x) for m, x in zip(t2.pending, ("deploy ABC-12 please", "and the chat one"))] == [True, True]
-            assert all("I restarted while handling this" in m["text"] for m in t2.pending) and t2.pending[0]["origin"] == ORIGIN
+            assert all(m["recovered"] for m in t2.pending) and t2.pending[0]["origin"] == ORIGIN
             assert {e["tries"] for e in b.store.kv_json("team:pending", [])} == {1}
-            batch, t2.pending = t2.pending, []
-
             async def attempt(b_): return t2.outcome_cls(result(text="Done"), "Done", True)
             t2.attempt = attempt                                                 # type: ignore[assignment]
-            await t2.run_turn(batch)
+            while t2.pending:
+                await t2.run_turn(t2._take_batch())
             assert b.store.kv_json("team:pending", []) == [] and said(fs) == ["Done"]
             # a second restart for something that already had its retry, or an old one: an honest "please resend", same place
             old = {"pid": "x1", "via": "slack", "origin": ORIGIN, "text": "look at the logs", "at": time.time() - 7200, "tries": 0}
@@ -8964,10 +8949,13 @@ async def test_engaged_thread_non_owner_gets_read_only_answers_only_when_clearly
             assert await sio.handle(thread_ev("UEVIL", "friday, deploy it to prod", "8.1")) == "refused"
             assert said(fs)[-1] == slackio.NOT_OWNER
             assert await sio.handle(thread_ev("UEVIL", "friday status ABC-12", "8.2")) == "refused"                  # named: but only the owner instructs
-            assert sio.engaged()["C9:7.7"]["others"] == 0
+            assert sio.engaged()["C9:7.7"]["others"] == 2
+            sio.engage("C9", "7.7")
             assert await sio.handle(thread_ev("UEVIL", "status ABC-12", "8.3")) == "status"                          # plain read-only ask right after the bot
             assert said(fs)[-1] == "ABC-12: Fix the thing · pr_open\nhttps://github.com/o/r/pull/9"
-            assert await sio.handle(thread_ev("UEVIL", "help", "8.4")) == "help"
+            sio.engage("C9", "7.7")
+            assert await sio.handle(thread_ev("UEVIL", "help", "8.41")) == "help"
+            sio.engage("C9", "7.7")
             n, posts = len(b.team_in), len(said(fs))
             assert await sio.handle(thread_ev("UEVIL", "yeah I think the deploy is broken", "8.5")) == "side-talk"   # not addressed: silence
             assert await sio.handle(thread_ev("UEVIL", "status ABC-12", "8.6")) == "side-talk"                       # others already spoke: not clearly for the bot
@@ -9019,6 +9007,311 @@ def test_slack_manifest_and_docs_list_the_message_events_and_scopes():
     for needle in ("message.channels", "message.groups", "assistant:write", "reactions:write", "reinstall", "NO_REPLY"):
         assert needle in readme, needle
     assert "engage_minutes" in (root / "friday.example.toml").read_text()
+
+
+
+class SlackCrash(BaseException):
+    pass
+
+
+@test
+@with_fake_client
+async def test_slack_queue_isolates_dm_channels_and_threads_in_batches_and_sessions():
+    from friday.chat.slackchat import SlackChat
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(d); fs = FakeSlack()
+        b.team = t = teammate.Teammate(b)
+        b.tg = SlackChat(b)
+        dm = {"channel": "D1", "thread_ts": "5.0", "ts": "5.1", "text": "look up private fixture"}
+        with slack_env(fs, SLACK_OWNER="UOWNER"):
+            b.tg.feed_message(dm)
+            await b.on_message(b.tg.q.get_nowait()["message"])
+            t.submit("channel nine request", origin=ORIGIN, via="slack")
+            t.submit("same thread follow-up", origin={**ORIGIN, "ts": "7.8"}, via="slack")
+            t.submit("other channel", origin={**ORIGIN, "channel": "C8"}, via="slack")
+            t.submit("other thread", origin={**ORIGIN, "thread_ts": "7.9"}, via="slack")
+            original_run_turn = t.run_turn
+
+            async def stop_after_queue(batch):
+                await original_run_turn(batch)
+                if not t.pending:
+                    b.stop_event.set()
+
+            t.run_turn = stop_after_queue
+            await asyncio.wait_for(t.run(), 4)
+            clients = FakeClient.instances
+            assert len(clients) == 4 and all(len(c.prompts) == 1 for c in clients)
+            assert "private fixture" in clients[0].prompts[0]
+            assert all("private fixture" not in c.prompts[0] and not c.options.resume for c in clients[1:])
+            assert "channel nine request" in clients[1].prompts[0] and "same thread follow-up" in clients[1].prompts[0]
+            assert "other channel" not in clients[1].prompts[0] and "other thread" in clients[3].prompts[0]
+            assert [(p["channel"], p["thread_ts"]) for p in fs.of("chat.postMessage")] == [
+                ("D1", "5.0"), ("C9", "7.7"), ("C8", "7.7"), ("C9", "7.9"),
+            ]
+            assert not t._pend_load()
+
+
+@test
+async def test_slack_restart_after_accepted_post_does_not_reply_or_run_work_twice():
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(d); fs = FakeSlack()
+        mirror = b.slackio.mirror
+        actions = []
+
+        async def crash_after_post(*args, **kwargs):
+            assert await mirror(*args, **kwargs)
+            raise SlackCrash
+
+        def model(t):
+            actions.append("create_task")
+            return t.outcome_cls(result(text="created one task"), "created one task", True)
+
+        with slack_env(fs), patched((b.slackio, "mirror", crash_after_post)):
+            try:
+                await slack_turn(b, model)
+            except SlackCrash:
+                pass
+            else:
+                assert False, "expected a crash immediately after Slack accepted the post"
+        restarted = teammate.Teammate(b)
+        with slack_env(fs):
+            await restarted.recover()
+        assert not restarted.pending and not restarted._pend_load()
+        assert actions == ["create_task"] and said(fs) == ["created one task"]
+
+
+@test
+async def test_slack_pending_keeps_full_request_context_delimiter_quote_and_attachment():
+    from friday.chat.mentions import wrap_untrusted
+    request = "Check this screenshot: " + "request data " * 140 + "end of request"
+    context = wrap_untrusted("preceding alert " * 100)
+    quote, path = "The earlier instruction", "/tmp/test-screenshot.png"
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(d); fs = FakeSlack()
+        b.team = teammate.Teammate(b)
+        with slack_env(fs):
+            b.slackio.to_teammate(request, ORIGIN, context=context)
+            b.team.submit(request, via="photo", quote=quote, path=path, origin=ORIGIN, context=context)
+            saved = b.team._pend_load()
+            assert [e["text"] for e in saved] == [request, request] and all(e["context"] == context for e in saved)
+            assert saved[1]["quote"] == quote and saved[1]["path"] == path
+            restarted = teammate.Teammate(b)
+            await restarted.recover()
+            prompt = restarted.build_prompt(restarted.pending)
+        assert prompt.count(request) == 2 and prompt.count("</slack_context>") == 2
+        assert f"<replying_to>{quote}</replying_to>" in prompt and f'path="{path}"' in prompt
+
+
+@test
+async def test_slack_recovery_crash_during_resend_notice_keeps_later_entries_and_cleans_eyes():
+    from friday.chat.slackio import SlackIO
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(d); fs = FakeSlack()
+        t = teammate.Teammate(b)
+        t.submit("old request", origin=ORIGIN)
+        t.submit("new request", origin={**ORIGIN, "ts": "8.8"})
+        old, new = t._pend_load()
+        old["at"] -= teammate.RETRY_MAX_AGE + 1
+        t._pend_save([old, new])
+
+        class CrashOnce(FakeSlack):
+            async def __call__(self, method, params=None, *, post=False):
+                if method == "chat.postMessage":
+                    raise SlackCrash
+                return await super().__call__(method, params, post=post)
+
+        with slack_env(CrashOnce()):
+            try:
+                await teammate.Teammate(b).recover()
+            except SlackCrash:
+                pass
+            else:
+                assert False, "expected a crash during the resend notice"
+        assert [e["text"] for e in t._pend_load()] == ["old request", "new request"]
+        b.slackio = SlackIO(b)                       # no in-memory reaction tracking survives a restart
+        rescuer = teammate.Teammate(b)
+        with slack_env(fs):
+            await rescuer.recover()
+        assert [e["text"] for e in rescuer.pending] == ["new request"]
+        assert [e["text"] for e in rescuer._pend_load()] == ["new request"]
+        assert "old request" in said(fs)[0] and "send it again" in said(fs)[0]
+        assert fs.of("reactions.remove") == [{"channel": "C9", "timestamp": "7.7", "name": "eyes"}]
+
+
+@test
+async def test_slack_partial_delivery_retries_only_failed_thread_and_retains_it_if_dm_also_fails():
+    from friday.chat.slackchat import SlackChat
+
+    class DestinationSlack(FakeSlack):
+        failures = {"C8": "channel_not_found", "D1": "ratelimited"}
+
+        async def __call__(self, method, params=None, *, post=False):
+            if method == "chat.postMessage" and (err := self.failures.get(params["channel"])):
+                raise RuntimeError(f"slack {method}: {err}")
+            return await super().__call__(method, params, post=post)
+
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(d); fs = DestinationSlack()
+        b.store.kv_set("slack:chat_dm", "D1")
+        b.tg = SlackChat(b)
+        t = teammate.Teammate(b)
+        t.submit("first request", via="slack", origin=ORIGIN)
+        t.submit("second request", via="slack", origin={**ORIGIN, "channel": "C8"})
+        attempts = []
+
+        async def attempt(batch):
+            text = batch[0]["text"]
+            attempts.append(text)
+            return t.outcome_cls(result(text=text), text, True)
+
+        t.attempt = attempt
+        with slack_env(fs):
+            await t.run_turn(t._take_batch())
+            assert t.replied and [e["text"] for e in t._pend_load()] == ["second request"]
+            await t.run_turn(t._take_batch())
+            assert not t.replied and [e["reply"] for e in t._pend_load()] == ["second request"]
+            assert said(fs) == ["first request"] and not said(fs, "C8") and not said(fs, "D1")
+            fs.failures["C8"] = "ratelimited"
+            await t._flush_replies()
+            assert not t.replied and t._pend_load()
+            fs.failures.clear()
+            await t._flush_replies()
+        assert said(fs) == ["first request"] and said(fs, "C8") == ["second request"] and not t._pend_load()
+        assert attempts == ["first request", "second request"]
+
+
+@test
+async def test_slack_retries_only_unsent_parts_of_a_reply():
+    answer = "A" * 2800 + "last part"
+
+    class PartialSlack(FakeSlack):
+        async def __call__(self, method, params=None, *, post=False):
+            if method == "chat.postMessage" and params["text"] == "last part" and len(said(self)) == 1 and not self.errors:
+                self.errors["failed_once"] = True
+                raise RuntimeError("slack chat.postMessage: ratelimited")
+            return await super().__call__(method, params, post=post)
+
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(d); fs = PartialSlack()
+        with slack_env(fs):
+            t = await slack_turn(b, lambda t: t.outcome_cls(result(text=answer), answer, True))
+            assert not t.replied and t._pend_load()[0]["sent_parts"] == 1
+            await teammate.Teammate(b).recover()
+        assert said(fs) == ["A" * 2800, "last part"] and not t._pend_load()
+
+
+@test
+async def test_slack_assistant_status_and_reply_stay_in_original_thread_when_another_dm_arrives():
+    from friday.chat.slackchat import SlackChat
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(d); fs = FakeSlack()
+        b.team = t = teammate.Teammate(b)
+        b.tg = SlackChat(b)
+        a = {"channel": "D1", "thread_ts": "2.0", "ts": "2.1", "text": "first request"}
+        other = {**a, "thread_ts": "3.0", "ts": "3.1", "text": "next request"}
+        b.tg.feed_message(a)
+        await b.on_message(b.tg.q.get_nowait()["message"])
+
+        async def attempt(batch):
+            if batch[0]["text"] == a["text"]:
+                await asyncio.sleep(0.02)
+                b.tg.feed_message(other)
+                await b.on_message(b.tg.q.get_nowait()["message"])
+            text = batch[0]["text"]
+            await asyncio.sleep(0.02)
+            return t.outcome_cls(result(text=text), text, True)
+
+        t.attempt = attempt
+        with slack_env(fs):
+            await t.run_turn(t._take_batch())
+            assert [(p["thread_ts"], p["status"]) for p in fs.of("assistant.threads.setStatus")] == [
+                ("2.0", "is thinking…"), ("2.0", ""),
+            ]
+            assert fs.of("chat.postMessage")[0]["thread_ts"] == "2.0"
+            await t.run_turn(t._take_batch())
+        assert [(p["thread_ts"], p["status"]) for p in fs.of("assistant.threads.setStatus")][-2:] == [
+            ("3.0", "is thinking…"), ("3.0", ""),
+        ]
+        assert [(p["thread_ts"], p["text"]) for p in fs.of("chat.postMessage")] == [
+            ("2.0", "first request"), ("3.0", "next request"),
+        ]
+
+
+@test
+async def test_slack_rate_limited_eyes_removal_remains_tracked_and_retries():
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(d); fs = FakeSlack(); sio = b.slackio
+        fs.errors["reactions.remove"] = "once:ratelimited"
+        with slack_env(fs), patched((sio, "REACTION_RETRY_SECONDS", 0.01)):
+            await slack_turn(b, lambda t: t.outcome_cls(result(text="ok"), "ok", True))
+            assert ("C9", "7.7") in sio.reacting and ("C9", "7.7") in sio.reaction_removals
+            await asyncio.wait_for(sio.reaction_retry, 1)
+        assert len(fs.of("reactions.remove")) == 2 and not sio.reacting and not sio.reaction_removals
+
+
+@test
+async def test_slack_follow_mode_treats_human_mentions_and_named_non_owner_as_side_conversation():
+    with tempfile.TemporaryDirectory() as d, patched((botmod.config, "SLACK_ENGAGE_MINUTES", 120)):
+        b = sio_bot(d); fs = FakeSlack(); sio = b.slackio
+        with slack_env(fs, SLACK_OWNER="UOWNER"):
+            sio.engage("C9", "7.7")
+            assert await sio.handle(thread_ev("UOWNER", "<@UALEX> can you check?", "8.1")) == "side-talk"
+            assert await sio.handle(thread_ev("UOWNER", "Try the dev box first", "8.2")) == "side-talk"
+            sio.engage("C9", "7.7")
+            assert await sio.handle(thread_ev("UDEV", "<@UALEX> status ABC-12", "8.3")) == "side-talk"
+            assert await sio.handle(thread_ev("UOWNER", "<@UALEX> thanks!", "8.4")) == "side-talk"
+            assert await sio.handle(thread_ev("UOWNER", "friday, ask <@UALEX>", "8.5")) == "side-talk"
+            mixed = _mention_ev("8.6", "7.7", "<@UBOT> <@UALEX> could you check?")
+            assert await sio.handle(mixed) == "side-talk"
+            assert "C9:7.7" in sio.engaged() and not b.team_in and not fs.of("chat.postMessage")
+            sio.engage("C9", "7.7")
+            assert await sio.handle(thread_ev("UDEV", "friday, what's happening?", "8.7")) == "refused"
+            assert sio.engaged()["C9:7.7"]["others"] == 1
+            assert await sio.handle(thread_ev("UOWNER", "Try the dev box first", "8.8")) == "side-talk"
+            assert not b.team_in
+            assert await sio.handle(thread_ev("UOWNER", "friday, check the dev box", "8.9")) == "followup"
+            assert len(b.team_in) == 1
+
+
+@test
+async def test_slack_no_reply_punctuation_questions_direct_requests_and_mixed_batch_get_fallback():
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(d); fs = FakeSlack()
+        with slack_env(fs):
+            for marker, request in (
+                ("NO_REPLY?", "Please answer this question"),
+                ("NO_REPLY.", "Thanks"),
+                ("NO_REPLY", "Is it done?"),
+                ("NO_REPLY", "Deploy the build"),
+                ("NO_REPLY", "FYI: please check whether the deploy is done"),
+            ):
+                t = await slack_turn(b, lambda t: t.outcome_cls(result(text=marker), marker, True), text=request)
+                assert not t.no_reply and t.replied and not t._pend_load()
+                assert said(fs)[-1] == teammate.UNANSWERED
+            t.submit("Thanks", via="slack", origin=ORIGIN)
+            t.submit("Please answer this question", via="slack", origin={**ORIGIN, "ts": "7.8"})
+            await t.run_turn(t._take_batch())
+            assert t.replied and not t.no_reply and not t._pend_load()
+            assert said(fs)[-1] == teammate.UNANSWERED
+
+
+@test
+async def test_slack_pending_queue_is_bounded_and_expires_undeliverable_prepared_replies():
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(d); fs = FakeSlack()
+        t = teammate.Teammate(b)
+        with slack_env(fs), patched((teammate, "PENDING_MAX", 2), (teammate, "PENDING_MAX_AGE", 60)):
+            t.submit("first", origin=ORIGIN)
+            t.submit("second", origin=ORIGIN)
+            t.submit("overflow", origin=ORIGIN)
+            await asyncio.gather(*b.bg)
+            first, second = t._pend_load()
+            assert [e["text"] for e in (first, second)] == ["first", "second"]
+            assert "queue is full" in said(fs)[-1]
+            first.update(at=time.time() - 120, reply="late answer", reply_id=first["pid"])
+            t._pend_save([first, second])
+            await t._flush_replies()
+        assert "late answer" not in said(fs) and t._pend_load() == [second]
 
 
 # ───────────────────────── Orchid event bridge ([orchid.bridge]): fake Orchid + fake Jira ─────────────────────────
