@@ -22,5 +22,5 @@ export interface TaskDetail {
 }
 export interface TraceEvent { n: number; ts: string; kind: "say" | "think" | "tool" | "result" | "you"; text: string; tool?: string; ok?: boolean }
 export interface Trace { id: string; status: string; running: boolean; session: boolean; events: TraceEvent[]; next: number; total: number; error?: string }
-export interface Me { user: string; chat: boolean; max_upload: number; owner: string; adapter: string }
+export interface Me { user: string; chat: boolean; max_upload: number; owner: string; adapter: string; jira_site?: string }
 export type Route = { kind: "chat" } | { kind: "task"; id: string };

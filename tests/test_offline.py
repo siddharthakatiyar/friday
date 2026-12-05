@@ -10910,6 +10910,450 @@ async def test_web_ui_sweeps_orphans_on_a_timer_and_expires_old_history_attachme
             await p.stop()
 
 
+# ───────────────────────── Jira ticket read / draft / create from the web UI ─────────────────────────
+
+class TwgRecorder:
+    """Stands in for friday.jira.twg_json: records every call, answers from `answers` (a callable) or raises `fail`."""
+
+    def __init__(self, answer=None, fail=None):
+        self.calls, self.answer, self.fail = [], answer, fail
+
+    async def __call__(self, *args):
+        self.calls.append(list(args))
+        if self.fail:
+            raise self.fail
+        return self.answer(args) if self.answer else {"data": {"key": "ABC-200", "url": "https://tw.example/browse/ABC-200"}}
+
+
+class WithTwg:
+    """`with WithTwg(rec):` swaps friday.jira.twg_json and the Jira site/project config, restoring them afterwards."""
+
+    def __init__(self, rec, site="https://jira.example.test", project="ABC"):
+        self.rec, self.site, self.project = rec, site, project
+
+    def __enter__(self):
+        from friday import jira
+        self.old = (jira.twg_json, config.JIRA_SITE, config.JIRA_PROJECT)
+        jira.twg_json, config.JIRA_SITE, config.JIRA_PROJECT = self.rec, self.site, self.project
+        return self.rec
+
+    def __exit__(self, *exc):
+        from friday import jira
+        jira.twg_json, config.JIRA_SITE, config.JIRA_PROJECT = self.old
+
+
+def _ticket_payload(key="ABC-101"):
+    return {"data": {"key": key, "summary": "Export CSV uses the wrong delimiter", "status": {"name": "In Progress", "statusCategory": {"key": "indeterminate"}},
+                     "labels": ["export"], "priority": {"name": "High"}, "issuetype": {"name": "Bug"}, "assignee": {"accountId": "a1", "displayName": "Sid"},
+                     "components": [{"name": "dashboard-web"}, {"name": "export-worker"}], "parent": {"key": "ABC-50"},
+                     "customfield_10020": [{"name": "Sprint 7", "state": "closed"}, {"name": "Sprint 8", "state": "active"}],
+                     "timetracking": {"originalEstimate": "2d"},
+                     "description": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Semicolons, not commas."}]}]},
+                     "comment": {"comments": [{"author": {"displayName": "Robin"}, "created": "2026-12-05T09:00:00", "body": "plain text body"}]}}}
+
+
+class FakeSmall:
+    def __init__(self, result=None, ready=True, fail=None):
+        self.result, self._ready, self.fail, self.calls = result, ready, fail, []
+
+    def ready(self):
+        return self._ready
+
+    async def complete_json(self, purpose, prompt, **kw):
+        self.calls.append({"purpose": purpose, "prompt": prompt, **kw})
+        if self.fail:
+            raise self.fail
+        return self.result
+
+
+@test
+def test_jira_create_args_builds_flags_omits_empty_and_validates():
+    from friday import jira
+    a = jira.create_args("ABC", "Bug", "Wrong delimiter", "Body", "High", ["export", "regression"], "me", ["dashboard-web", "export-worker"], "ABC-50")
+    assert a[:3] == ["jira", "workitem", "create"]
+    assert a[a.index("--space") + 1] == "ABC" and a[a.index("--type") + 1] == "Bug" and a[a.index("--summary") + 1] == "Wrong delimiter"
+    assert a[a.index("--description") + 1] == "Body" and a[a.index("--description-format") + 1] == "markdown"
+    assert a[a.index("--priority") + 1] == "High" and a[a.index("--labels") + 1] == "export,regression"
+    assert a[a.index("--assignee") + 1] == "me" and a[a.index("--parent") + 1] == "ABC-50"
+    assert json.loads(a[a.index("--fields-json") + 1]) == {"components": [{"name": "dashboard-web"}, {"name": "export-worker"}]}
+    assert "--yes" not in a and "-y" not in a
+    m = jira.create_args("ABC", "Task", "Just a title")
+    assert m == ["jira", "workitem", "create", "--space", "ABC", "--type", "Task", "--summary", "Just a title"]
+    n = jira.create_args("ABC", "Task", "T", "", None, [], None, [], "")
+    assert n == jira.create_args("ABC", "Task", "T")
+    for bad in (("", "Task", "s"), ("ABC", "", "s"), ("ABC", "Task", "  "), ("ABC", "Task", "two\nlines"), ("ABC", "Task", "x" * 256)):
+        try:
+            jira.create_args(*bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    assert jira.create_args("ABC", "Task", "x" * 255)
+
+
+@test
+async def test_jira_create_ticket_parses_the_key_tolerantly_and_fails_loudly():
+    from friday import jira
+    shapes = [{"data": {"key": "ABC-7", "url": "https://x.test/browse/ABC-7"}}, {"key": "ABC-7", "url": "https://x.test/browse/ABC-7"},
+              {"data": {"issue": {"key": "ABC-7", "url": "https://x.test/browse/ABC-7"}}}, [{"ok": True, "data": {"key": "ABC-7", "url": "https://x.test/browse/ABC-7"}}]]
+    for shape in shapes:
+        rec = TwgRecorder(lambda a, shape=shape: shape)
+        with WithTwg(rec):
+            r = await jira.create_ticket("ABC", "Task", "Do it", "desc")
+        assert r == {"key": "ABC-7", "url": "https://x.test/browse/ABC-7"} and len(rec.calls) == 1 and rec.calls[0][:3] == ["jira", "workitem", "create"]
+    with WithTwg(TwgRecorder(lambda a: {"data": {"url": "https://x.test"}})):
+        try:
+            await jira.create_ticket("ABC", "Task", "Do it")
+            raise AssertionError("no key must raise")
+        except RuntimeError:
+            pass
+    with WithTwg(TwgRecorder(fail=RuntimeError("twg jira workitem create failed: boom"))):
+        try:
+            await jira.create_ticket("ABC", "Task", "Do it")
+            raise AssertionError("failure must raise")
+        except RuntimeError as e:
+            assert "boom" in str(e)
+    rec = TwgRecorder()
+    with WithTwg(rec):
+        try:
+            await jira.create_ticket("", "Task", "Do it")
+            raise AssertionError
+        except ValueError:
+            assert rec.calls == []                       # validation happens before twg is touched
+
+
+@test
+def test_jira_url_uses_the_configured_site_never_a_hardcoded_domain():
+    from friday import jira
+    old = config.JIRA_SITE
+    try:
+        config.JIRA_SITE = "https://jira.example.test"
+        assert jira.jira_url("ABC-1", "https://other.test/x") == "https://jira.example.test/browse/ABC-1"
+        config.JIRA_SITE = ""
+        assert jira.jira_url("ABC-1", "https://other.test/browse/ABC-1") == "https://other.test/browse/ABC-1"
+        assert jira.jira_url("ABC-1") == ""
+        config.JIRA_SITE = "https://jira.example.test"
+        assert jira.jira_url("not a key", "fb") == "fb"
+    finally:
+        config.JIRA_SITE = old
+    assert all(jira.valid_key(k) for k in ("ABC-1", "AB_C2-340")) and not any(jira.valid_key(k) for k in ("abc-1", "ABC", "ABC-", "A-1", "ABC-1; rm", "", None, 5))
+
+
+@test
+async def test_jira_ticket_full_adds_components_sprint_estimate_parent_without_losing_keys():
+    from friday import jira
+    with WithTwg(TwgRecorder(lambda a: _ticket_payload())):
+        t = await jira.ticket_full("ABC-101")
+    assert t["components"] == ["dashboard-web", "export-worker"] and t["sprint"] == "Sprint 8" and t["estimate"] == "2d" and t["parent"] == "ABC-50"
+    assert {"key", "summary", "status", "labels", "assignee", "reporter", "type", "priority", "description", "url", "comments"} <= set(t)
+    assert t["description"] == "Semicolons, not commas." and t["comments"][0]["author"] == "Robin"
+    odd = {"data": {"key": "ABC-1", "summary": "s", "components": "weird", "parent": 5, "timetracking": "x", "customfield_10020": "nope"}}
+    with WithTwg(TwgRecorder(lambda a: odd)):
+        t = await jira.ticket_full("ABC-1")
+    assert t["components"] == [] and t["sprint"] == "" and t["estimate"] == "" and t["parent"] == ""
+
+
+async def _ticket_server(dd):
+    from friday.web import portal
+    b = web_bot(dd)
+    p = portal.Portal(b, port=0, token_path=dd / "portal.token")
+    await p.start()
+    return b, p, await web_signin(p)
+
+
+def _seed_ticket_task(b):
+    st = b.store
+    st.create_task("ABC-101", "jira", "Export CSV uses the wrong delimiter", status="working")
+    st.update("ABC-101", repo="acme-backend", branch="fix/abc-101-csv", pr_url="https://github.com/acme/acme-backend/pull/412")
+    mid = st.chat_add("bot", "I found it: the writer joins with a semicolon.")
+    st.map_msg(mid, "ABC-101", "msg")
+    st.chat_add("user", "can you also check the header row? my token=abcdef1234567890abcd")
+    st.add_event("ABC-101", "note", "plan approved: use csv.writer with delimiter=','")
+    st.add_event("ABC-101", "turn", "ran the exporter with api_key=abcdef1234567890abcd and it printed semicolons")
+
+
+@test
+async def test_web_me_reports_the_jira_site_and_the_ticket_endpoint_checks_auth_and_key():
+    with tempfile.TemporaryDirectory() as d:
+        b, p, tok = await _ticket_server(Path(d))
+        rec = TwgRecorder(lambda a: _ticket_payload())
+        try:
+            with WithTwg(rec, site="https://jira.example.test"):
+                me = json.loads((await whttp(p.port, "GET", "/api/web/me", token=tok))[2])
+                assert me["jira_site"] == "https://jira.example.test"
+                assert (await whttp(p.port, "GET", "/api/web/ticket?key=ABC-101"))[0] == 401
+                for bad in ("", "abc", "ABC-", "ABC-1;ls", "../x", "ABC-1%20x"):
+                    assert (await whttp(p.port, "GET", f"/api/web/ticket?key={bad}", token=tok))[0] == 400, bad
+                assert rec.calls == []
+            with WithTwg(rec, site=""):
+                assert json.loads((await whttp(p.port, "GET", "/api/web/me", token=tok))[2])["jira_site"] == ""
+        finally:
+            await p.stop()
+
+
+@test
+async def test_web_ticket_endpoint_returns_the_ticket_with_url_and_local_links_or_a_502():
+    with tempfile.TemporaryDirectory() as d:
+        b, p, tok = await _ticket_server(Path(d))
+        try:
+            _seed_ticket_task(b)
+            rec = TwgRecorder(lambda a: _ticket_payload("ABC-101" if "ABC-101" in a else "ABC-999"))
+            with WithTwg(rec):
+                code, _, body = await whttp(p.port, "GET", "/api/web/ticket?key=ABC-101", token=tok)
+                t = json.loads(body)
+                assert code == 200 and rec.calls[0][-3:] == ["workitem", "get", "ABC-101"]
+                assert t["key"] == "ABC-101" and t["url"] == "https://jira.example.test/browse/ABC-101" and t["sprint"] == "Sprint 8"
+                assert t["links"] == [{"kind": "pr", "label": "acme/acme-backend#412", "url": "https://github.com/acme/acme-backend/pull/412"},
+                                      {"kind": "branch", "label": "fix/abc-101-csv", "repo": "acme-backend"}]
+                other = json.loads((await whttp(p.port, "GET", "/api/web/ticket?key=ABC-999", token=tok))[2])
+                assert other["links"] == [] and other["url"] == "https://jira.example.test/browse/ABC-999"
+            with WithTwg(TwgRecorder(fail=RuntimeError("twg jira workitem get failed: no such issue token=abcdef1234567890abcd")), site=""):
+                code, _, body = await whttp(p.port, "GET", "/api/web/ticket?key=ABC-101", token=tok)
+                assert code == 502 and "Traceback" not in body.decode() and "abcdef1234567890abcd" not in body.decode() and json.loads(body)["error"]
+            with WithTwg(TwgRecorder(lambda a: {"data": {"issues": []}})):
+                assert (await whttp(p.port, "GET", "/api/web/ticket?key=ABC-101", token=tok))[0] == 502
+        finally:
+            await p.stop()
+
+
+@test
+def test_ticketdraft_parse_draft_normalizes_strictly_and_fallback_is_deterministic():
+    from friday.web import ticketdraft as td
+    opts = td.options_for(["ABC", "XYZ"])
+    f = td.parse_draft({"summary": "  Fix\n the   thing  " + "x" * 400, "description": "d" * 9000, "acceptance_criteria": ["- [ ] one", "one", 5, "two"] + ["z%d" % i for i in range(20)],
+                        "issue_type": "bug", "priority": "urgent", "labels": ["Export Bug", "export bug", "a" * 80, 3] + list("abcdefghij"),
+                        "components": "not a list", "parent": "abc-12", "assignee": "Me"}, opts, "ABC")
+    assert "\n" not in f["summary"] and len(f["summary"]) == 255 and len(f["description"]) == 6000
+    assert f["issue_type"] == "Bug" and f["priority"] == "Medium" and f["project"] == "ABC"
+    assert f["acceptance_criteria"][:2] == ["one", "two"] and len(f["acceptance_criteria"]) == 8
+    assert f["labels"][0] == "Export-Bug" and len(f["labels"]) == 8 and all(len(x) <= 40 and " " not in x for x in f["labels"])
+    assert f["components"] == [] and f["parent"] == "ABC-12" and f["assignee"] == "me"
+    g = td.parse_draft({"summary": "s", "issue_type": "Epic", "parent": "nope", "assignee": "Robin Roe"}, opts, "XYZ")
+    assert g["issue_type"] == "Task" and g["parent"] == "" and g["assignee"] == "Robin Roe" and g["project"] == "XYZ" and g["acceptance_criteria"]
+    for bad in (None, "x", [], {"summary": ""}, {"summary": 5}, {"description": "no summary"}):
+        try:
+            td.parse_draft(bad, opts)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    ctx = {"label": "task ABC-101", "text": "Task ABC-101: Fix delimiter", "used": [], "task": "ABC-101", "title": "Fix delimiter", "last_user": ""}
+    a = td.fallback_draft(ctx, opts)
+    assert a == td.fallback_draft(ctx, opts) and a["summary"] == "Fix delimiter" and a["issue_type"] == "Task" and a["priority"] == "Medium"
+    assert len(a["acceptance_criteria"]) == 1 and "Fix delimiter" in a["acceptance_criteria"][0] and a["labels"] == [] and a["project"] == config.JIRA_PROJECT
+    c = td.fallback_draft({"label": "x", "text": "", "used": [], "task": "", "title": "", "last_user": "The export is broken. Please look. Thanks"}, opts)
+    assert c["summary"] == "The export is broken"
+
+
+@test
+async def test_web_draft_ticket_uses_the_model_falls_back_and_redacts_secrets():
+    with tempfile.TemporaryDirectory() as d:
+        b, p, tok = await _ticket_server(Path(d))
+        try:
+            _seed_ticket_task(b)
+            post = lambda body, **kw: whttp(p.port, "POST", "/api/web/draft-ticket", token=tok, body=body, **kw)
+            assert (await whttp(p.port, "POST", "/api/web/draft-ticket", body={}))[0] == 401
+            good = {"summary": "Export CSV uses semicolons", "description": "Context here", "acceptance_criteria": ["Uses commas", "Header row kept"],
+                    "issue_type": "Bug", "priority": "High", "labels": ["export"], "components": ["dashboard-web"], "parent": "", "assignee": "me"}
+            # the model path (complete_json answers a bare dict; the real one returns (obj, result))
+            for answer in (good, (good, object())):
+                b.small = FakeSmall(answer)
+                code, _, body = await post({"task": "ABC-101", "hint": "mention the header, password=hunter2hunter2"})
+                r = json.loads(body)
+                assert code == 200 and r["ok"] and r["source"] == "model" and r["context"]["label"] == "task ABC-101" and r["context"]["used"]
+                assert r["fields"]["summary"] == {"value": "Export CSV uses semicolons", "drafted": True} and r["fields"]["issue_type"]["value"] == "Bug"
+                assert r["fields"]["linked_task"]["value"] == "ABC-101" and r["fields"]["project"]["value"] == "ABC" and r["fields"]["assignee"]["value"] == "me"
+                assert set(r["fields"]) == {"project", "issue_type", "summary", "description", "acceptance_criteria", "priority", "labels", "components", "assignee", "parent", "linked_task"}
+                assert all(v["drafted"] is True and isinstance(v["value"], (str, list)) for v in r["fields"].values())
+                assert r["options"]["issue_types"] == ["Task", "Bug", "Story"] and r["options"]["priorities"] == ["Highest", "High", "Medium", "Low", "Lowest"]
+                assert r["options"]["projects"][0] == "ABC" and re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", r["drafted_at"])
+            call = b.small.calls[0]
+            assert call["purpose"] == "web_ticket_draft" and call["task_id"] == "ABC-101" and call["max_tokens"] == 900 and call["system"]
+            assert "abcdef1234567890abcd" not in call["prompt"] and "[redacted]" in call["prompt"] and "csv.writer" in call["prompt"] and "mention the header" in call["prompt"] and "hunter2hunter2" not in call["prompt"]
+            # malformed / failing / not-ready model: the context fallback, same shape
+            for small in (FakeSmall({"summary": ""}), FakeSmall("a string"), FakeSmall(None), FakeSmall(fail=RuntimeError("api down")), FakeSmall({"summary": "unused"}, ready=False)):
+                b.small = small
+                r = json.loads((await post({"task": "ABC-101"}))[2])
+                assert r["source"] == "context" and r["fields"]["summary"]["value"] == "Export CSV uses the wrong delimiter" and r["fields"]["issue_type"]["value"] == "Task"
+                assert r["fields"]["priority"]["value"] == "Medium" and len(r["fields"]["acceptance_criteria"]["value"]) == 1
+                assert all(v["drafted"] is True for v in r["fields"].values()) and "abcdef1234567890abcd" not in json.dumps(r)
+            assert b.small.calls == []                                                       # not ready: never called
+            # from the central chat, with and without a message to centre on
+            b.small = FakeSmall(good)
+            r = json.loads((await post({}))[2])
+            assert r["source"] == "model" and r["context"]["label"].startswith("our chat at ") and r["fields"]["linked_task"]["value"] == ""
+            assert "header row" in b.small.calls[0]["prompt"] and "abcdef1234567890abcd" not in b.small.calls[0]["prompt"]
+            first = b.store.chat_history(None, 50)[0]["id"]
+            b.small = FakeSmall(None, ready=False)
+            r = json.loads((await post({"message_id": first}))[2])
+            assert r["source"] == "context" and r["context"]["used"] and r["fields"]["linked_task"]["value"] == ""
+            assert (await post({"task": "NOPE-1"}))[0] == 404
+            assert (await whttp(p.port, "POST", "/api/web/draft-ticket", token=tok, raw=b"{nope"))[0] == 400
+        finally:
+            await p.stop()
+
+
+@test
+async def test_web_create_ticket_requires_confirm_validates_audits_and_refuses_double_clicks():
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        b, p, tok = await _ticket_server(Path(d))
+        rec = TwgRecorder()
+        fields = {"project": "ABC", "issue_type": "Bug", "summary": "Export CSV uses the wrong delimiter", "description": "Semicolons appear.",
+                  "acceptance_criteria": ["Uses commas", "Header kept"], "priority": "High", "labels": ["export", "regression"],
+                  "components": ["dashboard-web"], "assignee": "me", "parent": "ABC-50"}
+        post = lambda body, **kw: whttp(p.port, "POST", "/api/web/create-ticket", token=tok, body=body, **kw)
+        try:
+            _seed_ticket_task(b)
+            with WithTwg(rec):
+                assert (await whttp(p.port, "POST", "/api/web/create-ticket", body={"confirm": True, "fields": fields}))[0] == 401
+                assert (await post({"confirm": True, "fields": fields}, origin="http://evil.example"))[0] == 403
+                assert (await post({"confirm": True, "fields": fields}, headers={"Sec-Fetch-Site": "cross-site"}))[0] == 403
+                for body in ({"fields": fields}, {"confirm": "true", "fields": fields}, {"confirm": 1, "fields": fields}, {"confirm": False, "fields": fields}):
+                    code, _, out = await post(body)
+                    assert code == 400 and json.loads(out)["error"].startswith("confirm required"), body
+                for missing in ("project", "issue_type", "summary"):
+                    assert (await post({"confirm": True, "fields": {**fields, missing: ""}}))[0] == 400, missing
+                assert (await post({"confirm": True}))[0] == 400 and (await post({"confirm": True, "fields": {**fields, "parent": "nope"}}))[0] == 400
+                assert rec.calls == []                                   # none of the rejected calls reached twg
+            b.store.kv_set_json("web:audit", [])
+            rec2 = TwgRecorder()
+            with WithTwg(rec2):
+                code, _, out = await post({"confirm": True, "fields": fields, "task": "ABC-101"})
+                r = json.loads(out)
+                assert code == 200 and r == {"ok": True, "key": "ABC-200", "url": "https://jira.example.test/browse/ABC-200"}, r
+                assert len(rec2.calls) == 1
+                c = rec2.calls[0]
+                assert c[:3] == ["jira", "workitem", "create"] and c[c.index("--space") + 1] == "ABC" and c[c.index("--type") + 1] == "Bug"
+                assert c[c.index("--description-format") + 1] == "markdown" and c[c.index("--assignee") + 1] == "me" and c[c.index("--parent") + 1] == "ABC-50"
+                assert c[c.index("--description") + 1] == "Semicolons appear.\n\n## Acceptance criteria\n- [ ] Uses commas\n- [ ] Header kept"
+                assert c[c.index("--priority") + 1] == "High" and c[c.index("--labels") + 1] == "export,regression"
+                assert json.loads(c[c.index("--fields-json") + 1]) == {"components": [{"name": "dashboard-web"}]}
+                audit = b.store.kv_json("web:audit")
+                assert len(audit) == 1 and audit[0]["ok"] is True and audit[0]["key"] == "ABC-200" and audit[0]["project"] == "ABC" and audit[0]["task"] == "ABC-101"
+                assert audit[0]["actor"] == "owner" and audit[0]["action"] == "jira.create_ticket" and audit[0]["source"] == "web-ui" and audit[0]["at"]
+                assert "Semicolons appear" not in json.dumps(audit) and "Uses commas" not in json.dumps(audit)
+                assert any(e["kind"] == "ticket" and "ABC-200" in e["text"] for e in b.store.recent_events("ABC-101", 5))
+                # a double click: identical project + summary within the window
+                code, _, out = await post({"confirm": True, "fields": fields, "task": "ABC-101"})
+                assert code == 409 and len(rec2.calls) == 1
+                # concurrent identical creates: exactly one reaches twg
+                rec3 = TwgRecorder()
+                import friday.jira as jira_mod
+                jira_mod.twg_json = rec3
+                f2 = {**fields, "summary": "A different ticket"}
+                res = await asyncio.gather(*[post({"confirm": True, "fields": f2}) for _ in range(3)])
+                assert sorted(x[0] for x in res) == [200, 409, 409] and len(rec3.calls) == 1
+                # after the window the same ticket may be created again
+                old = webui.DUP_WINDOW
+                webui.DUP_WINDOW = 0.0
+                try:
+                    assert (await post({"confirm": True, "fields": fields}))[0] == 200
+                finally:
+                    webui.DUP_WINDOW = old
+            # a non-account assignee is dropped and noted; an account id passes; no linked task: no event
+            rec4 = TwgRecorder()
+            with WithTwg(rec4):
+                webui.DUP_WINDOW, old = 0.0, webui.DUP_WINDOW
+                try:
+                    r = json.loads((await post({"confirm": True, "fields": {**fields, "assignee": "Robin Roe", "components": [], "parent": "", "labels": []}}))[2])
+                    assert r["ok"] and r["notes"] and "--assignee" not in rec4.calls[0] and "--fields-json" not in rec4.calls[0] and "--labels" not in rec4.calls[0]
+                    r = json.loads((await post({"confirm": True, "fields": {**fields, "assignee": "712020:0a1b2c3d-4e5f", "acceptance_criteria": []}}))[2])
+                    assert rec4.calls[1][rec4.calls[1].index("--assignee") + 1] == "712020:0a1b2c3d-4e5f" and "notes" not in r
+                    assert rec4.calls[1][rec4.calls[1].index("--description") + 1] == "Semicolons appear."
+                finally:
+                    webui.DUP_WINDOW = old
+            # failure: 502, redacted, audited, and a retry is allowed
+            b.store.kv_set_json("web:audit", [])
+            with WithTwg(TwgRecorder(fail=RuntimeError("twg jira workitem create failed: nope token=abcdef1234567890abcd"))):
+                code, _, out = await post({"confirm": True, "fields": {**fields, "summary": "Will fail"}, "task": "ABC-101"})
+                r = json.loads(out)
+                assert code == 502 and r["ok"] is False and "abcdef1234567890abcd" not in out.decode() and "Traceback" not in out.decode()
+                audit = b.store.kv_json("web:audit")
+                assert len(audit) == 1 and audit[0]["ok"] is False and audit[0]["key"] == "" and audit[0]["summary"] == "Will fail"
+                assert "abcdef1234567890abcd" not in json.dumps(audit)
+            with WithTwg(TwgRecorder(lambda a: {"data": {"nokey": 1}})):
+                assert (await post({"confirm": True, "fields": {**fields, "summary": "Will fail"}}))[0] == 502        # a failed create does not block the retry
+            # the audit list is capped
+            b.store.kv_set_json("web:audit", [{"n": i} for i in range(webui.AUDIT_MAX + 50)])
+            with WithTwg(TwgRecorder()):
+                assert (await post({"confirm": True, "fields": {**fields, "summary": "One more"}}))[0] == 200
+            assert len(b.store.kv_json("web:audit")) == webui.AUDIT_MAX
+        finally:
+            await p.stop()
+
+
+def _adf_doc():
+    def t(x, *marks):
+        return {"type": "text", "text": x, **({"marks": [{"type": m} if isinstance(m, str) else m for m in marks]} if marks else {})}
+    def p(*c):
+        return {"type": "paragraph", "content": list(c)}
+    def li(*c):
+        return {"type": "listItem", "content": list(c)}
+    return {"type": "doc", "version": 1, "content": [
+        {"type": "heading", "attrs": {"level": 2}, "content": [t("Context")]},
+        p(t("Plain, "), t("bold", "strong"), t(" "), t("it", "em"), t(" "), t("code", "code"), t(" "), t("gone", "strike"), t(" "),
+          t("site", {"type": "link", "attrs": {"href": "https://example.test/x"}}), t(" "), t("bad", {"type": "link", "attrs": {"href": "javascript:alert(1)"}}),
+          {"type": "hardBreak"}, t("next line "), {"type": "mention", "attrs": {"text": "@Robin"}}, {"type": "emoji", "attrs": {"shortName": ":smile:"}}),
+        {"type": "bulletList", "content": [li(p(t("one")), {"type": "orderedList", "content": [li(p(t("nested a"))), li(p(t("nested b")))]}), li(p(t("two")))]},
+        {"type": "orderedList", "attrs": {"order": 3}, "content": [li(p(t("third"))), li(p(t("fourth")))]},
+        {"type": "codeBlock", "attrs": {"language": "python"}, "content": [t("def f():\n    return 1\n")]},
+        {"type": "blockquote", "content": [p(t("quoted")), p(t("twice"))]},
+        {"type": "panel", "attrs": {"panelType": "info"}, "content": [p(t("heads up"))]},
+        {"type": "rule"},
+        {"type": "taskList", "attrs": {"localId": "a"}, "content": [{"type": "taskItem", "attrs": {"state": "DONE"}, "content": [t("done thing")]},
+                                                                     {"type": "taskItem", "attrs": {"state": "TODO"}, "content": [t("open thing")]}]},
+        {"type": "table", "content": [{"type": "tableRow", "content": [{"type": "tableHeader", "content": [p(t("a"))]}, {"type": "tableHeader", "content": [p(t("b"))]}]},
+                                      {"type": "tableRow", "content": [{"type": "tableCell", "content": [p(t("1"))]}, {"type": "tableCell", "content": [p(t("2"))]}]}]},
+        {"type": "somethingNew", "content": [t("fallback text")]},
+    ]}
+
+
+@test
+def test_adf_markdown_renders_blocks_marks_lists_tasks_and_never_raises():
+    from friday import jira
+    md = jira.adf_markdown(_adf_doc())
+    lines = md.split("\n")
+    assert lines[0] == "## Context" and lines[1] == ""
+    assert "Plain, **bold** *it* `code` ~~gone~~ [site](https://example.test/x) bad" in md
+    assert "](javascript" not in md and "next line @Robin" in md
+    assert "- one\n  1. nested a\n  2. nested b\n- two" in md
+    assert "3. third\n4. fourth" in md
+    assert "```python\ndef f():\n    return 1\n```" in md
+    assert "> quoted\n>\n> twice" in md and "> heads up" in md and "\n---\n" in md
+    assert "- [x] done thing\n- [ ] open thing" in md
+    assert "- a | b\n- 1 | 2" in md and md.endswith("fallback text")
+    assert jira.adf_markdown(None) == "" and jira.adf_markdown("plain") == "plain" and jira.adf_markdown(5) == "" and jira.adf_markdown({}) == ""
+    assert jira.adf_markdown({"type": "doc", "content": "weird"}) is not None and jira.adf_markdown({"type": "heading", "attrs": "x", "content": [{"type": "text", "text": "H"}]}) == "# H"
+    assert jira.adf_markdown([{"type": "paragraph", "content": [{"type": "text", "text": "a"}]}, {"type": "paragraph", "content": [{"type": "text", "text": "b"}]}]) == "a\n\nb"
+    plain = jira.adf_text(_adf_doc())
+    assert "**" not in plain and "Context" in plain                       # adf_text is untouched: still plain
+
+
+@test
+async def test_ticket_full_and_the_web_ticket_endpoint_carry_markdown_with_plain_kept():
+    from friday import jira
+    payload = _ticket_payload()
+    payload["data"]["description"] = _adf_doc()
+    payload["data"]["comment"]["comments"][0]["body"] = {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "ship it", "marks": [{"type": "strong"}]}]}]}
+    with WithTwg(TwgRecorder(lambda a: payload)):
+        t = await jira.ticket_full("ABC-101")
+        assert t["description_md"].startswith("## Context") and "**" not in t["description"] and t["comments"][0]["text_md"] == "**ship it**" and t["comments"][0]["text"] == "ship it"
+        with tempfile.TemporaryDirectory() as d:
+            b, p, tok = await _ticket_server(Path(d))
+            try:
+                r = json.loads((await whttp(p.port, "GET", "/api/web/ticket?key=ABC-101", token=tok))[2])
+            finally:
+                await p.stop()
+    assert isinstance(r["description"], str) and r["description"].startswith("## Context") and "**bold**" in r["description"] and "**" not in r["description_text"]
+    assert r["comments"][0]["text"] == "**ship it**" and r["comments"][0]["text_text"] == "ship it" and r["components"] == ["dashboard-web", "export-worker"]
+
+
+@test
+def test_ticketdraft_prompt_asks_for_plain_prose_and_imperative_criteria():
+    from friday.web import ticketdraft as td
+    low = td.SYSTEM.lower()
+    assert "plain prose" in low and "no bold" in low and "imperative" in low and "json" in low
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

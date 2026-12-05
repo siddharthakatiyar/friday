@@ -278,9 +278,14 @@ number (`123` for `ABC-123`). The browser app lives under `/ui/` and `/api/web/*
 
 ## Web UI
 
-A browser tab as the owner chat, until a hosted chat (Slack) is allowed again. Layout: a **sidebar** (the central **F.R.I.D.A.Y.** chat pinned
-on top; below it the tasks as *Needs you*, *In progress*, *Queued* and *Settled* (collapsed), each row with ticket key, title, status and a live
-dot while it runs; filter by key or title with `/` or Ctrl/Cmd-K, arrow keys move through the rows) and a **main pane**:
+A browser tab as the owner chat, until a hosted chat (Slack) is allowed again. The look is "Quiet Instrument": hairline chrome around a serif that
+speaks like a colleague (no chat bubbles), warm graphite in the dark theme and bone paper in the light one, fonts bundled so it works offline.
+Layout: a **sidebar** (a *presence ring* with her name pinned on top, which is also the link to the central chat: idle, listening, thinking,
+working, needs you and line-down each have their own colour and motion, and `prefers-reduced-motion` gets a still frame per state; below it the
+tasks as *Needs you*, *In progress*, *Queued* and *Settled* (collapsed), each row with ticket key, title, a status in words and a live indicator;
+filter by key or title with `/`, arrow keys move through the rows), a **main pane**, and an **On my desk** rail (what waits on you, what she is
+running, what is out for review; hide it with the button in the top bar). `Ctrl/Cmd-K` opens the command palette, `N` starts a new ticket, `T`
+toggles the theme, `Esc` closes whatever is open.
 
 - **Chat.** Markdown (safe: text is never rendered as HTML), Enter sends, Shift+Enter is a new line, confirmation cards and other buttons are
   clickable, a "thinking…" indicator while it works, reply to any message (a reply to a task's message goes to that task), drop, paste or pick
@@ -291,11 +296,21 @@ dot while it runs; filter by key or title with `/` or Ctrl/Cmd-K, arrow keys mov
 - **Task view.** Key, title, status, repo and branch, PR with CI and review state, progress; actions (start, stop, done, reopen, skip, hand
   off; pause or resume the whole bot); a timeline merging the task's events, the bot's messages about it and the redacted transcript of what the
   agent is doing (filters for agent steps, tool output, thinking, prompts); a reply box that sends to that task.
+- **Jira tickets.** Every ticket key in the chat, a task, the desk or the rail offers **View ticket** (an in-app drawer: status, priority,
+  assignee, description, acceptance criteria, linked PRs and branches, comments, read through `twg`) and **Open in Jira** (a new tab; the site
+  comes from `[jira] site`, nothing is hardcoded, and the link is simply absent when it is not set). **New ticket** (the rail, `N`, the task
+  header, or "Make this a ticket" on any message) opens a modal that she fills in completely from the task or the recent chat (project, type,
+  summary, description, acceptance criteria, priority, labels, components, assignee, parent, linked task); each drafted field carries a
+  "drafted" tag until you edit it. Nothing reaches Jira until you press Create and then confirm; the create is audit-logged (`web:audit` in the
+  store and the `workbot` log) and answers with the new key and link. The draft uses the small direct API calls when `[providers] api_calls` is
+  on, and a plain first pass from the context when it is not.
 - **Live.** One Server-Sent Events stream carries new messages, edits, typing and task changes; it reconnects by itself and resumes from the last
   event id. Nothing polls.
 
-![The central chat with a confirmation card, and a task view](docs/screenshots/web-ui-chat-dark.png)
+![The central chat with a confirmation card and the On my desk rail](docs/screenshots/web-ui-chat-dark.png)
 ![A running task: header, PR state, agent transcript and reply box](docs/screenshots/web-ui-task-dark.png)
+![A ticket read in place, in the light theme](docs/screenshots/web-ui-ticket-drawer-light.png)
+![A new ticket, drafted by F.R.I.D.A.Y. from the conversation](docs/screenshots/web-ui-create-ticket-dark.png)
 
 **Turn it on.** In `friday.toml` set `[chat] adapter = "web"` (or `WORKBOT_CHAT=web`) and restart. History is kept in the bot's SQLite
 database (`chat_log`), so it survives reloads and restarts. Telegram and Slack are unchanged and stay selectable; with another adapter `/ui/` still shows
