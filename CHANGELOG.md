@@ -25,8 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional promote-on-merge (roadmap 3.4 step 4, `[contextos] promote_on_merge`, off by default, docs/CONTEXTOS.md): when a task's PR merges the
   bot runs `contextos task promote <task-id> --merge-commit <sha> --yes` in the background, posts a promoted/dropped digest in the task thread, and on a
   missing binary or failure logs it and tells the thread once. It never blocks the hand-off.
-- Lessons to ContextOS as proposed facts (roadmap 3.4 step 7) is **not** implemented: ContextOS's CLI has no command that adds a proposed fact
-  (docs/CONTEXTOS.md records the gap and what it would need). `learn.py` is unchanged.
+- Optional lessons to ContextOS (roadmap 3.4 step 7, `[contextos] propose_lessons`, off by default, docs/CONTEXTOS.md): when `learn.py` records a lesson
+  for a task with a known repo checkout it also runs `contextos remember --project <repo> --category lesson --proposed --author friday --task-id <task>
+  --json` in the background, text on stdin (capped at 16 KiB), argument list, `timeout_seconds`. Local notes are unchanged; no repo means skipped; failures
+  are logged and told to the thread at most once per task; an existing/duplicate disposition is not an error.
 
 ### Fixed
 

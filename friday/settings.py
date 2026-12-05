@@ -174,10 +174,11 @@ class Orchid:
 
 @dataclass(frozen=True)
 class ContextOS:
-    """`[contextos]`: optional ContextOS hooks (docs/CONTEXTOS.md). Off by default; nothing here runs unless `promote_on_merge` is true."""
+    """`[contextos]`: optional ContextOS hooks (docs/CONTEXTOS.md). Off by default; nothing here runs unless `promote_on_merge` or `propose_lessons` is true."""
     promote_on_merge: bool = False                        # run `contextos task promote <id> --merge-commit <sha> --yes` when a task's PR merges
     binary: str = "contextos"                             # the executable (a name on PATH or a path)
     timeout_seconds: int = 120
+    propose_lessons: bool = False                         # also propose each recorded lesson as a ContextOS fact (`contextos remember --proposed`)
 
 
 @dataclass(frozen=True)
@@ -283,6 +284,7 @@ _FIELDS: tuple[_F, ...] = (
     _F(("orchid", "wall_clock_seconds"), "int", lo=60, hi=604800),
     _F(("orchid", "usd"), "float", lo=0, hi=10000),
     _F(("contextos", "promote_on_merge"), "bool"),
+    _F(("contextos", "propose_lessons"), "bool"),
     _F(("contextos", "binary"), "str"),
     _F(("contextos", "timeout_seconds"), "int", lo=5, hi=3600),
 )

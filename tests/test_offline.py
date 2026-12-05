@@ -8138,15 +8138,131 @@ async def test_contextos_failures_are_logged_told_once_and_never_block():
             config.CONTEXTOS, ctxmod.merge_commit = saved, orig
 
 
-@test
-def test_learn_lessons_are_not_written_to_contextos_because_its_cli_has_no_proposal_command():
-    # docs/CONTEXTOS.md records the gap: ContextOS's CLI cannot add a proposed fact (only `import --by-identity` of evidence-free user decisions),
-    # so learn.py keeps writing only its local notes and never starts a ContextOS process.
-    import inspect
-    from friday import learn
-    assert "contextos" not in inspect.getsource(learn).lower().replace("contextos's", "")
-    assert not hasattr(config.CONTEXTOS, "learn_proposals")
+FAKE_REMEMBER = """#!/usr/bin/env python3
+import json, os, sys, time
+body = sys.stdin.read()
+open(os.environ["FAKE_CTX_LOG"], "a").write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "stdin": body}) + "\\n")
+mode = os.environ.get("FAKE_CTX_MODE", "ok")
+if mode == "fail":
+    print(json.dumps({"error": "no project matches"})); sys.exit(1)
+if mode == "slow":
+    time.sleep(30)
+if mode == "dup":
+    print(json.dumps({"id": "k1", "status": "proposed", "existing": True, "disposition": "duplicate"})); sys.exit(0)
+print(json.dumps({"id": "k1", "status": "proposed", "existing": False, "disposition": "created"}))
+"""
 
+
+def lesson_setup(d, mode="ok", on=True, binary=None, timeout=30):
+    script = Path(d) / "fake-contextos"
+    script.write_text(FAKE_REMEMBER.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+    script.chmod(0o755)
+    log = Path(d) / "ctx.log"
+    os.environ["FAKE_CTX_LOG"], os.environ["FAKE_CTX_MODE"] = str(log), mode
+    saved = config.CONTEXTOS
+    config.CONTEXTOS = ContextOS(promote_on_merge=False, binary=binary or str(script), timeout_seconds=timeout, propose_lessons=on)
+    b = new_bot(Path(d))
+    repo = Path(d) / "repo"
+    repo.mkdir()
+    b.store.create_task("ABC-5", "jira", "five")
+    b.store.update("ABC-5", repo=str(repo))
+    return b, repo, log, saved
+
+
+@test
+async def test_contextos_proposes_lessons_with_the_text_on_stdin():
+    assert ContextOS().propose_lessons is False and ctxmod.propose_enabled() is False
+    assert _load("[contextos]\npropose_lessons = true\n").contextos.propose_lessons is True
+    with tempfile.TemporaryDirectory() as d:
+        b, repo, log, saved = lesson_setup(d)
+        try:
+            text = "Build with pnpm; npm install breaks the lockfile. $(touch /tmp/pwned) `x` \"quoted\""
+            ctxmod.propose_lesson(b, "ABC-5", text)
+            await asyncio.gather(*b.bg)
+            (c,) = ctx_calls(log)
+            assert c["argv"] == ["remember", "--project", str(repo), "--category", "lesson", "--proposed", "--author", "friday",
+                                 "--task-id", "ABC-5", "--json"], c["argv"]
+            assert c["stdin"] == text and os.path.realpath(c["cwd"]) == os.path.realpath(repo)    # untrusted text only on stdin
+            assert not texts(b)                                                                   # success posts nothing
+            # a task with no repo (or a missing directory) is skipped
+            b.store.create_task("ABC-6", "jira", "six")
+            ctxmod.propose_lesson(b, "ABC-6", text)
+            b.store.update("ABC-6", repo=str(Path(d) / "gone"))
+            ctxmod.propose_lesson(b, "ABC-6", text)
+            ctxmod.propose_lesson(b, "ABC-5", "  ")
+            ctxmod.propose_lesson(b, "NOPE", text)
+            await asyncio.gather(*b.bg)
+            assert len(ctx_calls(log)) == 1
+            # the text is capped at ContextOS's 16 KiB, never mid-character
+            ctxmod.propose_lesson(b, "ABC-5", "é" * 20000)
+            await asyncio.gather(*b.bg)
+            sent = ctx_calls(log)[1]["stdin"]
+            assert len(sent.encode()) == 16 * 1024 and set(sent) == {"é"}
+        finally:
+            config.CONTEXTOS = saved
+
+
+@test
+async def test_contextos_lessons_are_off_by_default_and_learn_keeps_local_notes():
+    from friday import learn
+    for on in (False, True):
+        with tempfile.TemporaryDirectory() as d:
+            b, repo, log, saved = lesson_setup(d, on=on)
+            try:
+                L = b.learner
+                L.root = Path(d) / "notes"
+                proj = Path(d) / "proj"
+                proj.mkdir()
+                b.projects_root = proj
+                from friday import attach
+                b.store.update("ABC-5", session_id="S1")
+                lines = []
+                for i in range(8):
+                    lines.append({"type": "user", "timestamp": f"2026-01-01T00:00:{i:02d}Z", "message": {"content": f"step {i}"}})
+                    lines.append({"type": "assistant", "timestamp": f"2026-01-01T00:01:{i:02d}Z", "message": {"content": [{"type": "text", "text": f"doing {i}"}]}})
+                f = attach.session_file(b.work_dir, "S1", b.projects_root)
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("\n".join(json.dumps(x) for x in lines))
+
+                async def llm(tid, title, known, material):
+                    return [{"scope": "general", "note": "Build with pnpm, npm install breaks the lockfile in this repo."}]
+                L.reflect_llm = llm
+                assert await L.reflect("ABC-5") == 1
+                await asyncio.gather(*b.bg)
+                assert any("pnpm" in n for n in learn.read_notes("general", L.root))             # local notes unchanged either way
+                calls = ctx_calls(log)
+                if on:
+                    assert len(calls) == 1 and calls[0]["stdin"].startswith("Build with pnpm") and calls[0]["argv"][-3:-1] == ["--task-id", "ABC-5"]
+                else:
+                    assert calls == [] and not b.bg
+            finally:
+                config.CONTEXTOS = saved
+
+
+@test
+async def test_contextos_lesson_failures_are_logged_told_once_and_never_block():
+    for mode, binary, needle, timeout in (("fail", None, "exit 1", 30), ("ok", "/nonexistent/contextos", "was not found", 30), ("slow", None, "timed out", 1)):
+        with tempfile.TemporaryDirectory() as d:
+            b, repo, log, saved = lesson_setup(d, mode=mode, binary=binary, timeout=timeout)
+            try:
+                ctxmod.propose_lesson(b, "ABC-5", "first lesson text that is long enough")
+                ctxmod.propose_lesson(b, "ABC-5", "second lesson text that is long enough")
+                await asyncio.gather(*b.bg)
+                told = [t for t in texts(b) if "couldn't propose a lesson" in t]
+                assert len(told) == 1 and needle in told[0] and "local notes are unaffected" in told[0], (mode, texts(b))
+                assert any(e["kind"] == "note" and "not proposed" in e["text"] for e in b.store.recent_events("ABC-5", 10))
+            finally:
+                config.CONTEXTOS = saved
+    # an existing / duplicate disposition is a success: logged, nothing told
+    with tempfile.TemporaryDirectory() as d:
+        b, repo, log, saved = lesson_setup(d, mode="dup")
+        try:
+            ctxmod.propose_lesson(b, "ABC-5", "an already known lesson text here")
+            await asyncio.gather(*b.bg)
+            assert len(ctx_calls(log)) == 1 and not texts(b)
+            assert ctxmod.parse_remember('{"error": "x"}') is None and ctxmod.parse_remember("junk") is None
+        finally:
+            config.CONTEXTOS = saved
 
 
 if __name__ == "__main__":
