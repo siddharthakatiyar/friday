@@ -36,6 +36,16 @@ def clean(text: Any, n: int = 500) -> str:
     return t if len(t) <= n else t[: n - 1].rstrip() + "…"
 
 
+def commit_subject(title: str, tid: str, n: int = 72) -> str:
+    """The commit subject Orchid requires verbatim: one line of at most `n` characters, cut at a word boundary, with no
+    trailing space or dangling punctuation (a worker cannot sensibly reproduce "... Add " as a subject)."""
+    t = " ".join((title or "").split())
+    if len(t) > n:
+        head = t[: n + 1]
+        t = head.rsplit(" ", 1)[0] if " " in head else t[:n]
+    return t.rstrip(" .,:;-\u2013\u2014\u2026") or tid
+
+
 def clean_block(text: Any, n: int = 20000) -> str:
     return _CTRL.sub(" ", str(text or "").replace("\r\n", "\n").replace("\r", "\n")).strip()[:n]
 
@@ -237,7 +247,7 @@ def compile_ticket(tid: str, title: str, details: Mapping[str, Any], repo: Orchi
     if DEFAULT_CRITERION not in allc:
         allc.append(DEFAULT_CRITERION)
     task["acceptance_criteria"] = allc
-    task["required_commit"]["message_subject"] = clean(task["required_commit"]["message_subject"], 72) or tid
+    task["required_commit"]["message_subject"] = commit_subject(clean(task["required_commit"]["message_subject"], 500), tid)
     errs = validate_submission(sub)
     size = str(d.get("size") or "").strip().upper()
     return Compiled(sub, tuple(blockers), tuple(warnings), source, size if size in ("S", "M", "L") else "", digest_of(sub), tuple(errs))

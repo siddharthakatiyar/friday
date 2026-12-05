@@ -653,6 +653,11 @@ def _orchid_repos(raw: Any) -> tuple[OrchidRepo, ...]:
                 isinstance(f, dict) and isinstance(f.get("interface_id"), str) and isinstance(f.get("rule"), str)
                 and isinstance(f.get("locations"), list) and f["locations"] for f in frozen):
             raise SettingsError(f"orchid.repos.{name}.frozen_interfaces must be a list of {{interface_id, rule, locations}} tables")
+        for f in frozen:
+            bad = [loc for loc in f["locations"] if not isinstance(loc, str) or not loc.strip() or any(c in loc for c in "*?[")]
+            if bad:
+                raise SettingsError(f"orchid.repos.{name}.frozen_interfaces locations must be file paths that exist at the base "
+                                    f"commit, not globs: {bad!r}")
         risk = t.get("risk", "ordinary")
         if risk not in ("ordinary", "high_risk"):
             raise SettingsError(f"orchid.repos.{name}.risk must be 'ordinary' or 'high_risk', got {risk!r}")

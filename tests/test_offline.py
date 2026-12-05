@@ -7800,7 +7800,8 @@ from friday.settings import OrchidRepo  # noqa: E402
 OTID = "FRIDAY-1421"                      # the correlation id of Orchid's own examples; its Orchid task is FRIDAY-1421-r1
 OREPO = OrchidRepo("acme-api", "https://github.com/acme/api.git", ("src/auth/**", "tests/auth/**"),
                    ({"test_id": "auth-unit", "command": ["npm", "test", "--", "tests/auth"], "timeout_seconds": 600, "required": True},),
-                   "main", ("src/auth/secrets.*", ".github/**"), ())
+                   "main", ("src/auth/secrets.*", ".github/**"),
+                   ({"interface_id": "auth-api", "rule": "The auth API must not change.", "locations": ["src/auth/api.ts"]},))
 
 
 def orchid_test(fn):
@@ -7915,6 +7916,43 @@ def test_orchid_executor_implements_the_executor_seam_and_refuses_the_teammate()
         pass
     else:
         raise AssertionError("the teammate must never run on Orchid")
+
+
+@test
+def test_orchid_commit_subject_is_a_clean_line_and_frozen_files_are_never_globs():
+    from friday.executors import orchid_compile as oc
+    live = "Repo: orchid-sandbox. Small task, first live run of this new setup. Add subtract(a, b) to src/calc.py"
+    subj = oc.commit_subject(live, "T-24")
+    assert subj == "Repo: orchid-sandbox. Small task, first live run of this new setup. Add", subj   # the live failure was "... Add "
+    assert len(subj) <= 72 and subj == subj.strip()
+    assert oc.commit_subject("fix: tidy up.", "T-1") == "fix: tidy up" and oc.commit_subject("  ", "T-1") == "T-1"
+    assert oc.commit_subject("x" * 100, "T-1") == "x" * 72
+    cfg = orchidmod.OrchidConfig("http://127.0.0.1:9", "/nonexistent", attempts=3, wall_clock_seconds=7200, usd=0, repos=(OREPO,))
+    sub = orchidmod.build_submission(OTID, live, "", OREPO, cfg)
+    assert sub["task"]["required_commit"]["message_subject"] == subj
+    # no frozen_interfaces configured: the default comes only from concrete prohibited paths
+    conc = OrchidRepo("acme-api", "https://github.com/acme/api.git", ("src/**",), OREPO.required_tests, "main", (".github/**", "LICENSE"), ())
+    fz = orchidmod.build_submission(OTID, "t", "", conc, cfg)["task"]["frozen_interfaces"]
+    assert fz == [{"interface_id": "prohibited-files", "rule": "These files must not change.", "locations": ["LICENSE"]}]
+    globs = OrchidRepo("acme-api", "https://github.com/acme/api.git", ("src/**",), OREPO.required_tests, "main", (".github/**",), ())
+    try:
+        orchidmod.build_submission(OTID, "t", "", globs, cfg)
+    except orchidmod.OrchidAPIError as e:
+        assert e.code == "frozen_interfaces_missing" and "frozen_interfaces" in str(e)
+    else:
+        raise AssertionError("a glob must never be sent as a frozen location")
+    # and friday.toml refuses a glob location up front
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        (dd / "friday.toml").write_text('[orchid]\nenabled = true\ntoken_file = "/x"\n[orchid.repos.r]\nurl = "https://github.com/a/r.git"\n'
+                                        'owned_files = ["src/**"]\nrequired_tests = [{ test_id = "u", command = ["pytest"] }]\n'
+                                        'frozen_interfaces = [{ interface_id = "g", rule = "x", locations = [".github/**"] }]\n')
+        try:
+            fsettings.load_settings({"FRIDAY_CONFIG": str(dd / "friday.toml")}, dd)
+        except fsettings.SettingsError as e:
+            assert "not globs" in str(e), e
+        else:
+            raise AssertionError("a glob frozen location must be refused at load")
 
 
 @test
@@ -8163,7 +8201,7 @@ async def test_orchid_unreachable_and_5xx_keep_the_task_queued_with_a_clear_stat
 @orchid_test
 async def test_orchid_contract_rejection_is_an_error_not_a_retry():
     with tempfile.TemporaryDirectory() as d:
-        bad_repo = OrchidRepo("acme-api", "https://github.com/acme/api.git", ("src/**",), OREPO.required_tests, "main", (".github/**",), ())
+        bad_repo = OrchidRepo("acme-api", "https://github.com/acme/api.git", ("src/**",), OREPO.required_tests, "main", (".github/**",), OREPO.frozen_interfaces)
         fake, cfg, b, tokfile = orchid_setup(d, repos=(bad_repo,))
         try:
             real = orchidmod.build_submission
