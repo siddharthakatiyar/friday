@@ -63,26 +63,61 @@ def from_slack(text: str) -> str:
 
 
 def safe_cut(text: str, cut: int) -> int:
-    """`cut`, moved back so it never splits an &amp;/&lt;/&gt; entity or (on a hard cut) an open inline code span."""
-    amp = text.rfind("&", max(0, cut - 4), cut)          # an entity is at most 5 chars: `&amp;`
-    if amp != -1 and ";" not in text[amp:cut]:
-        cut = amp
-    if text[:cut].count("`") % 2:                         # inside an inline code span: cut before its opening backtick
-        opener = text.rfind("`", 0, cut)
-        if opener > cut // 4:
-            cut = opener
-    return cut
+    """`cut`, moved back so it never splits an &amp;/&lt;/&gt; entity (an entity is at most 5 chars)."""
+    amp = text.rfind("&", max(0, cut - 4), cut)
+    return amp if amp > 0 and ";" not in text[amp:cut] else cut
+
+
+def _open_code(s: str) -> tuple[str | None, int]:
+    """Whether `s` ends inside a ```fence``` or an inline `span` (spans never cross lines), and where that one opened."""
+    state, at, i = None, -1, 0
+    while i < len(s):
+        if state != "inline" and s.startswith("```", i):
+            state, at = (None, at) if state == "fence" else ("fence", i)
+            i += 3
+            continue
+        c = s[i]
+        if c == "`" and state != "fence":
+            state, at = (None, at) if state == "inline" else ("inline", i)
+        elif c == "\n" and state == "inline":
+            state = None
+        i += 1
+    return state, at
 
 
 def chunks(text: str, n: int = CHUNK) -> list[str]:
+    """Split mrkdwn into messages of at most `n` chars: on a line break when one is near, never inside an entity, and
+    never leaving a code span or fence open: one that must be split is closed at the cut and reopened in the next part."""
     text = (text or "(empty)").rstrip()
+    room = n - 4 if n >= 64 else n                       # leave space to close a code span or fence
     out: list[str] = []
     while len(text) > n:
-        cut = text.rfind("\n", 0, n)
-        cut = cut if cut > n // 2 else safe_cut(text, n)
-        out.append(text[:cut].rstrip())
-        text = text[cut:].lstrip("\n")
-    return [*out, text] if text else out or ["(empty)"]
+        cut = text.rfind("\n", 0, room)
+        if cut <= room // 2:
+            cut = safe_cut(text, room)
+        cut = max(cut, 1)
+        head, rest = text[:cut], text[cut:]
+        state, at = _open_code(head) if room < n else (None, -1)
+        if state == "inline":                             # a stray backtick, not a span, unless it closes on this line
+            nl, tick = text.find("\n", cut), text.find("`", cut)
+            state = state if tick != -1 and (nl == -1 or tick < nl) else None
+        if state == "inline" and at > room // 4:          # the span fits in the next part: cut before it
+            head, rest = text[:at], text[at:]
+        elif state == "inline":                           # too long to move: close it here, reopen it there
+            head, rest = head + "`", "`" + rest.removeprefix("\n")
+        elif state == "fence":
+            head, rest = head.rstrip("\n") + "\n```", "```\n" + rest.removeprefix("\n")
+        else:
+            rest = rest.removeprefix("\n")               # the line break we cut at
+        if head.strip():
+            out.append(head)
+        text = rest
+    return [*out, text] if text.strip() else out or ["(empty)"]
+
+
+def clip(text: str, n: int) -> str:
+    """The first `n` chars of mrkdwn, cut the same safe way as `chunks`."""
+    return chunks(text, n)[0]
 
 
 def blocks_for(text: str, buttons: list[list[tuple[str, str]]] | None = None) -> list[dict]:
@@ -154,7 +189,7 @@ class SlackChat:
             d = await handoff.slack_call("files.getUploadURLExternal", {"filename": path.name, "length": len(data)}, post=False)
             await handoff._upload_bytes(d["upload_url"], data)
             await handoff.slack_call("files.completeUploadExternal", {"files": [{"id": d["file_id"], "title": path.name}], "channel_id": ch,
-                                                                      "initial_comment": (lambda t: t[:safe_cut(t, 1000)])(to_mrkdwn(caption))}, post=True)
+                                                                      "initial_comment": clip(to_mrkdwn(caption), 1000)}, post=True)
             self.last_ok = time.monotonic()
             return int(time.time() * 1_000_000)           # Slack does not return the message ts for an upload
         except Exception as e:  # noqa: BLE001

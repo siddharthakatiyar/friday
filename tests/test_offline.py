@@ -4052,6 +4052,17 @@ def test_slackchat_text_ids_and_blocks():
         assert all(not re.search(r"&(amp|lt|gt)?$", p) and not re.match(r"^(amp|lt|gt);", p) for p in parts), k
     code = sc.to_mrkdwn("intro " + "w" * 1500 + " `" + "x" * 1400 + "&` end")
     assert all(p.count("`") % 2 == 0 for p in sc.chunks(code))
+    # review cases: a span opened before a long run, a caption opening with code, leading blanks, a fence grown by escaping
+    for src in ["`" + "x" * 2798 + " & y` tail", " " * 800 + "`" + "z&" * 1400 + "`", "```\n" + "x" * 2789 + "&\n```",
+                "a\n\n" + ("word & <tag> " * 400) + "\n```\n" + ("c&d\n" * 900) + "```\nend"]:
+        parts = sc.chunks(sc.to_mrkdwn(src))
+        assert all(p.strip() and len(p) <= sc.CHUNK for p in parts), src[:20]
+        assert all(p.count("```") % 2 == 0 and p.replace("```", "").count("`") % 2 == 0 for p in parts), src[:20]
+        assert all(not re.search(r"&(amp|lt|gt)?$", p) and not re.match(r"^(amp|lt|gt);", p) for p in parts), src[:20]
+    cap = sc.clip(sc.to_mrkdwn("`" + "x" * 998 + "&`"), 1000)
+    assert len(cap) <= 1000 and cap.count("`") % 2 == 0 and not cap.rstrip("`").endswith("&")
+    assert sc.chunks("&amp;", 4) and sc.chunks("a`b", 2)                    # tiny limits still terminate
+    assert sc.chunks("stray ` tick " + "q" * 3000)[0].count("`") == 1       # a lone backtick is not a span to close
     assert sc.safe_cut("ab&amp;cd", 4) == 2 and sc.safe_cut("ab&amp;cd", 7) == 7 and sc.safe_cut("ab&lt", 5) == 2
     assert sc.from_slack("<@U1> !status &amp; <https://a.b|a.b>") == "/status & https://a.b"
     assert sc.from_slack("hello <@U1>") == "hello"
