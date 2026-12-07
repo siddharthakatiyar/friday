@@ -371,6 +371,11 @@ def map_event(ev: Mapping[str, Any]) -> Update:
                 label = {"RUNNING": "a worker is on it", "SELF_TEST": "running its own tests", "INTEGRATION": "integrating",
                          "RETRYABLE": "that attempt failed, retrying", "READY": "queued in Orchid"}[to]
                 return Update(status="working", text=f"⚙️ Orchid: {label}{tail}", state=to)
+            if to == "REVIEW" and p.get("from") == "REVIEW":             # Orchid's reviewer chain: who reviews, a fallover, the last resort
+                if "same_family_last_resort" in str(why or ""):
+                    return Update(status="working", state=to, text="⚠️ Orchid: no independent reviewer was available, so the model that "
+                                  "wrote the change is reviewing it in a separate run. This review is not independent.")
+                return Update(status="working", text=f"🔎 Orchid: {_s(why) if why else 'reviewer changed'}", state=to)
             if to == "REVIEW":
                 return Update(status="working", text=f"🔎 Orchid: independent review{tail}", state=to)
             if to == "PROVIDER_WAIT":

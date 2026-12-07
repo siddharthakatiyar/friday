@@ -8265,6 +8265,27 @@ async def test_orchid_follower_still_polls_slowly_with_no_active_task():
 
 
 @orchid_test
+async def test_orchid_reviewer_chain_events_are_shown_and_a_same_model_review_is_flagged():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            tid = f"{OTID}-r1"
+            fake.push("state_changed", tid, {"from": "SELF_TEST", "to": "REVIEW"})
+            fake.push("state_changed", tid, {"from": "REVIEW", "to": "REVIEW",
+                                              "reason": "reviewer t3-codex/gpt-6.2-sol unavailable (usage_limit); trying the next reviewer"})
+            fake.push("state_changed", tid, {"from": "REVIEW", "to": "REVIEW", "reason": "reviewer t3-claudeAgent/claude-sonnet-5-5 selected "
+                                              "(same_family_last_resort): no independent reviewer was ready; the implementer's model reviews in a new thread"})
+            await b.orchid.poll_once()
+            t = texts(b)
+            assert any("t3-codex/gpt-6.2-sol unavailable" in x and "independent review" not in x for x in t)
+            assert any("This review is not independent" in x for x in t)
+            assert orchidmod.load_binding(b.store, OTID)["ended"] is False and b.store.get(OTID)["status"] == "working"
+        finally:
+            fake.stop()
+
+
+@orchid_test
 async def test_orchid_auth_failure_keeps_the_task_queued_and_never_runs_it_locally():
     with tempfile.TemporaryDirectory() as d:
         secret = "wrong-token-SECRET-0123456789"
@@ -13360,7 +13381,8 @@ def test_redaction_is_linear_time_on_pathological_inputs():
                        cwd=str(Path(__file__).resolve().parent.parent))
     assert r.returncode == 0, r.stderr[-2000:]
     times = json.loads(r.stdout.strip().splitlines()[-1])
-    slow = {k: round(v, 3) for k, v in times.items() if v >= 0.5}
+    # Linear runs take ~0.3-0.65 s on 1 MB depending on machine load; backtracking would take hours. 2 s separates them without flaking.
+    slow = {k: round(v, 3) for k, v in times.items() if v >= 2.0}
     assert not slow, slow
     worst = max(times.items(), key=lambda kv: kv[1])
     print(f"     redact 1 MB worst case: {worst[0]!r} {worst[1]:.3f}s")
