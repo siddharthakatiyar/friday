@@ -53,6 +53,8 @@ ACTIVE_CLOSE = frozenset({"done", "skipped"})                        # F.R.I.D.A
 EVENT_TYPES = frozenset({"accepted", "state_changed", "gate_result", "approval_required", "question", "artifact", "pr_opened",
                          "pr_updated", "cost", "done", "blocked", "failed"})
 MAX_PAGES_PER_POLL = 20
+IDLE_POLL_SECONDS = 60                                               # with no active task, still look now and then: a retry started in Orchid reopens a FAILED one
+LIVE_STATES = frozenset({"READY", "RUNNING", "SELF_TEST", "REVIEW", "INTEGRATION", "RETRYABLE", "PROVIDER_WAIT"})
 PENDING_MAX_AGE = 24 * 3600                                          # queued PR feedback is dropped (and said) after a day
 
 
@@ -605,6 +607,7 @@ class OrchidBridge:
         self.cfg = executor.cfg
         self.down = ""                                       # why the last poll failed, "" while Orchid answers
         self._unknown_noted: set[str] = set()
+        self._idle_polled = 0.0                               # monotonic time of the last poll made with no active task
         self.br = None                                       # the event bridge (orchid_bridge.py), only with [orchid.bridge] enabled = true
         if self.cfg.bridge.enabled:
             from friday.executors.orchid_bridge import EventBridge
@@ -985,6 +988,9 @@ class OrchidBridge:
             try:
                 if self.active():
                     await self.poll_once()
+                elif time.monotonic() - self._idle_polled >= IDLE_POLL_SECONDS:
+                    self._idle_polled = time.monotonic()
+                    await self.poll_once()                   # nothing active: a slow look, so a task retried in Orchid itself is noticed
                 if self.bot.store.kv_json("orchid:revise_pending", []):
                     await self.flush_pending()
                 if self.br is not None and self.br.pending():
@@ -1095,7 +1101,9 @@ class OrchidBridge:
                 self.bot.add_cost(tid, up.cost_usd - seen)
                 store.kv_set(f"orchid:cost:{tid}", repr(up.cost_usd))
         if up.state or up.ended:
-            over = bool(up.ended) or up.state in TERMINAL_STATES or bool(b.get("ended"))
+            # Orchid can retry a FAILED task under the same id (orchidctl retry): a later live state reopens it here. DONE and CANCELLED stay over.
+            reopened = bool(b.get("ended")) and b.get("state") == "FAILED" and up.state in LIVE_STATES and not up.ended and not closed
+            over = bool(up.ended) or up.state in TERMINAL_STATES or (bool(b.get("ended")) and not reopened)
             save_binding(store, tid, {**b, "state": up.state or b.get("state"), "ended": over})
         if self.br is not None:
             if not closed and up.status:

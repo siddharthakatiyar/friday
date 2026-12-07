@@ -8132,6 +8132,71 @@ async def test_orchid_events_orchid_does_not_emit_yet_are_handled_when_they_arri
 
 
 @orchid_test
+async def test_orchid_a_failed_task_retried_in_orchid_reopens_and_is_followed_to_its_pr():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            tid = f"{OTID}-r1"
+            fake.push("failed", tid, {"reason": "review provider out of usage", "retryable": True})
+            await b.orchid.poll_once()
+            assert b.store.get(OTID)["status"] == "error" and b.store.kv_json("orchid:active") == []
+            # the owner runs `orchidctl retry` in Orchid: the same task id comes back to life
+            fake.push("state_changed", tid, {"from": "BLOCKED", "to": "READY", "reason": "retry requested"})
+            await b.orchid.poll_once()
+            bound = orchidmod.load_binding(b.store, OTID)
+            assert bound["ended"] is False and bound["state"] == "READY" and b.store.kv_json("orchid:active") == [OTID]
+            assert b.store.get(OTID)["status"] == "working"
+            fake.push("pr_opened", tid, {"url": "https://github.com/acme/api/pull/9", "number": 9, "branch": "orchid/x", "head_sha": "a" * 40, "draft": False})
+            fake.push("done", tid, {"summary": "Retried and published."})
+            await b.orchid.poll_once()
+            assert b.store.get(OTID)["status"] == "review" and orchidmod.load_binding(b.store, OTID)["ended"] is True
+            assert any("pull/9" in t for t in texts(b))
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_a_done_task_is_not_reopened_by_a_later_state_change():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            tid = f"{OTID}-r1"
+            fake.push("done", tid, {"summary": "Finished."})
+            fake.push("state_changed", tid, {"from": "DONE", "to": "READY", "reason": "unexpected"})
+            await b.orchid.poll_once()
+            assert orchidmod.load_binding(b.store, OTID)["ended"] is True and b.store.kv_json("orchid:active") == []
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_follower_still_polls_slowly_with_no_active_task():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            tid = f"{OTID}-r1"
+            fake.push("failed", tid, {"reason": "budget", "retryable": True})
+            await b.orchid.poll_once()
+            assert b.store.kv_json("orchid:active") == []
+            fake.push("state_changed", tid, {"from": "BLOCKED", "to": "READY", "reason": "retry requested"})
+            import dataclasses
+            b.orchid.cfg = dataclasses.replace(b.orchid.cfg, poll_seconds=0)
+            task = asyncio.create_task(b.orchid.watch())
+            for _ in range(100):
+                if b.store.kv_json("orchid:active") == [OTID]:
+                    break
+                await asyncio.sleep(0.02)
+            b.stop_event.set()
+            await asyncio.wait_for(task, 2)
+            assert b.store.kv_json("orchid:active") == [OTID], "the idle follower must notice the retry"
+        finally:
+            fake.stop()
+
+
+@orchid_test
 async def test_orchid_auth_failure_keeps_the_task_queued_and_never_runs_it_locally():
     with tempfile.TemporaryDirectory() as d:
         secret = "wrong-token-SECRET-0123456789"
