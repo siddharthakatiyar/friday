@@ -8278,6 +8278,7 @@ async def test_orchid_reviewer_chain_events_are_shown_and_a_same_model_review_is
                                               "(same_family_last_resort): no independent reviewer was ready; the implementer's model reviews in a new thread"})
             await b.orchid.poll_once()
             t = texts(b)
+            assert any(x.startswith("🔎 Orchid: independent review") for x in t)        # the plain SELF_TEST -> REVIEW keeps its label
             assert any("t3-codex/gpt-6.2-sol unavailable" in x and "independent review" not in x for x in t)
             assert any("This review is not independent" in x for x in t)
             assert orchidmod.load_binding(b.store, OTID)["ended"] is False and b.store.get(OTID)["status"] == "working"
@@ -10578,6 +10579,28 @@ async def test_orchid_bridge_updates_thread_jira_and_dashboard_from_events():
                 o = view["orchid"]
                 assert o["state"] == "DONE" and o["gates"] == {"required_tests": "passed"} and o["pr"] == PR_URL and abs(o["cost"] - 0.42) < 1e-9
                 assert (o["orchid_task"], o["revision"]) == (f"{OTID}-r1", 1) and b.store.get(OTID)["status"] == "review"
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_bridge_never_rate_limits_the_not_independent_review_warning():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, "ABC-7", jira=False)
+        try:
+            with patch:
+                await orchid_handoff(b)
+                n0 = len(b.tg.sent)
+                t = f"{OTID}-r1"
+                fake.push("state_changed", t, {"from": "READY", "to": "RUNNING"})
+                fake.push("state_changed", t, {"from": "RUNNING", "to": "SELF_TEST"})
+                fake.push("state_changed", t, {"from": "SELF_TEST", "to": "REVIEW"})
+                fake.push("state_changed", t, {"from": "REVIEW", "to": "REVIEW", "reason": "reviewer t3-claudeAgent/claude-sonnet-5-5 selected "
+                                               "(same_family_last_resort): no independent reviewer was ready"})
+                await b.orchid.poll_once()                                       # all inside one rate-limit window (the clock does not move)
+                msgs = texts(b)[n0:]
+                assert any("This review is not independent" in m for m in msgs), msgs
+                assert not any("independent review" in m and "not independent" not in m for m in msgs)   # plain progress was folded
         finally:
             fake.stop()
 

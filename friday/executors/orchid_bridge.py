@@ -156,7 +156,7 @@ class EventBridge:
         if digest == v.get("last_digest"):
             return None
         now = self.clock()
-        important = up.needs_human or up.ended or ev["type"] not in PROGRESS_TYPES
+        important = up.needs_human or up.ended or getattr(up, "important", False) or ev["type"] not in PROGRESS_TYPES
         if not important and now - float(v.get("progress_at") or 0) < self.cfg.min_interval_seconds:
             v["suppressed"] = int(v.get("suppressed") or 0) + 1
             return None
