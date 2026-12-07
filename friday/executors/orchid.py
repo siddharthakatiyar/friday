@@ -286,6 +286,7 @@ class Update:
     ended: bool = False                    # Orchid will emit nothing more for this task revision
     note: str | None = None                # an unhandled or odd event: goes to the task's event log, not Slack
     needs_human: bool = False
+    important: bool = False                # always shown in the thread, never folded into the progress rate limit
 
 
 MAX_FEEDBACK = 12000                                                # the contract allows 20000; leave room for the framing line
@@ -371,6 +372,11 @@ def map_event(ev: Mapping[str, Any]) -> Update:
                 label = {"RUNNING": "a worker is on it", "SELF_TEST": "running its own tests", "INTEGRATION": "integrating",
                          "RETRYABLE": "that attempt failed, retrying", "READY": "queued in Orchid"}[to]
                 return Update(status="working", text=f"⚙️ Orchid: {label}{tail}", state=to)
+            if to == "REVIEW" and p.get("from") == "REVIEW":             # Orchid's reviewer chain: who reviews, a fallover, the last resort
+                if "same_family_last_resort" in str(why or ""):
+                    return Update(status="working", state=to, important=True, text="⚠️ Orchid: no independent reviewer was available, so the model that "
+                                  "wrote the change is reviewing it in a separate run. This review is not independent.")
+                return Update(status="working", text=f"🔎 Orchid: {_s(why) if why else 'reviewer changed'}", state=to)
             if to == "REVIEW":
                 return Update(status="working", text=f"🔎 Orchid: independent review{tail}", state=to)
             if to == "PROVIDER_WAIT":
