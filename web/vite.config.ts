@@ -1,5 +1,4 @@
-/// <reference types="vitest" />
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 
 // The app is served by the bot's portal under /ui/; the build lands in friday/web/static (committed, so the bot needs no node).
