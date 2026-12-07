@@ -9247,7 +9247,8 @@ async def test_orchid_without_routing_table_behaves_as_before_and_submit_needs_t
 
 SAND_REPO = OrchidRepo("orchid-sandbox", "https://github.com/acme/orchid-sandbox.git", ("src/**", "tests/**"),
                        ({"test_id": "unit", "command": ["pytest"], "timeout_seconds": 600, "required": True},),
-                       "main", ("src/secrets.*", ".github/**"), ())
+                       "main", ("src/secrets.*", ".github/**"),
+                       ({"interface_id": "license", "rule": "The licence must not change.", "locations": ["LICENSE"]},))   # globs alone are refused (#37)
 
 
 @orchid_test
@@ -10297,11 +10298,14 @@ async def test_slack_partial_delivery_retries_only_failed_thread_and_retains_it_
 
 @test
 async def test_slack_retries_only_unsent_parts_of_a_reply():
+    from friday.chat.slackchat import chunks
     answer = "A" * 2800 + "last part"
+    parts = chunks(answer)                                       # the splitter keeps room to close a fence, so cut where it cuts
+    assert len(parts) == 2 and parts[1].endswith("last part")
 
     class PartialSlack(FakeSlack):
         async def __call__(self, method, params=None, *, post=False):
-            if method == "chat.postMessage" and params["text"] == "last part" and len(said(self)) == 1 and not self.errors:
+            if method == "chat.postMessage" and params["text"] == parts[1] and len(said(self)) == 1 and not self.errors:
                 self.errors["failed_once"] = True
                 raise RuntimeError("slack chat.postMessage: ratelimited")
             return await super().__call__(method, params, post=post)
@@ -10312,7 +10316,7 @@ async def test_slack_retries_only_unsent_parts_of_a_reply():
             t = await slack_turn(b, lambda t: t.outcome_cls(result(text=answer), answer, True))
             assert not t.replied and t._pend_load()[0]["sent_parts"] == 1
             await teammate.Teammate(b).recover()
-        assert said(fs) == ["A" * 2800, "last part"] and not t._pend_load()
+        assert said(fs) == parts and not t._pend_load()
 
 
 @test
@@ -12652,7 +12656,8 @@ def test_audit_retention_prunes_old_records_and_keeps_the_file_private():
         assert au.p.stat().st_mode & 0o777 == 0o600 and _audit.prune(now=now) == 0
         _audit.write("action", what="fresh", actor="owner")
         assert _audit.read(1)[0]["what"] == "fresh"
-        assert _audit.prune(days=0, now=now + dt.timedelta(days=1)) >= 4                      # a shorter retention drops more
+        later = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)                          # past "fresh", which carries the real clock
+        assert _audit.prune(days=0, now=later) == 4                                           # a shorter retention drops more
     from friday.settings import load_settings  # noqa: F401
     assert _load('[security]\naudit_retention_days = 30\naudit_keep_text = true\noutbox_dir = "~/out"\n').security.audit_retention_days == 30
 
