@@ -38,7 +38,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Orchid: a task that failed and was then retried in Orchid itself (`orchidctl retry`) is followed again. With no active task, F.R.I.D.A.Y. still polls Orchid's event log once a minute, and a later live state reopens a task it had recorded as failed. DONE and CANCELLED tasks are never reopened.
-
 - Files other than images (a PDF in a Slack DM, a Telegram document) are no longer silently dropped. `SlackChat.feed_message` passes them on as a `document`
   (every file of a multi-file message, each as its own update in the same thread); `Bot.on_document` downloads each into the inbox (cap 25 MB, `FRIDAY_MAX_DOC_MB`)
   under a generated name plus the original plain suffix (no path traversal), and hands it over like a photo, so routing by reply thread is unchanged.

@@ -18,7 +18,7 @@ against Orchid's JSON Schema.
 enabled = true
 url = "http://127.0.0.1:8765"      # http only for a loopback host; https:// for anything else
 token_file = "~/.orchid-api-token" # a PATH. The token itself never goes in friday.toml or the logs.
-poll_seconds = 5                   # event polling while an Orchid task is active
+poll_seconds = 5                   # event polling while an Orchid task is active (once a minute otherwise)
 retry_seconds = 120                # wait before a task Orchid could not take is tried again
 attempts = 3                       # per-task budget sent with the contract
 wall_clock_seconds = 7200
@@ -98,7 +98,8 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
   task id is `<task id>-r1`. The pair is Orchid's idempotency key: submitting again (a retry, or a restart that re-queued the turn) returns the
   same Orchid task (`200`) and says so. A new `revision` is made only once the previous Orchid task is over (done, cancelled, failed), for
   example when you tap Resume.
-* **Follow.** `GET /v1/events?since=<cursor>` every `poll_seconds` while any Orchid task is active. The cursor and the last handled sequence
+* **Follow.** `GET /v1/events?since=<cursor>` every `poll_seconds` while any Orchid task is active, and once a minute otherwise, so a
+  failed task retried in Orchid itself (`orchidctl retry`) is reopened and followed again; DONE and CANCELLED tasks never reopen. The cursor and the last handled sequence
   are stored in the bot's `kv` table (`orchid:cursor`, `orchid:seq`), so after a restart polling resumes from there and nothing already said
   is said again; events at or below the stored sequence are dropped even if the cursor was lost.
 * **Event bridge** (status, and one message in the task's thread per event that matters):
