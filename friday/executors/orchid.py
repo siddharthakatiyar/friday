@@ -53,6 +53,8 @@ ACTIVE_CLOSE = frozenset({"done", "skipped"})                        # F.R.I.D.A
 EVENT_TYPES = frozenset({"accepted", "state_changed", "gate_result", "approval_required", "question", "artifact", "pr_opened",
                          "pr_updated", "cost", "done", "blocked", "failed"})
 MAX_PAGES_PER_POLL = 20
+IDLE_POLL_SECONDS = 60                                               # with no active task, still look now and then: a retry started in Orchid reopens a FAILED one
+LIVE_STATES = frozenset({"READY", "RUNNING", "SELF_TEST", "REVIEW", "INTEGRATION", "RETRYABLE", "PROVIDER_WAIT"})
 PENDING_MAX_AGE = 24 * 3600                                          # queued PR feedback is dropped (and said) after a day
 
 
@@ -413,7 +415,7 @@ def map_event(ev: Mapping[str, Any]) -> Update:
             return Update(status="waiting", needs_human=True, state="BLOCKED", text=f"⛔ Orchid is blocked: {_s(p['reason'], 600)}{until}")
         if typ == "failed":
             again = "Tap Resume to submit it again as a new revision." if p.get("retryable") else "Orchid will not retry it."
-            return Update(status="error", state="FAILED", ended=True,       # a retry is a new revision, so this one is over
+            return Update(status="error", state="FAILED", ended=True,       # over unless Orchid retries the same id (apply() reopens it then)
                           text=f"❌ Orchid failed: {_s(p['reason'], 600)}. {again}")
     except (KeyError, TypeError, ValueError):
         return Update(note=f"orchid {typ} event with a malformed payload was ignored")
@@ -605,6 +607,7 @@ class OrchidBridge:
         self.cfg = executor.cfg
         self.down = ""                                       # why the last poll failed, "" while Orchid answers
         self._unknown_noted: set[str] = set()
+        self._idle_polled = 0.0                               # monotonic time of the last poll made with no active task
         self.br = None                                       # the event bridge (orchid_bridge.py), only with [orchid.bridge] enabled = true
         if self.cfg.bridge.enabled:
             from friday.executors.orchid_bridge import EventBridge
@@ -980,11 +983,15 @@ class OrchidBridge:
 
     # ── the event follower ──
     async def watch(self) -> None:
-        """Poll while any Orchid task is active. State is in kv, so a restart resumes from the stored cursor."""
+        """Poll every poll_seconds while any Orchid task is active, and every IDLE_POLL_SECONDS otherwise (a failed task retried in Orchid
+        itself comes back). State is in kv, so a restart resumes from the stored cursor."""
         while not self.bot.stop_event.is_set():
             try:
                 if self.active():
                     await self.poll_once()
+                elif time.monotonic() - self._idle_polled >= IDLE_POLL_SECONDS:
+                    self._idle_polled = time.monotonic()
+                    await self.poll_once()                   # nothing active: a slow look, so a task retried in Orchid itself is noticed
                 if self.bot.store.kv_json("orchid:revise_pending", []):
                     await self.flush_pending()
                 if self.br is not None and self.br.pending():
@@ -1095,8 +1102,16 @@ class OrchidBridge:
                 self.bot.add_cost(tid, up.cost_usd - seen)
                 store.kv_set(f"orchid:cost:{tid}", repr(up.cost_usd))
         if up.state or up.ended:
-            over = bool(up.ended) or up.state in TERMINAL_STATES or bool(b.get("ended"))
-            save_binding(store, tid, {**b, "state": up.state or b.get("state"), "ended": over})
+            # A `failed` event leaves the Orchid task BLOCKED, and `orchidctl retry` brings the same id back (BLOCKED -> BLOCKED "retry requested",
+            # then BLOCKED -> READY). `failed_end` remembers that the binding ended by failure, whatever states arrive after it, so a later live
+            # state reopens it. DONE and CANCELLED never reopen, and neither does a task the owner closed here.
+            failed_end = bool(b.get("failed_end")) or b.get("state") == "FAILED"   # FAILED alone: a binding saved before failed_end existed
+            reopened = bool(b.get("ended")) and failed_end and up.state in LIVE_STATES and not up.ended and not closed
+            over = bool(up.ended) or up.state in TERMINAL_STATES or (bool(b.get("ended")) and not reopened)
+            nb = {k: v for k, v in b.items() if k != "failed_end"}
+            if over and up.state not in TERMINAL_STATES and (up.state == "FAILED" or failed_end):
+                nb["failed_end"] = True
+            save_binding(store, tid, {**nb, "state": up.state or b.get("state"), "ended": over})
         if self.br is not None:
             if not closed and up.status:
                 store.set_status(tid, up.status, priority=0)
