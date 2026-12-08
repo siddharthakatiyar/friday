@@ -118,7 +118,10 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
 | `blocked` | `waiting` | the reason |
 | `failed` | `error` | the reason; Resume submits a new revision |
 
-  A task you already marked done or skipped is never reopened by a late event.
+  A task you already marked done, skipped or discontinued is never reopened by a late event.
+* **Closing a task here does not cancel it there.** When the task's Jira ticket reaches the Done status category, or you tap **Mark done** /
+  **Discontinue** in the web UI, F.R.I.D.A.Y. settles its own task and says in the thread that the ticket was closed and the Orchid run was left
+  alone (audited with `orchid_left_running`). Stop it in Orchid if it should not finish; `/stop` and **Skip** still cancel.
 * **Events Orchid does not emit yet** (`approval_required`, `question`, `artifact`, `pr_*`, `cost` at `6152d8e`) are mapped as above the day they
   appear. An event that does not fit the contract (not an object, no `payload`, `sequence` below 1, wrong payload shape, a non-https URL) is
   skipped with a log line and the stream carries on; an event type this code does not know is skipped with **one** note in the task's log; events for

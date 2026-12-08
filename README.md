@@ -35,7 +35,7 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
 - **Back to main after testing.** When a task's dev deploy slot is released and nobody waits for it, the bot redeploys
   `WORKBOT_RESTORE_BRANCH` (default `main`) to that target so dev returns to a known state.
 - **Web UI.** `chat.adapter = "web"` makes the browser the owner chat: a sidebar with the central F.R.I.D.A.Y. chat pinned on top and
-  every task grouped (Needs you, In progress, Queued, Settled), a task view with its timeline, live agent transcript, actions and a reply box,
+  every task grouped (Needs you, In progress, Queued, Backlog, Settled), a task view with its timeline, live agent transcript, actions and a reply box,
   files, pasted images and voice-note recording, live updates over one event stream. Served by the portal at `/ui/`; see [Web UI](#web-ui).
 - **Slack.** `WORKBOT_CHAT=slack` moves the owner chat to a private DM with your Slack app (`friday/chat/slackchat.py`, same interface as
   `friday/chat/webchat.py`; buttons are Block Kit; type `!status` because Slack eats a typed `/`, or use `/workbot status`). Others may only ask
@@ -159,7 +159,7 @@ the bot at startup with the key named, and it never falls back to something loos
 | `[chat]` | `adapter` (`web` or `slack`) | `WORKBOT_CHAT` |
 | `[chat.slack]` | `enabled`, `owner_id`, `owner_name`, `reviewer_id`, `reviewer_name`, `bot_name`, `custom_name`, `handoff_channel`, `handoff_target`, `pr_post`, `test_notes`, `mention_poll_seconds`, `mention_backfill_hours`, `engage_minutes` | `WORKBOT_SLACK_*`, `WORKBOT_MENTION_*` |
 | `[chat.web]` | `attachment_retention_days` (default 90, 0 = keep) | `WORKBOT_WEB_ATTACHMENT_DAYS` |
-| `[jira]` | `project`, `jql`, `board_jql`, `site`, `board_column`, `poll_seconds`, `review_move`, `review_status`, `reviewer_id` | `WORKBOT_JQL`, `WORKBOT_JIRA_*` |
+| `[jira]` | `project`, `jql`, `board_jql`, `site`, `board_column`, `poll_seconds`, `review_move`, `review_status`, `reviewer_id`, `close_on_done` (default true: a ticket in Jira's Done status category closes its task), `backlog_jql` (the web UI's Backlog; default `assignee = currentUser() AND statusCategory != Done ...`) | `WORKBOT_JQL`, `WORKBOT_JIRA_*` |
 | `[github]` | `accounts`, `alt_user`, `org` | `WORKBOT_GH_*` |
 
 `workspace.allowed_repos` (repo directory names) limits what `propose_plan` will approve. `workspace.allowed_paths` no longer
@@ -279,7 +279,11 @@ A browser tab as the owner chat, until a hosted chat (Slack) is allowed again. T
 speaks like a colleague (no chat bubbles), warm graphite in the dark theme and bone paper in the light one, fonts bundled so it works offline.
 Layout: a **sidebar** (a *presence ring* with her name pinned on top, which is also the link to the central chat: idle, listening, thinking,
 working, needs you and line-down each have their own colour and motion, and `prefers-reduced-motion` gets a still frame per state; below it the
-tasks as *Needs you*, *In progress*, *Queued* and *Settled* (collapsed), each row with ticket key, title, a status in words and a live indicator;
+tasks as *Needs you*, *In progress*, *Queued*, *Backlog* and *Settled* (the last two collapsed), each row with ticket key, title, a status in words and a live indicator;
+*Backlog* lists open Jira tickets assigned to you (`[jira] backlog_jql`) that she has no active task for, with Jira's status and priority: a row opens
+the ticket drawer, which (like the row's play button) offers **Start** after a confirm, through the same path as the triage's Start (a ticket that routes
+to Orchid shows the Orchid card first). The list is read server-side, cached two minutes, refreshed every five and on the refresh button; when twg
+is unavailable it says so quietly;
 filter by key or title with `/`, arrow keys move through the rows), a **main pane**, and an **On my desk** rail (what waits on you, what she is
 running, what is out for review; hide it with the button in the top bar). `Ctrl/Cmd-K` opens the command palette, `N` starts a new ticket, `T`
 toggles the theme, `Esc` closes whatever is open.
@@ -290,8 +294,10 @@ toggles the theme, `Esc` closes whatever is open.
   voice note in the browser (MediaRecorder). **Voice caveat:** the bot has no transcription path yet (its `on_message` still answers
   "Voice notes aren't supported"), so a voice note is uploaded, stored and handed to the bot as a `voice` update; it starts to
   work in the UI the moment `on_message` learns to transcribe it.
-- **Task view.** Key, title, status, repo and branch, PR with CI and review state, progress; actions (start, stop, done, reopen, skip, hand
-  off; pause or resume the whole bot); a timeline merging the task's events, the bot's messages about it and the redacted transcript of what the
+- **Task view.** Key, title, status, repo and branch, PR with CI and review state, progress; actions (start, stop, **Mark done**, **Discontinue**, reopen, skip, hand
+  off; pause or resume the whole bot). Mark done and Discontinue ask first, work on a running task too (its local agent session is stopped; a run
+  in Orchid is left alone and the thread says so), never write to Jira, and are audited; a discontinued task is settled but shown as
+  *discontinued*, not done. A task also closes by itself when its Jira ticket reaches the Done status category (`[jira] close_on_done`); a timeline merging the task's events, the bot's messages about it and the redacted transcript of what the
   agent is doing (filters for agent steps, tool output, thinking, prompts); a reply box that sends to that task.
 - **Jira tickets.** Every ticket key in the chat, a task, the desk or the rail offers **View ticket** (an in-app drawer: status, priority,
   assignee, description, acceptance criteria, linked PRs and branches, comments, read through `twg`) and **Open in Jira** (a new tab; the site

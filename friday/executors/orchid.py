@@ -49,7 +49,7 @@ SCHEMA_VERSION = "orchid.execution-api/v1"
 TEAMMATE_SESSION_IDS = frozenset({"TEAM"})
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")      # the contract's task_id (Orchid uses it as a branch name)
 TERMINAL_STATES = frozenset({"DONE", "CANCELLED"})                   # no further events are expected for the task
-ACTIVE_CLOSE = frozenset({"done", "skipped"})                        # F.R.I.D.A.Y. statuses an event must never reopen
+ACTIVE_CLOSE = frozenset({"done", "skipped", "discontinued"})                      # F.R.I.D.A.Y. statuses an event must never reopen
 EVENT_TYPES = frozenset({"accepted", "state_changed", "gate_result", "approval_required", "question", "artifact", "pr_opened",
                          "pr_updated", "cost", "done", "blocked", "failed"})
 MAX_PAGES_PER_POLL = 20
@@ -931,7 +931,7 @@ class OrchidBridge:
             items = store.kv_json(f"orchid:revise_pending:{tid}", []) or []
             bound = load_binding(store, tid)
             row = store.get(tid)
-            closed = row is None or row["status"] in ("done", "skipped")   # the owner closed it in F.R.I.D.A.Y.: feedback is moot
+            closed = row is None or row["status"] in ACTIVE_CLOSE   # the owner closed it in F.R.I.D.A.Y.: feedback is moot
             keep: list[dict] = []
             dropped = 0
             for n, it in enumerate(items):

@@ -52,7 +52,7 @@ const WORD = ["Nothing", "One thing", "Two things", "Three things", "Four things
 /** "Two things" for 2, "7 things" past five: counts are spoken while they are small. */
 export const things = (n: number): string => (n < WORD.length ? WORD[n] : `${n} things`);
 const NUM = ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
-const cap = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
+export const cap = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
 export const spoken = (n: number): string => (n >= 0 && n < NUM.length ? NUM[n] : String(n));
 
 /** The italic line under her name. */

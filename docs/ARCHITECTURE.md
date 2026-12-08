@@ -93,7 +93,7 @@ Imports every other module. Key pieces:
 - Failure handling: `note_rate_limit`, `requeue_rate_limited`, `requeue_network`, `start_net_watch`/`_net_watch`, `is_auth_failed`/`requeue_auth`, `is_rate_limited`, `is_network_failed`, `resume_failed`, `is_empty`, `use_rest_of_limit`, `on_account_switch`, `account_watcher`, `power_guard`.
 - Scheduler: `enqueue_turn`, `restore_queue`, `pick_turn`, `turn_allowed`, `conflicts`, `footprint`, `next_turn_for`, `worker`, `run_slot`, `start_turn`, `wait_background`, `save_bg`, `note_bg_cut`.
 - Terminal guard: `terminal_hold_check`, `release_terminal_holds`, `force_terminal`, `terminal_watcher`.
-- Jira/triage: `jira_watcher`, `sync_jira`, `triage`, `enqueue`, `resume_task`, `new_adhoc_task`, `skip_task`, `done_task`, `reopen_task`.
+- Jira/triage: `jira_watcher`, `sync_jira_done`, `sync_jira`, `triage`, `enqueue`, `resume_task`, `new_adhoc_task`, `skip_task`, `done_task`, `settle_task`, `reopen_task`, `start_backlog_ticket`.
 - PR/hand-off: `pr_watcher`, `check_prs`, `apply_pr_snapshot`, `scan_done_prs`, `scan_conflicts`, `close_if_all_prs_merged`, `slack_sync`, `start_handoff`/`_handoff`, `start_ship`, `start_fix`.
 - Input: `poll`, `on_message`, `on_photo`, `deliver_text`, `queue_chat`, `steer`, `steer_seen`, `start_side`/`run_side`/`take_side_notes`, `on_callback`, `on_command`.
 - Live progress: `live_start`, `live_loop`, `live_edit`, `live_stop`, `live_text`, `progress_command`, `show_trace`.
@@ -138,7 +138,7 @@ Contains `slack_call(method, params, post)` (the only Slack Web API transport; u
 
 ### 2.8 `friday/jira.py` (167 lines): Jira through `twg`
 
-`twg_json(*args)` runs `twg -o json --output-summary none ...` (timeout 180 s). Reads: `list_open_tickets` (uses `config.JQL`), `ticket_details`, `comments_text`, `review_state`, `ticket_full`, `adf_text` (ADF to text). Writes (hand-off only): `add_comment`, `move_for_review`. Called by `Bot.sync_jira/triage/ensure_details`, `handoff`, `mentions`, the web UI's ticket drawer. (`board_snapshot` and `BOARD_JQL`, which fed the old `/jira` page, were removed.)
+`twg_json(*args)` runs `twg -o json --output-summary none ...` (timeout 180 s). Reads: `list_open_tickets` (uses `config.JQL`), `ticket_details`, `comments_text`, `review_state`, `ticket_full`, `adf_text` (ADF to text), `done_keys` (which of the given keys are in the Done status *category*; one `workitem get ... --fields status` per 50 keys), `backlog_tickets` (`[jira] backlog_jql`, for the web UI's Backlog). `Backoff` is the consecutive-failure backoff both polls use. Writes (hand-off only): `add_comment`, `move_for_review`. Called by `Bot.sync_jira/triage/ensure_details`, `handoff`, `mentions`, the web UI's ticket drawer. (`board_snapshot` and `BOARD_JQL`, which fed the old `/jira` page, were removed.)
 
 ### 2.9 `friday/web/portal.py` (the HTTP server behind the web UI)
 
@@ -298,7 +298,7 @@ Six tables: the five below, plus `sessions` (provider pin per session id).
 | `cost_usd` | Accumulated spend. |
 | `created_at`, `updated_at`, `started_at`, `done_at` | `YYYY-MM-DD HH:MM:SS` local time. `started_at` is stamped the first time status becomes `working`; `done_at` when it becomes `done`. |
 
-Index `tasks_status`. `update()` rejects unknown fields (`_FIELDS`). Constants: `CLOSED = ("done","skipped")`; `NO_RETRIAGE` = every status except `triaged`, `error`; `open_tasks()` = not done/skipped/triaged.
+Index `tasks_status`. `update()` rejects unknown fields (`_FIELDS`). Constants: `CLOSED = ("done","skipped","discontinued")`; `NO_RETRIAGE` = every status except `triaged`, `error`; `open_tasks()` = not closed and not triaged. `discontinued` needs no migration (the column is plain TEXT).
 
 **`sessions`** (`session_id` PK, `task_id`, `provider`, `model`, `created_at`): one row per agent session, inserted once (`INSERT OR IGNORE`) when the session id is stored. A later resume that mints a new id adds a row; it does not change the task's pinned provider/model, and it does not update the old row. Backfilled from `tasks.session_id` on migrate.
 
@@ -378,7 +378,7 @@ Per-task keys (`<tid>` = task id):
 
 ### 4.1 Statuses (`db.STATUSES`)
 
-`triaged, queued, working, waiting, review, shipping, pr_open, done, skipped, error, interrupted, deploy_wait, job_wait`.
+`triaged, queued, working, waiting, review, shipping, pr_open, done, skipped, error, interrupted, deploy_wait, job_wait, discontinued`.
 
 | Status | Set by | Meaning |
 |---|---|---|
@@ -389,8 +389,9 @@ Per-task keys (`<tid>` = task id):
 | `waiting` | trailer `state=waiting|blocked`; attach waits; no usable deploy target | Needs the owner's input. |
 | `review` | trailer `state=review` or default after a work turn | Implemented, ready for the owner. |
 | `pr_open` | after ship/fix with a PR; follow-up turn on a task that has a PR; an agent's `done` on a task with PRs before hand-off | PR(s) exist; PR watcher active. |
-| `done` | `done_task`, merge detection, `close_if_all_prs_merged`, left Jira column before start, trailer `state=done` (only if no PRs) | Closed. |
+| `done` | `done_task`, `settle_task` (web UI Mark done; the Jira ticket reached the Done status category), merge detection, `close_if_all_prs_merged`, left Jira column before start, trailer `state=done` (only if no PRs) | Closed. |
 | `skipped` | `skip_task`, triage Skip, `dismiss` | Dropped. |
+| `discontinued` | `settle_task` (web UI Discontinue) | Closed without being finished. Settled everywhere `done`/`skipped` are (never re-triaged, never reopened by an Orchid event, Reopen brings it back); no `done_at`. |
 | `error` | exception in `_execute`; failed work/fix result (not a network/rate/auth case) | Tap Resume. |
 | `interrupted` | `/stop`, restart/shutdown, rate-limit/network/auth re-queue | Resumable; `interrupted_from` remembers where. |
 | `deploy_wait` | trailer `state=deploy_wait target=...` | Built but the dev slot is busy; auto re-queued on release. |
@@ -470,6 +471,8 @@ For every unsettled open PR of tasks in `pr_open|review|waiting|job_wait|deploy_
 - **Turn robustness**: `run_prompt` watchdog 75 min of silence (not while a question/card of that task is open); empty result retried once, then `report_empty` with a Retry button; failed resume at a leaf retries plain resume, then a fresh session seeded by `seed_context`.
 - **Terminal guard**: before a turn in an existing session, `terminal_hold_check` runs `termguard.find_holders`; if a terminal has it open the turn is held (`term_hold`, kv `blocked_by_terminal`), one message with "📨 Send it anyway" (`k:<tid>:force`), re-checked every 30 s by `terminal_watcher`; override lasts 15 min (`term_force`). `resume_leaf` always resumes at the last transcript entry written by anyone and logs it.
 - **Attach** (`/attach`, offer buttons `a:<key>:<sid>`, teammate `attach`): binds one of the owner's own Claude Code sessions (in this cwd's project dir) to a task, either argument order, or as a new ad-hoc job; if the session is still open it waits up to `ATTACH_WAIT_H` = 3 h polling every 60 s; on success it stores `session_id`, a summary, approved repos derived from the session's cwds, `plan_proposed=1`, status `waiting`, and a card with Resume / Follow-up / Done.
+- **Jira done** (`sync_jira_done`, first step of each `jira_watcher` pass, `[jira] close_on_done`, default on): every open `jira` task's key in one batched `twg jira workitem get`; a ticket in the Done status *category* (whatever the status is called) closes its task through `settle_task(..., "done", via="jira")` (actor `system`). A twg failure closes nothing and backs off (`jira.Backoff`: 2x, 4x ... the poll interval, at most an hour); skipped while the network is down. Never writes to Jira.
+- **settle_task(tid, done|discontinued)**: drops queued work turns, sets the status *before* interrupting a running local session (so `record_outcome` keeps the closed status when that turn ends: a task closed while its turn ran is never turned into `interrupted`/`review`), releases deploy slots, audits `task_done`/`task_discontinued` (via, stopped_session, orchid_left_running), notes it on the timeline and says it in the task's thread. A task bound to Orchid (`orchid:task:<id>` not ended) is **not** cancelled there; the thread says the run was left alone, and the event follower never reopens it.
 - **Jira sync** (`jira_watcher`, every 300 s): tickets that left the owner's board column: never-started `triaged` ones are closed quietly (not if the board query returns empty); started ones get one heads-up (`offboard:<tid>`); any new key on the board triggers `triage(announce_empty=False)`.
 - **Triage** (09:00 weekdays via `morning_routine`, `/triage`, new ticket): tool-less structured query per batch of new tickets, then one card per ticket (Start / Skip / I'm already on it).
 - **Morning/housekeeping** (30 s tick): `morning_due` (weekday, `START_HOUR <= hour < QUIT_HOUR`, once per day, also at startup if later) -> housekeeping (fetch, stale worktree cleanup, inbox purge, leftover dev servers with confirm) + triage; `digest_due` in always-on mode (weekday, hour == `QUIT_HOUR`, once per day); `should_quit` never true in always-on; in the old mode it quits at `quit_at` unless overnight work/asks remain.
@@ -619,7 +622,7 @@ The old dashboard at `/`, the Jira page `/jira` and the trace page `/trace`, wit
 
 The portal has no token or signing key: the web UI has no login (7.1b). (`state/portal.token`, `load_token`, session tokens and the `web_tickets` table were removed with it; an old file is ignored.) The chat `/trace` command links to `Portal.task_url(tid)` = `http://127.0.0.1:<port>/ui/#/task/<id>`, with nothing secret in it.
 
-`Portal.act` semantics: `pause|unpause` act on the whole bot; `stop` interrupts a running task; `done` -> `done_task` (refuses while running); `reopen` -> `reopen_task` (done/skipped -> `pr_open` if it has PRs else `review`); `skip` refused while running; `handoff` -> `start_handoff`; `unreview` -> `unreview_task` (a `pr_open`/handed-off task back to `review`, its hand-off state cleared; refuses while running or settled — a later PR merge still closes it, since `review` is in `PR_CLOSE_STATUSES`); `start` -> `enqueue` (untouched `triaged`) or `resume_task`, refused while running or for done/skipped.
+`Portal.act` semantics: `pause|unpause` act on the whole bot; `stop` interrupts a running task; `done` / `discontinue` -> `settle_task` (a running local session is stopped first, an Orchid run is left alone, no Jira write; the chat's Done button still uses `done_task`, which refuses while running); `reopen` -> `reopen_task` (done/skipped/discontinued -> `pr_open` if it has PRs else `review`); `skip` refused while running; `handoff` -> `start_handoff`; `unreview` -> `unreview_task` (a `pr_open`/handed-off task back to `review`, its hand-off state cleared; refuses while running or settled — a later PR merge still closes it, since `review` is in `PR_CLOSE_STATUSES`); `start` -> `enqueue` (untouched `triaged`) or `resume_task`, refused while running or for a closed task.
 
 ### 7.1b Browser UI routes (`friday/web/webui.py`)
 

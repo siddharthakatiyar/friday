@@ -19,6 +19,8 @@ interface ViewProps {
   onAsk?: () => void;
   onCopy?: () => void;
   onRetry?: () => void;
+  /** Offered for a Backlog ticket (no active task here): start it through the triage's path. */
+  onStart?: () => void;
 }
 
 const person = (p: { name: string | null } | null | undefined): string => p?.name || "Unassigned";
@@ -86,7 +88,7 @@ function Body({ t }: { t: TicketDetail }) {
   );
 }
 
-export function TicketDrawerView({ keyId, data, url, onClose, onAsk, onCopy, onRetry }: ViewProps) {
+export function TicketDrawerView({ keyId, data, url, onClose, onAsk, onCopy, onRetry, onStart }: ViewProps) {
   const closeBtn = useRef<HTMLButtonElement>(null);
   useEffect(() => { closeBtn.current?.focus(); }, []);
   return (
@@ -112,6 +114,7 @@ export function TicketDrawerView({ keyId, data, url, onClose, onAsk, onCopy, onR
       <div className="df">
         {onAsk && <button type="button" className="btn sm" onClick={onAsk}><Icon name="chat" size={14} />Ask about this ticket</button>}
         <span className="sp" />
+        {onStart && <button type="button" className={`btn ${url ? "" : "pri"}`} onClick={onStart} title="Start this ticket (asks first)"><Icon name="play" size={13} />Start</button>}
         {url && <a className="btn pri" href={url} target="_blank" rel="noopener noreferrer">Open in Jira <Icon name="ext" size={14} /></a>}
         {!url && <span className="note2"><Glyph size={13} /> No Jira link is set up for this install.</span>}
       </div>
@@ -119,9 +122,9 @@ export function TicketDrawerView({ keyId, data, url, onClose, onAsk, onCopy, onR
   );
 }
 
-interface Props { keyId: string; site: string; onClose: () => void; onAsk: (key: string) => void; notify: (t: string) => void }
+interface Props { keyId: string; site: string; onClose: () => void; onAsk: (key: string) => void; notify: (t: string) => void; onStart?: () => void }
 
-export function TicketDrawer({ keyId, site, onClose, onAsk, notify }: Props) {
+export function TicketDrawer({ keyId, site, onClose, onAsk, notify, onStart }: Props) {
   const [data, setData] = useState<DrawerData>({ status: "loading" });
   const [nonce, setNonce] = useState(0);
   useEffect(() => {
@@ -132,5 +135,5 @@ export function TicketDrawer({ keyId, site, onClose, onAsk, notify }: Props) {
   }, [keyId, nonce]);
   const url = jiraUrl(site, keyId, data.status === "ready" ? data.ticket.url : "");
   const copy = () => { void navigator.clipboard?.writeText(url).then(() => notify("Copied the Jira link."), () => notify("The browser wouldn’t let me copy that.")); };
-  return <TicketDrawerView keyId={keyId} data={data} url={url} onClose={onClose} onAsk={() => onAsk(keyId)} onCopy={copy} onRetry={() => setNonce((n) => n + 1)} />;
+  return <TicketDrawerView keyId={keyId} data={data} url={url} onClose={onClose} onAsk={() => onAsk(keyId)} onCopy={copy} onRetry={() => setNonce((n) => n + 1)} onStart={onStart} />;
 }

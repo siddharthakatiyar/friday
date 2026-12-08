@@ -1,6 +1,7 @@
 /* Her voice, in one place: the greeting, the one-line summaries, the empty states. First person, present tense, short sentences, counts spoken
  * while small, never cute about anything that costs the owner something. Pure functions so the wording is easy to test and to change. */
-import { spoken, things } from "./presenceState";
+import { cap, spoken, things } from "./presenceState";
+import { isSettled } from "./tasks";
 import type { Task, TaskDetail } from "./types";
 
 export function greeting(d: Date = new Date()): string {
@@ -26,14 +27,14 @@ export function mastLine(c: Counts, lead?: { id: string; title: string }): strin
   const parts: string[] = [];
   if (c.needs) parts.push(`${things(c.needs)} need${c.needs === 1 ? "s" : ""} you.`);
   if (c.working && lead) parts.push(`I’m on ${lead.id}${lead.title ? `, ${lead.title.replace(/[.\s]+$/, "")}` : ""}${c.working > 1 ? `, and ${spoken(c.working - 1)} more ${c.working - 1 === 1 ? "is" : "are"} moving` : ""}.`);
-  else if (c.working) parts.push(`${c.working === 1 ? "One task is" : `${spoken(c.working)} tasks are`} moving.`);
-  if (c.queued) parts.push(`${spoken(c.queued)[0].toUpperCase()}${spoken(c.queued).slice(1)} ${c.queued === 1 ? "is" : "are"} queued behind ${c.working ? "it" : "me"}.`);
+  else if (c.working) parts.push(`${c.working === 1 ? "One task is" : `${cap(spoken(c.working))} tasks are`} moving.`);
+  if (c.queued) parts.push(`${cap(spoken(c.queued))} ${c.queued === 1 ? "is" : "are"} queued behind ${c.working ? "it" : "me"}.`);
   return parts.length ? parts.join(" ") : "Nothing is waiting on either of us. I checked.";
 }
 
 /** The italic status words beside a task in the rail. */
 export function railVoice(t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "percent" | "ready">): string {
-  if (t.handed_off && t.status !== "done" && t.status !== "skipped") return "handed off";
+  if (t.handed_off && !isSettled(t.status)) return "handed off";
   switch (t.status) {
     case "working": return t.running ? (t.percent != null ? `${t.percent}% in` : "working on it") : "paused";
     case "waiting": return "needs a decision";
@@ -47,6 +48,7 @@ export function railVoice(t: Pick<Task, "status" | "running" | "needs" | "handed
     case "job_wait": return "waiting on a job";
     case "done": return "done";
     case "skipped": return "skipped";
+    case "discontinued": return "discontinued";
     default: return t.running ? "working on it" : t.status;
   }
 }
@@ -64,6 +66,7 @@ export function taskVoice(t: Pick<Task, "status" | "running" | "needs" | "handed
     case "pr_open": return "The PR is up. I’m watching it for CI and review.";
     case "done": return "Finished. Nothing left on my side.";
     case "skipped": return "Skipped. I won’t touch it unless you reopen it.";
+    case "discontinued": return "Discontinued. Closed without finishing; I won’t touch it unless you reopen it.";
     default: return t.running ? "Working on it." : "Idle for now.";
   }
 }
@@ -76,4 +79,5 @@ export const EMPTY = {
   comments: "No comments on Jira yet. I’ll post a summary once there’s a PR.",
   links: "Nothing linked yet.",
   desk: "My desk is clear. Nothing waiting, nothing running.",
+  backlog: "Nothing assigned to you that I’m not already on.",
 } as const;

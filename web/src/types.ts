@@ -25,3 +25,7 @@ export interface TraceEvent { n: number; ts: string; kind: "say" | "think" | "to
 export interface Trace { id: string; status: string; running: boolean; session: boolean; events: TraceEvent[]; next: number; total: number; error?: string }
 export interface Me { user: string; chat: boolean; max_upload: number; owner: string; adapter: string; jira_site?: string }
 export type Route = { kind: "chat" } | { kind: "task"; id: string };
+/** One row of the sidebar's Backlog: an open Jira ticket assigned to the owner that has no active task here. `friday` is the status of
+ * a closed task for it ("skipped" | "discontinued"), or "" when there is none. */
+export interface BacklogTicket { key: string; summary: string; status: string; category: string; priority: string; type: string; updated: string; friday: string }
+export interface BacklogState { tickets: BacklogTicket[]; fetched_at: string; error: string; loaded: boolean; configured: boolean }

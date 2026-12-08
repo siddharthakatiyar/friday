@@ -70,6 +70,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Jira done -> task done.** Each Jira poll (`[jira] poll_seconds`) reads every open Jira task's status in one batched `twg jira workitem get` and
+  closes the tasks whose ticket is in the Done status *category* (any workflow's done status). A running local agent session is stopped cleanly; a task
+  running in Orchid is not cancelled there: the task is settled here and its thread says the Orchid run was left alone. Audited (`task_done`, actor
+  system, via jira) and on the timeline. twg failures back off (2x, 4x ... up to an hour). `[jira] close_on_done = false` turns it off.
+- **Mark done / Discontinue** in the web UI's task view (both ask first). New status `discontinued`: settled everywhere `done`/`skipped` are (never
+  re-triaged, never reopened by Orchid, Reopen brings it back) but shown differently. Both work on a running task (the local session is stopped, an
+  Orchid run is left alone), never write to Jira, and are audited (`task_done` / `task_discontinued`, actor owner).
+- **Backlog** in the web UI sidebar: open Jira tickets assigned to you (`[jira] backlog_jql`, default
+  `assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC`) with no active task here, with Jira status and priority.
+  A row opens the ticket drawer; **Start** (after a confirm) goes through the triage's path, so a ticket that routes to Orchid shows the Orchid card
+  first. Read server-side (`GET /api/web/backlog`, cached 2 min, refreshed every 5 min and on demand; `POST /api/web/backlog-start`, behind the web
+  API guard); a quiet line when twg is unavailable.
 - Web UI redesign ("Quiet Instrument") and Jira in the browser. A calm instrument look: serif voice for F.R.I.D.A.Y.'s own words (no bubbles), a *presence ring*
   that shows idle, listening, thinking, working, needs-you and line-down (one canvas engine, still frames under `prefers-reduced-motion`), a time-aware
   greeting with live counts, an **On my desk** rail, a command palette (Ctrl/Cmd-K), light and dark themes, fonts bundled (no CDN). Every ticket reference

@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { backlogNote, backlogRows, type BacklogApi } from "./backlog";
 import { EMPTY, railVoice } from "./copy";
 import { Icon } from "./icons";
 import { Ring, stateColour, stateWord } from "./Presence";
 import { presenceLine, type PresenceState } from "./presenceState";
-import { GROUPS, groupOf, groupTasks, type Group } from "./tasks";
-import { TicketActions } from "./TicketCtx";
-import type { BotInfo, Route, Task } from "./types";
+import { GROUPS, groupOf, groupTasks, isSettled, type Group } from "./tasks";
+import { TicketActions, useTickets } from "./TicketCtx";
+import type { BacklogTicket, BotInfo, Route, Task } from "./types";
 
 interface Props {
   tasks: Task[];
@@ -21,10 +22,13 @@ interface Props {
   presence: PresenceState;
   needs: number;
   working: number;
+  backlog: BacklogApi;
+  onStart: (key: string) => void;
 }
 
+const DEFAULT_OPEN: Record<Group, boolean> = { needs: true, progress: true, queued: true, backlog: false, settled: false };
 const load = (): Record<Group, boolean> => {
-  try { return { needs: true, progress: true, queued: true, settled: false, ...JSON.parse(localStorage.getItem("friday.groups") ?? "{}") }; } catch { return { needs: true, progress: true, queued: true, settled: false }; }
+  try { return { ...DEFAULT_OPEN, ...JSON.parse(localStorage.getItem("friday.groups") ?? "{}") }; } catch { return { ...DEFAULT_OPEN }; }
 };
 
 /** The little mark at the start of a row: how that task is doing, drawn rather than written. */
@@ -35,17 +39,41 @@ function Indicator({ t }: { t: Task }) {
   if (g === "needs") return <svg className="ind need" viewBox="0 0 18 18" aria-hidden><circle className="rip" cx="9" cy="9" r="6.5" /><circle className="pulse" cx="9" cy="9" r="3" /></svg>;
   if (g === "progress" && t.prs > 0) return <svg className="ind pr" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" /><path d="m6 9.2 2.2 2.2L12.2 7" strokeLinecap="round" strokeLinejoin="round" /></svg>;
   if (g === "progress") return <svg className="ind queued" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" /><path d="M9 5.5V9l2.4 1.4" strokeLinecap="round" /></svg>;
+  if (t.status === "discontinued") return <svg className="ind off" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" opacity=".35" /><path d="m4.6 13.4 8.8-8.8" strokeLinecap="round" /></svg>;
   if (g === "queued") return <svg className="ind queued" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" strokeDasharray="2.2 2.6" /></svg>;
   return <svg className="ind done" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" opacity=".35" /><path d="m6.2 9.2 2 2 3.8-4" strokeLinecap="round" strokeLinejoin="round" /></svg>;
 }
 
-export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleTheme, onPause, onNewTicket, presence, needs, working }: Props) {
+/** A Backlog row: a Jira ticket, not a task. The row opens the ticket drawer (which offers Start); the quiet actions beside it are the usual
+ * pair plus Start. Jira's own status and priority are shown as they are. */
+function BacklogRow({ b, onStart }: { b: BacklogTicket; onStart: (key: string) => void }) {
+  const { view } = useTickets();
+  return (
+    <div className="row backlog">
+      <button data-row type="button" className="row-main" onClick={() => view(b.key)} title={`View ${b.key}`}>
+        <svg className="ind queued" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" strokeDasharray="1 3" /></svg>
+        <span className="rbody">
+          <span className="r1"><span className="key">{b.key}</span><span className="sw">{b.status || "open"}</span></span>
+          <span className="rt">{b.summary || "(untitled)"}</span>
+          <span className="rm">{[b.priority, b.type, b.friday ? `${b.friday} here` : ""].filter(Boolean).join(" · ")}</span>
+        </span>
+      </button>
+      <span className="rowact tkact">
+        <button type="button" onClick={(e) => { e.stopPropagation(); onStart(b.key); }} title={`Start ${b.key} (asks first)`} aria-label={`Start ${b.key}`}><Icon name="play" size={12} /></button>
+        <TicketActions id={b.key} />
+      </span>
+    </div>
+  );
+}
+
+export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleTheme, onPause, onNewTicket, presence, needs, working, backlog, onStart }: Props) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(load);
   const nav = useRef<HTMLElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const groups = useMemo(() => groupTasks(tasks, query), [tasks, query]);
   const filtering = query.trim() !== "";
+  const blRows = useMemo(() => backlogRows(backlog.data, tasks, query), [backlog.data, tasks, query]);
 
   useEffect(() => { try { localStorage.setItem("friday.groups", JSON.stringify(open)); } catch { /* private mode */ } }, [open]);
   useEffect(() => {
@@ -90,6 +118,25 @@ export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleThem
         <button type="button" className="newbtn" onClick={onNewTicket}><Icon name="plus" size={15} /><span>New ticket</span><kbd>N</kbd></button>
         <div className="tasks groups">
           {GROUPS.map((g) => {
+            if (g.id === "backlog") {
+              if (filtering && !blRows.length) return null;
+              const expanded = filtering || open.backlog;
+              const note = backlogNote(backlog.data, backlog.failed, blRows.length, EMPTY.backlog);
+              const stale = !!backlog.data?.error && !!backlog.data.loaded;
+              return (
+                <div key={g.id} className={`group g-${g.id}`}>
+                  <div className="ghrow">
+                    <button type="button" className={`gh ${expanded ? "open" : ""}`} onClick={() => setOpen({ ...open, backlog: !open.backlog })} aria-expanded={expanded}
+                      title={stale ? `Jira did not answer the last refresh (${backlog.data?.error}); showing the list from ${backlog.data?.fetched_at}` : undefined}>
+                      <Icon name="chev" size={11} /><span>{g.label}{stale ? " ·" : ""}</span><b>{backlog.data?.loaded ? blRows.length : "–"}</b>
+                    </button>
+                    {expanded && <button type="button" className={`ghref ${backlog.busy ? "busy" : ""}`} onClick={() => void backlog.refresh(true)} title="Refresh the backlog from Jira" aria-label="Refresh the backlog"><Icon name="refresh" size={11} /></button>}
+                  </div>
+                  {expanded && blRows.map((b) => <BacklogRow key={b.key} b={b} onStart={onStart} />)}
+                  {expanded && note && <p className="empty small">{note}</p>}
+                </div>
+              );
+            }
             const rows = groups[g.id];
             if (!rows.length) return filtering ? null : <div key={g.id} className={`gh static g-${g.id}`}><span>{g.label}</span><b>0</b></div>;
             const expanded = filtering || open[g.id];
@@ -106,7 +153,7 @@ export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleThem
                         <span className="r1"><span className="key">{t.id}</span><span className={`sw ${t.needs || t.status === "error" ? "need" : t.running ? "work" : ""}`}>{railVoice(t)}</span></span>
                         <span className="rt">{t.title || "(untitled)"}</span>
                         {t.running && t.repo && <span className="rm">{t.repo}{t.branch ? ` · ${t.branch}` : ""}</span>}
-                        {t.percent != null && t.percent < 100 && !["done", "skipped"].includes(t.status) && <span className="pbar"><i style={{ width: `${t.percent}%` }} /></span>}
+                        {t.percent != null && t.percent < 100 && !isSettled(t.status) && <span className="pbar"><i style={{ width: `${t.percent}%` }} /></span>}
                       </span>
                     </button>
                     <TicketActions id={t.id} className="rowact" />
@@ -115,7 +162,7 @@ export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleThem
               </div>
             );
           })}
-          {filtering && GROUPS.every((g) => !groups[g.id].length) && <p className="empty">Nothing matches “{query}”. Try the ticket key.</p>}
+          {filtering && GROUPS.every((g) => !groups[g.id].length) && !blRows.length && <p className="empty">Nothing matches “{query}”. Try the ticket key.</p>}
           {!filtering && tasks.length === 0 && <p className="empty">{EMPTY.tasks}</p>}
         </div>
       </nav>

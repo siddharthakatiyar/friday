@@ -1,15 +1,20 @@
 import type { Task } from "./types";
 
-export type Group = "needs" | "progress" | "queued" | "settled";
+export type Group = "needs" | "progress" | "queued" | "backlog" | "settled";
+/** The sidebar's groups, in order. "backlog" holds no tasks: it lists open Jira tickets assigned to the owner that have no active task here
+ * (fetched separately, backlog.ts); every other group is a slice of the tasks. */
 export const GROUPS: { id: Group; label: string }[] = [
   { id: "needs", label: "Needs you" },
   { id: "progress", label: "In progress" },
   { id: "queued", label: "Queued" },
+  { id: "backlog", label: "Backlog" },
   { id: "settled", label: "Settled" },
 ];
 
 const NEEDS_STATUS = new Set(["waiting", "error", "interrupted"]);
-const SETTLED_STATUS = new Set(["done", "skipped"]);
+/** Closed out: done, skipped, or discontinued (stopped by the owner without finishing; shown differently, closed all the same). */
+export const SETTLED_STATUS = new Set(["done", "skipped", "discontinued"]);
+export const isSettled = (status: string): boolean => SETTLED_STATUS.has(status);
 const QUEUED_STATUS = new Set(["queued", "triaged"]);
 
 /** Which sidebar group a task belongs to. Settled = done, skipped or handed off; then anything that waits on the owner; then work in
@@ -32,7 +37,7 @@ export function matches(t: Pick<Task, "id" | "title">, query: string): boolean {
 const byRecent = (a: Task, b: Task): number => (a.updated < b.updated ? 1 : a.updated > b.updated ? -1 : a.id.localeCompare(b.id));
 
 export function groupTasks(tasks: Task[], query = ""): Record<Group, Task[]> {
-  const out: Record<Group, Task[]> = { needs: [], progress: [], queued: [], settled: [] };
+  const out: Record<Group, Task[]> = { needs: [], progress: [], queued: [], backlog: [], settled: [] };
   for (const t of tasks) if (matches(t, query)) out[groupOf(t)].push(t);
   for (const g of GROUPS) {
     out[g.id].sort(g.id === "progress" ? (a, b) => Number(b.running) - Number(a.running) || byRecent(a, b) : byRecent);
@@ -42,7 +47,7 @@ export function groupTasks(tasks: Task[], query = ""): Record<Group, Task[]> {
 
 const LABEL: Record<string, string> = {
   working: "working", queued: "queued", triaged: "not started", waiting: "waiting for you", review: "in review", pr_open: "PR open",
-  done: "done", skipped: "skipped", error: "error", interrupted: "interrupted", shipping: "shipping", job_wait: "waiting on a job",
+  done: "done", skipped: "skipped", discontinued: "discontinued", error: "error", interrupted: "interrupted", shipping: "shipping", job_wait: "waiting on a job",
 };
 export const statusLabel = (t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "ready">): string =>
   t.handed_off && !SETTLED_STATUS.has(t.status) ? "handed off" : t.needs && t.status === "triaged" ? "needs input" : (LABEL[t.status] ?? t.status);

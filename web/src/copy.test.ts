@@ -17,6 +17,7 @@ describe("her voice", () => {
     expect(mastLine({ needs: 2, working: 1, queued: 2 }, { id: "ABC-101", title: "Rate limiting on /v2/scan" })).toBe("Two things need you. I’m on ABC-101, Rate limiting on /v2/scan. Two are queued behind it.");
     expect(mastLine({ needs: 0, working: 0, queued: 0 })).toMatch(/Nothing is waiting/);
     expect(mastLine({ needs: 1, working: 3, queued: 0 }, { id: "ABC-1", title: "" })).toContain("and two more are moving");
+    expect(mastLine({ needs: 1, working: 4, queued: 0 })).toBe("One thing needs you. Four tasks are moving.");
   });
   it("counts the groups", () => {
     expect(countsOf([t({ running: true }), t({ status: "waiting" }), t({ status: "queued" }), t({ status: "done" })], groupOf)).toEqual({ needs: 1, working: 1, queued: 1 });

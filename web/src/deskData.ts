@@ -1,6 +1,6 @@
 /* What she is holding right now, for the "On my desk" rail: what waits on the owner, what she is running, what is out for review. Pure, so it
  * can be tested against a State without a browser. */
-import { groupOf } from "./tasks";
+import { groupOf, isSettled } from "./tasks";
 import type { State, Task } from "./types";
 
 export interface DeskCall { task: string; title: string; kind: string; text: string }
@@ -23,7 +23,7 @@ export function deskOf(state: State | null): Desk {
   // status `review` with handed_off cleared, so it leaves this rail (and groupOf puts it under "In progress"). A settled
   // (done/skipped) task never shows here even if its hand-off record still says handed off, and one that waits on the owner (a
   // question or a card such as "CI failed, want me to fix it?") shows under "Needs you" only.
-  const review = state.tasks.filter((t) => !t.running && groupOf(t) !== "needs" && !["done", "skipped"].includes(t.status) && (t.status === "pr_open" || t.handed_off)).map((t) => ({ task: t.id, title: t.title || t.id, prs: t.prs, handedOff: t.handed_off }));
+  const review = state.tasks.filter((t) => !t.running && groupOf(t) !== "needs" && !isSettled(t.status) && (t.status === "pr_open" || t.handed_off)).map((t) => ({ task: t.id, title: t.title || t.id, prs: t.prs, handedOff: t.handed_off }));
   return { calls, running, review };
 }
 

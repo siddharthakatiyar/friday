@@ -328,7 +328,7 @@ class MentionWatcher:
                 known[i["key"]] = i.get("summary", "")
         except Exception as e:  # noqa: BLE001
             log.warning("mention watcher: jira unavailable (%s)", type(e).__name__)
-        for r in self.store.db.execute("SELECT id, title FROM tasks WHERE status NOT IN ('done','skipped')"):
+        for r in self.store.db.execute("SELECT id, title FROM tasks WHERE status NOT IN ('done','skipped','discontinued')"):
             known.setdefault(r["id"], r["title"] or "")
         return known
 

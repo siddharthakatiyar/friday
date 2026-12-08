@@ -87,9 +87,10 @@ from friday.config import (
     PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, WORK_DIR,
     MAX_DOC_BYTES, setup_logging, short,
 )
-from friday.db import CLOSED, NO_RETRIAGE, Store
+from friday.db import CLOSED, NO_RETRIAGE, STATUSES, Store
 from friday.digest import ICON, render_digest, task_lines
-from friday.jira import list_open_tickets, ticket_details
+from friday import jira as jiramod
+from friday.jira import backlog_tickets, done_keys, list_open_tickets, ticket_details  # noqa: F401  (backlog_tickets: replaced in tests)
 from friday.prompts import (
     CONFLICT_HEAD, conflict_prompt, dead_jobs_prompt, TRIAGE_PROMPT, TRIAGE_SCHEMA, continue_prompt, fix_prompt, initial_prompt, seed_context,
     ship_prompt, side_prompt, work_rules,
@@ -366,6 +367,7 @@ class Bot:
         # a hard "rejected" still pauses. Kept in kv so a restart doesn't re-pause the same window.
         self.rl_override = float(self.store.kv_get("rl_override_reset", "0") or 0)
         self.net_down = False                       # network unreachable: no new turns until the watcher sees it back
+        self.jira_done_backoff = jiramod.Backoff(JIRA_POLL_SECONDS)   # the Done-category poll backs off while twg keeps failing
         self.net_watcher: asyncio.Task | None = None
         self.stall_timeout = 75 * 60                # run_prompt watchdog (s)
         self.net_probe = netcheck.reachable         # injectable for tests
@@ -1751,10 +1753,12 @@ class Bot:
             await self.finish_turn(sess, turn, task, prev, out)
         except Exception as e:
             log.exception("execute failed for %s", tid)
-            if netcheck.is_network_failure(e) and not sess.stop_requested and await self.requeue_network(sess, turn, None, e):
+            if (netcheck.is_network_failure(e) and not sess.stop_requested and not self.closed_status(tid)
+                    and await self.requeue_network(sess, turn, None, e)):
                 return
             if task:
-                self.store.set_status(tid, "error")
+                if not self.closed_status(tid):        # closed meanwhile: a crashed turn does not reopen it as an error
+                    self.store.set_status(tid, "error")
                 self.store.add_event(tid, "error", f"{type(e).__name__}: {short(e, 300)}")
             await self.say(tid, f"⚠️ I couldn't get this started ({type(e).__name__}: {short(e, 200)}). Tap Resume to try again.",
                            self.task_buttons(tid, "error") if task else None)
@@ -1788,7 +1792,7 @@ class Bot:
         self.store.add_event(tid, "error", f"EMPTY turn x2 ({turn.kind}), not worked on: {d}") if task else None
         status = "error" if turn.kind in ("work", "fix") else (
             "review" if turn.kind == "ship" else (prev if prev not in (None, "working", "shipping", "queued") else "review"))
-        if task:
+        if task and not self.closed_status(tid):            # closed meanwhile: leave status and done_at alone
             self.store.kv_set_json(f"retry:{tid}", {"kind": turn.kind, "prompt": turn.prompt})
             self.store.set_status(tid, status)
         what = f"\"{short(turn.prompt, 100)}\"" if turn.kind == "chat" and turn.prompt else f"the {turn.kind} request"
@@ -1884,6 +1888,13 @@ class Bot:
         self.enqueue_turn(tid, turn.kind, turn.prompt, turn.priority, not_before=until)
         await self.say(tid, f"⏳ I've hit my usage limit, so I've parked this and will carry on after {when}.", kind="status")
 
+    def closed_status(self, tid: str) -> str | None:
+        """The task's status if it is closed (done / skipped / discontinued), else None. The one rule for a turn's end: a task that is closed
+        when its turn ends (closed while it ran: Mark done / Discontinue / Jira Done; or before it: a chat on a closed task) keeps that status.
+        The turn never reopens, requeues or re-flags it; only the owner's Reopen / Start opens it again."""
+        row = self.store.get(tid) if tid != "chat" else None
+        return row["status"] if row is not None and row["status"] in CLOSED else None
+
     async def record_outcome(self, sess: "Session", turn: Turn, task, prev: str | None, out: Outcome) -> tuple[str, str, bool]:
         """Parse the trailer, update the task row, decide the new status. Returns (status, text, ok)."""
         tid, result = turn.task_id, out.result
@@ -1905,7 +1916,10 @@ class Bot:
         self.add_prs(tid, ([pr] if pr else []) + PR_URL_RE.findall(cleaned))
         state = fields.get("state")
         have_pr = pr or row["pr_url"]
-        if sess.stop_requested and turn.kind != "chat":
+        settled = self.closed_status(tid)
+        if settled:
+            status = settled                      # closed before or while the turn ran: the turn's end never reopens it (closed_status)
+        elif sess.stop_requested and turn.kind != "chat":
             status = "interrupted"
             self.store.kv_set(f"interrupted_from:{tid}", "shipping" if turn.kind == "ship" else "working")
         elif not ok:
@@ -1926,12 +1940,12 @@ class Bot:
                 status = "review"
             if turn.kind != "chat" and have_pr and status == "review":
                 status = "pr_open"  # a follow-up turn on a task that already has a PR
-        if status == "done" and prev != "done" and (have_pr or self.store.pr_urls(tid)) and not self.handed_off(tid):
+        if status == "done" and prev != "done" and not settled and (have_pr or self.store.pr_urls(tid)) and not self.handed_off(tid):
             status = "pr_open"  # a task with PRs stays open until its hand-off; an agent's "done" can't close it
         if turn.kind == "fix" and (turn.prompt or "").startswith(CONFLICT_HEAD):
             prev_status = self.store.kv_get(f"conflict_prev:{tid}")
             self.store.kv_set(f"conflict_prev:{tid}", None)
-            if ok and not sess.stop_requested:
+            if ok and not sess.stop_requested and not settled:
                 if state in ("waiting", "blocked"):
                     status = "waiting"                    # a question for the owner wins
                 elif prev_status in ("done", "review", "pr_open", "waiting"):
@@ -1950,7 +1964,10 @@ class Bot:
             self.store.kv_set(f"job_wait:{tid}", None)
         self.store.add_event(tid, "turn", f"{turn.kind} -> {status}: {short(cleaned, 500)}")
         self.store.kv_set(f"lastreport:{tid}", cleaned[:20000])    # full text, for the hand-off's testing snippet
-        self.store.set_status(tid, status, **upd)
+        if settled:
+            self.store.update(tid, **upd)          # keep the closed row as it is (done_at included); only the turn's summary lands
+        else:
+            self.store.set_status(tid, status, **upd)
         if status == "queued":
             self.store.handoff_lock(wait_target, tid)
             self.enqueue_turn(tid, "work", continue_prompt(tid, "deploy slot is free, deploy and test now"), PRIO_NORMAL)
@@ -1971,7 +1988,8 @@ class Bot:
 
     async def finish_turn(self, sess: "Session", turn: Turn, task, prev: str | None, out: Outcome) -> None:
         tid = turn.task_id
-        if self.is_network_failed(out) and not sess.stop_requested:
+        settled = self.closed_status(tid) if task is not None else None   # closed before/while it ran: never requeued (closed_status)
+        if self.is_network_failed(out) and not sess.stop_requested and not settled:
             if await self.requeue_network(sess, turn, out):
                 return
         elif task is not None:
@@ -1982,10 +2000,13 @@ class Bot:
             await self.report(sess, tid, out.result, parse_trailer(out.text)[1], None, "report")
             return
         if self.is_rate_limited(out) and not sess.stop_requested:
-            await self.requeue_rate_limited(sess, turn, out)
-            return
-        self.avail_ok()
-        if self.is_auth_failed(out) and not sess.stop_requested:
+            if not settled:
+                await self.requeue_rate_limited(sess, turn, out)
+                return
+            self.park_for_limit()                    # the limit is real even though this closed task is not retried
+        else:
+            self.avail_ok()
+        if self.is_auth_failed(out) and not sess.stop_requested and not settled:
             await self.requeue_auth(sess, turn)
             return
         self.store.kv_set(f"authfail:{tid}", None)
@@ -1993,7 +2014,7 @@ class Bot:
         waiting = sess.blocking_bg()
         if not waiting and not self.sides.get(tid) and status not in ("queued", "working", "shipping"):
             await self.release_own(tid)              # a turn never ends holding a dev target (he hit a stuck one 2026-11-13)
-        if waiting and ok and status in ("review", "done", "waiting") and not sess.stop_requested:
+        if waiting and ok and status in ("review", "done", "waiting") and not sess.stop_requested and not settled:
             status = "working"                       # not finished: background agents are still on it
             self.store.set_status(tid, "working")
             text += (f"\n\n⏳ I'm still waiting on {len(waiting)} background job(s): "
@@ -2322,9 +2343,10 @@ class Bot:
         if self.is_empty(out) or text.startswith("no response requested") or self.is_rate_limited(out):
             self.store.add_event(tid, "note", f"background follow-up ended without anything to report: {short(out.text, 120)}")
             return
+        settled = self.closed_status(tid)
         status, body, ok = await self.record_outcome(sess, Turn(tid, "work", None, 0), task, task["status"], out)
         waiting = sess.blocking_bg()
-        if waiting and ok and status in ("review", "done", "waiting"):
+        if waiting and ok and status in ("review", "done", "waiting") and not settled:
             status = "working"
             self.store.set_status(tid, "working")
             body += f"\n\n⏳ Still waiting on {len(waiting)} more background job(s)."
@@ -2459,14 +2481,77 @@ class Bot:
 
     # ── ticket flow ──
     async def jira_watcher(self) -> None:
-        """Every JIRA_POLL_SECONDS: tickets that left his board column drop off (never-started ones close quietly, started ones
-        get one heads-up), and new tickets on it get triaged. Jira stays read-only."""
+        """Every JIRA_POLL_SECONDS: tasks whose ticket reached the Done status category close (sync_jira_done), tickets that left his
+        board column drop off (never-started ones close quietly, started ones get one heads-up), and new tickets on it get triaged.
+        Jira stays read-only."""
         while not self.stop_event.is_set():
             await asyncio.sleep(JIRA_POLL_SECONDS)
+            try:
+                await self.sync_jira_done()
+            except Exception as e:
+                log.warning("jira done poll failed: %s", type(e).__name__)
             try:
                 await self.sync_jira()
             except Exception as e:
                 log.warning("jira poll failed: %s", type(e).__name__)
+
+    async def sync_jira_done(self) -> list[str]:
+        """Close every open Jira task whose ticket is in the Done status *category* now (any workflow's done status: Done, Closed,
+        Released...). One batched `twg jira workitem get` for all of them. Backs off while twg keeps failing and while the network is down.
+        Returns the task ids it closed."""
+        if not config.JIRA_CLOSE_ON_DONE or self.net_down or not self.jira_done_backoff.ready():
+            return []
+        open_ids = [r["id"] for r in self.store.by_status(*[s for s in STATUSES if s not in CLOSED])
+                    if r["source"] == "jira" and jiramod.valid_key(r["id"])]
+        if not open_ids:
+            return []
+        try:
+            done = await done_keys(open_ids)
+        except Exception as e:  # noqa: BLE001  (twg missing, signed out, Jira down: try again later, never close anything on it)
+            delay = self.jira_done_backoff.fail(type(e).__name__)
+            log.warning("jira done poll: twg failed (%s); next try in %ds", type(e).__name__, delay)
+            return []
+        self.jira_done_backoff.ok()
+        closed = []
+        for tid, name in done.items():
+            if tid in open_ids and not await self.settle_task(tid, "done", via="jira", why=f"its Jira ticket moved to {name or 'a Done status'}",
+                                                              actor="system"):
+                closed.append(tid)
+                log.info("%s: Jira ticket is done (%s); task closed", tid, name)
+        return closed
+
+    async def start_backlog_ticket(self, key: str, summary: str = "") -> str:
+        """The web UI's Backlog "Start": the triage path. Create the task from the ticket (its details, as the triage stores them) and
+        enqueue it, which shows the Orchid confirmation card instead when the rules route it there (nothing reaches Orchid without the
+        owner's Start on that card). A skipped/discontinued task for the ticket is picked up again. Returns '' or why not."""
+        key = (key or "").strip().upper()
+        if not jiramod.valid_key(key):
+            return "bad ticket key"
+        row = self.store.get(key)
+        if row is not None and row["status"] not in ("skipped", "discontinued", "triaged", "error", "interrupted"):
+            return f"{key} is already {row['status']}"     # done stays done: only a skipped/discontinued ticket is picked up again
+        if any(t.task_id == key and t.kind != "chat" for t in self.turns) or key in self.slots:
+            return f"{key} is already running"
+        d: dict = {}
+        try:
+            d = (await ticket_details([key])).get(key) or {}
+        except Exception as e:  # noqa: BLE001  (the ticket text is a nicety: the agent reads the ticket itself anyway)
+            log.info("backlog start %s: details unavailable (%s)", key, type(e).__name__)
+        title = d.get("summary") or summary or ""
+        if row is None:
+            self.store.create_task(key, "jira", title, d, status="triaged")
+        else:
+            if d:
+                self.store.merge_details(key, **d)
+            if title and not row["title"]:
+                self.store.update(key, title=title)
+            if row["status"] in CLOSED:
+                self.store.update(key, done_at=None)
+                self.store.set_status(key, "triaged")
+        audit.action("task_start", key, actor="owner", via="web-ui backlog")
+        self.store.add_event(key, "note", "started from the web UI's Backlog")
+        await self.enqueue(key)
+        return ""
 
     async def sync_jira(self) -> None:
         on_board = {i["key"] for i in await list_open_tickets()}
@@ -2606,11 +2691,11 @@ class Bot:
         await self.tg.send(f"🔍 {tid} · {row['status']}{live}: last {len(ev)} steps\n\n{body}{link}")
 
     async def reopen_task(self, tid: str) -> str:
-        """Bring a done/skipped task back (pr_open if it has PRs, else review) without running anything. Returns '' or why not."""
+        """Bring a done/skipped/discontinued task back (pr_open if it has PRs, else review) without running anything. Returns '' or why not."""
         row = self.store.get(tid)
         if row is None:
             return "unknown task"
-        if row["status"] not in ("done", "skipped"):
+        if row["status"] not in CLOSED:
             return f"it is already {row['status']}"
         self.store.update(tid, done_at=None)
         audit.action("task_reopen", tid)
@@ -3502,16 +3587,64 @@ class Bot:
 
     async def stop_sessions(self, want: str | None = None) -> list[str]:
         """Interrupt running task sessions (one, or all when want is None); returns the task ids interrupted."""
-        live = [o for o in self.slots.values() if o.client and (o.busy or o.turn or o.bg_waiting) and (want is None or o.tid == want)]
+        live = self._live_sessions(want)
         remote = await self.orchid.cancel_active(want) if self.orchid is not None else []   # /stop reaches tasks Orchid is running
         for t in dict.fromkeys([o.tid for o in live] + remote):
             audit.action("task_stop", t)
+        await self._interrupt(live)
+        return list(dict.fromkeys([o.tid for o in live] + remote))
+
+    def _live_sessions(self, want: str | None = None) -> list:
+        return [o for o in self.slots.values() if o.client and (o.busy or o.turn or o.bg_waiting) and (want is None or o.tid == want)]
+
+    async def _interrupt(self, live: list) -> None:
         for o in live:
             o.stop_requested = True
             if o.bg:
                 self.store.add_event(o.tid, "error", f"/stop while {len(o.bg)} background job(s) were running: they are cut off")
             await self.executor.interrupt(o.client)
-        return list(dict.fromkeys([o.tid for o in live] + remote))
+
+    def orchid_running(self, tid: str) -> bool:
+        """The task is handed to Orchid and Orchid has not ended it (docs/ORCHID.md: the binding in kv `orchid:task:<id>`)."""
+        if self.orchid is None:
+            return False
+        from friday.executors.orchid import load_binding
+        b = load_binding(self.store, tid)
+        return b is not None and not b.get("ended")
+
+    async def settle_task(self, tid: str, status: str, *, via: str, why: str = "", actor: str = "owner") -> str:
+        """Close a task as `done` or `discontinued` from outside its turn: the web UI's Mark done / Discontinue, or its Jira ticket reaching the
+        Done status category. Never writes to Jira. A local agent session on it is interrupted cleanly (the turn's end keeps the closed status:
+        record_outcome); queued work turns are dropped. A task Orchid is running is NOT cancelled there: it is settled here and its thread says
+        so. Audited, and on the task's timeline. Returns '' or why not."""
+        assert status in ("done", "discontinued"), status
+        row = self.store.get(tid)
+        if row is None:
+            return "unknown task"
+        if row["status"] in CLOSED:
+            return f"it is already {row['status']}"
+        live = self._live_sessions(tid)
+        in_orchid = self.orchid_running(tid)
+        self.turns = [t for t in self.turns if t.task_id != tid or t.kind == "chat"]
+        self.store.kv_set(f"pending:{tid}", None)
+        self.store.kv_set(f"offboard:{tid}", None)
+        self.store.set_status(tid, status, priority=0)          # before the interrupt: the turn's end then sees a closed task
+        audit.action(f"task_{status}", tid, actor=actor, via=via, why=why or None, stopped_session=bool(live), orchid_left_running=in_orchid)
+        what = {"done": "marked done", "discontinued": "discontinued"}[status]
+        self.store.add_event(tid, "note", f"{what}{f' ({why})' if why else ''}"
+                                          f"{'; the running agent session was stopped' if live else ''}"
+                                          f"{'; the Orchid run was left alone' if in_orchid else ''}")
+        if live:
+            await self._interrupt(live)
+        await self.release_task(tid, status)
+        head = {"done": "✅ Closed it", "discontinued": "🚫 Discontinued it"}[status] + (f": {why}" if why else "") + "."
+        if live:
+            head += " I stopped the agent session that was running on it."
+        if in_orchid:
+            head += (" It is running in Orchid, and I left that run alone: nothing was cancelled there. "
+                     "Stop it in Orchid if it should not finish.")
+        await self.say(tid, head, kind="status")
+        return ""
 
     async def set_paused(self, on: bool) -> None:
         audit.action("pause" if on else "unpause")
@@ -3848,7 +3981,7 @@ class Bot:
             while time.time() < deadline and not self.stop_event.is_set():
                 await asyncio.sleep(ATTACH_POLL)
                 row = self.store.get(tid)
-                if row is None or row["status"] in ("done", "skipped") or row["session_id"]:   # done, or attached meanwhile
+                if row is None or row["status"] in CLOSED or row["session_id"]:   # done, or attached meanwhile
                     return
                 if not await asyncio.to_thread(attach.in_use, f, sid):
                     self.attach_waits.discard(tid)

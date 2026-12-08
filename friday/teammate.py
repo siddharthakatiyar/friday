@@ -305,7 +305,7 @@ def render_snapshot(bot: Any, now: dt.datetime | None = None) -> str:
                      f"{' - ' + short(d.get('reason') or d.get('question') or '', 80) if d.get('reason') or d.get('question') else ''}")
     start = (now - dt.timedelta(hours=24)).isoformat(sep=" ", timespec="seconds")
     recent = [t for t in st.db.execute(
-        "SELECT * FROM tasks WHERE status IN ('done','skipped') AND updated_at >= ? ORDER BY updated_at DESC LIMIT 5", (start,))]
+        "SELECT * FROM tasks WHERE status IN ('done','skipped','discontinued') AND updated_at >= ? ORDER BY updated_at DESC LIMIT 5", (start,))]
     if recent:
         L.append("Closed in the last 24h: " + "; ".join(f"{t['id']} {t['status']} {short(t['title'], 40)}" for t in recent))
     L.append("</workbot_state>")

@@ -9,6 +9,9 @@
   GET  /api/web/history?before_seq=&limit=   the central chat's messages + `head_rev`, the change counter the snapshot is current to
   GET  /api/web/file?id=M       an attachment
   POST /api/web/send {text, reply_to?} | /reply {task, text} | /click {message_id, data} | /act {task, action}
+                                (action done | discontinue closes the task, stopping a local session, leaving an Orchid run alone; no Jira write)
+  GET  /api/web/backlog?refresh=1   the sidebar's Backlog: open Jira tickets assigned to the owner with no active task here (backlog.py)
+  POST /api/web/backlog-start {key, confirm: true}   start one of them through the triage's path (Bot.start_backlog_ticket)
   GET  /api/web/ticket?key=ABC-1   one Jira ticket (read-only): fields, description, comments, its Jira url, and the local task's PR/branch links
   POST /api/web/draft-ticket {task?, message_id?, hint?}   a draft of ALL ticket fields from a task or the recent chat (model when available, else the context); sends nothing
   POST /api/web/create-ticket {confirm: true, fields, task?}   create the reviewed ticket in Jira (explicit confirm, audited, serialized, no double-clicks)
@@ -58,7 +61,9 @@ from friday import claudetrace as trace
 from friday import config
 from friday import jira
 from friday.config import short
+from friday.db import CLOSED
 from friday.web import portal, ticketdraft
+from friday.web.backlog import Backlog
 from friday.web.hub import hub_of
 
 log = logging.getLogger("workbot")
@@ -161,16 +166,16 @@ def web_state(bot: Any) -> dict:
     nset = {n["task"] for n in needs}
     cutoff = (dt.datetime.now() - dt.timedelta(days=SETTLED_DAYS)).isoformat(sep=" ", timespec="seconds")
     rows = list(st.open_tasks()) + list(st.by_status("triaged")) + st.db.execute(
-        "SELECT * FROM tasks WHERE status IN ('done','skipped') AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?", (cutoff, SETTLED_MAX)).fetchall()
+        "SELECT * FROM tasks WHERE status IN ('done','skipped','discontinued') AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?", (cutoff, SETTLED_MAX)).fetchall()
     return {"tasks": [light_task(bot, r, nset) for r in rows], "needs": needs,
             "bot": {"state": portal.bot_state_label(bot), "paused": bool(bot.paused), "spend_today": round(bot.cost_today, 2),
                     "slots_used": len(bot.slots), "slots_total": bot.parallel if bot.parallel < 1000 else None, "teammate": "thinking" if bot.team.turn_active else "idle"}}
 
 
 def actions_for(row: Any, running: bool, has_pr: bool, handed_off: bool = False) -> list[str]:
-    if row["status"] in ("done", "skipped"):
+    if row["status"] in CLOSED:
         return ["reopen"]
-    out = ["stop"] if running else ["start", "done", "skip"]
+    out = ["stop", "done", "discontinue"] if running else ["start", "done", "skip", "discontinue"]
     if has_pr and not running:
         out.append("handoff")
     # "Back to in progress" is for a task that is actually out for review: a PR open (pr_open) or handed off. A work turn
@@ -328,6 +333,7 @@ class WebUI:
         self.stopping = False                             # stop() began: new streams are refused
         self._create_lock = asyncio.Lock()
         self._recent_creates: dict[tuple[str, str], float] = {}
+        self.backlog = Backlog()
 
     # ── who the caller is, and whether this request may be served at all ──
     def authenticate(self, headers: dict[str, str]) -> dict | None:
@@ -453,6 +459,9 @@ class WebUI:
             return self._json(200, self.portal.trace_api(q))
         if path == "/api/web/audit":
             return self._audit_read(q)
+        if path == "/api/web/backlog":
+            await self.backlog.refresh(force=arg("refresh") == "1")
+            return self._json(200, self.backlog.view(bot.store))
         if path == "/api/web/history":
             b = arg("before_seq") or arg("before")
             before = int(b) if b.isdigit() else None
@@ -506,6 +515,14 @@ class WebUI:
             return await self._draft_ticket(data)
         if path == "/api/web/create-ticket":
             return await self._create_ticket(data)
+        if path == "/api/web/backlog-start":
+            if data.get("confirm") is not True:
+                return self._json(400, {"error": "confirm required"})
+            key = str(data.get("key") or "").strip().upper()
+            if not jira.valid_key(key):
+                return self._json(400, {"error": "bad ticket key (expected like ABC-101)"})
+            why = await bot.start_backlog_ticket(key, ticketdraft.norm_line(data.get("summary"), 255))
+            return self._json(200 if not why else 409, {"ok": not why, "message": why or f"{key} started", "task": key})
         chat = self.chat
         if chat is None:
             return self._json(409, {"error": "the chat is not served here: set chat.adapter = \"web\" in friday.toml"})

@@ -144,6 +144,8 @@ class Jira:
     review_move: bool = False
     review_status: str = "PR Reviewing"
     reviewer_id: str = ""
+    close_on_done: bool = True                           # a task whose ticket reaches the Jira status category Done is marked done here
+    backlog_jql: str = "assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC"   # the web UI's Backlog
 
 
 @dataclass(frozen=True)
@@ -328,6 +330,8 @@ _FIELDS: tuple[_F, ...] = (
     _F(("jira", "review_move"), "bool", "WORKBOT_JIRA_REVIEW_MOVE", parse=_truthy_words),
     _F(("jira", "review_status"), "str", "WORKBOT_JIRA_REVIEW_STATUS"),
     _F(("jira", "reviewer_id"), "str", "WORKBOT_JIRA_REVIEWER_ID"),
+    _F(("jira", "close_on_done"), "bool"),
+    _F(("jira", "backlog_jql"), "str"),
     _F(("github", "accounts"), "strlist", "WORKBOT_GH_ACCOUNTS"),
     _F(("github", "alt_user"), "str", "WORKBOT_GH_ALT_USER"),
     _F(("github", "org"), "str", "WORKBOT_GH_ORG"),
