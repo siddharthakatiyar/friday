@@ -333,6 +333,11 @@ kbd { font: 500 10px var(--mono); color: var(--text-3); border: 1px solid var(--
 .prl a { text-decoration: none; } .prl a:hover { text-decoration: underline; }
 .tag { font: 500 9.5px var(--mono); letter-spacing: .12em; text-transform: uppercase; border: 1px solid var(--line-2); border-radius: 4px; padding: 1px 6px; color: var(--text-2); }
 .prl .chip-ok { color: var(--ok); font: 12px var(--mono); } .prl .chip-run { color: var(--work); font: 12px var(--mono); } .prl .chip-bad { color: var(--err); font: 12px var(--mono); }
+/* every PR of a task, wrapped onto as many lines as it takes: never truncated to the first one */
+.prlist { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 3px 12px; font: 12px var(--mono); }
+.prlist li { white-space: nowrap; }
+.prlist a { text-decoration: none; } .prlist a:hover { text-decoration: underline; }
+.cell .v .chip-run { color: var(--work); } .cell .v .chip-bad { color: var(--err); }
 .timeline { padding-bottom: 14px; }
 .tlh { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 20px 0 12px; }
 .tlh h2 { font: 500 10.5px var(--mono); letter-spacing: .22em; text-transform: uppercase; color: var(--text-2); display: flex; gap: 10px; align-items: center; }

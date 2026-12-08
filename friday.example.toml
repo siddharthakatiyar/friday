@@ -111,8 +111,18 @@ api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x
 # binary = "contextos"
 # timeout_seconds = 120
 
+# When a long-lived Claude session is compacted (`/compact` as its own turn, between turns, never mid-turn; friday/compaction.py). The size is the
+# context of the session's latest model call (uncached + cache-write + cache-read input tokens). 0 = never compact early (the CLI still compacts
+# near the model's own window). At least 20000 otherwise.
+[sessions]
+chat_compact_tokens = 128000  # the main chat (the teammate) and the scratch chat
+task_compact_tokens = 256000  # every task session
+
 [chat]
 adapter = "web"               # web | slack (friday/chat/registry.py). web = the browser UI at http://127.0.0.1:<portal_port>/ui/ (`friday ui --open` opens it; no login, loopback only; `/` redirects to `/ui/`)
+archive = true                # keep a daily Markdown archive of the main chat (your messages + my replies, secrets redacted), one file per day
+archive_dir = "~/.friday/chat-archive"   # absolute or ~ path, outside this checkout and outside any git repo; created 0700, files 0600.
+                              # `python -m friday chat-archive setup` prints the one ContextOS command that makes it searchable
 
 [chat.slack]
 enabled = false               # run any Slack loop / post at all (defaults to true only when adapter = "slack"; adapter = "slack" requires true)

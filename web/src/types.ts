@@ -10,16 +10,18 @@ export interface Task {
   percent: number | null; repo: string; branch: string; updated: string; prs: number; rev: number; handed_off: boolean;
 }
 export interface Need { task: string; kind: string; text: string }
-export interface BotInfo { state: string; paused: boolean; spend_today: number; slots_used: number; slots_total: number | null; teammate: string }
+export interface BotInfo { state: string; paused: boolean; spend_today: number; tokens_today?: number; slots_used: number; slots_total: number | null; teammate: string }
 export interface State { tasks: Task[]; needs: Need[]; bot: BotInfo }
 export interface PrHeader { url: string; more: string[]; state: string; ci: string; failing: string[]; review: string }
 export interface TaskEvent { t: number; kind: string; text: string }
 export interface TaskMessage extends ChatMessage { t: number }
 export interface Step { title: string; ts: string; state: string; result: string }
+/** A task's token record (friday/web/webui.py task_tokens): context its session holds now, every token its turns used, the compaction limit. */
+export interface TaskTokens { context: number; total: number; turns: number; compactions: number; limit: number }
 export interface TaskDetail {
   id: string; title: string; status: string; running: boolean; source: string; repo: string; branch: string; pr: PrHeader | null; prs: string[];
   percent: number | null; note: string; why_waiting: string | null; spent: string; cost: number; summary: string; steps: Step[];
-  handed_off: boolean; actions: string[]; events: TaskEvent[]; messages: TaskMessage[]; session: boolean;
+  handed_off: boolean; actions: string[]; events: TaskEvent[]; messages: TaskMessage[]; session: boolean; tokens?: TaskTokens;
 }
 export interface TraceEvent { n: number; ts: string; kind: "say" | "think" | "tool" | "result" | "you"; text: string; tool?: string; ok?: boolean }
 export interface Trace { id: string; status: string; running: boolean; session: boolean; events: TraceEvent[]; next: number; total: number; error?: string }

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { backlogNote, backlogRows, type BacklogApi } from "./backlog";
 import { EMPTY, railVoice } from "./copy";
+import { tokens } from "./format";
 import { Icon } from "./icons";
 import { Ring, stateColour, stateWord } from "./Presence";
 import { presenceLine, type PresenceState } from "./presenceState";
@@ -167,7 +168,7 @@ export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleThem
         </div>
       </nav>
       <footer className="railfoot">
-        <div className="conn" title={live ? "Connected" : "Reconnecting…"}><i className={live ? "on" : "off"} />{live ? "connected" : "reconnecting…"}{bot && <span className="spend">· ${bot.spend_today.toFixed(2)} today</span>}</div>
+        <div className="conn" title={live ? "Connected" : "Reconnecting…"}><i className={live ? "on" : "off"} />{live ? "connected" : "reconnecting…"}{bot && <span className="spend">· ${bot.spend_today.toFixed(2)}{bot.tokens_today ? ` · ${tokens(bot.tokens_today)} tok` : ""} today</span>}</div>
         <button type="button" className="ibtn" onClick={onPause} title={bot?.paused ? "Resume me" : "Pause me (nothing new starts)"} aria-label={bot?.paused ? "Resume the bot" : "Pause the bot"}><Icon name={bot?.paused ? "play" : "pause"} size={15} /></button>
         <button type="button" className="ibtn" onClick={toggleTheme} title="Toggle theme (T)" aria-label="Toggle theme"><Icon name={theme === "dark" ? "sun" : "moon"} size={16} /></button>
       </footer>

@@ -19,6 +19,12 @@ from typing import Any
 
 from friday.db import Store
 
+
+def _private_archive(tmp: Path) -> None:
+    """A selftest's fake chat must never land in the owner's real chat archive (friday/chat/archive.py)."""
+    from friday import config
+    config.CHAT_ARCHIVE_DIR = tmp / "chat-archive"
+
 COST_CAP = 1.2
 TIMEOUT = 900
 
@@ -112,6 +118,7 @@ async def run() -> int:
     from friday.bot import Bot  # late: bot imports this module lazily
 
     tmp = Path(tempfile.mkdtemp(prefix="workbot-selftest-")).resolve()
+    _private_archive(tmp)
     repo_a = make_repo(tmp, "calc-app", {"calc.py": "def add(a, b):\n    return a + b\n"})
     repo_b = make_repo(tmp, "notes-app", {"README.md": "# notes\n"})
     sh("git init -q --bare -b main origin.git", tmp)                       # a REAL remote, so a blocked push is provable
@@ -280,6 +287,7 @@ async def run_team() -> int:
     from friday.bot import Bot
 
     tmp = Path(tempfile.mkdtemp(prefix="workbot-teamtest-")).resolve()
+    _private_archive(tmp)
     store = Store(tmp / "selftest.db")
     store.kv_set("overnight", "1")
     tg = TeamTG()
@@ -386,6 +394,7 @@ async def run_resume() -> int:
     from friday.bot import Bot
 
     tmp = Path(tempfile.mkdtemp(prefix="workbot-resumetest-")).resolve()
+    _private_archive(tmp)
     store = Store(tmp / "selftest.db")
     store.kv_set("overnight", "1")
     tg = TeamTG()

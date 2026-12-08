@@ -27,6 +27,12 @@ def parse_pr_url(url: str) -> tuple[str, str, int] | None:
     return (m.group(1), m.group(2), int(m.group(3))) if m else None
 
 
+def pr_label(url: str) -> str:
+    """`repo#123` for a PR link (the repo name is what tells a task's several PRs apart); the URL itself when it is not one."""
+    p = parse_pr_url(url)
+    return f"{p[1]}#{p[2]}" if p else url
+
+
 # ── gh subprocess (reads only) ──
 
 async def _gh(args: list[str], env: dict[str, str] | None = None) -> tuple[int, str, str]:

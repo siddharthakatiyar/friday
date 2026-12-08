@@ -19,3 +19,12 @@ export function dayLabel(ms: number): string {
   return d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
 }
 export const size = (n: number): string => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+/** A token count the way the bot logs it: 900, 240k, 1.25M, 3.4B (friday/compaction.py fmt_tokens). */
+export function tokens(n: number | null | undefined): string {
+  const v = Math.max(0, Math.round(n ?? 0));
+  const trim = (x: number, d: number) => x.toFixed(d).replace(/\.?0+$/, "");
+  if (v >= 1e9) return `${trim(v / 1e9, 2)}B`;
+  if (v >= 1e6) return `${trim(v / 1e6, 2)}M`;
+  if (v >= 1000) return `${Math.round(v / 1000)}k`;
+  return String(v);
+}

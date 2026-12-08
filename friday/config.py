@@ -134,6 +134,10 @@ def short(text: object, n: int = 80) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 WEB_ATTACHMENT_DAYS = _S.chat.web.attachment_retention_days   # web chat history: files older than this are deleted (0 = keep)
+CHAT_ARCHIVE = _S.chat.archive                                  # daily Markdown archive of the main chat (friday/chat/archive.py)
+CHAT_ARCHIVE_DIR = Path(_S.chat.archive_dir).expanduser() if _S.chat.archive_dir else Path("~/.friday/chat-archive").expanduser()
+CHAT_COMPACT_TOKENS = _S.sessions.chat_compact_tokens         # compact the main / scratch chat session above this context size (0 = off)
+TASK_COMPACT_TOKENS = _S.sessions.task_compact_tokens         # compact a task session above this context size (0 = off)
 MENTION_POLL_SECONDS = _S.chat.slack.mention_poll_seconds     # Slack mentions of the owner, every 5 min (0 = off)
 SLACK_ENGAGE_MINUTES = _S.chat.slack.engage_minutes             # followed channel threads go quiet after this long (0 = off: tags only)
 MENTION_BACKFILL_HOURS = _S.chat.slack.mention_backfill_hours   # first look at a channel goes this far back

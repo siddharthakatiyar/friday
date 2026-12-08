@@ -7,6 +7,7 @@ import { Icon } from "./icons";
 import { Markdown } from "./markdown";
 import { Spark } from "./Spark";
 import { bucketize } from "./sparkMath";
+import { PrCell, prCellLabel, TokensCell } from "./TaskMeta";
 import { statusLabel } from "./tasks";
 import { jiraUrl } from "./ticket";
 import { Linkify, useTickets } from "./TicketCtx";
@@ -28,24 +29,6 @@ const ACTION: Record<string, { label: string; tone?: string; confirm?: string; i
   skip: { label: "Skip", confirm: "Skip this task?" }, reopen: { label: "Reopen", icon: "refresh" }, handoff: { label: "Hand off for review", tone: "pri" },
   unreview: { label: "Back to in progress", icon: "back" },
 };
-
-const prNum = (u: string): string => /\/pull\/(\d+)/.exec(u)?.[1] ?? "";
-const prRepo = (u: string): string => /github\.com\/[^/]+\/([^/]+)\/pull/.exec(u)?.[1] ?? "PR";
-
-function PrCell({ pr }: { pr: NonNullable<TaskDetail["pr"]> }) {
-  const ci = pr.ci === "passing" ? ["chip-ok", "CI green"] : pr.ci === "failing" ? ["chip-bad", "CI failing"] : pr.ci === "pending" ? ["chip-run", "CI running"] : ["", "CI unknown"];
-  return (
-    <>
-      <div className="v prl">
-        <Icon name="pr" size={14} />
-        <a href={pr.url} target="_blank" rel="noopener noreferrer">{prRepo(pr.url)}#{prNum(pr.url)}</a>
-        <span className="tag">{pr.state}</span>
-        <span className={ci[0]}>● {ci[1]}</span>
-      </div>
-      <div className="sub" title={pr.failing.join(", ")}>Review: {pr.review}{pr.failing.length ? ` · ${pr.failing.slice(0, 2).join(", ")}` : ""}{pr.more.length ? ` · +${pr.more.length} more` : ""}</div>
-    </>
-  );
-}
 
 /** One row of the timeline: a node on the rule, and what happened. */
 function Row({ time, node, kind, children }: { time: number; node: string; kind: string; children: React.ReactNode }) {
@@ -185,7 +168,8 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
           <div className="cell narrow"><label>Active</label><div className="v mono">{d?.spent && d.spent !== "—" ? d.spent : "—"}</div></div>
           <div className="cell narrow"><label>Cost</label><div className="v mono">{d ? `$${d.cost.toFixed(2)}` : "—"}</div></div>
           {activity && <div className="cell narrow"><label>Activity</label><div className="v"><Spark values={activity.values} label={`${all.length} things recorded`} /></div></div>}
-          <div className="cell w2"><label>Pull request</label>{d?.pr ? <PrCell pr={d.pr} /> : <div className="v none">No PR yet. Not before it’s ready.</div>}</div>
+          <div className="cell narrow"><TokensCell t={d?.tokens} /></div>
+          <div className="cell w2"><label>{prCellLabel(d?.prs ?? [])}</label>{d?.pr ? <PrCell pr={d.pr} prs={d.prs} /> : <div className="v none">No PR yet. Not before it’s ready.</div>}</div>
         </div>
       </div>
 
