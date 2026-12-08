@@ -4419,17 +4419,20 @@ async def test_conflict_turn_restores_status_and_skips_busy_and_merged():
         # outcome: done stays done, pr_open stays pr_open; failure or a question does not restore
         for tid, prev in (("T-1", "done"), ("T-2", "pr_open")):
             b.store.kv_set(f"conflict_prev:{tid}", prev)
+            b.store.set_status(tid, "working")             # the fix turn runs with the row working (enqueue -> execute)
             turn = botmod.Turn(tid, "fix", CONFLICT_HEAD + ": x", 50)
             row = b.store.get(tid)
             s = b.make_session(tid)
             st, _, ok = await b.record_outcome(s, turn, row, "queued", botmod.Outcome(result("s"), f"Merged.\nWORKBOT: pr={row['pr_url']} state=review", True))
             assert st == prev and ok and b.store.kv_get(f"conflict_prev:{tid}") is None
         b.store.kv_set("conflict_prev:T-1", "done")
+        b.store.set_status("T-1", "working")
         s = b.make_session("T-1")
         st, _, _ = await b.record_outcome(s, botmod.Turn("T-1", "fix", CONFLICT_HEAD + ": x", 50), b.store.get("T-1"), "queued",
                                           botmod.Outcome(result("s"), f"Which side?\nWORKBOT: pr={A} state=waiting", True))
         assert st == "waiting"
         b.store.kv_set("conflict_prev:T-1", "done")
+        b.store.set_status("T-1", "working")
         st, _, _ = await b.record_outcome(s, botmod.Turn("T-1", "fix", CONFLICT_HEAD + ": x", 50), b.store.get("T-1"), "queued",
                                           botmod.Outcome(result("s", is_error=True), "boom", True))
         assert st == "pr_open"
@@ -8581,8 +8584,8 @@ async def test_orchid_queued_feedback_is_dropped_when_closed_refused_or_expired(
             await b.orchid.pr_feedback(OTID, url, "review: please add a test", "abc123")
             await asyncio.gather(*b.bg)
             assert len(b.store.kv_json(f"orchid:revise_pending:{OTID}", [])) == 2
-            # the owner closes the task in F.R.I.D.A.Y.: the queued feedback is not sent once Orchid becomes revisable
-            b.store.update(OTID, status="done")
+            # the owner discontinues the task in F.R.I.D.A.Y.: the queued feedback is not sent once Orchid becomes revisable
+            b.store.update(OTID, status="discontinued")
             fake.tasks[f"{OTID}-r1"]["state"] = "BLOCKED"
             n = len(revise_acts(fake))
             assert await b.orchid.flush_pending() == 0 and len(revise_acts(fake)) == n
@@ -14066,6 +14069,8 @@ def test_jira_backoff_doubles_and_resets():
     assert not b.ready()
     now[0] += 1
     assert b.ready() and b.fail("x") == 1000 and b.fail("x") == 1000                  # capped
+    b.fails = 5000
+    assert b.fail("x") == 1000                                                          # no float overflow after many failures
     b.ok()
     assert b.ready() and b.fails == 0
 
@@ -14146,6 +14151,61 @@ async def test_settle_stops_a_running_local_session_and_the_turn_end_keeps_it_cl
         await b.settle_task("ABC-8", "done", via="web-ui")
         await fin(b, botmod.Turn("ABC-8", "chat", "q", 50), b.store.get("ABC-8"), "review", botmod.Outcome(result("sid-8"), "answer", True))
         assert b.store.get("ABC-8")["status"] == "done" and b.store.get("ABC-8")["done_at"]
+
+
+@test
+async def test_a_task_closed_before_or_during_its_turn_stays_closed_at_the_turn_end():
+    """The one rule (Bot.closed_status): whatever the turn's outcome, a task that is closed when the turn ends keeps that status."""
+    from friday.prompts import CONFLICT_HEAD
+    A = "https://github.com/o/r/pull/9"
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+
+        async def up():
+            return True
+        b.net_probe = up
+
+        def close_mid_turn(tid, how="done"):
+            b.store.create_task(tid, "jira", tid, status="working")
+            b.store.set_status(tid, how)          # Mark done / Discontinue / Jira Done lands before sess.stop_requested is set
+        # (b) a failing turn in the race window: not requeued, not marked interrupted
+        rl = botmod.Outcome(result("s", is_error=True, subtype="error_during_execution", text="usage limit reached"), "usage limit reached", True)
+        auth = botmod.Outcome(result("s", text="Failed to authenticate: OAuth session expired and could not be refreshed"),
+                              "Failed to authenticate: OAuth session expired and could not be refreshed", True)
+        net = botmod.Outcome(None, "turn crashed: ConnectError: ENOTFOUND", False)
+        for tid, out in (("R-1", rl), ("R-2", auth), ("R-3", net)):
+            close_mid_turn(tid)
+            await fin(b, botmod.Turn(tid, "work", None, 0), b.store.get(tid), "queued", out)
+            assert b.store.get(tid)["status"] == "done" and not b.turns, (tid, b.store.get(tid)["status"])
+            assert b.store.kv_get(f"pending:{tid}") is None and b.store.kv_get(f"parked:{tid}") is None
+        # (a) a merge-conflict fix turn: its "restore the previous status" step never overrides the owner's close
+        for state, prev_status in (("waiting", "pr_open"), ("review", "pr_open")):
+            close_mid_turn("R-4", "discontinued")
+            b.store.update("R-4", pr_url=A)
+            b.store.kv_set("conflict_prev:R-4", prev_status)
+            st, _, _ = await b.record_outcome(b.make_session("R-4"), botmod.Turn("R-4", "fix", CONFLICT_HEAD + ": x", 50), b.store.get("R-4"),
+                                              "queued", botmod.Outcome(result("s"), f"ok\nWORKBOT: pr={A} state={state}", True))
+            assert st == "discontinued" and b.store.get("R-4")["status"] == "discontinued" and b.store.kv_get("conflict_prev:R-4") is None
+            b.store.db.execute("DELETE FROM tasks WHERE id='R-4'")
+        # (c) blocking background jobs do not flip a just-closed task back to working
+        close_mid_turn("R-5")
+        done_at = b.store.get("R-5")["done_at"]
+        s = b.make_session("R-5")
+        s.bg = {"j1": {"type": "local_agent", "desc": "tests"}}
+        await b.finish_turn(s, botmod.Turn("R-5", "work", None, 0), b.store.get("R-5"), "queued",
+                            botmod.Outcome(result("s"), "Done.\nWORKBOT: state=done", True))
+        assert b.store.get("R-5")["status"] == "done" and b.store.get("R-5")["done_at"] == done_at
+        # (d) a chat on an already-closed task, with or without a state trailer, leaves it closed
+        for how in ("discontinued", "skipped", "done"):
+            for text in ("Just an answer.", "Answer.\nWORKBOT: state=review", "Q?\nWORKBOT: state=waiting"):
+                b.store.create_task("R-6", "jira", "six", status=how)
+                await fin(b, botmod.Turn("R-6", "chat", "q", 50), b.store.get("R-6"), how, botmod.Outcome(result("s"), text, True))
+                assert b.store.get("R-6")["status"] == how, (how, text, b.store.get("R-6")["status"])
+                b.store.db.execute("DELETE FROM tasks WHERE id='R-6'")
+        # an open task is unaffected: a failing turn is still requeued, a chat still moves it
+        b.store.create_task("R-7", "jira", "seven", status="working")
+        await fin(b, botmod.Turn("R-7", "work", None, 0), b.store.get("R-7"), "queued", auth)
+        assert b.store.get("R-7")["status"] == "queued" and b.turns and b.turns[-1].task_id == "R-7"
 
 
 @test
@@ -14304,6 +14364,8 @@ async def test_backlog_start_goes_through_the_triage_path():
             assert await b.start_backlog_ticket("nope") == "bad ticket key"
             b.store.create_task("ABC-22", "jira", "", status="discontinued")                 # a discontinued one is picked up again
             assert await b.start_backlog_ticket("ABC-22") == "" and b.store.get("ABC-22")["status"] == "queued"
+            b.store.create_task("ABC-23", "jira", "", status="done")                         # done stays done: no re-start by a direct POST
+            assert "already done" in await b.start_backlog_ticket("ABC-23") and b.store.get("ABC-23")["status"] == "done"
         rec = [r for r in _audit_actions("task_start") if r.get("task") == "ABC-21"]
         assert rec and rec[-1]["via"] == "web-ui backlog"
 

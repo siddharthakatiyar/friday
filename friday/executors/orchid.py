@@ -931,7 +931,7 @@ class OrchidBridge:
             items = store.kv_json(f"orchid:revise_pending:{tid}", []) or []
             bound = load_binding(store, tid)
             row = store.get(tid)
-            closed = row is None or row["status"] in ("done", "skipped")   # the owner closed it in F.R.I.D.A.Y.: feedback is moot
+            closed = row is None or row["status"] in ACTIVE_CLOSE   # the owner closed it in F.R.I.D.A.Y.: feedback is moot
             keep: list[dict] = []
             dropped = 0
             for n, it in enumerate(items):

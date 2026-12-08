@@ -240,7 +240,7 @@ class Backoff:
 
     def fail(self, why: str = "") -> float:
         self.fails += 1
-        delay = min(self.base * (2 ** self.fails), self.cap)
+        delay = min(self.base * (2 ** min(self.fails, 32)), self.cap)   # capped exponent: 2 ** fails overflows a float after ~1000 failures
         self.not_before, self.last_error = self.clock() + delay, why
         return delay
 
