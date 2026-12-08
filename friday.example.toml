@@ -143,6 +143,8 @@ poll_seconds = 300
 review_move = false           # hand-off moves the ticket to review_status and assigns reviewer_id
 review_status = "PR Reviewing"
 reviewer_id = ""
+close_on_done = true          # a ticket moved to a Done-category status in Jira closes its task here (stops a local session; never cancels Orchid)
+backlog_jql = "assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC"   # web UI sidebar "Backlog"
 
 [github]
 accounts = ["alex-work"]      # your own gh accounts (their reviews are not "feedback")

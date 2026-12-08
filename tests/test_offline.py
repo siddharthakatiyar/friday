@@ -5242,7 +5242,9 @@ def test_unreview_appears_in_actions_for_reviewable_tasks():
     assert webui.actions_for(row("done"), False, True) == ["reopen"]
     assert webui.actions_for(row("skipped"), False, True) == ["reopen"]
     # still lists handoff for a PR task, and unreview after it
-    assert webui.actions_for(row("pr_open"), False, True) == ["start", "done", "skip", "handoff", "unreview"]
+    assert webui.actions_for(row("pr_open"), False, True) == ["start", "done", "skip", "discontinue", "handoff", "unreview"]
+    assert webui.actions_for(row("discontinued"), False, True) == ["reopen"]
+    assert webui.actions_for(row("working"), True, False) == ["stop", "done", "discontinue"]        # closing does not need a stop first
 
 
 @test
@@ -11511,7 +11513,7 @@ async def test_web_ui_task_detail_trace_actions_and_replies():
             t = json.loads(body)
             assert code == 200 and t["id"] == "ABC-7" and t["repo"] == "acme-backend" and t["branch"] == "feat/seven" and t["status"] == "working"
             assert t["pr"] == {"url": "https://github.com/o/r/pull/7", "more": [], "state": "open", "ci": "failing", "failing": ["lint"], "review": "changes requested"}
-            assert t["actions"] == ["start", "done", "skip", "handoff"] and "abcdef1234567890abcdef" not in json.dumps(t)
+            assert t["actions"] == ["start", "done", "skip", "discontinue", "handoff"] and "abcdef1234567890abcdef" not in json.dumps(t)
             assert [e["kind"] for e in t["events"]] == ["note", "answer"] and any("CI is red" in m["text"] for m in t["messages"]) and t["messages"][0]["id"] == ref
             assert (await whttp(p.port, "GET", "/api/web/task?id=nope"))[0] == 404
             # the transcript is redacted; since= pages it
@@ -14001,6 +14003,388 @@ def test_orchid_card_never_sends_a_glob_frozen_location():
     assert fz == [{"interface_id": "prohibited-files", "rule": "These files must not change.", "locations": ["LICENSE"]}]
     assert all(not any(ch in loc for ch in "*?[") for f in fz for loc in f["locations"])
 
+
+
+# ───────────────────────── Jira done -> task done, Mark done / Discontinue, the Backlog ─────────────────────────
+
+from friday import jira as jiramod  # noqa: E402
+from friday.web import backlog as backlogmod  # noqa: E402
+from friday.web import portal  # noqa: E402
+
+
+def _audit_actions(what):
+    try:
+        lines = config.AUDIT_PATH.read_text().splitlines()
+    except OSError:
+        return []
+    return [r for r in map(json.loads, lines) if r.get("kind") == "action" and r.get("what") == what]
+
+
+@test
+async def test_jira_done_keys_reads_the_status_category_in_one_batched_get():
+    calls = []
+    item = lambda k, name, cat: {"input": k, "ok": True, "data": {"key": k, "status": {"name": name, "statusCategory": {"key": cat, "name": cat.title()}}}}
+
+    async def fake(*args):
+        calls.append(args)
+        keys = [a for a in args if jiramod.valid_key(a)]
+        out = []
+        for k in keys:
+            n = int(k.split("-")[1])
+            if n == 1:
+                out.append(item(k, "Closed", "done"))                                   # any workflow's done status, by category
+            elif n == 2:
+                out.append(item(k, "In Progress", "indeterminate"))
+            elif n == 3:
+                out.append({"input": k, "ok": True, "data": {"key": k, "fields": {"status": {"name": "Won't do", "statusCategory": {"name": "Done"}}}}})
+            elif n == 4:
+                out.append({"input": k, "ok": False, "error": "not found"})            # unreadable: never "done"
+            elif n == 5:
+                out.append(item(k, "Done", "new"))                                       # the NAME does not decide, the category does
+            else:
+                out.append(item(k, "To Do", "new"))
+        return {"data": out}
+    with patched((jiramod, "twg_json", fake)):
+        got = await jiramod.done_keys(["ABC-1", "ABC-2", "ABC-3", "ABC-4", "ABC-5", "ABC-1", "nope"])
+        assert got == {"ABC-1": "Closed", "ABC-3": "Won't do"}, got
+        assert len(calls) == 1 and calls[0][:3] == ("jira", "workitem", "get") and calls[0][-2:] == ("--fields", "status")
+        assert [a for a in calls[0] if jiramod.valid_key(a)] == ["ABC-1", "ABC-2", "ABC-3", "ABC-4", "ABC-5"]      # deduplicated, bad keys dropped
+        calls.clear()
+        await jiramod.done_keys([f"ABC-{i}" for i in range(10, 10 + jiramod.BATCH + 3)])
+        assert len(calls) == 2                                                          # one call per BATCH keys
+        calls.clear()
+        assert await jiramod.done_keys([]) == {} and calls == []
+
+
+@test
+def test_jira_backoff_doubles_and_resets():
+    now = [100.0]
+    b = jiramod.Backoff(300, cap=1000, clock=lambda: now[0])
+    assert b.ready()
+    assert b.fail("x") == 600 and not b.ready()
+    now[0] += 599
+    assert not b.ready()
+    now[0] += 1
+    assert b.ready() and b.fail("x") == 1000 and b.fail("x") == 1000                  # capped
+    b.ok()
+    assert b.ready() and b.fails == 0
+
+
+@test
+async def test_jira_done_closes_tasks_once_batched_and_backs_off_on_failure():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        for k, st in (("ABC-1", "review"), ("ABC-2", "working"), ("ABC-3", "triaged"), ("ABC-4", "done"), ("ABC-5", "discontinued"), ("ABC-6", "pr_open")):
+            b.store.create_task(k, "jira", f"title {k}", status=st)
+        b.store.create_task("T-1", "adhoc", "not a ticket", status="review")
+        b.enqueue_turn("ABC-1", "work", None, 0)
+        asked: list = []
+        state = {"fail": False}
+
+        async def dk(keys):
+            asked.append(list(keys))
+            if state["fail"]:
+                raise RuntimeError("twg: not signed in")
+            return {"ABC-1": "Closed", "ABC-3": "Done", "ABC-4": "Done"}
+        with patched((botmod, "done_keys", dk)):
+            closed = await b.sync_jira_done()
+            assert sorted(closed) == ["ABC-1", "ABC-3"], closed
+            assert len(asked) == 1 and sorted(asked[0]) == ["ABC-1", "ABC-2", "ABC-3", "ABC-6"]    # open Jira tasks only, one batch
+            assert b.store.get("ABC-1")["status"] == "done" and b.store.get("ABC-3")["status"] == "done"
+            assert b.store.get("ABC-2")["status"] == "working" and b.store.get("ABC-5")["status"] == "discontinued"
+            assert not [t for t in b.turns if t.task_id == "ABC-1"]                         # its queued work turn is dropped
+            ev = [r["text"] for r in b.store.recent_events("ABC-1", 5)]
+            assert any("marked done (its Jira ticket moved to Closed)" in e for e in ev), ev
+            assert any("Jira ticket moved to Closed" in t for t in texts(b))
+            rec = [r for r in _audit_actions("task_done") if r.get("task") == "ABC-1"]
+            assert rec and rec[-1]["via"] == "jira" and rec[-1]["actor"] == "system"
+            assert await b.sync_jira_done() == []                                           # nothing left to close
+            # twg failing: nothing closes, and the next poll waits (backoff), then tries again
+            state["fail"] = True
+            n = len(asked)
+            assert await b.sync_jira_done() == [] and len(asked) == n + 1
+            assert await b.sync_jira_done() == [] and len(asked) == n + 1                   # backing off: not asked again yet
+            b.jira_done_backoff.not_before = 0
+            state["fail"] = False
+            await b.sync_jira_done()
+            assert len(asked) == n + 2 and b.jira_done_backoff.fails == 0
+            # switched off, or the network is down: no twg call at all
+            with patched((config, "JIRA_CLOSE_ON_DONE", False)):
+                assert await b.sync_jira_done() == [] and len(asked) == n + 2
+            b.net_down = True
+            assert await b.sync_jira_done() == [] and len(asked) == n + 2
+
+
+@test
+async def test_settle_stops_a_running_local_session_and_the_turn_end_keeps_it_closed():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("ABC-7", "jira", "seven", status="working")
+        sess = b.make_session("ABC-7")
+        sess.client, sess.busy = object(), True
+        turn = botmod.Turn("ABC-7", "work", None, 0)
+        sess.turn = turn
+        b.slots["ABC-7"] = sess
+        stopped = []
+
+        async def interrupt(client):
+            stopped.append(client)
+        b.executor.interrupt = interrupt
+        assert await b.settle_task("ABC-7", "discontinued", via="web-ui") == ""
+        assert stopped == [sess.client] and sess.stop_requested
+        assert b.store.get("ABC-7")["status"] == "discontinued" and b.store.get("ABC-7")["done_at"] is None
+        assert "stopped the agent session" in texts(b)[-1] and "Discontinued" in texts(b)[-1]
+        # the interrupted turn now ends: it must not turn the task back into "interrupted"
+        await fin(b, turn, b.store.get("ABC-7"), "working", botmod.Outcome(result("sid-7"), "cut off", True), stop=True)
+        assert b.store.get("ABC-7")["status"] == "discontinued"
+        assert await b.settle_task("ABC-7", "done", via="web-ui") == "it is already discontinued"
+        assert await b.reopen_task("ABC-7") == "" and b.store.get("ABC-7")["status"] == "review"
+        rec = [r for r in _audit_actions("task_discontinued") if r.get("task") == "ABC-7"]
+        assert rec and rec[-1]["stopped_session"] is True and rec[-1]["actor"] == "owner" and rec[-1]["via"] == "web-ui"
+        # a chat turn running on it when it is marked done: the turn's end keeps it done too
+        b.store.create_task("ABC-8", "jira", "eight", status="review")
+        await b.settle_task("ABC-8", "done", via="web-ui")
+        await fin(b, botmod.Turn("ABC-8", "chat", "q", 50), b.store.get("ABC-8"), "review", botmod.Outcome(result("sid-8"), "answer", True))
+        assert b.store.get("ABC-8")["status"] == "done" and b.store.get("ABC-8")["done_at"]
+
+
+@test
+def test_discontinued_is_closed_everywhere_and_triage_does_not_repropose_it():
+    from friday import db as dbmod
+    assert "discontinued" in dbmod.STATUSES and "discontinued" in dbmod.CLOSED and "discontinued" in dbmod.NO_RETRIAGE
+    assert "discontinued" in orchidmod.ACTIVE_CLOSE
+
+    async def go():
+        with tempfile.TemporaryDirectory() as d:
+            b = new_bot(Path(d))
+            b.store.create_task("ABC-9", "jira", "nine", status="discontinued")
+            b.store.create_task("ABC-10", "jira", "ten", status="review")
+            assert [r["id"] for r in b.store.open_tasks()] == ["ABC-10"]
+
+            async def lot():
+                return [{"key": "ABC-9"}]
+            with patched((botmod, "list_open_tickets", lot)):
+                await b.triage()
+            assert "none are new" in b.tg.last()
+            # the web UI lists it among the settled ones and offers Reopen; Start refuses until then
+            from friday.web import webui
+            st = webui.web_state(b)
+            assert {t["id"]: t["status"] for t in st["tasks"]}["ABC-9"] == "discontinued"
+            p = portal.Portal(b, port=0)
+            r = await p.act({"task": "ABC-9", "action": "start"})
+            assert r["ok"] is False and "discontinued" in r["message"]
+    asyncio.run(go())
+
+
+@orchid_test
+async def test_closing_a_task_running_in_orchid_leaves_the_orchid_run_alone():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            b.store.update(OTID, source="jira")
+            await orchid_handoff(b)
+            assert b.orchid_running(OTID)
+            n_actions = len([r for r in fake.requests if r[1].endswith("/actions")])
+
+            async def dk(keys):
+                return {OTID: "Done"} if OTID in keys else {}
+            with patched((botmod, "done_keys", dk)):
+                assert await b.sync_jira_done() == [OTID]
+            assert len([r for r in fake.requests if r[1].endswith("/actions")]) == n_actions    # no cancel was sent
+            assert fake.tasks[f"{OTID}-r1"]["state"] != "CANCELLED"
+            assert b.store.get(OTID)["status"] == "done"
+            note = texts(b)[-1]
+            assert "Jira ticket moved to Done" in note and "running in Orchid" in note and "left that run alone" in note
+            assert any("the Orchid run was left alone" in r["text"] for r in b.store.recent_events(OTID, 5))
+            rec = [r for r in _audit_actions("task_done") if r.get("task") == OTID]
+            assert rec and rec[-1]["orchid_left_running"] is True
+            assert b.orchid.active() == [OTID]                                                   # still followed ...
+            fake.push("state_changed", f"{OTID}-r1", {"from": "READY", "to": "RUNNING", "reason": "picked up"})
+            await b.orchid.poll_once()
+            assert b.store.get(OTID)["status"] == "done"                                         # ... but never reopened
+            # the web UI's Discontinue does the same: no cancel there either
+            b.store.create_task("ABC-77", "jira", "x", status="working")
+            orchidmod.save_binding(b.store, "ABC-77", {"task_id": "ABC-77-r1", "revision": 1, "ended": False, "state": "RUNNING"})
+            r = await portal.Portal(b, port=0).act({"task": "ABC-77", "action": "discontinue"})
+            assert r["ok"] and b.store.get("ABC-77")["status"] == "discontinued"
+            assert len([r for r in fake.requests if r[1].endswith("/actions")]) == n_actions
+            assert "left that run alone" in texts(b)[-1]
+        finally:
+            fake.stop()
+
+
+@test
+async def test_backlog_caches_backs_off_and_hides_tickets_with_an_active_task():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = [1000.0]
+        calls = []
+        rows = [{"key": k, "summary": f"s {k}", "status": "To Do", "category": "new", "priority": "High", "type": "Task", "updated": ""}
+                for k in ("ABC-1", "ABC-2", "ABC-3", "ABC-4", "ABC-5")]
+        mode = {"err": None}
+
+        async def fetch():
+            calls.append(1)
+            if mode["err"]:
+                raise mode["err"]
+            return rows
+        bl = backlogmod.Backlog(fetch, clock=lambda: now[0])
+        b.store.create_task("ABC-1", "jira", "x", status="working")
+        b.store.create_task("ABC-2", "jira", "x", status="triaged")
+        b.store.create_task("ABC-3", "jira", "x", status="discontinued")
+        b.store.create_task("ABC-4", "jira", "x", status="done")
+        await bl.refresh()
+        v = bl.view(b.store)
+        assert [t["key"] for t in v["tickets"]] == ["ABC-3", "ABC-5"] and v["loaded"] and v["error"] == ""
+        assert {t["key"]: t["friday"] for t in v["tickets"]} == {"ABC-3": "discontinued", "ABC-5": ""}
+        await bl.refresh()
+        assert len(calls) == 1                                                  # cached
+        now[0] += backlogmod.TTL + 1
+        await bl.refresh()
+        assert len(calls) == 2                                                  # stale: fetched again
+        await bl.refresh(force=True)
+        assert len(calls) == 2                                                  # a forced refresh right after a fetch waits FORCE_MIN
+        now[0] += backlogmod.FORCE_MIN
+        await bl.refresh(force=True)
+        assert len(calls) == 3
+        # twg failing: the last good list stays, with the error beside it; no retry until the backoff allows one
+        mode["err"] = RuntimeError("twg jira workitem query failed: token=abcdef1234567890abcdef expired")
+        now[0] += backlogmod.TTL + 1
+        await bl.refresh()
+        v = bl.view(b.store)
+        assert len(calls) == 4 and v["error"] and "abcdef1234567890abcdef" not in v["error"] and [t["key"] for t in v["tickets"]] == ["ABC-3", "ABC-5"]
+        now[0] += 1
+        await bl.refresh()
+        assert len(calls) == 4                                                  # backing off
+        # twg not installed at all, from the start: a quiet line, no rows
+        bl2 = backlogmod.Backlog(fetch, clock=lambda: now[0])
+        mode["err"] = FileNotFoundError("twg")
+        await bl2.refresh()
+        v2 = bl2.view(b.store)
+        assert v2["tickets"] == [] and not v2["loaded"] and "twg is not installed" in v2["error"]
+        with patched((config, "JIRA_BACKLOG_JQL", "")):
+            n = len(calls)
+            await backlogmod.Backlog(fetch).refresh(force=True)
+            assert len(calls) == n and backlogmod.Backlog(fetch).view(b.store)["configured"] is False
+
+
+@test
+async def test_backlog_query_uses_the_configured_jql_and_drops_done_tickets():
+    seen = []
+
+    async def fake(*args):
+        seen.append(args)
+        return {"data": {"issues": [
+            {"key": "ABC-1", "fields": {"summary": "One", "status": {"name": "To Do", "statusCategory": {"key": "new"}}, "priority": {"name": "High"},
+                                        "issuetype": {"name": "Bug"}, "updated": "2026-12-08"}},
+            {"key": "ABC-2", "summary": "Two", "status": {"name": "Done", "statusCategory": {"key": "done"}}},
+            {"key": "not a key"}]}}
+    with patched((jiramod, "twg_json", fake)):
+        rows = await jiramod.backlog_tickets("assignee = currentUser() AND statusCategory != Done")
+    assert rows == [{"key": "ABC-1", "summary": "One", "status": "To Do", "category": "new", "priority": "High", "type": "Bug", "updated": "2026-12-08"}]
+    assert seen[0][:3] == ("jira", "workitem", "query") and "--jql=assignee = currentUser() AND statusCategory != Done" in seen[0]
+    from friday import settings as settingsmod
+    assert settingsmod.Jira().backlog_jql.startswith("assignee = currentUser() AND statusCategory != Done") and settingsmod.Jira().close_on_done is True
+
+
+@test
+async def test_backlog_start_goes_through_the_triage_path():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+
+        async def details(keys):
+            return {k: {"key": k, "summary": "From Jira", "description": "do it"} for k in keys}
+        with patched((botmod, "ticket_details", details)):
+            assert await b.start_backlog_ticket("abc-21") == ""
+            row = b.store.get("ABC-21")
+            assert row["status"] == "queued" and row["source"] == "jira" and row["title"] == "From Jira"
+            assert b.store.details("ABC-21")["description"] == "do it"
+            assert any(t.task_id == "ABC-21" and t.kind == "work" for t in b.turns)
+            assert "already" in await b.start_backlog_ticket("ABC-21")
+            assert await b.start_backlog_ticket("nope") == "bad ticket key"
+            b.store.create_task("ABC-22", "jira", "", status="discontinued")                 # a discontinued one is picked up again
+            assert await b.start_backlog_ticket("ABC-22") == "" and b.store.get("ABC-22")["status"] == "queued"
+        rec = [r for r in _audit_actions("task_start") if r.get("task") == "ABC-21"]
+        assert rec and rec[-1]["via"] == "web-ui backlog"
+
+
+@orchid_test
+async def test_backlog_start_of_a_ticket_routed_to_orchid_shows_the_card_and_submits_nothing():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = routed_setup(d)
+        try:
+            async def details(keys):
+                return {}
+            b.store.update(OTID, source="jira", status="discontinued")
+            with patched((botmod, "ticket_details", details)):
+                assert await b.start_backlog_ticket(OTID) == ""
+            assert posts(fake) == []                                                         # nothing reaches Orchid ...
+            assert "ready to confirm" in last_card(b)[0]                                     # ... before the owner's Start on the card
+            assert not any(t.task_id == OTID for t in b.turns)
+        finally:
+            fake.stop()
+
+
+@test
+async def test_web_ui_backlog_and_close_endpoints():
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        b.store.create_task("ABC-31", "jira", "running one", status="working")
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            ok = {"origin": f"http://127.0.0.1:{p.port}"}
+            got = []
+
+            async def fetch():
+                got.append(1)
+                return [{"key": "ABC-31", "summary": "x", "status": "In Progress", "category": "indeterminate", "priority": "", "type": "", "updated": ""},
+                        {"key": "ABC-32", "summary": "Backlog one", "status": "To Do", "category": "new", "priority": "Low", "type": "Task", "updated": ""}]
+            p.webui.backlog.fetch = fetch
+            code, _, body = await whttp(p.port, "GET", "/api/web/backlog")
+            v = json.loads(body)
+            assert code == 200 and [t["key"] for t in v["tickets"]] == ["ABC-32"] and v["loaded"]
+            await whttp(p.port, "GET", "/api/web/backlog")
+            assert len(got) == 1                                                             # cached
+            p.webui.backlog.tried -= backlogmod.FORCE_MIN
+            await whttp(p.port, "GET", "/api/web/backlog?refresh=1")
+            assert len(got) == 2                                                             # on demand
+            # the guard applies: a cross-site page cannot read it or start a ticket
+            assert (await whttp(p.port, "GET", "/api/web/backlog", origin="http://evil.test"))[0] == 403
+            assert (await whttp(p.port, "POST", "/api/web/backlog-start", body={"key": "ABC-32", "confirm": True}, ui=False))[0] == 403
+            assert (await whttp(p.port, "POST", "/api/web/backlog-start", body={"key": "ABC-32"}, **ok))[0] == 400       # confirm required
+            assert (await whttp(p.port, "POST", "/api/web/backlog-start", body={"key": "rm -rf", "confirm": True}, **ok))[0] == 400
+            started = []
+
+            async def sbt(key, summary=""):
+                started.append((key, summary))
+                return ""
+            b.start_backlog_ticket = sbt
+            code, _, body = await whttp(p.port, "POST", "/api/web/backlog-start", body={"key": "abc-32", "summary": "Backlog one", "confirm": True}, **ok)
+            assert code == 200 and json.loads(body)["ok"] and started == [("ABC-32", "Backlog one")]
+            # Mark done / Discontinue: no Jira write, audited; the running one does not need a Stop first
+            jira_calls = []
+
+            async def no_twg(*a):
+                jira_calls.append(a)
+                return {}
+            with patched((jiramod, "twg_json", no_twg)):
+                code, _, body = await whttp(p.port, "POST", "/api/web/act", body={"task": "ABC-31", "action": "discontinue"}, **ok)
+                assert code == 200 and json.loads(body)["ok"] and b.store.get("ABC-31")["status"] == "discontinued"
+                t = json.loads((await whttp(p.port, "GET", "/api/web/task?id=ABC-31"))[2])
+                assert t["status"] == "discontinued" and t["actions"] == ["reopen"]
+                assert json.loads((await whttp(p.port, "POST", "/api/web/act", body={"task": "ABC-31", "action": "done"}, **ok))[2])["ok"] is False
+                await whttp(p.port, "POST", "/api/web/act", body={"task": "ABC-31", "action": "reopen"}, **ok)
+                code, _, body = await whttp(p.port, "POST", "/api/web/act", body={"task": "ABC-31", "action": "done"}, **ok)
+                assert code == 200 and json.loads(body)["ok"] and b.store.get("ABC-31")["status"] == "done"
+            assert jira_calls == []
+            assert (await whttp(p.port, "POST", "/api/web/act", body={"task": "ABC-31", "action": "discontinue"}, ui=False))[0] == 403
+            recs = [r for r in _audit_actions("task_done") + _audit_actions("task_discontinued") if r.get("task") == "ABC-31"]
+            assert len(recs) == 2 and all(r["via"] == "web-ui" and r["actor"] == "owner" for r in recs)
+            assert any("discontinued" in r["text"] for r in b.store.recent_events("ABC-31", 10))
+        finally:
+            await p.stop()
 
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")

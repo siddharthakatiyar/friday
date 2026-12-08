@@ -2,6 +2,7 @@
  * (ticket drawer, new-ticket modal, command palette). It owns the keyboard shortcuts and decides which presence state is showing. */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "./api";
+import { startConfirm, useBacklog } from "./backlog";
 import { countsOf } from "./copy";
 import { CreateTicket } from "./CreateTicket";
 import { Desk } from "./Desk";
@@ -86,6 +87,22 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
   // the layers lock the page behind them; the drawer and modal close when the route changes under them
   useEffect(() => { setDrawer(null); setModal(null); }, [route]);
 
+  const backlog = useBacklog();
+  /** Backlog "Start": confirmed here, then the server's triage path (the Orchid card comes first when the rules route it there). */
+  async function startTicket(key: string) {
+    const t = backlog.data?.tickets.find((b) => b.key === key);
+    if (!window.confirm(startConfirm({ key, summary: t?.summary ?? "" }))) return;
+    try {
+      const r = await api.backlogStart(key, t?.summary ?? "");
+      notify(r.message, r.ok ? "info" : "error");
+      setDrawer(null);
+      void backlog.refresh();
+      go({ kind: "task", id: key });
+    } catch (e) { notify(errText(e), "error"); }
+  }
+  const startable = (key: string): boolean =>
+    !!backlog.data?.tickets.some((b) => b.key === key) && !tasks.some((t) => t.id === key && t.status !== "skipped" && t.status !== "discontinued");
+
   async function askAbout(key: string) {
     setDrawer(null);
     try { await api.send(`Where do we stand on ${key}?`); go({ kind: "chat" }); } catch (e) { notify(errText(e), "error"); }
@@ -109,7 +126,8 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
       <TicketCtx.Provider value={tickets}>
         <div className={`app ${desk ? "with-desk" : ""}`}>
           <Sidebar tasks={tasks} route={route} go={go} unread={unread} bot={state?.bot ?? null} live={live} theme={theme} toggleTheme={toggleTheme}
-            onPause={onPause} onNewTicket={() => setModal({})} presence={presence} needs={counts.needs} working={counts.working} />
+            onPause={onPause} onNewTicket={() => setModal({})} presence={presence} needs={counts.needs} working={counts.working}
+            backlog={backlog} onStart={(k) => void startTicket(k)} />
           <main className="main" id="main">
             <div className="ambient" aria-hidden><Ring size={720} display={1100} ticks={170} alpha={0.2} lw={0.95} ambient /></div>
             <header className="top">
@@ -124,7 +142,8 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
           {desk && <Desk />}
         </div>
         <div className={`scrim ${drawer || modal ? "on" : ""}`} onClick={() => { setDrawer(null); setModal(null); }} aria-hidden />
-        {drawer && <TicketDrawer key={drawer} keyId={drawer} site={me.jira_site ?? ""} onClose={() => setDrawer(null)} onAsk={(k) => void askAbout(k)} notify={notify} />}
+        {drawer && <TicketDrawer key={drawer} keyId={drawer} site={me.jira_site ?? ""} onClose={() => setDrawer(null)} onAsk={(k) => void askAbout(k)} notify={notify}
+          onStart={startable(drawer) ? () => void startTicket(drawer) : undefined} />}
         {modal && (
           <div className="mwrap on" onMouseDown={(e) => { if (e.target === e.currentTarget) setModal(null); }}>
             <CreateTicket key={`${modal.task ?? ""}:${modal.message?.id ?? ""}`} from={modal} site={me.jira_site ?? ""} tasks={tasks.map((t) => ({ id: t.id, title: t.title }))}

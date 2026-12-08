@@ -1,5 +1,5 @@
-"""Jira access via the twg CLI. Read-only, except the owner-tapped hand-off: the PR comment (add_comment) and moving the ticket to review
-(move_for_review), the optional Orchid event bridge (`[orchid.bridge]`, off by default), which comments and moves the ticket through
+"""Jira access via the twg CLI. Read-only (the Done-category poll and the web UI's Backlog included), except the owner-tapped hand-off:
+the PR comment (add_comment) and moving the ticket to review (move_for_review), the optional Orchid event bridge (`[orchid.bridge]`, off by default), which comments and moves the ticket through
 add_comment and set_status, and ONE owner-confirmed write: create_ticket, called only by the web UI's create-ticket endpoint after the owner
 reviewed the draft and confirmed it explicitly. The agent itself never writes to Jira."""
 from __future__ import annotations
@@ -7,7 +7,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from typing import Any
+import time
+from typing import Any, Callable
 
 from friday import config
 from friday.claudetrace import redact
@@ -213,6 +214,86 @@ def _issues(payload: dict) -> list[dict]:
 
 async def list_open_tickets() -> list[dict]:
     return _issues(await twg_json("jira", "workitem", "query", JQL))
+
+
+# ── status categories (Jira done -> task done) and the web UI's Backlog; both read-only ──
+
+DONE_CATEGORY = "done"            # the key of Jira's "Done" status category (the others are "new" and "indeterminate")
+BATCH = 50                        # keys per `workitem get`: one call for any realistic number of open tasks
+BACKLOG_FIELDS = "summary,status,priority,issuetype,updated"
+BACKLOG_LIMIT = 100
+
+
+class Backoff:
+    """Consecutive-failure backoff for a twg poll: after n failures in a row the next try waits min(base * 2**n, cap) seconds; one success
+    resets it. Time is injected so tests run on a fake clock."""
+
+    def __init__(self, base: float, cap: float = 3600.0, clock: Callable[[], float] = time.monotonic) -> None:
+        self.base, self.cap, self.clock = max(float(base), 1.0), float(cap), clock
+        self.fails, self.not_before, self.last_error = 0, 0.0, ""
+
+    def ready(self) -> bool:
+        return self.clock() >= self.not_before
+
+    def ok(self) -> None:
+        self.fails, self.not_before, self.last_error = 0, 0.0, ""
+
+    def fail(self, why: str = "") -> float:
+        self.fails += 1
+        delay = min(self.base * (2 ** self.fails), self.cap)
+        self.not_before, self.last_error = self.clock() + delay, why
+        return delay
+
+
+def _flat(it: dict) -> dict:
+    """A work item with its REST `fields` (when twg nests them) lifted to the top level."""
+    f = it.get("fields")
+    return {**f, **{k: v for k, v in it.items() if k != "fields"}} if isinstance(f, dict) else it
+
+
+def status_of(it: dict) -> tuple[str, str]:
+    """(status name, status category key) of a work item; the category is lower-case ("done", "indeterminate", "new") or "" when absent.
+    Only the category decides "done": status names differ per workflow ("Closed", "Released", "Won't do")."""
+    it = _flat(it)
+    st = it.get("status")
+    name = st.get("name") if isinstance(st, dict) else st if isinstance(st, str) else ""
+    cat: Any = st.get("statusCategory") if isinstance(st, dict) else None
+    if cat is None:
+        cat = it.get("statusCategory")
+    if isinstance(cat, dict):
+        cat = cat.get("key") or cat.get("name") or ""
+    return str(name or ""), (str(cat).strip().lower() if isinstance(cat, str) else "")
+
+
+async def done_keys(keys: list[str]) -> dict[str, str]:
+    """{key: status name} of the given tickets that are in the Done status category now. Batched: one `twg jira workitem get` per BATCH keys.
+    A key twg could not read is left out (never "done" by default). Raises when twg fails, so the caller can back off."""
+    keys = [k for k in dict.fromkeys(keys) if valid_key(k)]
+    out: dict[str, str] = {}
+    for i in range(0, len(keys), BATCH):
+        for it in _issues(await twg_json("jira", "workitem", "get", *keys[i:i + BATCH], "--fields", "status")):
+            it = _flat(it) if isinstance(it, dict) else {}
+            name, cat = status_of(it)
+            if valid_key(it.get("key")) and cat == DONE_CATEGORY:
+                out[it["key"]] = name
+    return out
+
+
+async def backlog_tickets(jql: str, limit: int = BACKLOG_LIMIT) -> list[dict]:
+    """Open tickets for the web UI's Backlog: key, summary, status, category, priority, type, updated. Tickets already in the Done category
+    are dropped even if the configured JQL lets them through."""
+    payload = await twg_json("jira", "workitem", "query", f"--jql={jql}", f"--fields={BACKLOG_FIELDS}", "--limit", str(limit))
+    rows = []
+    for it in _issues(payload):
+        it = _flat(it) if isinstance(it, dict) else {}
+        if not valid_key(it.get("key")):
+            continue
+        r = _ticket_row(it)
+        r["category"] = r["category"].lower() or status_of(it)[1]
+        if r["category"] == DONE_CATEGORY:
+            continue
+        rows.append({k: r[k] for k in ("key", "summary", "status", "category", "priority", "type", "updated")})
+    return rows
 
 
 async def ticket_details(keys: list[str]) -> dict[str, dict]:

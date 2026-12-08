@@ -141,6 +141,8 @@ SLACK_PR_POST = _S.chat.slack.pr_post                          # hand-off pings 
 JIRA_REVIEW_MOVE = _S.jira.review_move                         # hand-off moves the ticket (off since 2026-12-02: no board moves until tested in prod)
 JIRA_REVIEW_STATUS = _S.jira.review_status                     # the status a ticket moves to on hand-off
 JIRA_REVIEWER_ID = _S.jira.reviewer_id                         # Atlassian account id the hand-off assigns (only with JIRA_REVIEW_MOVE)
+JIRA_CLOSE_ON_DONE = _S.jira.close_on_done                     # ticket in the Done status category -> task done (never a Jira write)
+JIRA_BACKLOG_JQL = _S.jira.backlog_jql                         # the web UI's Backlog: open tickets assigned to the owner
 JIRA_POLL_SECONDS = _S.jira.poll_seconds                       # board check every 5 min
 LID_AWAKE = os.environ.get("WORKBOT_LID_AWAKE", "1") != "0"                      # keep awake with the lid closed (power.py)
 LID_AWAKE_MIN_BATTERY = int(os.environ.get("WORKBOT_LID_AWAKE_MIN_BATTERY", "25") or 25)  # on battery at/below this %, allow sleep

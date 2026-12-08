@@ -102,6 +102,13 @@ kbd { font: 500 10px var(--mono); color: var(--text-3); border: 1px solid var(--
 .gh.static svg { display: none; }
 .gh.open svg { transform: rotate(90deg); }
 .gh.need, .gh.need b { color: var(--attn); }
+.ghrow { display: flex; align-items: flex-end; }
+.ghrow .gh { flex: 1; min-width: 0; }
+.ghref { flex: none; display: grid; place-items: center; width: 22px; height: 20px; margin: 0 12px 3px 2px; border-radius: 5px; color: var(--text-3); transition: color .12s, background .12s; }
+.ghref:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
+.ghref.busy svg { animation: spin 1.3s linear infinite; }
+.row.backlog .rt { color: var(--text-2); }
+.empty.small { padding: 6px 18px 10px; font-size: 13.5px; }
 .row { position: relative; border-left: 2px solid transparent; transition: background .15s; }
 .row:hover { background: color-mix(in srgb, var(--text) 3.5%, transparent); }
 .row.sel { background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 10%, transparent), transparent 90%); border-left-color: var(--accent); }
@@ -124,7 +131,7 @@ kbd { font: 500 10px var(--mono); color: var(--text-3); border: 1px solid var(--
 .tkact > button, .tkact > a { display: grid; place-items: center; width: 24px; height: 22px; border-radius: 5px; color: var(--text-3); transition: color .12s, background .12s; }
 .tkact > button:hover, .tkact > a:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
 .ind { width: 18px; height: 18px; margin-top: 2px; fill: none; stroke: currentColor; stroke-width: 1.5; }
-.ind.work { color: var(--work); } .ind.need { color: var(--attn); } .ind.pr { color: var(--ok); } .ind.queued, .ind.done { color: var(--text-3); } .ind.err { color: var(--err); }
+.ind.work { color: var(--work); } .ind.need { color: var(--attn); } .ind.pr { color: var(--ok); } .ind.queued, .ind.done, .ind.off { color: var(--text-3); } .ind.err { color: var(--err); }
 .ind.work .arc { animation: spin 1.3s linear infinite; transform-origin: 9px 9px; }
 .ind .tr { opacity: .25; }
 .ind .pulse { fill: currentColor; stroke: none; }
@@ -300,7 +307,7 @@ kbd { font: 500 10px var(--mono); color: var(--text-3); border: 1px solid var(--
 .tkey b { color: var(--text); font-weight: 500; letter-spacing: .14em; }
 .tkey .st { display: inline-flex; align-items: center; gap: 7px; padding: 2px 9px 2px 8px; border: 1px solid var(--line-2); border-radius: 20px; letter-spacing: .12em; text-transform: uppercase; font-size: 9.5px; }
 .tkey .st i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
-.st.work { color: var(--work); } .st.need { color: var(--attn); } .st.queued, .st.done { color: var(--text-2); } .st.paused { color: var(--idle); }
+.st.work { color: var(--work); } .st.need { color: var(--attn); } .st.queued, .st.done { color: var(--text-2); } .st.off { color: var(--text-3); border-style: dashed; } .st.off i { box-shadow: none; opacity: .5; } .st.paused { color: var(--idle); }
 .thead h1 { margin: 9px 0 0; font: 400 31px/1.12 var(--serif); letter-spacing: -.012em; }
 .tvoice { margin: 9px 0 0; font: italic 400 16.5px/1.5 var(--serif); color: var(--text-2); max-width: 560px; }
 .tact { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; flex: none; align-items: center; padding-top: 4px; max-width: 56%; }

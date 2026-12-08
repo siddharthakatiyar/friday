@@ -18,8 +18,13 @@ type Item =
   | { key: string; t: number; type: "bot"; id: number; text: string; attach?: string; buttons: [string, string][][] | null }
   | { key: string; t: number; type: "trace"; ev: TraceEvent };
 
-const ACTION: Record<string, { label: string; tone?: string; confirm?: string; icon?: "play" | "stop" | "check" | "refresh" | "back" }> = {
-  start: { label: "Start", tone: "pri", icon: "play" }, stop: { label: "Stop", tone: "danger", icon: "stop" }, done: { label: "Mark done", confirm: "Mark this task done?", icon: "check" },
+/** What Mark done and Discontinue do besides closing (friday/bot.py settle_task): said in the confirm step, before anything happens. */
+const CLOSE_NOTE = "A running agent session on it is stopped. If it is running in Orchid, that run is left alone. Jira is not changed.";
+
+const ACTION: Record<string, { label: string; tone?: string; confirm?: string; icon?: "play" | "stop" | "check" | "refresh" | "back" | "close" }> = {
+  start: { label: "Start", tone: "pri", icon: "play" }, stop: { label: "Stop", tone: "danger", icon: "stop" },
+  done: { label: "Mark done", confirm: `Mark this task done? ${CLOSE_NOTE}`, icon: "check" },
+  discontinue: { label: "Discontinue", confirm: `Discontinue this task? It closes without being finished (shown as discontinued, not done). ${CLOSE_NOTE}`, icon: "close" },
   skip: { label: "Skip", confirm: "Skip this task?" }, reopen: { label: "Reopen", icon: "refresh" }, handoff: { label: "Hand off for review", tone: "pri" },
   unreview: { label: "Back to in progress", icon: "back" },
 };
@@ -151,7 +156,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   }
 
   const running = d?.running ?? task.running;
-  const tone = paused && running ? "paused" : running ? "work" : task.needs ? "need" : task.status === "queued" || task.status === "triaged" ? "queued" : task.status === "done" || task.status === "skipped" ? "done" : "work";
+  const tone = paused && running ? "paused" : running ? "work" : task.needs ? "need" : task.status === "queued" || task.status === "triaged" ? "queued" : task.status === "discontinued" ? "off" : task.status === "done" || task.status === "skipped" ? "done" : "work";
   const title = d?.title || task.title || "(untitled)";
   const url = jiraUrl(site, id);
   const percent = d?.percent ?? task.percent;

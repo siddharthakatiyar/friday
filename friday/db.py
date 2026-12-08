@@ -12,13 +12,14 @@ from typing import Any
 
 STATUSES = (
     "triaged", "queued", "working", "waiting", "review", "shipping",
-    "pr_open", "done", "skipped", "error", "interrupted", "deploy_wait", "job_wait",
+    "pr_open", "done", "skipped", "error", "interrupted", "deploy_wait", "job_wait", "discontinued",
 )
-# statuses that mean "this task is closed out"
-CLOSED = ("done", "skipped")
+# statuses that mean "this task is closed out". `discontinued`: the owner stopped it without finishing (web UI "Discontinue");
+# it is settled everywhere done/skipped are, but shown differently. The status column is plain TEXT, so no migration is needed.
+CLOSED = ("done", "skipped", "discontinued")
 # statuses in which the daily Jira triage must not re-propose a ticket
 NO_RETRIAGE = ("queued", "working", "waiting", "review", "shipping", "pr_open", "done", "skipped", "interrupted",
-               "deploy_wait", "job_wait")
+               "deploy_wait", "job_wait", "discontinued")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -334,7 +335,7 @@ class Store:
             extra["started_at"] = now_str()
         if status == "done":
             extra["done_at"] = now_str()
-        if status in ("done", "skipped"):
+        if status in CLOSED:
             self.kv_set(f"notes:{id}", None)   # the task's frozen lessons block (bot.task_notes) is no longer needed
             self.kv_set(f"orchid:extra:{id}", None)   # owner text stashed for a hand-off that will not happen now
         self.update(id, status=status, **extra)
@@ -356,9 +357,9 @@ class Store:
         ).fetchall()
 
     def open_tasks(self) -> list[sqlite3.Row]:
-        """Everything not done/skipped, excluding raw triage candidates."""
+        """Everything not closed (done/skipped/discontinued), excluding raw triage candidates."""
         return self.db.execute(
-            "SELECT * FROM tasks WHERE status NOT IN ('done','skipped','triaged') ORDER BY updated_at DESC, id"
+            f"SELECT * FROM tasks WHERE status NOT IN ({','.join('?' * len(CLOSED))},'triaged') ORDER BY updated_at DESC, id", CLOSED
         ).fetchall()
 
     def queue(self) -> list[sqlite3.Row]:

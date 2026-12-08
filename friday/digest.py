@@ -14,6 +14,7 @@ from friday.db import Store
 ICON = {
     "triaged": "🔎", "queued": "📥", "working": "🚧", "waiting": "⏳", "review": "👀", "shipping": "🚀",
     "pr_open": "🔀", "done": "✅", "skipped": "⏭", "error": "❌", "interrupted": "⚠️", "deploy_wait": "⏸", "job_wait": "⏳",
+    "discontinued": "🚫",
 }
 
 
@@ -153,7 +154,7 @@ def render_status(store: Store, now: dt.datetime | None = None, alive=pid_alive)
     """What the DB alone knows (live slots and usage-limit state exist only in the bot's memory)."""
     now = now or dt.datetime.now()
     counts = {r["status"]: r["c"] for r in store.db.execute("SELECT status, COUNT(*) c FROM tasks GROUP BY status")}
-    out = [f"tasks: {', '.join(f'{k} {v}' for k, v in sorted(counts.items()) if k not in ('done', 'skipped')) or 'none open'}"]
+    out = [f"tasks: {', '.join(f'{k} {v}' for k, v in sorted(counts.items()) if k not in ('done', 'skipped', 'discontinued')) or 'none open'}"]
     q = store.queue()
     out.append("queue: " + (", ".join(f"{t['id']}(p{t['priority']})" for t in q) or "empty"))
     run = running_markers(store, alive)

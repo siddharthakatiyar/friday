@@ -21,6 +21,7 @@ from friday import attach
 from friday import claudetrace as trace
 from friday import config
 from friday.config import PORTAL_PORT, short
+from friday.db import CLOSED
 
 log = logging.getLogger("workbot")
 
@@ -310,11 +311,12 @@ class Portal:
         row = self.bot.store.resolve(raw)
         return row["id"] if row else None
 
-    ACTIONS = ("start", "stop", "done", "reopen", "skip", "handoff", "unreview", "pause", "unpause")
+    ACTIONS = ("start", "stop", "done", "discontinue", "reopen", "skip", "handoff", "unreview", "pause", "unpause")
 
     async def act(self, data: dict) -> dict:
-        """Dashboard buttons. start = queue or resume work; stop = interrupt the running turn; done / reopen / skip change the task's
-        status; handoff = the Jira + PRs ready + Slack step (same as the chat button); pause / unpause = the whole bot."""
+        """Dashboard buttons. start = queue or resume work; stop = interrupt the running turn; done / discontinue close the task (a running
+        local session is stopped first, a task running in Orchid is left running there; never a Jira write: bot.settle_task); reopen / skip
+        change the task's status; handoff = the Jira + PRs ready + Slack step (same as the chat button); pause / unpause = the whole bot."""
         action = str(data.get("action") or "")
         bot = self.bot
         if action not in self.ACTIONS:
@@ -330,9 +332,10 @@ class Portal:
         if action == "stop":
             done = await bot.stop_sessions(tid)
             return {"ok": bool(done), "message": f"stopping {tid}" if done else f"{tid} is not running"}
-        if action == "done":
-            ok = await bot.done_task(tid)
-            return {"ok": ok, "message": f"{tid} marked done" if ok else f"{tid} is still working: stop it first"}
+        if action in ("done", "discontinue"):
+            status = "done" if action == "done" else "discontinued"
+            why = await bot.settle_task(tid, status, via="web-ui")
+            return {"ok": not why, "message": why or f"{tid} {'marked done' if status == 'done' else 'discontinued'}"}
         if action == "reopen":
             why = await bot.reopen_task(tid)
             return {"ok": not why, "message": f"{tid} reopened" if not why else why}
@@ -352,8 +355,8 @@ class Portal:
         if action == "start":
             if running:
                 return {"ok": False, "message": f"{tid} is already {row['status']}"}
-            if row["status"] in ("done", "skipped"):
-                return {"ok": False, "message": "it is done: reopen it first"}
+            if row["status"] in CLOSED:
+                return {"ok": False, "message": f"it is {row['status']}: reopen it first"}
             if row["status"] == "triaged" and not (row["session_id"] or row["started_at"]):
                 await bot.enqueue(tid)
             else:
