@@ -68,6 +68,7 @@ from friday import bot as botmod  # noqa: E402
 from friday import config  # noqa: E402
 config.AUDIT_PATH = _FIX / "audit.jsonl"      # never the checkout state/audit.jsonl
 config.OUTBOX_DIR = _FIX / "outbox"
+config.CHAT_ARCHIVE_DIR = _FIX / "chat-archive"   # never the owner's real ~/.friday/chat-archive
 config.SEND_STAGE_DIR = _FIX / "send-stage"
 config.RESTORE_BRANCH = ""   # no test redeploys anything; the restore test switches it on with a fake deploy
 from friday import prs  # noqa: E402
@@ -14447,6 +14448,423 @@ async def test_web_ui_backlog_and_close_endpoints():
             assert any("discontinued" in r["text"] for r in b.store.recent_events("ABC-31", 10))
         finally:
             await p.stop()
+
+# ───────────────────────── session compaction, token accounting, chat archive, every PR link ─────────────────────────
+
+import contextlib  # noqa: E402
+from claude_agent_sdk import SystemMessage as _SysMsg  # noqa: E402
+from friday import compaction as _compaction  # noqa: E402
+from friday.chat import archive as _archive  # noqa: E402
+
+
+def _big_usage(ctx: int) -> dict:
+    """An assistant call's usage whose context (uncached + cache write + cache read) is `ctx` tokens."""
+    return {"input_tokens": 10, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": ctx - 1010, "output_tokens": 200}
+
+
+def _boundary(pre: int, post: int | None) -> "_SysMsg":
+    meta = {"trigger": "manual", "pre_tokens": pre, **({"post_tokens": post} if post is not None else {})}
+    return _SysMsg(subtype="compact_boundary", data={"type": "system", "subtype": "compact_boundary", "compact_metadata": meta})
+
+
+@contextlib.contextmanager
+def _cfg(**kw):
+    old = {k: getattr(config, k) for k in kw}
+    for k, v in kw.items():
+        setattr(config, k, v)
+    try:
+        yield
+    finally:
+        for k, v in old.items():
+            setattr(config, k, v)
+
+
+@test
+def test_compaction_settings_and_token_helpers():
+    assert _compaction.context_tokens({"input_tokens": 5, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 239_895,
+                                       "output_tokens": 9999}) == 240_000                                    # output is not context
+    assert _compaction.context_tokens(None) == 0
+    assert [_compaction.fmt_tokens(n) for n in (900, 30_400, 240_000, 1_250_000, 2_000_000)] == ["900", "30k", "240k", "1.25M", "2M"]
+    d = _load(None)
+    assert (d.sessions.chat_compact_tokens, d.sessions.task_compact_tokens) == (128_000, 256_000)
+    assert d.chat.archive is True and d.chat.archive_dir == ""
+    s = _load("[sessions]\nchat_compact_tokens = 0\ntask_compact_tokens = 300000\n[chat]\narchive = false\narchive_dir = \"~/private/chat\"\n")
+    assert (s.sessions.chat_compact_tokens, s.sessions.task_compact_tokens) == (0, 300_000)          # 0 = off
+    assert s.chat.archive is False and s.chat.archive_dir == "~/private/chat"
+    _bad("[sessions]\nchat_compact_tokens = 5000\n", "at least 20000")
+    _bad("[sessions]\nwhatever = 1\n", "unknown key 'whatever'")
+    _bad("[chat]\narchive_dir = \"relative/dir\"\n", "absolute path")
+    _bad(f"[chat]\narchive_dir = \"{Path(botmod.HOME) / 'state' / 'chat'}\"\n", "outside the F.R.I.D.A.Y. checkout")
+    assert config.CHAT_COMPACT_TOKENS == 128_000 and config.TASK_COMPACT_TOKENS == 256_000
+    from friday.executors.local_claude import LocalClaudeExecutor
+    assert LocalClaudeExecutor.compacts is True
+
+
+def _with_usage(m: ResultMessage, usage: dict) -> ResultMessage:
+    """A ResultMessage carrying the turn's usage (the CLI sums its model calls into it), as the real result does."""
+    m.usage = usage
+    return m
+
+
+class _CompactQueueClient(QueueClient):
+    """A task session: the first prompt is a work turn whose model call read `CTX` tokens; `/compact` answers with a boundary and a result."""
+    CTX = 261_010
+
+    def __init__(self, options):
+        super().__init__(options)
+        self.on_query = self.script
+
+    def script(self, prompt, n):
+        if prompt == "/compact":
+            return [_boundary(self.CTX, 30_000), own_result(sid="s-big", cost=0.7, text="")]
+        return [AssistantMessage([TextBlock(f"Added average() and its tests.\n{TRAILER}")], "m", usage=_big_usage(self.CTX)),
+                _with_usage(own_result(sid="s-big", cost=0.5, text=f"Added average() and its tests.\n{TRAILER}"), _big_usage(self.CTX))]
+
+
+@test
+async def test_task_session_over_the_limit_is_compacted_between_turns_never_as_a_visible_turn():
+    with tempfile.TemporaryDirectory() as d:
+        b, real = await bg_bot(Path(d))
+        botmod.ClaudeSDKClient = _CompactQueueClient
+        try:
+            b.enqueue_turn("T-1", "work", None, 0)
+            sess = b.start_turn(b.pick_turn())
+            for _ in range(200):
+                if "T-1" not in b.slots:
+                    break
+                await asyncio.sleep(0.02)
+            cl = _CompactQueueClient.instances[-1]
+            assert "T-1" not in b.slots and not cl.connected
+            assert cl.prompts[1:] == ["/compact"] and len(cl.prompts) == 2              # its own turn, after the work turn, never inside it
+            row = b.store.get("T-1")
+            assert row["status"] == "review" and row["session_id"] == "s-big"          # the status the turn set; compaction changed nothing
+            ev = b.store.recent_events("T-1", 30)
+            comp = [e for e in ev if e["kind"] == "compact"]
+            assert len(comp) == 1 and comp[0]["text"] == "compacted: 261k → 30k (over the 256k limit, after a turn)", [dict(e) for e in ev]
+            turn_ev = [e for e in ev if e["kind"] == "turn"]
+            assert len(turn_ev) == 1 and turn_ev[0]["id"] < comp[0]["id"]               # one turn on the timeline: the compaction is not one
+            assert not any("compact" in m[1].lower() for m in b.tg.sent)               # nothing said to the owner about it
+            assert sum("ready for you to look at" in m[1] for m in b.tg.sent) == 1     # exactly one report
+            assert abs(b.cost_today - 0.7) < 1e-9 and abs(row["cost_usd"] - 0.7) < 1e-9 # the summary call is real spend: 0.5 + 0.2
+            assert int(b.store.kv_get("active_ms:T-1") or 0) == 5                      # active time: the work turn's 5 ms only
+            rows = b.store.db.execute("SELECT kind, context_tokens, cache_read_tokens, cost_usd FROM turn_usage WHERE task_id='T-1' ORDER BY id").fetchall()
+            assert [(r["kind"], r["context_tokens"]) for r in rows] == [("turn", 261_010), ("compact", 30_000)]
+            assert rows[0]["cache_read_tokens"] == 260_000 and abs(rows[1]["cost_usd"] - 0.2) < 1e-9
+            assert b.store.kv_get("ctx:s-big") == "30000" and sess.ctx_tokens == 30_000
+            assert b.store.task_tokens("T-1") == {"total": 261_210, "turns": 1, "compactions": 1, "context": 30_000}
+        finally:
+            botmod.ClaudeSDKClient = real
+
+
+class _ScriptClient:
+    """A connected client whose `/compact` answer is scripted; records prompts."""
+    def __init__(self, answer, ctx_total=None):
+        self.answer, self.ctx_total, self.prompts, self.connected = answer, ctx_total, [], True
+
+    async def query(self, prompt):
+        self.prompts.append(prompt)
+
+    async def receive_messages(self):
+        for m in self.answer:
+            yield m
+
+    async def get_context_usage(self):
+        return {"totalTokens": self.ctx_total}
+
+    async def disconnect(self):
+        self.connected = False
+
+
+@test
+async def test_compaction_limits_holds_and_failures():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-7", "adhoc", "x", status="review")
+        b.store.update("T-7", session_id="s7")
+        ok = [_boundary(300_000, None), own_result(sid="s7", cost=0.4, text="")]
+        # under the limit: nothing happens
+        s = b.make_session("T-7")
+        s.client, s.ctx_tokens = _ScriptClient(ok, ctx_total=41_000), 250_000
+        assert not b.compaction_due(s) and not await b.compact_after_turn(s) and s.client.prompts == []
+        # over it: compacted; post_tokens missing from the boundary -> the CLI's own count
+        s.ctx_tokens = 300_000
+        assert b.compaction_due(s) and await b.compact_after_turn(s)
+        assert s.client.prompts == ["/compact"] and s.ctx_tokens == 41_000
+        assert b.store.recent_events("T-7", 1)[0]["text"].startswith("compacted: 300k → 41k")
+        # a stopped or closed task is never compacted
+        s.ctx_tokens, s.stop_requested = 300_000, True
+        assert not b.compaction_due(s)
+        s.stop_requested = False
+        b.store.set_status("T-7", "done")
+        assert not b.compaction_due(s)
+        b.store.set_status("T-7", "review")
+        # the chat limit applies to the main chat (TEAM) and the scratch chat; 0 turns it off
+        t = b.make_session("TEAM")
+        t.client, t.ctx_tokens = _ScriptClient(ok), 130_000
+        assert _compaction.due(b, t, None)
+        with _cfg(CHAT_COMPACT_TOKENS=0):
+            assert not _compaction.due(b, t, None)
+        with _cfg(TASK_COMPACT_TOKENS=400_000):
+            assert not b.compaction_due(s)
+        # a /compact that did not happen (no boundary, an error result): logged, held, not retried until the context grows by limit/4
+        bad = b.make_session("T-7")
+        bad.client = _ScriptClient([own_result(sid="s7", cost=0.4, text="Not enough messages to compact.")])
+        bad.ctx_tokens = 300_000
+        assert not await b.compact_after_turn(bad)
+        assert "compaction did not happen (Not enough messages to compact.)" in b.store.recent_events("T-7", 1)[0]["text"]
+        assert b.store.kv_get("compact_hold:s7") == str(300_000 + 64_000)
+        assert not b.compaction_due(bad) and not await b.compact_after_turn(bad) and len(bad.client.prompts) == 1
+        bad.ctx_tokens = 364_001
+        assert b.compaction_due(bad)
+        # a stream that ends without a result: the client is closed, the next turn resumes afresh
+        gone = b.make_session("T-7")
+        gone.client, gone.ctx_tokens = _ScriptClient([_boundary(400_000, 20_000)]), 400_000
+        assert not await b.compact_after_turn(gone) and gone.client is None
+        # an executor that cannot compact (T3) is never asked
+        e = b.make_session("T-7")
+        e.client, e.ctx_tokens = _ScriptClient(ok), 900_000
+        b.executor = types.SimpleNamespace(compacts=False)
+        assert not b.compaction_due(e)
+
+
+@test
+@with_fake_client
+async def test_resumed_oversized_session_compacts_before_its_next_turn():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.projects_root = Path(d) / "projects"                                             # never the real ~/.claude/projects
+        b.store.create_task("T-1", "adhoc", "x", status="review")
+        b.store.update("T-1", session_id="sess-700k", started_at="2026-11-04 09:00:00")
+
+        class Big(FakeClient):
+            async def get_context_usage(self):
+                return {"totalTokens": 700_000}
+
+        def script(prompt):
+            if prompt == "/compact":
+                return [_boundary(700_000, 45_000), result("sess-700k", cost=0.9, text="")]
+            return [AssistantMessage([TextBlock("ok")], "m", usage=_big_usage(48_000)), result("sess-700k", cost=1.0, text="ok")]
+        FakeClient.script = script
+        real = botmod.ClaudeSDKClient
+        botmod.ClaudeSDKClient = Big
+        try:
+            sess = b.make_session("T-1")
+            assert await b.ensure_session(sess, b.store.get("T-1")) == "resumed"          # never measured: the CLI is asked, 700k > 256k
+            assert FakeClient.instances[-1].prompts == ["/compact"] and sess.ctx_tokens == 45_000
+            assert any(e["text"] == "compacted: 700k → 45k (over the 256k limit, before a turn)" for e in b.store.recent_events("T-1", 5))
+            # a session already known to be small is not probed again
+            b.store.kv_set("ctx:sess-700k", "45000")
+            s2 = b.make_session("T-1")
+            await b.ensure_session(s2, b.store.get("T-1"))
+            assert FakeClient.instances[-1].prompts == []
+        finally:
+            botmod.ClaudeSDKClient = real
+        # the main chat: the stored teammate session (month-old, ~700k) compacts on the first message, then the message is answered
+        teammate.ClaudeSDKClient = Big
+        FakeClient.instances = []
+        b.store.kv_set("team_session_id", "team-700k")
+        run = asyncio.create_task(b.team.run())
+        b.team.submit("what's left today?")
+        for _ in range(100):
+            if b.tg.sent and not b.team.turn_active:
+                break
+            await asyncio.sleep(0.02)
+        cl = FakeClient.instances[0]
+        assert cl.options.resume == "team-700k" and cl.prompts[0] == "/compact" and "what's left today?" in cl.prompts[1]
+        assert [m[1] for m in b.tg.sent] == ["ok"]                                         # the owner only sees the answer
+        last = b.store.kv_json("compact_last:TEAM")
+        assert (last["pre"], last["post"], last["limit"], last["when"]) == (700_000, 45_000, 128_000, "before")
+        assert len(cl.prompts) == 2                                                        # 48k after the turn: no second compaction
+        assert b.store.db.execute("SELECT COUNT(*) FROM turn_usage WHERE task_id='TEAM' AND kind='turn'").fetchone()[0] == 1
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+
+
+@test
+@with_fake_client
+async def test_main_chat_sends_the_full_state_block_after_a_compaction():
+    """A compaction summarises the last <workbot_state> away: the next message must carry the full block, not a diff against it."""
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        sizes = iter([140_000, 50_000, 50_000, 50_000])
+
+        def script(prompt):
+            if prompt == "/compact":
+                return [_boundary(140_000, 20_000), result("team-sess", cost=0.1, text="")]
+            return [AssistantMessage([TextBlock("ok")], "m", usage=_big_usage(next(sizes))), result("team-sess", text="ok")]
+        FakeClient.script = script
+        run = asyncio.create_task(b.team.run())
+
+        async def say(text, n):
+            b.team.submit(text)
+            for _ in range(200):
+                if len(b.tg.sent) >= n and not b.team.turn_active:
+                    break
+                await asyncio.sleep(0.02)
+        await say("first", 1)
+        for _ in range(100):
+            if "/compact" in FakeClient.instances[0].prompts:
+                break
+            await asyncio.sleep(0.02)
+        await say("second", 2)
+        await say("third", 3)
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        p = FakeClient.instances[0].prompts
+        assert len(FakeClient.instances) == 1 and p[1] == "/compact", p                    # after the first turn (140k > 128k), same client
+        assert p[2].startswith("<workbot_state") and not p[2].startswith("<workbot_state_diff"), p[2][:80]
+        assert "<workbot_state>" not in p[3]                                               # no compaction since: back to diffs
+
+
+@test
+async def test_cli_auto_compaction_is_logged_with_sizes():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-3", "adhoc", "x", status="working")
+        s = b.make_session("T-3")
+        s.ctx_tokens = 900_000
+        b.absorb(s, _SysMsg(subtype="compact_boundary", data={"compact_metadata": {"trigger": "auto", "pre_tokens": 950_000, "post_tokens": 80_000}}), {})
+        assert s.ctx_tokens == 80_000
+        assert b.store.recent_events("T-3", 1)[0]["text"] == "context compacted by the CLI (auto): 950k → 80k"
+        # a sub-agent's call does not set the session's context; a main-thread call does
+        b.absorb(s, AssistantMessage([TextBlock("x")], "m", parent_tool_use_id="tu1", usage=_big_usage(500_000)), {"text": "", "saw": False})
+        assert s.ctx_tokens == 80_000
+        b.absorb(s, AssistantMessage([TextBlock("x")], "m", usage=_big_usage(90_000)), {"text": "", "saw": False})
+        assert s.ctx_tokens == 90_000
+
+
+@test
+async def test_token_totals_today_and_per_task_reach_the_web_ui():
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        st = b.store
+        st.create_task("T-4", "adhoc", "Six repos", status="pr_open")
+        st.record_turn_usage(task_id="T-4", session_id="s4", input_tokens=100, output_tokens=50, cache_write_tokens=1000, cache_read_tokens=200_000,
+                             context_tokens=201_100, cost_usd=0.3)
+        st.record_turn_usage(task_id="TEAM", session_id="t", input_tokens=10, output_tokens=5, cache_write_tokens=0, cache_read_tokens=700_000,
+                             context_tokens=700_010, cost_usd=0.4)
+        st.record_turn_usage(task_id="T-4", session_id="s4", kind="turn", input_tokens=1, now=dt.datetime.now() - dt.timedelta(days=1))
+        st.record_api_call(provider="anthropic", model="haiku", input_tokens=7, output_tokens=3)
+        today = st.day_tokens()
+        assert today == {"input": 117, "output": 58, "cache_write": 1000, "cache_read": 900_000, "total": 901_175}
+        assert st.day_tokens(dt.date.today() - dt.timedelta(days=1))["total"] == 1
+        assert webui.web_state(b)["bot"]["tokens_today"] == 901_175
+        tok = webui.task_detail(b, st.get("T-4"))["tokens"]
+        assert tok == {"context": 0, "total": 201_151, "turns": 2, "compactions": 0, "limit": 256_000}   # the newest row (yesterday's) had no context
+        st.record_turn_usage(task_id="T-4", session_id="s4", context_tokens=210_000)
+        sess = b.make_session("T-4")
+        b.slots["T-4"] = sess
+        sess.ctx_tokens = 230_000                                                            # a running session: its live size wins
+        assert webui.task_detail(b, st.get("T-4"))["tokens"]["context"] == 230_000
+        del b.slots["T-4"]
+        assert webui.task_detail(b, st.get("T-4"))["tokens"]["context"] == 210_000
+        # a failing accounting write never breaks a turn
+        b.store.record_turn_usage = None
+        b.record_turn(sess, result("s4"), 0.1)
+
+
+@test
+async def test_every_pr_link_is_shown_in_reports_and_the_task_view():
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        urls = [f"https://github.com/acme-org/{r}/pull/{n}" for r, n in
+                (("acme-backend", 11), ("acme-frontend", 22), ("worker-service", 33), ("filesvc", 44), ("deploy-scripts", 55), ("acme-docs", 66))]
+        b.store.create_task("ABC-1649", "jira", "Six repos at once", status="pr_open")
+        b.store.update("ABC-1649", pr_url=urls[0])
+        b.add_prs("ABC-1649", urls[1:])
+        assert b.store.pr_urls("ABC-1649") == urls
+        await b.report(None, "ABC-1649", result("s"), "All six drafts are up.", "pr_open", "report")
+        msg = b.tg.last()
+        assert "Pull requests (6):" in msg and all(f"[{u.split('/')[4]}#{u.rsplit('/', 1)[1]}]({u})" in msg for u in urls), msg
+        long_text = "x" * 5000                                                                 # the report text is capped; the links never are
+        await b.report(None, "ABC-1649", result("s"), long_text, "pr_open", "report")
+        assert all(u in b.tg.last() for u in urls)
+        # one PR already in the text: no extra footer; a task without PRs: none
+        b.store.create_task("T-9", "adhoc", "one", status="pr_open")
+        b.store.update("T-9", pr_url="https://github.com/acme-org/calc/pull/5")
+        await b.report(None, "T-9", result("s"), "PR: https://github.com/acme-org/calc/pull/5", "pr_open", "report")
+        assert "Pull request" not in b.tg.last()
+        await b.report(None, "T-9", result("s"), "Pushed the fix.", "pr_open", "report")
+        assert "Pull request:\n- [calc#5](https://github.com/acme-org/calc/pull/5)" in b.tg.last()
+        assert b.pr_footer("TEAM", "") == "" and b.pr_footer("chat", "") == ""
+        # the task view gets every link (the header keeps the primary's CI/review)
+        det = webui.task_detail(b, b.store.get("ABC-1649"))
+        assert det["prs"] == urls and det["pr"]["url"] == urls[0] and det["pr"]["more"] == urls[1:]
+        assert prs.pr_label(urls[2]) == "worker-service#33" and prs.pr_label("not a pr") == "not a pr"
+
+
+@test
+def test_chat_archive_daily_markdown_private_redacted_and_outside_any_repo():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d).resolve() / "arch"
+        with _cfg(CHAT_ARCHIVE_DIR=root, CHAT_ARCHIVE=True):
+            secret = "xoxb-" + "1234567890abcdef"
+            day1 = dt.datetime(2026, 12, 8, 9, 14)
+            f = _archive.append("owner", f"here is the token {secret} for staging", via="voice", when=day1)
+            assert f == root / "2026-12-08.md" and f.is_file()
+            assert (root.stat().st_mode & 0o777) == 0o700 and (f.stat().st_mode & 0o777) == 0o600
+            _archive.append("bot", "Got it. I won't paste it anywhere.", when=day1.replace(minute=15))
+            _archive.append("owner", "next day", when=dt.datetime(2026, 12, 9, 8, 0), attachment="/tmp/inbox/shot.png")
+            text = f.read_text()
+            assert text.startswith("# F.R.I.D.A.Y. chat · Tuesday 08 December 2026\n")
+            assert "## 09:14 · Alex (voice)" in text and "## 09:15 · F.R.I.D.A.Y." in text and text.count("# F.R.I.D.A.Y. chat") == 1
+            assert secret not in text and "[redacted]" in text                              # the outbound redaction ran first
+            nxt = (root / "2026-12-09.md").read_text()
+            assert "next day" in nxt and "[attachment: shot.png]" in nxt and "Got it" not in nxt   # one file per day
+            os.chmod(f, 0o644)
+            _archive.append("bot", "again", when=day1.replace(minute=20))
+            assert (f.stat().st_mode & 0o777) == 0o600                                       # re-tightened on every write
+            # the setup command prints the exact ContextOS command; nothing is run
+            out = _archive.setup_text()
+            assert f"contextos project add {root} --name friday-chat-archive --no-integrations" in out and "days so far:  2" in out
+            assert _archive.main(["setup"]) == 0 and _archive.main(["bogus"]) == 2
+            # the teammate's system prompt names the archive, stays byte-identical across calls and carries no date
+            from friday import prompts as _prompts
+            r1, r2 = _prompts.team_rules(), _prompts.team_rules()
+            assert r1 == r2 and str(root) in r1 and "get_context" in r1 and "friday-chat-archive" in r1
+            assert "2026-12" not in r1 and dt.date.today().isoformat() not in r1
+        # never inside the F.R.I.D.A.Y. checkout, never inside any git work tree
+        inside = Path(botmod.HOME) / "state" / "archive-must-not-exist"
+        with _cfg(CHAT_ARCHIVE_DIR=inside):
+            assert _archive.append("owner", "x") is None and not inside.exists()
+            assert "refused" in _archive.setup_text() and _archive.prompt_note() == ""
+        repo = Path(d).resolve() / "somerepo"
+        (repo / ".git").mkdir(parents=True)
+        with _cfg(CHAT_ARCHIVE_DIR=repo / "notes" / "chat"):
+            assert _archive.append("owner", "x") is None and not (repo / "notes").exists()
+            assert "inside the git work tree" in (_archive.refusal(repo / "notes" / "chat") or "")
+        with _cfg(CHAT_ARCHIVE_DIR=root, CHAT_ARCHIVE=False):
+            assert _archive.append("owner", "off") is None and _archive.prompt_note() == ""
+            from friday import prompts as _prompts
+            assert "archived as Markdown" not in _prompts.team_rules()
+        assert config.CHAT_ARCHIVE_DIR == _FIX / "chat-archive"                             # the suite never points at the real ~/.friday
+
+
+@test
+@with_fake_client
+async def test_main_chat_turns_are_archived_without_tool_noise_and_channel_threads_are_not():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d).resolve() / "arch"
+        with _cfg(CHAT_ARCHIVE_DIR=root):
+            b = new_bot(Path(d))
+            FakeClient.script = lambda p: [AssistantMessage([ToolUseBlock("t1", "mcp__team__list_tasks", {})], "m"),
+                                           AssistantMessage([TextBlock("Two tasks are running.")], "m"), result("team-sess", text="Two tasks are running.")]
+            run = asyncio.create_task(b.team.run())
+            b.team.submit("where do we stand?")
+            for _ in range(100):
+                if b.tg.sent and not b.team.turn_active:
+                    break
+                await asyncio.sleep(0.02)
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+            # a channel thread is not the private chat (the loop is stopped: it is only queued, never answered here)
+            b.team.submit("thread question", origin={"channel": "C0CHAN", "ts": "1.2", "thread_ts": "1.0"})
+            text = (root / f"{dt.date.today().isoformat()}.md").read_text()
+            assert "where do we stand?" in text and "Two tasks are running." in text
+            assert "list_tasks" not in text and "workbot_state" not in text and "thread question" not in text
+
 
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")

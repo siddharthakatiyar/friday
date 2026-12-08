@@ -67,6 +67,7 @@ except config.DevPolicyError as _e:
 
 from friday import attach
 from friday import audit, harden, outbox
+from friday import compaction
 from friday import contextos
 from friday import claudetrace as trace
 from friday import availability
@@ -294,6 +295,9 @@ class Session:
         self.cost_seen = 0.0
         self.last_turn_cost = 0.0
         self.cost_fresh: bool | None = None          # True: a session this client created; False: resumed; None: unknown (treated as fresh)
+        self.ctx_tokens = 0                          # context size of this client's latest main-thread model call (friday/compaction.py)
+        self.compacting = False                      # a /compact turn is running (never a turn the owner sees)
+        self.cli_compactions = 0                     # times the CLI compacted this client's context by itself, mid-turn (compact_boundary)
         self.run_since = 0.0
         self.run_touch = 0.0
         self.task: asyncio.Task | None = None
@@ -1108,6 +1112,7 @@ class Bot:
                     await self._connect(sess, resume=sid)
                     sess.leaf_used = False
                 log.info("resumed session for %s", tid)
+                await self.compact_before_turn(sess, sid)
                 return "resumed"
             except Exception as e:
                 log.warning("resume of %s failed (%s); starting a fresh seeded session", tid, type(e).__name__)
@@ -1116,11 +1121,20 @@ class Bot:
                 await self.close_session(sess)
                 failed = True
         new_id = str(uuid.uuid4())
+        sess.ctx_tokens = 0                          # a new session: the old one's size says nothing about it
         await self._connect(sess, session_id=new_id)
         self._store_session_id(tid, new_id)
         log.info("new session for %s", tid)
         seeded = failed or bool(task and (task["summary"] or task["branch"]))
         return "seeded" if seeded else "fresh"
+
+    async def compact_before_turn(self, sess: "Session", sid: str) -> None:
+        """A freshly resumed session already over the limit (it was never measured, or the last post-turn compaction could not run): compact it
+        before the turn it was resumed for. A compaction that crashed closed the client: resume plainly, the turn runs on the full window."""
+        await compaction.maybe_compact(self, sess, sid, probe=True, when="before")
+        if sess.client is None:
+            await self._connect(sess, resume=sid)
+            sess.leaf_used = False
 
     # ── availability: the usage limit is one record per provider/account (friday/availability.py) ──
     def account_for(self, provider: str) -> str:
@@ -1374,10 +1388,16 @@ class Bot:
             return None
         reported = self.executor.usage(m)
         if reported is not None:
-            self.add_cost(sess.tid, self.session_cost(sess, reported))
+            cost = self.session_cost(sess, reported)
+            self.add_cost(sess.tid, cost)
             self.add_active(sess.tid, reported.duration_ms)
+            self.record_turn(sess, reported, cost)
             return reported
         if isinstance(m, AssistantMessage):
+            if m.usage and not m.parent_tool_use_id:   # a main-thread model call: what it read is the session's context now
+                ctx = compaction.context_tokens(m.usage)
+                if ctx:
+                    sess.ctx_tokens = ctx
             for b in m.content:
                 if isinstance(b, TextBlock) and b.text.strip():
                     acc["text"], acc["saw"] = b.text, True
@@ -1412,8 +1432,15 @@ class Bot:
                 sess.dead_notes.append(f"[{m.task_id}] {m.status}: {short(m.summary, 160)}")   # a job of an earlier, dead process
             self.save_bg(sess)
         elif isinstance(m, SystemMessage) and m.subtype == "compact_boundary":
+            # the CLI compacted by itself (its own auto-compaction near the model's window, or mid-turn): not one of ours (those never pass here)
+            meta = (m.data or {}).get("compact_metadata") or {}
+            pre, post = int(meta.get("pre_tokens") or 0), int(meta.get("post_tokens") or 0)
+            sess.ctx_tokens = post                  # 0 = unknown until the next model call reports
+            sess.cli_compactions += 1
             if sess.tid not in NO_TAG:
-                self.store.add_event(sess.tid, "note", "context compacted")
+                fmt = compaction.fmt_tokens
+                self.store.add_event(sess.tid, "compact" if pre else "note", f"context compacted by the CLI ({meta.get('trigger') or 'auto'})"
+                                     + (f": {fmt(pre)} → {fmt(post) if post else '?'}" if pre else ""))
         elif isinstance(m, SystemMessage) and m.subtype == "init":
             sess.permission_mode = (m.data or {}).get("permissionMode")   # what the CLI really runs in
             self.seen_permission_modes.add(sess.permission_mode)
@@ -1446,6 +1473,39 @@ class Bot:
         self.store.add_event(tid, "progress", f"{pct}% · {len(rec['done'])} done, {len(rec['left'])} left"
                              + (f" · {rec['note']}" if rec["note"] else ""))
         return f"progress recorded: {pct}%"
+
+    def record_turn(self, sess: "Session", m: Any, cost: float) -> None:
+        """One `turn_usage` row per finished SDK turn (the tokens it used, the context it ended at), and the session's context size kept for the
+        next resume's compaction check (kv `ctx:<session id>`). Never raises: accounting must not break a turn."""
+        try:
+            sid = getattr(m, "session_id", None)
+            ctx = int(getattr(sess, "ctx_tokens", 0) or 0)
+            self.store.record_turn_usage(task_id=sess.tid, session_id=sid, kind="turn", context_tokens=ctx, cost_usd=cost,
+                                         **compaction.usage_parts(getattr(m, "usage", None)))
+            compaction.remember(self, sid, ctx)
+        except Exception as e:  # noqa: BLE001
+            log.warning("turn usage not recorded for %s: %s", sess.tid, type(e).__name__)
+
+    def session_id_of(self, tid: str) -> str | None:
+        """The Claude session a task (or the scratch chat) resumes."""
+        if tid == "chat":
+            return self.chat_session_id
+        row = self.store.get(tid)
+        return row["session_id"] if row is not None else None
+
+    def compaction_due(self, sess: "Session") -> bool:
+        """Between turns, while the client is still connected and the prompt cache warm: is the context over the limit? Never when the task
+        closed, was handed to Orchid, was stopped, or still has background agents (their follow-up turn could start mid-compaction)."""
+        if sess.client is None or sess.stop_requested or sess.orchid_taken or sess.blocking_bg() or self.stop_event.is_set():
+            return False
+        if sess.tid != "chat" and self.closed_status(sess.tid):
+            return False
+        return compaction.due(self, sess, self.session_id_of(sess.tid))
+
+    async def compact_after_turn(self, sess: "Session") -> bool:
+        if not self.compaction_due(sess):
+            return False
+        return await compaction.maybe_compact(self, sess, self.session_id_of(sess.tid), when="after")
 
     def session_cost(self, sess: "Session", m: ResultMessage) -> float:
         """Dollars to book for this ResultMessage. total_cost_usd is cumulative for the whole SESSION and is restored on resume,
@@ -1981,7 +2041,10 @@ class Bot:
         extra = ""
         if turn.kind == "ship":
             if status == "pr_open":
-                extra = f"\n\n🔀 The PR is up: {pr or row['pr_url']}\nI'll keep an eye on CI and reviews (checking every {PR_POLL_SECONDS // 60} min)."
+                urls = self.store.pr_urls(tid)
+                up = (f"The PR is up: {pr or row['pr_url']}" if len(urls) <= 1
+                      else f"The PRs are up ({len(urls)}); every link is listed below")
+                extra = f"\n\n🔀 {up}\nI'll keep an eye on CI and reviews (checking every {PR_POLL_SECONDS // 60} min)."
             elif ok and not sess.stop_requested:
                 extra = "\n\n⚠️ I couldn't confirm a PR link from my own summary. Check GitHub, or tap 🚀 Ship again."
         return status, cleaned + extra, ok
@@ -2042,7 +2105,18 @@ class Bot:
         btns = self.task_buttons(tid, status) if status and tid != "chat" and not stopped else None
         if stopped and (not text.strip() or text.strip() == "(no summary)"):
             text = "(cut off before it said anything)"
-        await self.say(tid, f"{head}\n\n{text[:3500]}", btns, kind=kind)
+        await self.say(tid, f"{head}\n\n{text[:3500]}{self.pr_footer(tid, text[:3500])}", btns, kind=kind)
+
+    def pr_footer(self, tid: str, shown: str) -> str:
+        """Every PR of a task, one link per line, after the (capped) report text so none is ever cut off. A task with one PR whose link the text
+        already shows gets nothing extra."""
+        if tid in NO_TAG:
+            return ""
+        urls = self.store.pr_urls(tid)
+        if not urls or (len(urls) == 1 and urls[0] in shown):
+            return ""
+        head = "Pull request:" if len(urls) == 1 else f"Pull requests ({len(urls)}):"
+        return "\n\n" + head + "\n" + "\n".join(f"- [{prs.pr_label(u)}]({u})" for u in urls)
 
     # ── queue + scheduler ──
     def enqueue_turn(self, tid: str, kind: str, prompt: str | None, priority: int, not_before: float = 0.0) -> Turn:
@@ -2263,6 +2337,10 @@ class Bot:
                     live = await self.live_start(sess, turn)
                     try:
                         await self.execute(sess, turn)
+                        if self.compaction_due(sess):                # between turns, never mid-turn (friday/compaction.py)
+                            await self.live_stop(live)                # the turn is over: its live message says so before the compaction runs
+                            live = None
+                            await self.compact_after_turn(sess)
                         nxt = self.next_turn_for(sess.tid)
                         if nxt is None and sess.blocking_bg() and not sess.stop_requested:
                             nxt, cut = await self.wait_background(sess)     # keep the session (and the slot) open for background agents

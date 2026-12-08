@@ -57,6 +57,7 @@ class LocalClaudeExecutor:
 
     name = "local_claude"
     provider = "claude"
+    compacts = True        # the CLI takes `/compact` as a turn (friday/compaction.py)
 
     @property
     def model(self) -> str:

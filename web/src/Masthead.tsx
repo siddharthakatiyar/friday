@@ -1,4 +1,5 @@
 import { countsOf, greeting, mastLine } from "./copy";
+import { tokens } from "./format";
 import { firstName, useShell } from "./shellctx";
 import { groupOf } from "./tasks";
 import { Linkify } from "./TicketCtx";
@@ -24,6 +25,7 @@ export function Masthead() {
           <div><b>{pad(c.working)}</b><span>working</span></div>
           <div><b>{pad(c.queued)}</b><span>queued</span></div>
           <div><b>${(state?.bot.spend_today ?? 0).toFixed(2)}</b><span>today</span></div>
+          <div title="Every token today: agent turns (uncached, cache write, cache read, output) and direct API calls"><b>{tokens(state?.bot.tokens_today ?? 0)}</b><span>tokens today</span></div>
         </div>
       </div>
       <div className="rule" />

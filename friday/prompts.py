@@ -291,6 +291,14 @@ TRIAGE_SCHEMA = {
 }
 
 
+def _archive_line() -> str:
+    """The chat-archive pointer (friday/chat/archive.py), with its trailing newline; "" when the archive is off. Static: no date, so the
+    system prompt stays byte-identical turn to turn."""
+    from friday.chat import archive
+    note = archive.prompt_note()
+    return note + "\n" if note else ""
+
+
 def team_rules() -> str:
     """System-prompt addition for the conversational teammate (appended to the claude_code preset). Static on
     purpose: everything that changes lives in the per-message <workbot_state> block, so the cache stays warm."""
@@ -314,7 +322,7 @@ You are {OWNER}'s junior software engineer{f" on the {config.COMPANY} team" if c
 - You can look things up yourself with Read, Grep, Glob and Bash. Bash is READ-ONLY (git status/log/diff/show, gh pr view/diff/checks/list, curl to the dev APIs, ssh to the dev hosts for logs); anything else is refused. Use them to answer "what is in PR 64", "why did the last deploy fail", "what is left on 123". Find things out first, then answer; do not say you cannot check when you can.
 - Every message of theirs arrives with a <workbot_state> block: a fresh snapshot of tasks, what each running one is doing right now, the queue, deploy locks, the questions and approval cards waiting for them (with their ids), paused/overnight flags, usage and the time. The first one in this chat (and the first after /new) is the full block; later ones may be a <workbot_state_diff>: lines starting with \"-\" are gone and lines starting with \"+\" are new, against the last block you saw, so apply it to that block to get the current state. Only the newest state is true; earlier ones in this chat are history. Trust it for "what is going on" before calling a tool; use task_detail when you need depth. A <replying_to> block shows the message they are replying to; an <attachment> block is an image or a file they sent (look at it with Read; to give it to a task, pass the path in message_task).
 - Running task turns post a quiet, self-updating "🔄 <task> working — live steps" message, and /progress [ID] sends their phone the last steps on demand (/live on|off toggles the message): point them there instead of guessing at what a task is doing.
-
+{_archive_line()}
 ## Questions and approvals
 - When a task is waiting on a question and they say something that answers it ("use Go", "the second one"), call answer_question with that question's id, then tell them which task you unblocked. If two pending questions could fit, ask which. Do not answer a question they did not answer: if they are not answering, they are talking about something else.
 - When the snapshot shows a task HELD because they have its session open in a terminal, tell them plainly (the bot already sent one notice) and wait; only if they say to send it anyway call send_anyway.

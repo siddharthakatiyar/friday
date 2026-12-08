@@ -131,6 +131,19 @@ class Chat:
     adapter: str = "web"                                 # a name in friday.chat.registry
     slack: Slack = field(default_factory=Slack)
     web: Web = field(default_factory=Web)
+    # Daily Markdown archive of the main chat (the owner's messages and F.R.I.D.A.Y.'s replies), one file per day, appended as the day goes
+    # (friday/chat/archive.py). "" = ~/.friday/chat-archive. Must be an absolute (or ~) path outside the F.R.I.D.A.Y. checkout and outside any
+    # git work tree; the directory is created 0700 and each file 0600.
+    archive: bool = True
+    archive_dir: str = ""
+
+
+@dataclass(frozen=True)
+class Sessions:
+    """`[sessions]`: when a Claude session is compacted between turns (friday/compaction.py). The size is the context of the session's latest
+    model call (uncached + cache-write + cache-read input tokens). 0 turns compaction off for that kind of session."""
+    chat_compact_tokens: int = 128_000                    # the main chat (the teammate) and the scratch chat
+    task_compact_tokens: int = 256_000                    # every task session
 
 
 @dataclass(frozen=True)
@@ -246,6 +259,7 @@ class Settings:
     github: Github = field(default_factory=Github)
     orchid: Orchid = field(default_factory=Orchid)
     contextos: ContextOS = field(default_factory=ContextOS)
+    sessions: Sessions = field(default_factory=Sessions)
     source: str = "environment"                           # "friday.toml: <path>" or "environment"
     config_dir: Path | None = None                        # directory of friday.toml, for relative paths
     notes: tuple[str, ...] = ()                           # deprecation notes, one per legacy variable in use
@@ -321,6 +335,8 @@ _FIELDS: tuple[_F, ...] = (
     _F(("chat", "slack", "mention_backfill_hours"), "float", "WORKBOT_MENTION_BACKFILL_HOURS", lo=0),
     _F(("chat", "slack", "engage_minutes"), "int", "WORKBOT_SLACK_ENGAGE_MIN", lo=0),
     _F(("chat", "web", "attachment_retention_days"), "int", "WORKBOT_WEB_ATTACHMENT_DAYS", lo=0),
+    _F(("chat", "archive"), "bool"),
+    _F(("chat", "archive_dir"), "str"),
     _F(("jira", "project"), "str", "WORKBOT_JIRA_PROJECT"),
     _F(("jira", "jql"), "str", "WORKBOT_JQL"),
     _F(("jira", "board_jql"), "str", "WORKBOT_JIRA_BOARD_JQL"),
@@ -359,6 +375,8 @@ _FIELDS: tuple[_F, ...] = (
     _F(("contextos", "propose_lessons"), "bool"),
     _F(("contextos", "binary"), "str"),
     _F(("contextos", "timeout_seconds"), "int", lo=5, hi=3600),
+    _F(("sessions", "chat_compact_tokens"), "int", lo=0, hi=10_000_000),
+    _F(("sessions", "task_compact_tokens"), "int", lo=0, hi=10_000_000),
 )
 
 # `dev.policy` is the one key that is not a scalar: an inline table with the dev policy's own schema (config.validate_dev_policy).
@@ -597,6 +615,7 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
     s = Settings(owner=build(Owner, ("owner",)), workspace=build(Workspace, ("workspace",)), dev=build(Dev, ("dev",)),
                  runtime=build(Runtime, ("runtime",)), security=build(Security, ("security",)), providers=build(Providers, ("providers",)), chat=chat,
                  jira=build(Jira, ("jira",)), github=build(Github, ("github",)), orchid=build(Orchid, ("orchid",)), contextos=build(ContextOS, ("contextos",)),
+                 sessions=build(Sessions, ("sessions",)),
                  source=f"friday.toml: {path}" if path else "environment",
                  config_dir=path.parent if path else None, notes=tuple(notes))
     if path is not None:
@@ -740,3 +759,21 @@ def _cross_check(s: Settings, path: str) -> None:
     for r in s.workspace.allowed_repos:
         if "/" in r or r in (".", ".."):
             raise SettingsError(f"{path}: workspace.allowed_repos entries are repo directory names, not paths: {r!r}")
+    for key, v in (("chat_compact_tokens", s.sessions.chat_compact_tokens), ("task_compact_tokens", s.sessions.task_compact_tokens)):
+        if 0 < v < MIN_COMPACT_TOKENS:
+            raise SettingsError(f"{path}: sessions.{key} must be 0 (off) or at least {MIN_COMPACT_TOKENS}, got {v}")
+    if s.chat.archive_dir:
+        p = Path(s.chat.archive_dir).expanduser()
+        if not p.is_absolute():
+            raise SettingsError(f"{path}: chat.archive_dir must be an absolute path (or start with ~), got {s.chat.archive_dir!r}")
+        checkout = Path(__file__).resolve().parent.parent
+        try:
+            p.resolve().relative_to(checkout)
+        except ValueError:
+            pass
+        else:
+            raise SettingsError(f"{path}: chat.archive_dir must be outside the F.R.I.D.A.Y. checkout ({checkout}): the archive is private")
+
+
+# below this a compaction would barely leave room for the summary it writes (the CLI's own minimum window is 100k)
+MIN_COMPACT_TOKENS = 20_000

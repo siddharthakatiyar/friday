@@ -70,6 +70,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Session compaction.** The main chat compacts above 128k tokens of context and every task session above 256k (`[sessions] chat_compact_tokens`,
+  `task_compact_tokens`; 0 = off), keeping the same session: F.R.I.D.A.Y. sends `/compact` as its own turn between turns, never mid-turn
+  (`friday/compaction.py`). Not a turn the owner sees and no status change; a task's timeline gets "compacted: 240k → 30k". A session never measured
+  (the month-old ~700k main chat) is asked for its size on resume and compacts before its next turn. The CLI's own compactions are now logged with sizes.
+- **Daily chat archive.** The main chat is appended to `<[chat] archive_dir>/YYYY-MM-DD.md` (default `~/.friday/chat-archive`; 0700/0600, redacted,
+  never inside a git work tree). `python -m friday chat-archive setup` prints the `contextos project add` command that makes it searchable; the
+  teammate's prompt says where earlier days are. See [docs/CONTEXTOS.md](docs/CONTEXTOS.md#3-daily-chat-archive-implemented).
+- **Token visibility.** Every agent turn's SDK usage is recorded (`turn_usage`). The web UI shows today's tokens next to "$ today" (and in the rail
+  footer), and the task view a Tokens cell: the context its session holds (amber past 80% of the limit, red past it), its lifetime total and
+  compactions.
+- **Every PR link.** A task with several PRs (one per repo) lists all of them, `repo#number`, in the task view's PR cell and in the reply card's
+  footer ("Pull requests (6):"), which is added after the capped report text so no link is cut off.
 - **Jira done -> task done.** Each Jira poll (`[jira] poll_seconds`) reads every open Jira task's status in one batched `twg jira workitem get` and
   closes the tasks whose ticket is in the Done status *category* (any workflow's done status). A running local agent session is stopped cleanly; a task
   running in Orchid is not cancelled there: the task is settled here and its thread says the Orchid run was left alone. Audited (`task_done`, actor

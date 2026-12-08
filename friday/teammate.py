@@ -29,8 +29,9 @@ from claude_agent_sdk import (
 )
 
 from friday import attach as attach_mod
-from friday import audit, config, layers
+from friday import audit, compaction, config, layers
 from friday import prs
+from friday.chat import archive
 from friday.config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
 from friday.prompts import team_rules
 from friday.safety import devpolicy
@@ -744,6 +745,12 @@ def destination(message: dict) -> tuple[str, str | None, bool] | None:
     return channel, origin.get("thread_ts"), bool(origin.get("dm") or channel.startswith("D"))
 
 
+def _private(message: dict) -> bool:
+    """The owner's own conversation (the web UI or a Slack DM), the one the daily archive keeps; not a channel thread."""
+    where = destination(message)
+    return where is None or where[2]
+
+
 class Teammate:
     def __init__(self, bot: Any) -> None:
         import sys
@@ -785,6 +792,8 @@ class Teammate:
                  "quote": quote, "path": path, "context": context}
         self._pend_save([*known, entry])
         self._queue_entry(entry)
+        if _private(entry):
+            archive.append("owner", text, via=via, attachment=path or "")
 
     def _queue_entry(self, entry: dict, *, recovered: bool = False) -> None:
         self.pending.append({**entry, "at": dt.datetime.fromtimestamp(entry["at"]), "recovered": recovered})
@@ -868,6 +877,8 @@ class Teammate:
     async def send(self, text: str, *, final: bool = True) -> None:
         if final:
             self._save_reply(self.batch, text)
+            if self.batch and _private(self.batch[0]):
+                archive.append("bot", text)
         delivered = await self._deliver(text, self.batch, settle=final)
         if not final:
             return
@@ -989,6 +1000,7 @@ class Teammate:
                 await bot.close_session(sess)
                 failed = True
         new_id = str(uuid.uuid4())
+        sess.ctx_tokens = 0                       # a new session: the old one's size says nothing about it
         await self._connect(session_id=new_id)
         if self.private_session:
             bot.store.kv_set(SESSION_KV, new_id)
@@ -1035,6 +1047,14 @@ class Teammate:
         if sess.client and sess.epoch != bot.account_epoch:
             await self._drop()                    # the Claude login was switched: reconnect on the new one
         mode = await self.ensure_client()
+        compactions_before = sess.cli_compactions
+        # over the chat limit before this turn (the oversized session on its first resume, or a post-turn compaction that was skipped because
+        # messages were waiting): compact first, in this same session (friday/compaction.py). A crashed compaction closed the client: reconnect.
+        if await compaction.maybe_compact(bot, sess, bot.store.kv_get(SESSION_KV) if self.private_session else None,
+                                          probe=mode == "resumed", when="before"):
+            self.last_snap = None                 # the summary does not hold the exact last snapshot: a diff against it would not apply
+        if sess.client is None:
+            mode = await self.ensure_client()
         note = ("(Your earlier conversation could not be restored, so you start fresh: rely on the state block and your memory.)"
                 if mode == "lost" else "")
         self.last_prompt = prompt = self.build_prompt(batch, note, full=mode != "reuse")
@@ -1043,6 +1063,7 @@ class Teammate:
             log.warning("resumed teammate session unusable; retrying fresh")
             await self._drop()
             new_id = str(uuid.uuid4())
+            sess.ctx_tokens = 0
             await self._connect(session_id=new_id)
             bot.store.kv_set(SESSION_KV, new_id)
             self.last_prompt = prompt = self.build_prompt(
@@ -1056,7 +1077,8 @@ class Teammate:
         if self.private_session and out.result and out.result.session_id:
             bot.store.kv_set(SESSION_KV, out.result.session_id)
         # the model has seen this snapshot only if the turn really ran; otherwise the next turn sends the full one again
-        self.last_snap = self.cur_snap if out.result is not None and not out.result.is_error and not bot.is_empty(out) else None
+        self.last_snap = (self.cur_snap if out.result is not None and not out.result.is_error and not bot.is_empty(out)
+                          and sess.cli_compactions == compactions_before else None)   # a mid-turn CLI compaction summarised it away
         if out.result is None and not out.saw_output:
             await self._drop()                    # the CLI died: reconnect on the next message
         return out
@@ -1178,5 +1200,11 @@ class Teammate:
                             await self._drop()       # idle: free the CLI process (resumed on the next message)
                     continue
                 await self.run_turn(self._take_batch())
+                if not self.pending and self.sess.client is not None:
+                    # between turns, the prompt cache still warm: compact now so the next message starts small. With messages waiting, the
+                    # next turn's own check does it first.
+                    if await compaction.maybe_compact(bot, self.sess, bot.store.kv_get(SESSION_KV) if self.private_session else None,
+                                                      when="after"):
+                        self.last_snap = None     # the next message carries the full state block again (see attempt)
         finally:
             await bot.close_session(self.sess)

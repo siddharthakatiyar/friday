@@ -169,6 +169,7 @@ def web_state(bot: Any) -> dict:
         "SELECT * FROM tasks WHERE status IN ('done','skipped','discontinued') AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?", (cutoff, SETTLED_MAX)).fetchall()
     return {"tasks": [light_task(bot, r, nset) for r in rows], "needs": needs,
             "bot": {"state": portal.bot_state_label(bot), "paused": bool(bot.paused), "spend_today": round(bot.cost_today, 2),
+                    "tokens_today": st.day_tokens()["total"],
                     "slots_used": len(bot.slots), "slots_total": bot.parallel if bot.parallel < 1000 else None, "teammate": "thinking" if bot.team.turn_active else "idle"}}
 
 
@@ -208,7 +209,17 @@ def task_detail(bot: Any, row: Any) -> dict:
             "percent": view["percent"], "note": view["note"], "why_waiting": view["why_waiting"], "spent": view["spent"], "cost": view["cost"],
             "summary": trace.redact(view["summary"]), "steps": view["steps"], "handed_off": view["handed_off"],
             "actions": actions_for(row, view["running"], bool(urls), view["handed_off"]), "events": clean_events(ev), "messages": msgs,
-            "session": bool(row["session_id"])}
+            "session": bool(row["session_id"]), "tokens": task_tokens(bot, tid)}
+
+
+def task_tokens(bot: Any, tid: str) -> dict:
+    """The task's token record for the header: the context its session holds now (the running client's latest model call when it is running,
+    else the last recorded), every token its turns used, and the compaction limit (friday/compaction.py)."""
+    rec = bot.store.task_tokens(tid)
+    sess = bot.slots.get(tid)
+    live = int(getattr(sess, "ctx_tokens", 0) or 0) if sess is not None else 0
+    return {"context": live or rec["context"], "total": rec["total"], "turns": rec["turns"], "compactions": rec["compactions"],
+            "limit": int(config.TASK_COMPACT_TOKENS)}
 
 
 # ───────────── the streaming response ─────────────

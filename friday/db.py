@@ -88,6 +88,21 @@ CREATE TABLE IF NOT EXISTS api_calls (
     error TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS api_calls_ts ON api_calls(ts);
+CREATE TABLE IF NOT EXISTS turn_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'turn',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    context_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS turn_usage_ts ON turn_usage(ts);
+CREATE INDEX IF NOT EXISTS turn_usage_task ON turn_usage(task_id, id);
 CREATE TABLE IF NOT EXISTS msg_map (
     message_id INTEGER PRIMARY KEY,
     task_id TEXT NOT NULL,
@@ -637,6 +652,49 @@ class Store:
     def api_usage_today(self, day: dt.date | None = None) -> list[dict]:
         d = day or dt.date.today()
         return self.api_usage(d.isoformat(), (d + dt.timedelta(days=1)).isoformat())
+
+    # ── agent session turns: one row per finished SDK turn (or compaction), with the usage the CLI reported ──
+    def record_turn_usage(self, *, task_id: str, session_id: str | None = None, kind: str = "turn", input_tokens: int = 0,
+                          output_tokens: int = 0, cache_write_tokens: int = 0, cache_read_tokens: int = 0, context_tokens: int = 0,
+                          cost_usd: float = 0.0, now: dt.datetime | None = None) -> None:
+        """`input_tokens` is the uncached input; cache writes and reads are separate (as in api_calls). `context_tokens` is the size of the
+        session's context at its latest model call (what the next call re-reads), 0 when unknown."""
+        self.db.execute(
+            "INSERT INTO turn_usage(ts, task_id, session_id, kind, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, "
+            "context_tokens, cost_usd) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (now_str(now), task_id, session_id or "", kind, int(input_tokens), int(output_tokens), int(cache_write_tokens),
+             int(cache_read_tokens), int(context_tokens), float(cost_usd)))
+
+    def day_tokens(self, day: dt.date | None = None) -> dict[str, int]:
+        """Every token booked on `day` (agent session turns + direct API calls): {total, input, output, cache_write, cache_read}."""
+        d = day or dt.date.today()
+        lo, hi = d.isoformat(), (d + dt.timedelta(days=1)).isoformat()
+        out = {"input": 0, "output": 0, "cache_write": 0, "cache_read": 0}
+        for table in ("turn_usage", "api_calls"):
+            try:
+                r = self.db.execute(f"SELECT SUM(input_tokens) i, SUM(output_tokens) o, SUM(cache_write_tokens) w, SUM(cache_read_tokens) r "
+                                    f"FROM {table} WHERE ts >= ? AND ts < ?", (lo, hi)).fetchone()
+            except sqlite3.OperationalError:          # a database from before the table, opened read-only
+                continue
+            out["input"] += int(r["i"] or 0)
+            out["output"] += int(r["o"] or 0)
+            out["cache_write"] += int(r["w"] or 0)
+            out["cache_read"] += int(r["r"] or 0)
+        out["total"] = sum(out.values())
+        return out
+
+    def task_tokens(self, task_id: str) -> dict[str, int]:
+        """A task's token record: {total, turns, compactions, context}. `context` is the latest known context size of its session (0 unknown):
+        the newest row's, or what a compaction left."""
+        try:
+            r = self.db.execute(
+                "SELECT SUM(input_tokens + output_tokens + cache_write_tokens + cache_read_tokens) total, "
+                "SUM(kind = 'turn') turns, SUM(kind = 'compact') compactions FROM turn_usage WHERE task_id = ?", (task_id,)).fetchone()
+            last = self.db.execute("SELECT context_tokens FROM turn_usage WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+        except sqlite3.OperationalError:
+            return {"total": 0, "turns": 0, "compactions": 0, "context": 0}
+        return {"total": int(r["total"] or 0), "turns": int(r["turns"] or 0), "compactions": int(r["compactions"] or 0),
+                "context": int(last["context_tokens"]) if last else 0}
 
     # ── one-time legacy import ──
     def import_state_json(self, path: Path | str) -> int:

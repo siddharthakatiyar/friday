@@ -54,3 +54,37 @@ contextos remember --project <repo path> --category lesson --proposed --author f
 * **Best effort.** A missing binary, a timeout, a non-zero exit (ContextOS prints `{"error": ...}`) or output that is not a result is logged and told to the
   task's thread **at most once per task** (*I couldn't propose a lesson to ContextOS (reason). The local notes are unaffected*). A success posts nothing; an
   `existing` / duplicate disposition is logged as already known and is not an error. Nothing is retried and nothing blocks the turn.
+
+## 3. Daily chat archive (implemented)
+
+```toml
+[chat]
+archive = true                          # default true
+archive_dir = "~/.friday/chat-archive"  # default; absolute or ~, outside this checkout and outside any git work tree
+```
+
+The main chat (the owner's messages and F.R.I.D.A.Y.'s replies in the web UI or a Slack DM; no tool calls, no state blocks, no channel threads) is
+appended to one Markdown file per day, `<archive_dir>/YYYY-MM-DD.md` (`friday/chat/archive.py`). The main-chat Claude session is compacted above
+`[sessions] chat_compact_tokens` (128k by default), so the archive is where earlier days live on in full.
+
+* **Private.** The directory is created 0700 and each file 0600 (re-applied on every write). Every message goes through the outbound redaction
+  (`claudetrace.redact`) before it is written. A directory inside the F.R.I.D.A.Y. checkout or inside any git work tree is refused (`friday.toml` is
+  rejected at load for the checkout case; at write time nothing is written and one warning is logged).
+* **Searchable with ContextOS.** F.R.I.D.A.Y. never registers anything with ContextOS itself. Run
+
+  ```
+  python -m friday chat-archive setup
+  ```
+
+  which creates the directory, shows how many days it holds and prints the one command to run yourself:
+
+  ```
+  contextos project add ~/.friday/chat-archive --name friday-chat-archive --no-integrations
+  ```
+
+  `--no-integrations` keeps ContextOS from writing AGENTS.md / CLAUDE.md or MCP config into the archive. Add `--group <name>` to put it in the group
+  of your code repositories so one `get_context` call searches both. ContextOS registers plain (non-git) directories. To make the newest days
+  searchable at once, `contextos reindex --project friday-chat-archive`.
+* **The teammate knows.** Its system prompt carries one static line naming the directory and the `friday-chat-archive` project (no date, so the
+  prompt prefix stays byte-identical turn to turn): for something from an earlier day it uses ContextOS `get_context` or reads the day's file.
+* **Best effort.** A failed write is logged and the chat goes on.
