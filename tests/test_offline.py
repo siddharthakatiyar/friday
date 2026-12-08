@@ -1828,6 +1828,20 @@ def test_turn_cost_is_delta_of_cumulative_total():
 
 # ───────────────────────── the conversational teammate ─────────────────────────
 
+async def sent_text(prompt, uuids=None):
+    """What a fake client's query() was given: the plain string, or the text of the one user-message dict the executor streams when it
+    sends a uuid (the real SDK takes an AsyncIterable of dicts). The uuids are appended to `uuids` when a list is passed."""
+    if isinstance(prompt, str):
+        return prompt
+    text = ""
+    async for msg in prompt:
+        text = msg["message"]["content"]
+        if uuids is not None:
+            uuids.append(msg.get("uuid"))
+        assert msg.get("origin") == {"kind": "human"}
+    return text
+
+
 from friday import teammate  # noqa: E402
 from claude_agent_sdk import AssistantMessage, TextBlock, ToolUseBlock  # noqa: E402
 
@@ -1841,6 +1855,7 @@ class FakeClient:
 
     def __init__(self, options):
         self.options, self.prompts, self.connected = options, [], False
+        self.uuids: list = []
         FakeClient.instances.append(self)
 
     async def connect(self):
@@ -1849,7 +1864,7 @@ class FakeClient:
         self.connected = True
 
     async def query(self, prompt):
-        self.prompts.append(prompt)
+        self.prompts.append(await sent_text(prompt, self.uuids))
 
     async def receive_response(self):
         if FakeClient.delay:
@@ -2915,12 +2930,14 @@ class QueueClient:
         self.options, self.prompts, self.connected = options, [], True
         self.q: asyncio.Queue = asyncio.Queue()
         self.on_query = None
+        self.uuids: list = []                 # the uuid each prompt/steer was sent with (parallel to `prompts`)
         QueueClient.instances.append(self)
 
     async def connect(self):
         pass
 
     async def query(self, prompt):
+        prompt = await sent_text(prompt, self.uuids)
         self.prompts.append(prompt)
         for m in (self.on_query(prompt, len(self.prompts)) if self.on_query else []):
             self.q.put_nowait(m)
@@ -5570,6 +5587,162 @@ async def test_steer_never_read_is_queued_and_idle_task_is_queued():
             botmod.STEER_FOLLOW_WAIT = old
 
 
+# ── matching our own result by prompt uuid (the CLI injects turns; `origin` cannot tell whose answer a result is) ──
+def uuid_result(text, uuids=None, uuid=None, origin=None, is_error=False, num=2):
+    return ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=is_error, num_turns=num, session_id="s",
+                         total_cost_usd=0.1, result=text, origin=origin, user_message_uuid=uuid, user_message_uuids=uuids)
+
+
+async def _uuid_turn(d):
+    b = new_bot(Path(d))
+    sess = b.make_session("T-1")
+    sess.client = QueueClient(object())
+    run = asyncio.ensure_future(b.run_prompt(sess, "go"))
+    await asyncio.sleep(0.01)
+    return b, sess, run
+
+
+@test
+async def test_prompts_are_sent_with_a_uuid_and_human_origin():
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run = await _uuid_turn(d)
+        u = sess.client.uuids[0]
+        assert u and sess.client.prompts == ["go"] and sess.turn_uuids == {u}
+        sess.client.q.put_nowait(uuid_result("ok", [u]))
+        assert (await asyncio.wait_for(run, 2)).text == "ok"
+        # every prompt gets its own uuid (the CLI may skip one it has already seen)
+        sess.client.on_query = lambda p, n: [uuid_result("again", [sess.client.uuids[-1]])]
+        await b.run_prompt(sess, "next")
+        assert len(set(sess.client.uuids)) == 2
+
+
+@test
+async def test_result_of_injected_turn_that_answered_our_prompt_ends_the_turn():
+    """The prompt arrived while an injected (task-notification) turn was running and was answered inside it: that result carries the
+    injected origin AND our uuid. Skipping it (origin heuristic) would wait for a result that never comes."""
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run = await _uuid_turn(d)
+        u = sess.client.uuids[0]
+        merged = uuid_result("answered inside the injected turn", uuids=["notif-1", u], uuid=u, origin={"kind": "task-notification"})
+        sess.client.q.put_nowait(AssistantMessage([TextBlock("answered inside the injected turn")], "m"))
+        sess.client.q.put_nowait(merged)
+        out = await asyncio.wait_for(run, 2)
+        assert out.result is merged and out.text == "answered inside the injected turn" and sess.injected_seen == 0
+
+
+@test
+async def test_injected_result_without_our_uuid_is_skipped():
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run = await _uuid_turn(d)
+        u, q = sess.client.uuids[0], sess.client.q
+        q.put_nowait(AssistantMessage([TextBlock("No response requested.")], "m"))
+        q.put_nowait(uuid_result("No response requested.", uuids=["notif-9"], uuid="notif-9", origin={"kind": "task-notification"}))
+        # even one that claims a human origin is not ours when the CLI names other messages
+        q.put_nowait(uuid_result("stale", uuids=["old-1"], uuid="old-1", origin={"kind": "human"}))
+        await asyncio.sleep(0.05)
+        assert not run.done() and sess.injected_seen == 2
+        own = uuid_result("The real answer.", uuids=[u], uuid=u)
+        q.put_nowait(AssistantMessage([TextBlock("The real answer.")], "m")); q.put_nowait(own)
+        out = await asyncio.wait_for(run, 2)
+        assert out.result is own and out.text == "The real answer."
+    # an injected turn that ERRORED still ends the turn (skipping one hung a task for 14 hours), uuid or not
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run = await _uuid_turn(d)
+        bad = uuid_result("getaddrinfo ENOTFOUND api.anthropic.com", uuids=["notif-3"], origin={"kind": "task-notification"}, is_error=True)
+        sess.client.q.put_nowait(bad)
+        assert (await asyncio.wait_for(run, 2)).result is bad
+
+
+@test
+async def test_steer_is_matched_by_its_uuid():
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run, SystemMessage, UserMessage = await _steer_setup(d)
+        assert await b.queue_chat("T-1", "also truncate") == "steered"
+        u0, u1 = sess.client.uuids
+        assert sess.turn_uuids == {u0, u1} and list(sess.steer_uuids) == [u1]
+        q = sess.client.q
+        # the first result took only the prompt in: the steer is unanswered, so the step is not over
+        first = uuid_result("first", uuids=[u0], uuid=u0); q.put_nowait(AssistantMessage([TextBlock("first")], "m")); q.put_nowait(first)
+        await asyncio.sleep(0.05)
+        assert not run.done() and sess.steers
+        # an injected turn in between is skipped; the follow-up turn that carries the steer's uuid ends the step, with no echo needed
+        q.put_nowait(uuid_result("noise", uuids=["n1"], origin={"kind": "task-notification"}))
+        second = uuid_result("second", uuids=[u1], uuid=u1, origin={"kind": "task-notification"})
+        q.put_nowait(AssistantMessage([TextBlock("second")], "m")); q.put_nowait(second)
+        out = await asyncio.wait_for(run, 2)
+        assert out.result is second and out.text == "second" and not sess.steers and not sess.steer_uuids
+
+
+@test
+async def test_steer_answered_inside_the_same_result_needs_no_follow_up():
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run, SystemMessage, UserMessage = await _steer_setup(d)
+        assert await b.queue_chat("T-1", "also truncate") == "steered"
+        u0, u1 = sess.client.uuids
+        own = uuid_result("both done", uuids=[u0, u1], uuid=u1)          # the turn took the steer in without echoing it first
+        sess.client.q.put_nowait(own)
+        out = await asyncio.wait_for(run, 2)
+        assert out.result is own and not sess.steers
+
+
+@test
+async def test_steer_echo_with_its_uuid_clears_it():
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run, SystemMessage, UserMessage = await _steer_setup(d)
+        assert await b.queue_chat("T-1", "also truncate") == "steered"
+        u0, u1 = sess.client.uuids
+        sess.client.q.put_nowait(UserMessage(content="(echo with the text mangled)", uuid=u1))
+        await asyncio.sleep(0.05)
+        assert not sess.steers and not sess.steer_uuids
+        own = uuid_result("done", uuids=[u0, u1]); sess.client.q.put_nowait(own)
+        assert (await asyncio.wait_for(run, 2)).result is own
+
+
+@test
+async def test_a_steer_uuid_is_registered_before_the_write():
+    # a result naming the steer can arrive while executor.send is still awaiting: the steer must already be known by uuid
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run, SystemMessage, UserMessage = await _steer_setup(d)
+        seen: dict = {}
+        real = b.executor.send
+
+        async def spy(client, text, uuid=None):
+            if text.endswith("also truncate"):
+                seen["registered"] = uuid in sess.steer_uuids and uuid in sess.turn_uuids
+            return await real(client, text, uuid=uuid)
+
+        b.executor.send = spy
+        assert await b.queue_chat("T-1", "also truncate") == "steered"
+        assert seen == {"registered": True}
+        u0, u1 = sess.client.uuids
+        own = uuid_result("done", uuids=[u0, u1]); sess.client.q.put_nowait(own)
+        assert (await asyncio.wait_for(run, 2)).result is own and not sess.steers
+
+
+@test
+async def test_falls_back_to_origin_when_the_cli_reports_no_uuids():
+    """An older CLI (no user_message_uuid(s)): the origin heuristic decides, as before."""
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run = await _uuid_turn(d)
+        q = sess.client.q
+        q.put_nowait(uuid_result("No response requested.", origin={"kind": "task-notification"}))
+        q.put_nowait(uuid_result("interrupted turn", uuids=[], origin={"kind": "peer"}))      # empty list = no information either
+        await asyncio.sleep(0.05)
+        assert not run.done() and sess.injected_seen == 2
+        own = uuid_result("The real answer.", origin=None); q.put_nowait(own)
+        out = await asyncio.wait_for(run, 2)
+        assert out.result is own and out.text == "The real answer."
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run = await _uuid_turn(d)
+        own = uuid_result("human", origin={"kind": "human"}); sess.client.q.put_nowait(own)
+        assert (await asyncio.wait_for(run, 2)).result is own
+        # a full 64-uuid list that does not name us may have cut our uuid off: the origin decides
+        full = [f"u{i}" for i in range(botmod.MAX_RESULT_UUIDS)]
+        assert b.is_our_result(sess, uuid_result("x", uuids=full, origin=None))
+        assert not b.is_our_result(sess, uuid_result("x", uuids=full, origin={"kind": "task-notification"}))
+        assert not b.is_our_result(sess, uuid_result("x", uuids=full[:-1], origin=None))   # a complete list without ours: not ours
+
+
 # ───────────────────────── fail-closed configuration (each case in its own interpreter) ─────────────────────────
 
 def _py(code: str, env_over: dict, *, drop: tuple = ()) -> "subprocess.CompletedProcess":
@@ -5921,7 +6094,7 @@ async def test_fake_executor_runs_a_task_and_pins_provider_and_model():
             sess.epoch = bot.account_epoch
             return sess.client
 
-        async def send(self, run, prompt):
+        async def send(self, run, prompt, uuid=None):
             await run.query(prompt)
 
         def events(self, run):
@@ -14562,7 +14735,7 @@ class _ScriptClient:
         self.answer, self.ctx_total, self.prompts, self.connected = answer, ctx_total, [], True
 
     async def query(self, prompt):
-        self.prompts.append(prompt)
+        self.prompts.append(await sent_text(prompt))
 
     async def receive_messages(self):
         for m in self.answer:

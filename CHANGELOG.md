@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A turn's own result is matched by prompt uuid, not by `origin`. Every prompt, mid-turn steer and `/compact` is sent as a user-message dict with a uuid and `origin: human`, and a result is ours when `user_message_uuid(s)` carries one of them. The Claude CLI warns that a prompt sent during an injected turn (task notification, ...) can be answered inside it, so that result carries the injected origin; the old origin check ignored it and kept waiting for a result that never came. A result for other uuids is still skipped, an injected result that errored still ends the turn, and a steer is cleared by its uuid (echo or result) instead of its text. Only a CLI that reports no uuids (older CLI, empty or a full 64-entry list without ours) falls back to the origin check; the log says which path decided. T3 and Orchid ignore the uuid and keep using the origin.
 - Orchid: a task that failed and was then retried in Orchid itself (`orchidctl retry`) is followed again. With no active task, F.R.I.D.A.Y. still polls Orchid's event log once a minute, and a later live state reopens a task it had recorded as failed. DONE and CANCELLED tasks are never reopened.
 - Files other than images (a PDF in a Slack DM, a Telegram document) are no longer silently dropped. `SlackChat.feed_message` passes them on as a `document`
   (every file of a multi-file message, each as its own update in the same thread); `Bot.on_document` downloads each into the inbox (cap 25 MB, `FRIDAY_MAX_DOC_MB`)

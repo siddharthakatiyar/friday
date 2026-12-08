@@ -33,8 +33,9 @@ class Executor(Protocol):
                      fork: bool = False) -> Any:
         """Reconnect an existing session. Stores the run handle on `sess.client`."""
 
-    async def send(self, run: Any, prompt: str) -> None:
-        """Hand one prompt (or a mid-turn steer) to a connected run."""
+    async def send(self, run: Any, prompt: str, uuid: str | None = None) -> None:
+        """Hand one prompt (or a mid-turn steer) to a connected run. `uuid` identifies the message: an executor whose results report the
+        uuids of the messages they answered (Claude CLI: ResultMessage.user_message_uuids) sends it along; others may ignore it."""
 
     def events(self, run: Any) -> AsyncIterator[Any]:
         """Stream of harness messages for a connected run. The bot interprets them."""

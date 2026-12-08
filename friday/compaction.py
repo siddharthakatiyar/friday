@@ -162,7 +162,8 @@ async def compact(bot: Any, sess: Any, sid: str | None, before: int, limit: int,
     sess.busy, sess.compacting = True, True
     t0 = time.monotonic()
     try:
-        await bot.executor.send(sess.client, COMPACT_PROMPT)
+        sess.turn_uuids = set()
+        await bot.send_prompt(sess, COMPACT_PROMPT)
         async with asyncio.timeout(COMPACT_TIMEOUT):
             async for m in bot.executor.events(sess.client):
                 if isinstance(m, SystemMessage) and m.subtype == "compact_boundary":
@@ -174,6 +175,8 @@ async def compact(bot: Any, sess: Any, sid: str | None, before: int, limit: int,
                     continue
                 r = bot.executor.usage(m)
                 if r is not None:
+                    if not bot.is_our_result(sess, r) and not r.is_error:
+                        continue                  # a turn the CLI injected, not the /compact (an errored one ends it, as in run_prompt)
                     result = r
                     break
     except Exception as e:  # noqa: BLE001  (TimeoutError included)
