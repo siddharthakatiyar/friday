@@ -94,10 +94,10 @@ def append(role: str, text: str, *, via: str = "", attachment: str = "", when: d
         now = when or dt.datetime.now()
         _ensure_dir(root)
         f = day_file(now.date(), root)
-        fresh = not f.exists()
         fd = os.open(f, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
             os.fchmod(fd, 0o600)
+            fresh = os.fstat(fd).st_size == 0          # decided on the open file: no gap between an exists() check and the create
             chunk = (f"# F.R.I.D.A.Y. chat · {now:%A %d %B %Y}\n\n" if fresh else "") + render(role, text, now, via, attachment)
             os.write(fd, chunk.encode("utf-8"))
         finally:

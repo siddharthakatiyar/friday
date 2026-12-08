@@ -2,6 +2,7 @@
  * record (the context its session holds now against the compaction limit, and every token its turns used). */
 import { tokens } from "./format";
 import { Icon } from "./icons";
+import { safeUrl } from "./markdown";
 import type { PrHeader, TaskTokens } from "./types";
 
 export const prNum = (u: string): string => /\/pull\/(\d+)/.exec(u)?.[1] ?? "";
@@ -16,14 +17,14 @@ export function PrCell({ pr, prs }: { pr: PrHeader; prs: string[] }) {
     <>
       <div className="v prl">
         <Icon name="pr" size={14} />
-        <a href={pr.url} target="_blank" rel="noopener noreferrer">{prLabel(pr.url)}</a>
+        <a href={safeUrl(pr.url) ?? undefined} target="_blank" rel="noopener noreferrer">{prLabel(pr.url)}</a>
         <span className="tag">{pr.state}</span>
         <span className={ci[0]}>● {ci[1]}</span>
       </div>
       <div className="sub" title={pr.failing.join(", ")}>Review: {pr.review}{pr.failing.length ? ` · ${pr.failing.slice(0, 2).join(", ")}` : ""}</div>
       {all.length > 1 && (
         <ul className="prlist" aria-label={`All ${all.length} pull requests`}>
-          {all.map((u) => <li key={u}><a href={u} target="_blank" rel="noopener noreferrer" title={u}>{prLabel(u)}</a></li>)}
+          {all.map((u) => <li key={u}><a href={safeUrl(u) ?? undefined} target="_blank" rel="noopener noreferrer" title={u}>{prLabel(u)}</a></li>)}
         </ul>
       )}
     </>

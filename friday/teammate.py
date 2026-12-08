@@ -1200,7 +1200,7 @@ class Teammate:
                             await self._drop()       # idle: free the CLI process (resumed on the next message)
                     continue
                 await self.run_turn(self._take_batch())
-                if not self.pending and self.sess.client is not None:
+                if not self.pending and self.sess.client is not None and not self.reset_requested and not bot.stop_event.is_set():
                     # between turns, the prompt cache still warm: compact now so the next message starts small. With messages waiting, the
                     # next turn's own check does it first.
                     if await compaction.maybe_compact(bot, self.sess, bot.store.kv_get(SESSION_KV) if self.private_session else None,

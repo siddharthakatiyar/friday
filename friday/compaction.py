@@ -86,8 +86,9 @@ def known_context(bot: Any, sess: Any, sid: str | None) -> int:
 
 
 def remember(bot: Any, sid: str | None, tokens: int) -> None:
-    if sid and tokens:
-        bot.store.kv_set(ctx_key(sid), str(int(tokens)))
+    """Record the session's size. 0 (unknown) clears the key: a stale pre-compaction size must not trigger a second compaction after a restart."""
+    if sid:
+        bot.store.kv_set(ctx_key(sid), str(int(tokens)) if tokens else None)
 
 
 async def probe_context(sess: Any) -> int:
@@ -107,19 +108,26 @@ async def probe_context(sess: Any) -> int:
         return 0
 
 
-def _over(bot: Any, sid: str | None, before: int, limit: int) -> bool:
+def _hold_until(bot: Any, sess: Any, sid: str | None) -> int:
+    """The context size below which a compaction is not retried (0 = no hold). Kept in kv by session id and on the session object: a session
+    without a stored id (the non-private teammate sessions) still backs off for as long as the object lives."""
+    raw = bot.store.kv_get(f"compact_hold:{sid}") if sid else None
+    kv = int(raw) if raw and raw.isdigit() else 0
+    return max(kv, int(getattr(sess, "compact_hold", 0) or 0))
+
+
+def _over(bot: Any, sess: Any, sid: str | None, before: int, limit: int) -> bool:
     if limit <= 0 or before <= limit:
         return False
-    hold = bot.store.kv_get(f"compact_hold:{sid}") if sid else None
     # the last attempt failed or left it over the limit: wait until it has grown by a quarter of the limit
-    return not (hold and hold.isdigit() and before < int(hold))
+    return not before < _hold_until(bot, sess, sid)
 
 
 def due(bot: Any, sess: Any, sid: str | None) -> bool:
     """True when the session's known context is over its limit (no probing, no I/O beyond the store)."""
     if not supported(bot) or getattr(sess, "client", None) is None or getattr(sess, "stop_requested", False):
         return False
-    return _over(bot, sid, known_context(bot, sess, sid), limit_for(sess.tid))
+    return _over(bot, sess, sid, known_context(bot, sess, sid), limit_for(sess.tid))
 
 
 async def maybe_compact(bot: Any, sess: Any, sid: str | None, *, probe: bool = False, when: str = "after") -> bool:
@@ -134,8 +142,9 @@ async def maybe_compact(bot: Any, sess: Any, sid: str | None, *, probe: bool = F
         before = known_context(bot, sess, sid)
         if not before and probe:
             before = await probe_context(sess)
-            remember(bot, sid, before)
-        if not _over(bot, sid, before, limit):
+            if before:
+                remember(bot, sid, before)
+        if not _over(bot, sess, sid, before, limit):
             return False
         return await compact(bot, sess, sid, before, limit, when)
     except Exception as e:  # noqa: BLE001
@@ -170,7 +179,7 @@ async def compact(bot: Any, sess: Any, sid: str | None, before: int, limit: int,
     except Exception as e:  # noqa: BLE001  (TimeoutError included)
         log.warning("compaction of %s failed: %s", tid, type(e).__name__)
         _event(bot, tid, f"compaction failed ({type(e).__name__}); the session was closed and resumes on the next turn")
-        _hold(bot, sid, before, limit)
+        _hold(bot, sess, sid, before, limit)
         await bot.close_session(sess)
         return False
     finally:
@@ -185,7 +194,7 @@ async def compact(bot: Any, sess: Any, sid: str | None, before: int, limit: int,
         why = (result.result or result.subtype) if result is not None else "the Claude process ended"
         log.warning("compaction of %s did not happen: %s", tid, str(why)[:200])
         _event(bot, tid, f"compaction did not happen ({str(why)[:160]})")
-        _hold(bot, sid, before, limit)
+        _hold(bot, sess, sid, before, limit)
         if result is None:
             await bot.close_session(sess)    # the stream ended: the next turn reconnects
         else:
@@ -196,10 +205,11 @@ async def compact(bot: Any, sess: Any, sid: str | None, before: int, limit: int,
     after = int(meta.get("post_tokens") or 0) or await probe_context(sess)
     sess.ctx_tokens = after
     remember(bot, sid, after)
-    if sid:
-        if after and after > limit:
-            _hold(bot, sid, after, limit)      # the floor itself is over the limit (huge system prompt / memory): do not compact every turn
-        else:
+    if after and after > limit:
+        _hold(bot, sess, sid, after, limit)          # the floor itself is over the limit (huge system prompt / memory): do not compact every turn
+    else:
+        sess.compact_hold = 0
+        if sid:
             bot.store.kv_set(f"compact_hold:{sid}", None)
     bot.store.record_turn_usage(task_id=tid, session_id=sid, kind="compact", context_tokens=after, cost_usd=cost, **usage_parts(result.usage))
     text = f"compacted: {fmt_tokens(pre)} → {fmt_tokens(after) if after else '?'}"
@@ -216,6 +226,8 @@ def _event(bot: Any, tid: str, text: str, kind: str = "note") -> None:
         bot.store.add_event(tid, kind, text)
 
 
-def _hold(bot: Any, sid: str | None, tokens: int, limit: int) -> None:
+def _hold(bot: Any, sess: Any, sid: str | None, tokens: int, limit: int) -> None:
+    until = int(tokens) + max(1, limit // 4)
+    sess.compact_hold = until
     if sid:
-        bot.store.kv_set(f"compact_hold:{sid}", str(int(tokens) + max(1, limit // 4)))
+        bot.store.kv_set(f"compact_hold:{sid}", str(until))

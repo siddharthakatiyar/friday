@@ -14866,6 +14866,96 @@ async def test_main_chat_turns_are_archived_without_tool_noise_and_channel_threa
             assert "list_tasks" not in text and "workbot_state" not in text and "thread question" not in text
 
 
+@test
+async def test_stop_or_close_during_the_pre_turn_compaction_never_runs_the_turn():
+    """Review fix: a /compact before a queued turn can take minutes; a /stop or Mark done meanwhile must not be followed by a reconnect and the prompt."""
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-9", "adhoc", "x", status="review")
+        b.store.update("T-9", session_id="s9", started_at="2026-11-04 09:00:00")
+        connects = []
+
+        async def fake_connect(sess, **kw):
+            connects.append(kw)
+            sess.client = object()
+        b._connect = fake_connect  # type: ignore[assignment]
+        ran = []
+
+        async def fake_run_prompt(sess, prompt):
+            ran.append(prompt)
+            return botmod.Outcome(result("s9"), "ok\nWORKBOT: state=review", True)
+        b.run_prompt = fake_run_prompt  # type: ignore[assignment]
+        # the compaction crashed and closed the client; the owner had stopped the task meanwhile: no reconnect
+        s = b.make_session("T-9")
+        s.stop_requested = True
+        await b.compact_before_turn(s, "s9")
+        assert s.client is None and connects == []
+        s.stop_requested = False
+        b.store.set_status("T-9", "done")
+        await b.compact_before_turn(s, "s9")
+        assert s.client is None and connects == []
+        b.store.set_status("T-9", "review")
+        await b.compact_before_turn(s, "s9")                      # not stopped, not closed: resumes plainly as before
+        assert connects == [{"resume": "s9"}]
+        # _execute: stopped while the session was being set up -> the prompt never runs, the task is left interrupted
+        for stopped, closed in ((True, False), (False, True)):
+            ran.clear()
+            b.store.set_status("T-9", "review")
+            turn = b.enqueue_turn("T-9", "chat", "hello", 0)
+            b.turns.remove(turn)
+            sess = b.make_session("T-9")
+
+            async def ensure(sess_, task, _s=stopped, _c=closed):
+                if _s:
+                    sess_.stop_requested = True
+                if _c:
+                    b.store.set_status("T-9", "done")
+                sess_.client = object()
+                return "resumed"
+            b.ensure_session = ensure  # type: ignore[assignment]
+            await b.execute(sess, turn)
+            assert ran == [], (stopped, closed)
+            st = b.store.get("T-9")["status"]
+            assert st == ("done" if closed else "review"), st      # a closed status is kept; a stopped chat turn restores the previous one
+
+
+@test
+async def test_compaction_unknown_size_clears_the_key_and_sessionless_hold_sticks():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-8", "adhoc", "x", status="review")
+        b.store.update("T-8", session_id="s8")
+        # a compaction whose post size is unknown: the stale pre-compaction size must not survive to trigger another one after a restart
+        b.store.kv_set("ctx:s8", "300000")
+        s = b.make_session("T-8")
+        s.client, s.ctx_tokens = _ScriptClient([_boundary(300_000, None), own_result(sid="s8", cost=0.1, text="")], ctx_total=0), 300_000
+        assert await _compaction.maybe_compact(b, s, "s8", when="after")
+        assert b.store.kv_get("ctx:s8") is None and s.ctx_tokens == 0
+        # a session with no stored id (non-private teammate): a failing /compact still backs off, held on the session object
+        t = b.make_session("TEAM")
+        t.client, t.ctx_tokens = _ScriptClient([own_result(sid="x", cost=0.1, text="Not enough messages to compact.")]), 150_000
+        assert not await _compaction.maybe_compact(b, t, None, when="after")
+        assert t.compact_hold == 150_000 + 32_000 and len(t.client.prompts) == 1
+        assert not _compaction.due(b, t, None) and not await _compaction.maybe_compact(b, t, None, when="after") and len(t.client.prompts) == 1
+        t.ctx_tokens = 182_001
+        assert _compaction.due(b, t, None)
+
+
+@test
+async def test_chat_archive_day_header_follows_the_file_not_a_prior_exists_check():
+    with tempfile.TemporaryDirectory() as d:
+        with _cfg(CHAT_ARCHIVE_DIR=Path(d) / "arch"):
+            when = dt.datetime(2026, 12, 8, 9, 0)
+            f = _archive.append("user", "one", when=when)
+            assert f is not None
+            _archive.append("user", "two", when=when)
+            txt = f.read_text()
+            assert txt.count("# F.R.I.D.A.Y. chat") == 1 and "one" in txt and "two" in txt
+            f.write_text("")                                     # an existing but empty file still gets its header
+            _archive.append("user", "three", when=when)
+            assert f.read_text().startswith("# F.R.I.D.A.Y. chat")
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

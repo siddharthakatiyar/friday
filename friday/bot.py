@@ -297,6 +297,7 @@ class Session:
         self.cost_fresh: bool | None = None          # True: a session this client created; False: resumed; None: unknown (treated as fresh)
         self.ctx_tokens = 0                          # context size of this client's latest main-thread model call (friday/compaction.py)
         self.compacting = False                      # a /compact turn is running (never a turn the owner sees)
+        self.compact_hold = 0                        # a compaction is not retried below this context size (compaction._hold); a session without a stored id relies on it
         self.cli_compactions = 0                     # times the CLI compacted this client's context by itself, mid-turn (compact_boundary)
         self.run_since = 0.0
         self.run_touch = 0.0
@@ -1132,7 +1133,7 @@ class Bot:
         """A freshly resumed session already over the limit (it was never measured, or the last post-turn compaction could not run): compact it
         before the turn it was resumed for. A compaction that crashed closed the client: resume plainly, the turn runs on the full window."""
         await compaction.maybe_compact(self, sess, sid, probe=True, when="before")
-        if sess.client is None:
+        if sess.client is None and not sess.stop_requested and not self.closed_status(sess.tid):
             await self._connect(sess, resume=sid)
             sess.leaf_used = False
 
@@ -1772,6 +1773,18 @@ class Bot:
             if task and turn.kind != "ship":
                 prompt = self.take_side_notes(tid) + prompt
             mode = await self.ensure_session(sess, task)
+            if sess.stop_requested or self.closed_status(tid):
+                # stopped or closed while the session was being set up (a /compact before the turn can take minutes): never run the prompt.
+                # The status is left as it is (closed_status); a stop leaves what the stop itself recorded.
+                log.info("%s was stopped or closed before its turn started; not running it", tid)
+                if task and not self.closed_status(tid):
+                    self.store.add_event(tid, "note", "stopped before the turn started")
+                    if turn.kind != "chat":
+                        self.store.set_status(tid, "interrupted")
+                        self.store.kv_set(f"interrupted_from:{tid}", "shipping" if turn.kind == "ship" else "working")
+                    elif prev:
+                        self.store.set_status(tid, prev)
+                return
             seed = seed_context(task, self.store.details(tid), self.store.recent_events(tid, 10)) if (
                 task and mode == "seeded") else ""
             out = await self.run_prompt(sess, seed + prompt)
@@ -1789,6 +1802,7 @@ class Bot:
                     self.store.add_event(tid, "note", "resumed session unusable; retried with fresh seeded session")
                 await self.close_session(sess)
                 new_id = str(uuid.uuid4())
+                sess.ctx_tokens = 0                  # a new session: the old one's size says nothing about it
                 await self._connect(sess, session_id=new_id)
                 self._store_session_id(tid, new_id)
                 if task:
