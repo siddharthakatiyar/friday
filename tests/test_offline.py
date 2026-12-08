@@ -5699,6 +5699,27 @@ async def test_steer_echo_with_its_uuid_clears_it():
 
 
 @test
+async def test_a_steer_uuid_is_registered_before_the_write():
+    # a result naming the steer can arrive while executor.send is still awaiting: the steer must already be known by uuid
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run, SystemMessage, UserMessage = await _steer_setup(d)
+        seen: dict = {}
+        real = b.executor.send
+
+        async def spy(client, text, uuid=None):
+            if text.endswith("also truncate"):
+                seen["registered"] = uuid in sess.steer_uuids and uuid in sess.turn_uuids
+            return await real(client, text, uuid=uuid)
+
+        b.executor.send = spy
+        assert await b.queue_chat("T-1", "also truncate") == "steered"
+        assert seen == {"registered": True}
+        u0, u1 = sess.client.uuids
+        own = uuid_result("done", uuids=[u0, u1]); sess.client.q.put_nowait(own)
+        assert (await asyncio.wait_for(run, 2)).result is own and not sess.steers
+
+
+@test
 async def test_falls_back_to_origin_when_the_cli_reports_no_uuids():
     """An older CLI (no user_message_uuid(s)): the origin heuristic decides, as before."""
     with tempfile.TemporaryDirectory() as d:

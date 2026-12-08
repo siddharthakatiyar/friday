@@ -1664,15 +1664,19 @@ class Bot:
             got.add(m.user_message_uuid)
         return got
 
-    async def send_prompt(self, sess: "Session", text: str) -> str:
-        """Send one prompt or steer with a fresh uuid, remembered in `sess.turn_uuids` BEFORE the write so a result that races it is
-        already recognised. The caller starts a turn by resetting `sess.turn_uuids`. Returns the uuid; on a failed send it is forgotten."""
+    async def send_prompt(self, sess: "Session", text: str, *, steer: bool = False) -> str:
+        """Send one prompt or steer with a fresh uuid, remembered in `sess.turn_uuids` (and, for a steer, `sess.steer_uuids`) BEFORE the
+        write so a result or echo that races it is already recognised. The caller starts a turn by resetting `sess.turn_uuids`. Returns
+        the uuid; on a failed send it is forgotten."""
         u = uuid.uuid4().hex
         sess.turn_uuids.add(u)
+        if steer:
+            sess.steer_uuids[u] = text
         try:
             await self.executor.send(sess.client, text, uuid=u)
         except BaseException:
             sess.turn_uuids.discard(u)
+            sess.steer_uuids.pop(u, None)
             raise
         return u
 
@@ -3331,9 +3335,7 @@ class Bot:
         msg = STEER_PREFIX + text
         sess.steers.append(msg)          # before the await: run_prompt may see the result while this write is in flight
         try:
-            u = await self.send_prompt(sess, msg)
-            if msg in sess.steers:       # (run_prompt may have settled it already: the result or the echo came back first)
-                sess.steer_uuids[u] = msg
+            await self.send_prompt(sess, msg, steer=True)   # registers the steer's uuid before the write (a racing result names it)
         except Exception as e:
             log.warning("steer %s failed: %s", tid, type(e).__name__)
             if msg in sess.steers:
