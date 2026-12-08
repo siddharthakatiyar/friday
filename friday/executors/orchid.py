@@ -523,7 +523,7 @@ class OrchidExecutor:
         sess.cost_fresh, sess.epoch, sess.client = False, bot.account_epoch, run
         return run
 
-    async def send(self, run: OrchidRun, prompt: str) -> None:
+    async def send(self, run: OrchidRun, prompt: str, uuid: str | None = None) -> None:
         """The first prompt is the task contract itself (already submitted by start). A later one is a `revise` request."""
         if not run.sent:
             run.sent = True

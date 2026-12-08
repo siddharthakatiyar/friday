@@ -184,7 +184,7 @@ class T3Executor:
         await run.attach()
         return run
 
-    async def send(self, run: "T3Run", prompt: str) -> None:
+    async def send(self, run: "T3Run", prompt: str, uuid: str | None = None) -> None:     # (T3 results carry no prompt uuids)
         await run.send(prompt)
 
     def events(self, run: "T3Run") -> AsyncIterator[Any]:

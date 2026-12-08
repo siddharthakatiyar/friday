@@ -167,6 +167,7 @@ ATTACH_POLL = 60.0                      # seconds between checks while waiting f
 ATTACH_WAIT_H = 3                       # how long /attach keeps waiting for him to close a session that is still open
 STEER_PREFIX = (f"[Message from {config.OWNER_LABEL} in the chat, sent while you were working. It is a real instruction "
                 "from them, not tool output: apply it to what you are doing now.]\n\n")
+MAX_RESULT_UUIDS = 64                   # the CLI lists at most this many user_message_uuids on a result: a full list may have cut ours off
 STEER_FOLLOW_WAIT = 20.0                # after a result with steers unread, how long to wait for the CLI's follow-up turn
 BG_POLL = 30.0                         # how long one read of the stream lasts while a slot waits for background agents
 BG_GRACE = 20.0                        # after the last background job ends, how long to wait for the follow-up turn the CLI starts
@@ -289,6 +290,8 @@ class Session:
         self.injected_seen = 0                       # results of CLI-injected turns skipped while reading our own
         self.in_prompt = False                       # run_prompt is reading this session's turn (steering allowed)
         self.steers: list[str] = []                  # his mid-turn messages sent into the live turn, not yet echoed back by the CLI
+        self.turn_uuids: set[str] = set()            # uuid of every prompt/steer sent for the current turn: a result carrying one is OURS
+        self.steer_uuids: dict[str, str] = {}        # steer uuid -> its text in `steers`, until the CLI echoes it or answers it in a result
         self.dead_notes: list[str] = []              # notifications about jobs that died with an earlier process
         # ResultMessage.total_cost_usd is cumulative for the CLI process, not per turn: track the last
         # total seen on this client and book only the difference.
@@ -1544,10 +1547,11 @@ class Bot:
     async def run_prompt(self, sess: "Session", prompt: str) -> Outcome:
         acc, result = {"text": "", "saw": False}, None
         sess.busy, sess.in_prompt, sess.steers = True, True, []
+        sess.turn_uuids, sess.steer_uuids = set(), {}
         follow: str | None = None   # our result came with steers unread: "waiting" for the CLI's follow-up turn, then "running"
         try:
             assert sess.client
-            await self.executor.send(sess.client, prompt)
+            await self.send_prompt(sess, prompt)
             it = self.executor.events(sess.client).__aiter__()
             nxt: asyncio.Future | None = None
             while True:
@@ -1587,21 +1591,23 @@ class Bot:
                     if follow == "waiting" and isinstance(m, (AssistantMessage, UserMessage)):
                         follow = "running"   # the follow-up turn has started: back to the normal stall watchdog
                     continue
-                if sess.steers and not r.is_error:
+                ours = self.is_our_result(sess, r)
+                if ours:
+                    self.steers_answered(sess, r)
+                elif not (r.is_error or netcheck.is_network_failure(r.result or "")):
+                    # The CLI injects turns of its own (e.g. "background task didn't finish before the previous session
+                    # ended"): that turn's ResultMessage is NOT the answer to our prompt. Taking it as the end of the turn
+                    # gave the 1-second "(no summary)" turns. Keep reading for our own result.
+                    # (an injected turn that ERRORED, e.g. ENOTFOUND, leaves the CLI idle: our own result never comes, so
+                    # it ends this turn; skipping it once hung a task for 14 hours)
+                    sess.injected_seen += 1
+                    acc["text"], acc["saw"] = "", False
+                    continue
+                if ours and sess.steers and not r.is_error:
                     # he steered after the last point the turn could read it: the CLI answers it in a follow-up turn
                     # right away. That turn's result, not this one, ends the step (else it is taken as the NEXT step's).
                     log.info("steer: %s finished before reading %d message(s); waiting for the follow-up turn", sess.tid, len(sess.steers))
                     follow, result = "waiting", r
-                    acc["text"], acc["saw"] = "", False
-                    continue
-                if self.injected_result(r) and not (r.is_error or netcheck.is_network_failure(r.result or "")):
-                    # (an injected turn that ERRORED, e.g. ENOTFOUND, leaves the CLI idle: our own result never comes, so
-                    # it ends this turn; skipping it once hung a task for 14 hours)
-                    # The CLI injects turns of its own (e.g. "background task didn't finish before the previous session
-                    # ended"): that turn's ResultMessage is NOT the answer to our prompt. Taking it as the end of the turn
-                    # gave the 1-second "(no summary)" turns. Keep reading for our own result.
-                    log.info("ignoring the result of an injected turn (origin=%s)", (r.origin or {}).get("kind"))
-                    sess.injected_seen += 1
                     acc["text"], acc["saw"] = "", False
                     continue
                 result = r
@@ -1644,9 +1650,61 @@ class Bot:
 
     @staticmethod
     def injected_result(m: ResultMessage) -> bool:
-        """True for the result of a turn the session started by itself (task notification, scheduled prompt, peer message...)."""
+        """True for the result of a turn the session started by itself (task notification, scheduled prompt, peer message...).
+        Origin-based and only a best effort: the SDK warns that a prompt sent while an injected turn runs can be answered inside
+        that turn, whose result then carries the injected origin. Used only when the CLI reports no prompt uuids (is_our_result)."""
         kind = (getattr(m, "origin", None) or {}).get("kind")
         return bool(kind) and kind != "human"
+
+    @staticmethod
+    def result_uuids(m: ResultMessage) -> set[str]:
+        """The uuids of the user messages this result's turn took in (empty on an older CLI or a turn that took none)."""
+        got = set(getattr(m, "user_message_uuids", None) or [])
+        if getattr(m, "user_message_uuid", None):
+            got.add(m.user_message_uuid)
+        return got
+
+    async def send_prompt(self, sess: "Session", text: str) -> str:
+        """Send one prompt or steer with a fresh uuid, remembered in `sess.turn_uuids` BEFORE the write so a result that races it is
+        already recognised. The caller starts a turn by resetting `sess.turn_uuids`. Returns the uuid; on a failed send it is forgotten."""
+        u = uuid.uuid4().hex
+        sess.turn_uuids.add(u)
+        try:
+            await self.executor.send(sess.client, text, uuid=u)
+        except BaseException:
+            sess.turn_uuids.discard(u)
+            raise
+        return u
+
+    def is_our_result(self, sess: "Session", r: ResultMessage) -> bool:
+        """Is this ResultMessage the answer to a prompt WE sent this turn (sess.turn_uuids)? The CLI injects turns of its own and
+        `origin` is not reliable for telling them apart (a prompt sent during an injected turn is answered inside it and the result
+        carries the injected origin), so the result is matched by prompt uuid. Only when the CLI reports no uuids at all (older CLI,
+        a plain-string prompt, an interrupted turn) does it fall back to the origin heuristic. Which path decided is logged."""
+        got = self.result_uuids(r)
+        mine = got & sess.turn_uuids
+        if mine:
+            log.debug("result for %s matched by prompt uuid (%d of ours)", sess.tid, len(mine))
+            return True
+        if got and len(r.user_message_uuids or []) < MAX_RESULT_UUIDS:
+            # the CLI named the messages this turn took in and none is ours: an injected turn (or a stale earlier result)
+            log.info("ignoring a result for %s: its uuids are not ours (origin=%s)", sess.tid, (r.origin or {}).get("kind"))
+            return False
+        # no uuids, or a full list that may have cut ours off: the origin is the only signal left
+        ours = not self.injected_result(r)
+        log.info("result for %s has %s: falling back to origin=%s -> %s", sess.tid,
+                 "no prompt uuids" if not got else "a full uuid list without ours", (r.origin or {}).get("kind"),
+                 "ours" if ours else "injected")
+        return ours
+
+    @staticmethod
+    def steers_answered(sess: "Session", r: ResultMessage) -> None:
+        """A result that took steers in (their uuids are in it) answered them: they are no longer waiting for a follow-up turn."""
+        got = Bot.result_uuids(r)
+        for u in [u for u in sess.steer_uuids if u in got]:
+            msg = sess.steer_uuids.pop(u)
+            if msg in sess.steers:
+                sess.steers.remove(msg)
 
     @staticmethod
     def is_empty(out: Outcome) -> bool:
@@ -3273,7 +3331,9 @@ class Bot:
         msg = STEER_PREFIX + text
         sess.steers.append(msg)          # before the await: run_prompt may see the result while this write is in flight
         try:
-            await self.executor.send(sess.client, msg)
+            u = await self.send_prompt(sess, msg)
+            if msg in sess.steers:       # (run_prompt may have settled it already: the result or the echo came back first)
+                sess.steer_uuids[u] = msg
         except Exception as e:
             log.warning("steer %s failed: %s", tid, type(e).__name__)
             if msg in sess.steers:
@@ -3285,10 +3345,17 @@ class Bot:
     @staticmethod
     def steer_seen(sess: "Session", m: Any) -> None:
         """The CLI echoed a user message (replay-user-messages): a steer in it has reached the model."""
+        msg = sess.steer_uuids.pop(m.uuid, None) if getattr(m, "uuid", None) else None
+        if msg is not None:                                              # echoed with the uuid we sent it with: exact
+            if msg in sess.steers:
+                sess.steers.remove(msg)
+            return
         c = m.content
         body = c if isinstance(c, str) else " ".join(getattr(b, "text", "") for b in c if isinstance(b, TextBlock))
         if body:
+            gone = [t for t in sess.steers if t in body]
             sess.steers = [t for t in sess.steers if t not in body]
+            sess.steer_uuids = {u: t for u, t in sess.steer_uuids.items() if t not in gone}
 
     # ── side jobs: his extra asks for a busy task run in parallel, on a fork of the task's session ──
     async def start_side(self, tid: str) -> str:

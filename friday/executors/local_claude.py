@@ -114,8 +114,17 @@ class LocalClaudeExecutor:
         await sess.client.connect()
         return sess.client
 
-    async def send(self, run: Any, prompt: str) -> None:
-        await run.query(prompt)
+    async def send(self, run: Any, prompt: str, uuid: str | None = None) -> None:
+        """With a uuid the prompt goes as a user-message dict carrying it (`origin` human), so the turn's ResultMessage lists it in
+        user_message_uuid(s) and the bot can tell its own result from a turn the CLI injected. A plain string has no uuid."""
+        if uuid is None:
+            await run.query(prompt)
+            return
+
+        async def one():
+            yield {"type": "user", "message": {"role": "user", "content": prompt}, "parent_tool_use_id": None,
+                   "uuid": uuid, "origin": {"kind": "human"}}
+        await run.query(one())
 
     def events(self, run: Any):
         return run.receive_messages()
