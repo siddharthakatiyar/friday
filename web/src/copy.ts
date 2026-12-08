@@ -1,6 +1,6 @@
 /* Her voice, in one place: the greeting, the one-line summaries, the empty states. First person, present tense, short sentences, counts spoken
  * while small, never cute about anything that costs the owner something. Pure functions so the wording is easy to test and to change. */
-import { spoken, things } from "./presenceState";
+import { cap, spoken, things } from "./presenceState";
 import { isSettled } from "./tasks";
 import type { Task, TaskDetail } from "./types";
 
@@ -27,8 +27,8 @@ export function mastLine(c: Counts, lead?: { id: string; title: string }): strin
   const parts: string[] = [];
   if (c.needs) parts.push(`${things(c.needs)} need${c.needs === 1 ? "s" : ""} you.`);
   if (c.working && lead) parts.push(`I’m on ${lead.id}${lead.title ? `, ${lead.title.replace(/[.\s]+$/, "")}` : ""}${c.working > 1 ? `, and ${spoken(c.working - 1)} more ${c.working - 1 === 1 ? "is" : "are"} moving` : ""}.`);
-  else if (c.working) parts.push(`${c.working === 1 ? "One task is" : `${spoken(c.working)} tasks are`} moving.`);
-  if (c.queued) parts.push(`${spoken(c.queued)[0].toUpperCase()}${spoken(c.queued).slice(1)} ${c.queued === 1 ? "is" : "are"} queued behind ${c.working ? "it" : "me"}.`);
+  else if (c.working) parts.push(`${c.working === 1 ? "One task is" : `${cap(spoken(c.working))} tasks are`} moving.`);
+  if (c.queued) parts.push(`${cap(spoken(c.queued))} ${c.queued === 1 ? "is" : "are"} queued behind ${c.working ? "it" : "me"}.`);
   return parts.length ? parts.join(" ") : "Nothing is waiting on either of us. I checked.";
 }
 
