@@ -1753,7 +1753,8 @@ class Bot:
             await self.finish_turn(sess, turn, task, prev, out)
         except Exception as e:
             log.exception("execute failed for %s", tid)
-            if netcheck.is_network_failure(e) and not sess.stop_requested and await self.requeue_network(sess, turn, None, e):
+            if (netcheck.is_network_failure(e) and not sess.stop_requested and not self.closed_status(tid)
+                    and await self.requeue_network(sess, turn, None, e)):
                 return
             if task:
                 if not self.closed_status(tid):        # closed meanwhile: a crashed turn does not reopen it as an error
@@ -1791,9 +1792,9 @@ class Bot:
         self.store.add_event(tid, "error", f"EMPTY turn x2 ({turn.kind}), not worked on: {d}") if task else None
         status = "error" if turn.kind in ("work", "fix") else (
             "review" if turn.kind == "ship" else (prev if prev not in (None, "working", "shipping", "queued") else "review"))
-        if task:
+        if task and not self.closed_status(tid):            # closed meanwhile: leave status and done_at alone
             self.store.kv_set_json(f"retry:{tid}", {"kind": turn.kind, "prompt": turn.prompt})
-            self.store.set_status(tid, self.closed_status(tid) or status)
+            self.store.set_status(tid, status)
         what = f"\"{short(turn.prompt, 100)}\"" if turn.kind == "chat" and turn.prompt else f"the {turn.kind} request"
         await self.say(tid, f"⚠️ I did NOT get to work on {what}: Claude's session came back empty twice, so nothing was changed "
                             f"({short(d, 220)}). Tap Retry to send it again.",
