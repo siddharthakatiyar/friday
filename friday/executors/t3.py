@@ -472,9 +472,11 @@ class T3Run:
         cost, tid = 0.0, self.sess.tid
         for turn_id in [t for t in self._turn_usage if t not in self._counted]:
             tu = self._turn_usage[turn_id]
-            got = {"input_tokens": _n(tu.get("inputTokens")), "output_tokens": _n(tu.get("outputTokens")),
-                   "cache_read_input_tokens": _n(tu.get("cachedInputTokens")),
-                   "cache_creation_input_tokens": _n(tu.get("cacheCreationTokens"))}
+            # T3's inputTokens is the whole input, cache reads and writes included; store only the uncached
+            # part, as the Anthropic SDK does, so the context size and the cache-hit ratio count each token once.
+            cr, cw = _n(tu.get("cachedInputTokens")), _n(tu.get("cacheCreationTokens"))
+            got = {"input_tokens": max(0, _n(tu.get("inputTokens")) - cr - cw), "output_tokens": _n(tu.get("outputTokens")),
+                   "cache_read_input_tokens": cr, "cache_creation_input_tokens": cw}
             for k, v in got.items():
                 usage[k] += v
             c = tu.get("cost")

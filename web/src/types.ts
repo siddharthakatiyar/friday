@@ -10,14 +10,22 @@ export interface Task {
   percent: number | null; repo: string; branch: string; updated: string; prs: number; rev: number; handed_off: boolean;
 }
 export interface Need { task: string; kind: string; text: string }
-export interface BotInfo { state: string; paused: boolean; spend_today: number; tokens_today?: number; slots_used: number; slots_total: number | null; teammate: string }
+/** Today's direct API call cache-hit row, per provider/model (friday/web/webui.py _api_cache_today). */
+export interface ProviderCache {
+  provider: string; model: string; calls: number; input: number; cache_write: number; cache_read: number; cache_hit: number | null;
+}
+export interface BotInfo {
+  state: string; paused: boolean; spend_today: number; tokens_today?: number;
+  cache_hit_today?: number | null; cache_by_provider?: ProviderCache[];
+  slots_used: number; slots_total: number | null; teammate: string;
+}
 export interface State { tasks: Task[]; needs: Need[]; bot: BotInfo }
 export interface PrHeader { url: string; more: string[]; state: string; ci: string; failing: string[]; review: string }
 export interface TaskEvent { t: number; kind: string; text: string }
 export interface TaskMessage extends ChatMessage { t: number }
 export interface Step { title: string; ts: string; state: string; result: string }
-/** A task's token record (friday/web/webui.py task_tokens): context its session holds now, every token its turns used, the compaction limit. */
-export interface TaskTokens { context: number; total: number; turns: number; compactions: number; limit: number }
+/** A task's token record (friday/web/webui.py task_tokens): context its session holds now, every token its turns used, the compaction limit, and prompt-cache hit ratio. */
+export interface TaskTokens { context: number; total: number; turns: number; compactions: number; limit: number; cache_hit?: number | null }
 export interface TaskDetail {
   id: string; title: string; status: string; running: boolean; source: string; repo: string; branch: string; pr: PrHeader | null; prs: string[];
   percent: number | null; note: string; why_waiting: string | null; spent: string; cost: number; summary: string; steps: Step[];

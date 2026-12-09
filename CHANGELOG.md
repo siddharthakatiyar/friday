@@ -71,6 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Prompt-cache hit ratio.** Computes `cache_read / (input + cache_write + cache_read)` for today overall (`day_tokens` + `web_state`), per task
+  (`task_tokens`), and per provider/model for direct API calls (`api_calls` today). The web UI shows today's ratio in the masthead next to "tokens today",
+  the per-task ratio in the task view's Tokens cell, and an unobtrusive collapsible per-provider/model API cache breakdown under the masthead (and in the
+  tile tooltip).
 - **Session compaction.** The main chat compacts above 128k tokens of context and every task session above 256k (`[sessions] chat_compact_tokens`,
   `task_compact_tokens`; 0 = off), keeping the same session: F.R.I.D.A.Y. sends `/compact` as its own turn between turns, never mid-turn
   (`friday/compaction.py`). Not a turn the owner sees and no status change; a task's timeline gets "compacted: 240k → 30k". A session never measured

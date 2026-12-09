@@ -148,6 +148,12 @@ def now_str(now: dt.datetime | None = None) -> str:
     return (now or dt.datetime.now()).isoformat(sep=" ", timespec="seconds")
 
 
+def _cache_hit(input_tokens: int, cache_write_tokens: int, cache_read_tokens: int) -> float | None:
+    """Prompt-cache hit ratio: cache reads over all input tokens (uncached + cache write + cache read); None when there was no input."""
+    total_in = input_tokens + cache_write_tokens + cache_read_tokens
+    return cache_read_tokens / total_in if total_in else None
+
+
 class Store:
     def __init__(self, path: Path | str, readonly: bool = False, model: str | None = None):
         self.path = str(path)
@@ -619,7 +625,7 @@ class Store:
         q = ("SELECT provider, model, COUNT(*) calls, SUM(ok=0) failed, SUM(input_tokens) input_tokens, "
              "SUM(output_tokens) output_tokens, SUM(cache_write_tokens) cache_write_tokens, "
              "SUM(cache_read_tokens) cache_read_tokens, SUM(cost_usd) cost_usd, AVG(latency_ms) avg_latency_ms "
-             "FROM api_calls WHERE ts >= ? AND ts < ? GROUP BY provider, model ORDER BY calls DESC")
+             "FROM api_calls WHERE ts >= ? AND ts < ? GROUP BY provider, model ORDER BY calls DESC, provider, model")
         try:
             rows = self.db.execute(q, (since or "", until or "9999")).fetchall()
         except sqlite3.OperationalError:       # a database from before this table, opened read-only
@@ -627,8 +633,7 @@ class Store:
         out = []
         for r in rows:
             d = {k: (r[k] or 0) for k in r.keys()}
-            total_in = d["input_tokens"] + d["cache_write_tokens"] + d["cache_read_tokens"]
-            d["cache_hit"] = d["cache_read_tokens"] / total_in if total_in else None
+            d["cache_hit"] = _cache_hit(d["input_tokens"], d["cache_write_tokens"], d["cache_read_tokens"])
             out.append(d)
         return out
 
@@ -644,8 +649,7 @@ class Store:
             d["cache_read"] += int(r["cache_read_tokens"])
             d["cost"] += float(r["cost_usd"])
         for d in out.values():
-            total = d["input"] + d["cache_write"] + d["cache_read"]
-            d["hit"] = d["cache_read"] / total if total else None
+            d["hit"] = _cache_hit(d["input"], d["cache_write"], d["cache_read"])
             d["cost"] = round(d["cost"], 4)
         return sorted(out.values(), key=lambda d: d["provider"])
 
@@ -665,11 +669,11 @@ class Store:
             (now_str(now), task_id, session_id or "", kind, int(input_tokens), int(output_tokens), int(cache_write_tokens),
              int(cache_read_tokens), int(context_tokens), float(cost_usd)))
 
-    def day_tokens(self, day: dt.date | None = None) -> dict[str, int]:
-        """Every token booked on `day` (agent session turns + direct API calls): {total, input, output, cache_write, cache_read}."""
+    def day_tokens(self, day: dt.date | None = None) -> dict[str, Any]:
+        """Every token booked on `day` (agent session turns + direct API calls): {total, input, output, cache_write, cache_read, cache_hit}."""
         d = day or dt.date.today()
         lo, hi = d.isoformat(), (d + dt.timedelta(days=1)).isoformat()
-        out = {"input": 0, "output": 0, "cache_write": 0, "cache_read": 0}
+        out: dict[str, Any] = {"input": 0, "output": 0, "cache_write": 0, "cache_read": 0}
         for table in ("turn_usage", "api_calls"):
             try:
                 r = self.db.execute(f"SELECT SUM(input_tokens) i, SUM(output_tokens) o, SUM(cache_write_tokens) w, SUM(cache_read_tokens) r "
@@ -680,21 +684,24 @@ class Store:
             out["output"] += int(r["o"] or 0)
             out["cache_write"] += int(r["w"] or 0)
             out["cache_read"] += int(r["r"] or 0)
-        out["total"] = sum(out.values())
+        out["total"] = out["input"] + out["output"] + out["cache_write"] + out["cache_read"]
+        out["cache_hit"] = _cache_hit(out["input"], out["cache_write"], out["cache_read"])
         return out
 
-    def task_tokens(self, task_id: str) -> dict[str, int]:
-        """A task's token record: {total, turns, compactions, context}. `context` is the latest known context size of its session (0 unknown):
-        the newest row's, or what a compaction left."""
+    def task_tokens(self, task_id: str) -> dict[str, Any]:
+        """A task's token record: {total, turns, compactions, context, cache_hit}. `context` is the latest known context size of its session
+        (0 unknown): the newest row's, or what a compaction left. `cache_hit` is cache reads over all input tokens (None when no input)."""
         try:
             r = self.db.execute(
                 "SELECT SUM(input_tokens + output_tokens + cache_write_tokens + cache_read_tokens) total, "
+                "SUM(input_tokens) inp, SUM(cache_write_tokens) cw, SUM(cache_read_tokens) cr, "
                 "SUM(kind = 'turn') turns, SUM(kind = 'compact') compactions FROM turn_usage WHERE task_id = ?", (task_id,)).fetchone()
             last = self.db.execute("SELECT context_tokens FROM turn_usage WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
         except sqlite3.OperationalError:
-            return {"total": 0, "turns": 0, "compactions": 0, "context": 0}
+            return {"total": 0, "turns": 0, "compactions": 0, "context": 0, "cache_hit": None}
         return {"total": int(r["total"] or 0), "turns": int(r["turns"] or 0), "compactions": int(r["compactions"] or 0),
-                "context": int(last["context_tokens"]) if last else 0}
+                "context": int(last["context_tokens"]) if last else 0,
+                "cache_hit": _cache_hit(int(r["inp"] or 0), int(r["cw"] or 0), int(r["cr"] or 0))}
 
     # ── one-time legacy import ──
     def import_state_json(self, path: Path | str) -> int:

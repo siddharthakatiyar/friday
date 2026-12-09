@@ -28,3 +28,8 @@ export function tokens(n: number | null | undefined): string {
   if (v >= 1000) return `${Math.round(v / 1000)}k`;
   return String(v);
 }
+/** A prompt-cache hit ratio (0..1) as a whole-number percent, or "—" when there was no input. */
+export function cacheHit(ratio: number | null | undefined): string {
+  if (ratio == null || !Number.isFinite(ratio)) return "—";
+  return `${Math.max(0, Math.min(100, Math.round(ratio * 100)))}%`;
+}
