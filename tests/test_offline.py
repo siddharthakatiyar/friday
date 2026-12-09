@@ -7439,8 +7439,20 @@ async def test_t3_session_runs_to_completion_pinned_and_records_usage():
             assert b.avail.key(ex.provider, ex.account(b)) == "avail:t3/codex/gpt-test"
             # per-turn tokens and cache usage
             ev = [json.loads(e["text"]) for e in b.store.recent_events("T3-1", 20) if e["kind"] == "usage"]
-            assert ev == [{"input_tokens": 1000, "output_tokens": 50, "cache_read_input_tokens": 800,
+            assert ev == [{"input_tokens": 50, "output_tokens": 50, "cache_read_input_tokens": 800,    # 1000 total less the cached 950
                            "cache_creation_input_tokens": 150, "status": "complete", "model": "gpt-test"}]
+            from friday.compaction import context_tokens
+            assert context_tokens(out.result.usage) == 1000                     # each input token counted once
+            # the recorded T3 turn (tests/fixtures/t3_recorded.json): 106660 = 4 + 84127 cached + 22529 written
+            from friday.db import _cache_hit
+            from friday.compaction import usage_parts
+            from friday.executors.t3 import T3Run
+            ex2 = T3Run.__new__(T3Run)
+            ex2.sess, ex2._counted = type("S", (), {"tid": "chat"})(), set()
+            ex2._turn_usage = {"t": {"inputTokens": 106660, "outputTokens": 10, "cachedInputTokens": 84127, "cacheCreationTokens": 22529}}
+            u, _ = ex2._take_usage()
+            p = usage_parts(u)
+            assert p["input_tokens"] == 4 and abs(_cache_hit(p["input_tokens"], p["cache_write_tokens"], p["cache_read_tokens"]) - 0.789) < 0.001
             assert out.result.usage["cache_read_input_tokens"] == 800
             assert b.store.kv_json("t3usage:T3-1")["cache_creation_input_tokens"] == 150
             assert fake.bad_auth == 0 and fake.dispatch_failures == 0
@@ -7700,7 +7712,8 @@ async def test_t3_recorded_frames_from_a_live_server_are_understood():
         # a run's completed status arrives twice: one result each; usage is the provider turn's latest, counted once
         results = [m for m in msgs if isinstance(m, ResultMessage)]
         assert [r.subtype for r in results] == ["success", "success"] and not any(r.is_error for r in results)
-        assert all(r.usage["input_tokens"] >= r.usage["cache_read_input_tokens"] > 0 and r.usage["output_tokens"] > 0 for r in results)
+        # input_tokens is the uncached part only (T3's inputTokens less its cache reads and writes)
+        assert all(0 <= r.usage["input_tokens"] < r.usage["cache_read_input_tokens"] and r.usage["output_tokens"] > 0 for r in results)
         assert results[0].usage != results[1].usage or results[0].usage["input_tokens"] > 0
         assert run.run_id is None and run.seen == rec["stream_items"][-1]["sequence"]
         # the usage-limit failure (synthesised from the schema, not recorded) is an `error` item before the failed run
