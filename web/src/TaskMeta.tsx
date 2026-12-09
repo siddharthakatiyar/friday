@@ -1,6 +1,6 @@
 /* Two cells of the task header: every pull request of the task (a task can have one per repo: none is hidden behind "+N more"), and its token
  * record (the context its session holds now against the compaction limit, and every token its turns used). */
-import { tokens } from "./format";
+import { cacheHit, tokens } from "./format";
 import { Icon } from "./icons";
 import { safeUrl } from "./markdown";
 import type { PrHeader, TaskTokens } from "./types";
@@ -35,17 +35,18 @@ export function prCellLabel(prs: string[]): string {
   return prs.length > 1 ? `Pull requests (${prs.length})` : "Pull request";
 }
 
-/** Context now (red past the compaction limit, amber past 80% of it) and the task's lifetime total. */
+/** Context now (red past the compaction limit, amber past 80% of it), lifetime total, and prompt-cache hit ratio. */
 export function TokensCell({ t }: { t: TaskTokens | undefined }) {
   if (!t || (!t.total && !t.context)) return <><label>Tokens</label><div className="v mono">—</div></>;
   const tone = t.limit && t.context > t.limit ? "chip-bad" : t.limit && t.context > t.limit * 0.8 ? "chip-run" : "";
   const title = `Context the session re-reads on every call: ${t.context.toLocaleString()} tokens`
-    + (t.limit ? ` (compacted above ${t.limit.toLocaleString()})` : "") + `. All turns: ${t.total.toLocaleString()} tokens.`;
+    + (t.limit ? ` (compacted above ${t.limit.toLocaleString()})` : "") + `. All turns: ${t.total.toLocaleString()} tokens.`
+    + (t.cache_hit != null ? ` Prompt-cache hit ratio: ${cacheHit(t.cache_hit)}.` : "");
   return (
     <>
       <label>Tokens</label>
       <div className="v mono" title={title}><span className={tone}>{t.context ? `${tokens(t.context)} ctx` : "— ctx"}</span></div>
-      <div className="sub">{tokens(t.total)} total{t.compactions ? ` · compacted ${t.compactions}×` : ""}</div>
+      <div className="sub" title={title}>{tokens(t.total)} total{t.cache_hit != null ? ` · ${cacheHit(t.cache_hit)} cache` : ""}{t.compactions ? ` · compacted ${t.compactions}×` : ""}</div>
     </>
   );
 }

@@ -158,6 +158,16 @@ def light_task(bot: Any, row: Any, needs: set[str]) -> dict:
             "handed_off": ((st.kv_json(f"handoff:{tid}", None) or {}).get("steps", {}).get("slack", {}).get("status") in ("done", "already done"))}
 
 
+def _api_cache_today(st: Any) -> list[dict]:
+    """Today's direct API call cache-hit breakdown per provider/model (busiest first)."""
+    return [
+        {"provider": r["provider"], "model": r["model"], "calls": int(r["calls"]),
+         "input": int(r["input_tokens"]), "cache_write": int(r["cache_write_tokens"]), "cache_read": int(r["cache_read_tokens"]),
+         "cache_hit": round(r["cache_hit"], 4) if r["cache_hit"] is not None else None}
+        for r in st.api_usage_today()
+    ]
+
+
 def web_state(bot: Any) -> dict:
     """Everything the sidebar needs, as light rows (grouping is the UI's job). Open tasks, ready/blocked triaged ones, recent settled ones.
     `slots_total` is None when the bot runs any number of tasks at once."""
@@ -167,9 +177,12 @@ def web_state(bot: Any) -> dict:
     cutoff = (dt.datetime.now() - dt.timedelta(days=SETTLED_DAYS)).isoformat(sep=" ", timespec="seconds")
     rows = list(st.open_tasks()) + list(st.by_status("triaged")) + st.db.execute(
         "SELECT * FROM tasks WHERE status IN ('done','skipped','discontinued') AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?", (cutoff, SETTLED_MAX)).fetchall()
+    day_tok = st.day_tokens()
     return {"tasks": [light_task(bot, r, nset) for r in rows], "needs": needs,
             "bot": {"state": portal.bot_state_label(bot), "paused": bool(bot.paused), "spend_today": round(bot.cost_today, 2),
-                    "tokens_today": st.day_tokens()["total"],
+                    "tokens_today": day_tok["total"],
+                    "cache_hit_today": round(day_tok["cache_hit"], 4) if day_tok["cache_hit"] is not None else None,
+                    "cache_by_provider": _api_cache_today(st),
                     "slots_used": len(bot.slots), "slots_total": bot.parallel if bot.parallel < 1000 else None, "teammate": "thinking" if bot.team.turn_active else "idle"}}
 
 
@@ -214,12 +227,13 @@ def task_detail(bot: Any, row: Any) -> dict:
 
 def task_tokens(bot: Any, tid: str) -> dict:
     """The task's token record for the header: the context its session holds now (the running client's latest model call when it is running,
-    else the last recorded), every token its turns used, and the compaction limit (friday/compaction.py)."""
+    else the last recorded), every token its turns used, the compaction limit (friday/compaction.py), and the prompt-cache hit ratio."""
     rec = bot.store.task_tokens(tid)
     sess = bot.slots.get(tid)
     live = int(getattr(sess, "ctx_tokens", 0) or 0) if sess is not None else 0
     return {"context": live or rec["context"], "total": rec["total"], "turns": rec["turns"], "compactions": rec["compactions"],
-            "limit": int(config.TASK_COMPACT_TOKENS)}
+            "limit": int(config.TASK_COMPACT_TOKENS),
+            "cache_hit": round(rec["cache_hit"], 4) if rec["cache_hit"] is not None else None}
 
 
 # ───────────── the streaming response ─────────────

@@ -168,7 +168,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
           <div className="cell narrow"><label>Active</label><div className="v mono">{d?.spent && d.spent !== "—" ? d.spent : "—"}</div></div>
           <div className="cell narrow"><label>Cost</label><div className="v mono">{d ? `$${d.cost.toFixed(2)}` : "—"}</div></div>
           {activity && <div className="cell narrow"><label>Activity</label><div className="v"><Spark values={activity.values} label={`${all.length} things recorded`} /></div></div>}
-          <div className="cell narrow"><TokensCell t={d?.tokens} /></div>
+          <div className="cell"><TokensCell t={d?.tokens} /></div>
           <div className="cell w2"><label>{prCellLabel(d?.prs ?? [])}</label>{d?.pr ? <PrCell pr={d.pr} prs={d.prs} /> : <div className="v none">No PR yet. Not before it’s ready.</div>}</div>
         </div>
       </div>

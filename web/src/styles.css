@@ -179,9 +179,23 @@ kbd { font: 500 10px var(--mono); color: var(--text-3); border: 1px solid var(--
 .read { display: flex; flex: none; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--bg-2) 60%, transparent); }
 .read div { padding: 8px 13px; border-left: 1px solid var(--line); min-width: 62px; }
 .read div:first-child { border-left: 0; }
-.read b { display: block; font: 500 19px/1.1 var(--mono); color: var(--text); letter-spacing: -.02em; }
-.read span { display: block; margin-top: 3px; font: 500 9px var(--mono); letter-spacing: .16em; text-transform: uppercase; color: var(--text-3); }
+.read b { display: block; font: 500 19px/1.1 var(--mono); color: var(--text); letter-spacing: -.02em; white-space: nowrap; }
+.read span { display: block; margin-top: 3px; font: 500 9px var(--mono); letter-spacing: .16em; text-transform: uppercase; color: var(--text-3); white-space: nowrap; }
 .read .n b { color: var(--attn); }
+.cache-bd { margin-top: 8px; font: 10.5px/1.5 var(--mono); color: var(--text-3); }
+.cache-bd summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; padding: 2px 0; transition: color .15s; }
+.cache-bd summary::-webkit-details-marker { display: none; }
+.cache-bd summary:hover { color: var(--text-2); }
+.cache-bd summary svg { color: var(--text-3); transition: transform .15s; }
+.cache-bd[open] summary svg { transform: rotate(90deg); }
+.cache-bd .lbl { letter-spacing: .14em; text-transform: uppercase; font-size: 9.5px; }
+.cache-bd .pv b { font-weight: 500; color: var(--text-2); }
+.cache-list { list-style: none; margin: 6px 0 0; padding: 6px 12px; border: 1px solid var(--line); border-radius: 7px; background: color-mix(in srgb, var(--bg-2) 60%, transparent); display: flex; flex-direction: column; gap: 4px; max-width: 520px; }
+.cache-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; align-items: baseline; }
+.cache-list .pm { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cache-list .pm em { font-style: normal; color: var(--text-3); }
+.cache-list .hit { font-weight: 500; color: var(--text); text-align: right; min-width: 36px; }
+.cache-list .meta-c { color: var(--text-3); text-align: right; white-space: nowrap; }
 .rule { height: 1px; background: linear-gradient(90deg, var(--line-2), transparent); margin-top: 14px; }
 
 /* conversation */
