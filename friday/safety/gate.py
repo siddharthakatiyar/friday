@@ -1,8 +1,8 @@
 """Approval gate, deliberately narrow (the owner runs in bypass mode and does not want to be asked about routine things).
 
 A 🔐 card is only for:
-  * a NON-draft `gh pr create` outside a ship turn (a plain `gh pr create --draft` is allowed in any turn since 2026-11-12,
-    and inside a 🚀 Ship turn any plain `gh pr create` is),
+  * any `gh pr create` outside a 🚀 Ship turn (inside one a plain `gh pr create` is allowed). Drafts were allowed in any turn
+    from 2026-11-12 to 2026-12-10; agents opened one at the end of every work turn, which duplicated the Ship button,
   * `gh pr merge` and `gh pr close`,
   * actions that post as the owner: `gh pr comment|review`, `gh issue create|comment|close|edit`, `twg` Jira write verbs,
     and Slack/Atlassian/GitHub/Linear/Notion MCP write tools.
@@ -163,38 +163,12 @@ def ship_segment_allowed(seg: str, branch: str | None) -> bool:
     return False
 
 
-def is_draft_pr_create(tokens: list[str]) -> bool:
-    """A plain `gh pr create` (only known flags) that carries --draft/-d as a flag, not as some flag's value."""
-    if not is_safe_pr_create(tokens):
-        return False
-    toks, i = tokens[3:], 0
-    while i < len(toks):
-        flag, eq, _ = toks[i].partition("=")
-        if flag in _PR_CREATE_VALUE_FLAGS:
-            i += 1 if eq else 2
-            continue
-        if flag in ("--draft", "-d"):
-            return True
-        i += 1
-    return False
-
-
-def draft_segment_allowed(seg: str) -> bool:
-    if has_unsafe_expansion(seg):
-        return False
-    try:
-        tokens = shlex.split(seg)
-    except ValueError:
-        return False
-    return bool(tokens) and is_draft_pr_create(tokens)
-
-
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][\w-]*)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
 
 
 def strip_heredocs(cmd: str) -> str:
     """Drop heredoc bodies: they are data fed to a command (a PR body, a file), not commands, so words like "push" in them
-    must not page the owner (a draft PR's body once raised a card). An unquoted body that expands $(...) or `...`
+    must not page the owner (a PR body once raised a card). An unquoted body that expands $(...) or `...`
     does run code, so it is kept and screened like any other text."""
     def cut(m: re.Match) -> str:
         body = m.group(3)
@@ -212,7 +186,7 @@ _CAT_QUOTED_HEREDOC = re.compile(r"""\$\(\s*cat\s+<<-?\s*(['"])([A-Za-z_][\w-]*)
 def bash_needs_gate(cmd: str, turn_kind: str, branch: str | None = None) -> bool:
     if not GATED_BASH.search(cmd):
         return False
-    cmd = _CAT_QUOTED_HEREDOC.sub("HEREDOC_TEXT", cmd)   # a draft PR with such a --body once raised a card twice
+    cmd = _CAT_QUOTED_HEREDOC.sub("HEREDOC_TEXT", cmd)   # a PR with such a --body once raised a card twice
     cmd = strip_heredocs(cmd)
     if not GATED_BASH.search(cmd):
         return False
@@ -221,8 +195,6 @@ def bash_needs_gate(cmd: str, turn_kind: str, branch: str | None = None) -> bool
         if not GATED_BASH.search(seg):
             continue
         if turn_kind == "ship" and ship_segment_allowed(seg, branch):
-            continue
-        if draft_segment_allowed(seg):        # draft PRs need no tap (he reviews drafts before they go anywhere)
             continue
         return True
     return False

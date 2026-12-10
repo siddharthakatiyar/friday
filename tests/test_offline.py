@@ -851,8 +851,8 @@ async def test_jira_sync_drops_tickets_that_left_the_board():
 def test_gate_ignores_heredoc_bodies():
     from friday.safety import gate
     body = "cat > /tmp/b.md <<'EOF'\nWe no longer `gh pr comment`; a crash lost it\nEOF\n"
-    assert not gate.bash_needs_gate(body + "gh pr create --draft --base main --body-file /tmp/b.md", "work")
-    assert gate.bash_needs_gate(body + "gh pr create --base main --body-file /tmp/b.md", "work")
+    assert not gate.bash_needs_gate(body + "gh pr create --draft --base main --body-file /tmp/b.md", "ship")
+    assert not gate.bash_needs_gate(body + "git status", "work")                # the words in the body page nobody
     assert gate.bash_needs_gate(body + "gh pr merge 5", "work")
     assert gate.bash_needs_gate("cat <<EOF\n$(gh pr merge 5)\nEOF", "work")
 
@@ -1721,9 +1721,9 @@ def test_gate_draft_pr_with_quoted_heredoc_body():
     from friday.safety import gate
     body = "--body \"$(cat <<'EOF'\n## Fix\nuse `x` (a; b) | c\nEOF\n)\""
     cmd = f"cd wt && gh pr list --head b --json url | cat; gh pr create --draft --base main --title \"T\" {body} 2>&1 | tail -2"
-    assert not gate.bash_needs_gate(cmd, "chat")
-    assert gate.bash_needs_gate(cmd.replace("--draft ", ""), "chat")
-    assert gate.bash_needs_gate("gh pr create --draft --title x --body \"$(cat <<EOF\n$(rm -rf ~)\nEOF\n)\"", "chat")
+    assert not gate.bash_needs_gate(cmd, "ship")
+    assert gate.bash_needs_gate(cmd, "chat")                                    # outside Ship any PR, draft or not, pages him
+    assert gate.bash_needs_gate("gh pr create --draft --title x --body \"$(cat <<EOF\n$(rm -rf ~)\nEOF\n)\"", "ship")
 
 
 @test
@@ -2779,14 +2779,22 @@ async def test_ship_from_pr_open_with_note_and_paused_notice():
 
 
 @test
-def test_draft_pr_create_needs_no_card_in_any_turn():
+def test_pr_create_needs_the_ship_turn_or_a_card():
+    # 2026-12-10: agents opened a draft PR at the end of every work turn, duplicating the 🚀 Ship button. Only Ship opens PRs now.
+    from friday import prompts
     from friday.safety.gate import needs_gate
     B = lambda c, k="work": needs_gate("Bash", {"command": c}, k, "feature/x")  # noqa: E731
-    assert not B("gh pr create --draft --base main --title 'x' --body-file /tmp/b.md")
-    assert not B("cd r; git push -u origin feature/x 2>&1 | tail -1; gh pr create -d --base main --title 'a b' --body-file /tmp/x.md 2>&1 | tail -1")
-    assert B("gh pr create --base main --title 'x'")                        # non-draft: card
-    assert B("gh pr create --title '--draft' --base main")                  # --draft only as a value: card
-    assert B("gh pr create --draft --title $(cat f)") and B("gh pr merge 5") and B("gh pr comment 5 -b hi")
+    for k in ("work", "fix", "chat"):
+        assert B("gh pr create --draft --base main --title 'x' --body-file /tmp/b.md", k)
+        assert B("cd r; git push -u origin feature/x 2>&1 | tail -1; gh pr create -d --base main --title 'a b' --body-file /tmp/x.md", k)
+        assert B("gh pr create --base main --title 'x'", k)
+        assert not B("git push -u origin feature/x", k)                      # pushing for a dev deploy stays free
+    assert not B("gh pr create --draft --base main --title 'x' --body-file /tmp/b.md", "ship")
+    assert not B("cd r; git push -u origin feature/x 2>&1 | tail -1; gh pr create -d --base main --title 'a b' --body-file /tmp/x.md", "ship")
+    assert B("gh pr create --draft --title $(cat f)", "ship") and B("gh pr merge 5", "ship") and B("gh pr comment 5 -b hi", "ship")
+    rules = prompts.work_rules()
+    assert "Do NOT open a pull request" in rules and "needs no card" not in rules
+    assert "never opens a PR on its own" in prompts.team_rules()
 
 
 @test
