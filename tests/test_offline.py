@@ -5587,6 +5587,91 @@ async def test_steer_never_read_is_queued_and_idle_task_is_queued():
             botmod.STEER_FOLLOW_WAIT = old
 
 
+@test
+async def test_task_chat_answers_the_tasks_open_question():
+    """JSV-1661 (2026-12-10): the task was blocked in ask_human, whose card says "or just tell me in chat"; his plain chat
+    message was steered into the running turn instead, so the tool call never returned and the message sat behind it."""
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run, SystemMessage, UserMessage = await _steer_setup(d)
+        asked = asyncio.ensure_future(b.ask("❓ Which errors?", None, "T-1"))
+        for _ in range(50):
+            if b.open_ask("T-1"):
+                break
+            await asyncio.sleep(0.01)
+        qid = b.open_ask("T-1")
+        assert qid and b.open_ask("T-2") is None
+        assert await b.queue_chat("T-1", "the ones in the ticket description", answer_open=True) == "answered"
+        assert await asyncio.wait_for(asked, 2) == "the ones in the ticket description"
+        assert b.open_ask("T-1") is None and sess.steers == []                                         # not steered as well
+        ev = [e["text"] for e in b.store.recent_events("T-1", 10) if e["kind"] == "answer"]
+        assert ev.count("the ones in the ticket description") == 1                                     # recorded once
+        # an open question wins over parallel wording (it may be the answer); only the explicit parallel button forks
+        asked2 = asyncio.ensure_future(b.ask("❓ Sequential or parallel?", ["one by one", "in parallel"], "T-1"))
+        await asyncio.sleep(0.05)
+        started = []
+        async def fake_side(tid):
+            started.append(tid)
+            return "started"
+        b.start_side = fake_side  # type: ignore[assignment]
+        assert await b.queue_chat("T-1", "in parallel", answer_open=True) == "answered" and started == []
+        assert await asyncio.wait_for(asked2, 2) == "in parallel"
+        asked2 = asyncio.ensure_future(b.ask("❓ Port?", None, "T-1"))
+        await asyncio.sleep(0.05)
+        assert await b.queue_chat("T-1", "check the logs", parallel=True, answer_open=True) == "side" and started == ["T-1"]
+        assert not asked2.done()
+        await b.resolve_ask(b.open_ask("T-1"), "8080")
+        assert await asyncio.wait_for(asked2, 2) == "8080"
+        # two open questions: the oldest is answered first, and a second message right behind the first (while the card edit
+        # is still in flight) answers the next one instead of being swallowed by the same question
+        edits, edited = asyncio.Event(), []
+        async def slow_edit(mid, text):
+            edited.append(text)
+            await edits.wait()
+        b.tg.edit = slow_edit  # type: ignore[assignment]
+        qa = asyncio.ensure_future(b.ask("❓ A?", None, "T-1")); await asyncio.sleep(0.02)
+        qb = asyncio.ensure_future(b.ask("❓ B?", None, "T-1")); await asyncio.sleep(0.02)
+        m1 = asyncio.ensure_future(b.queue_chat("T-1", "answer A", answer_open=True))
+        m2 = asyncio.ensure_future(b.queue_chat("T-1", "answer B", answer_open=True))
+        await asyncio.sleep(0.05)
+        assert len(edited) == 2                                                                         # both edits are in flight
+        edits.set()
+        assert await asyncio.wait_for(m1, 2) == "answered" and await asyncio.wait_for(m2, 2) == "answered"
+        assert (await asyncio.wait_for(qa, 2), await asyncio.wait_for(qb, 2)) == ("answer A", "answer B")
+        # a side job's question is answered only through its own card, never by a message meant for the main step
+        qs = asyncio.ensure_future(b.ask("❓ Side?", None, "T-1", side=True)); await asyncio.sleep(0.02)
+        assert b.open_ask("T-1") is None
+        qm = asyncio.ensure_future(b.ask("❓ Main?", None, "T-1")); await asyncio.sleep(0.02)
+        assert await b.queue_chat("T-1", "for the main step", answer_open=True) == "answered"
+        assert await asyncio.wait_for(qm, 2) == "for the main step" and not qs.done()
+        side_q = next(q for q in b.ask_order if q in b.side_asks)
+        await b.resolve_ask(side_q, "side answer")
+        assert await asyncio.wait_for(qs, 2) == "side answer" and not b.side_asks
+        # the two places he types into a task's thread both answer: the web UI and a threaded reply in the chat
+        from friday.web import portal
+        b.store.create_task("T-1", "adhoc", "x", {"description": "x"}, status="working")
+        asked3 = asyncio.ensure_future(b.ask("❓ Env?", None, "T-1"))
+        await asyncio.sleep(0.05)
+        await portal.Portal(b, port=0).text({"task": "T-1", "text": "staging"})
+        assert await asyncio.wait_for(asked3, 2) == "staging"
+        asked4 = asyncio.ensure_future(b.ask("❓ Region?", None, "T-1"))
+        await asyncio.sleep(0.05)
+        b.route = lambda reply_to: ("task", "T-1")  # type: ignore[assignment]
+        await b.deliver_text("ap-south-1", {"reply_to_message": {"message_id": 99}})
+        assert await asyncio.wait_for(asked4, 2) == "ap-south-1"
+        # the teammate's message_task does not: it decides with answer_question
+        asked5 = asyncio.ensure_future(b.ask("❓ Name?", None, "T-1"))
+        await asyncio.sleep(0.05)
+        assert await b.queue_chat("T-1", "a new instruction") != "answered" and not asked5.done()
+        await b.resolve_ask(b.open_ask("T-1"), "x")
+        await asyncio.wait_for(asked5, 2)
+        old_wait, botmod.STEER_FOLLOW_WAIT = botmod.STEER_FOLLOW_WAIT, 0.1     # "a new instruction" was steered: don't wait for its echo
+        try:
+            sess.client.q.put_nowait(result(text="done"))
+            await asyncio.wait_for(run, 2)
+        finally:
+            botmod.STEER_FOLLOW_WAIT = old_wait
+
+
 # ── matching our own result by prompt uuid (the CLI injects turns; `origin` cannot tell whose answer a result is) ──
 def uuid_result(text, uuids=None, uuid=None, origin=None, is_error=False, num=2):
     return ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=is_error, num_turns=num, session_id="s",

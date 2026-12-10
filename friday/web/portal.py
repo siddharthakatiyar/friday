@@ -390,7 +390,7 @@ class Portal:
             tid = self.resolve(raw_task)
             if not tid:
                 return self._json(400, {"error": "no task matches"})
-            await self.bot.queue_chat(tid, text)
+            await self.bot.queue_chat(tid, text, answer_open=True)
             return self._json(200, {"ok": True, "routed": f"task {tid}"})
         if text.startswith("/"):
             await self.bot.on_command(text)

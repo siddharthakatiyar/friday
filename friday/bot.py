@@ -269,6 +269,7 @@ class Session:
 
     def __init__(self, bot: "Bot", tid: str, mcp: Any = None):
         self.bot, self.tid = bot, tid
+        self.side = False                        # a parallel side job (run_side), not the task's main step
         self.kind = "work"                       # kind of the turn currently running
         self.turn: Turn | None = None
         self.client: ClaudeSDKClient | None = None
@@ -362,6 +363,7 @@ class Bot:
         self.ask_order: list[str] = []              # open ask ids, oldest first
         self.ask_choices: dict[str, list[str]] = {}
         self.ask_info: dict[str, tuple[str, str]] = {}  # ask id -> (task id, question)
+        self.side_asks: set[str] = set()            # open ask ids raised by a side job (run_side): no plain-message answers
         self.chat_session_id: str | None = None     # scratch chat session (resumed turn to turn; /new clears)
         self.chat_repos: set[str] = set()
         self.paused = False
@@ -422,6 +424,11 @@ class Bot:
 
     def open_questions(self) -> list[tuple[str, str]]:
         return [self.ask_info[q] for q in self.ask_order if q in self.ask_info]
+
+    def open_ask(self, tid: str) -> str | None:
+        """The oldest ask_human question task `tid` is still waiting on, if any."""
+        return next((q for q in self.ask_order if self.ask_info.get(q, ("",))[0] == tid and q not in self.side_asks
+                     and q in self.pending and not self.pending[q].done()), None)
 
     def add_cost(self, tid: str | None, usd: float) -> None:
         self.cost_today = self.store.add_day_cost(usd)
@@ -516,7 +523,7 @@ class Bot:
             },
         )
         async def ask_human(args: dict) -> dict:
-            answer = await bot.ask(f"❓ {args['question']}", args.get("choices") or None, sess.tid)
+            answer = await bot.ask(f"❓ {args['question']}", args.get("choices") or None, sess.tid, side=sess.side)
             return {"content": [{"type": "text", "text": answer}]}
 
         @tool(
@@ -901,8 +908,10 @@ class Bot:
             await asyncio.sleep(5)
 
     # ── human-in-the-loop primitives ──
-    async def ask(self, text: str, choices: list[str] | None = None, tid: str = "chat") -> str:
+    async def ask(self, text: str, choices: list[str] | None = None, tid: str = "chat", side: bool = False) -> str:
         qid = f"a{next(self.ids)}"
+        if side:
+            self.side_asks.add(qid)                  # only a reply to its own card answers it, never a plain message in the thread
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self.pending[qid] = fut
         self.ask_order.append(qid)
@@ -929,6 +938,7 @@ class Bot:
             self.card_text.pop(qid, None)
             self.ask_choices.pop(qid, None)
             self.ask_info.pop(qid, None)
+            self.side_asks.discard(qid)
             if qid in self.ask_order:
                 self.ask_order.remove(qid)
             if mid:
@@ -975,12 +985,11 @@ class Bot:
         if fut is None or fut.done() or qid not in self.ask_info:
             return None
         tid = self.ask_info[qid][0]
+        fut.set_result(text)                     # before any await: a second message or a button tap now sees it answered
         if tid != "chat":
             self.store.add_event(tid, "answer", short(text, 300))
         if via == "chat":
             await self._mark_card(qid, f"→ answered in chat: {short(text, 100)}")
-        if not fut.done():
-            fut.set_result(text)
         return tid
 
     async def resolve_card(self, cid: str, allow: bool) -> str | None:
@@ -3302,16 +3311,27 @@ class Bot:
         elif kind == "orchid":
             await self.orchid.amend(target, text)
         elif kind == "task":
-            await self.queue_chat(target, shown)
+            await self.queue_chat(target, shown, answer_open=True)
         else:
             self.team.submit(text, via=via, quote=self.quote_of(msg), path=path, origin=msg.get("_slack_origin"))
 
-    async def queue_chat(self, tid: str, text: str, parallel: bool | None = None) -> str:
+    async def queue_chat(self, tid: str, text: str, parallel: bool | None = None, answer_open: bool = False) -> str:
         """Queue his message as the task's next step. While the task is busy, parallel=True (or None plus words like
-        "in parallel" / "meanwhile") runs it, and everything else he queued for it, NOW in a fork of the session instead."""
+        "in parallel" / "meanwhile") runs it, and everything else he queued for it, NOW in a fork of the session instead.
+        answer_open: he typed it himself in the task's thread, so it answers a question the task is blocked on (the teammate
+        decides that itself, with answer_question)."""
+        wants_side = parallel or (parallel is None and bool(PARALLEL_RE.search(text)))
+        if answer_open and tid != "chat" and parallel is not True:
+            # an open question wins over words like "in parallel" (they may be the answer: "run them in parallel"); only the
+            # explicit parallel button forks a side job while the step is blocked
+            # the task is blocked in ask_human and its card says "or just tell me in chat": his message IS the answer. Steering
+            # it into the running turn instead left the tool call waiting and the message queued behind it (JSV-1661, 2026-12-10).
+            qid = self.open_ask(tid)
+            if qid and await self.resolve_ask(qid, text, via="chat"):
+                await self.say(tid, "↪️ Took that as your answer to my question.", kind="status")
+                return "answered"
         if tid != "chat":
             self.store.add_event(tid, "answer", f"(chat) {short(text, 300)}")
-        wants_side = parallel or (parallel is None and bool(PARALLEL_RE.search(text)))
         if tid != "chat" and not wants_side and await self.steer(tid, text):
             await self.say(tid, "↪️ Passed that straight into the step that's running now.", kind="status")
             return "steered"
@@ -3393,6 +3413,7 @@ class Bot:
     async def run_side(self, tid: str, asks: list[str]) -> None:
         sess = Session(self, tid)
         sess.kind = "chat"
+        sess.side = True
         await self.say(tid, f"⚡ On it in parallel (the main step keeps going): {short(' / '.join(asks), 160)}", kind="status")
         text, out = "", None
         try:
