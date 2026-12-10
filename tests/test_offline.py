@@ -7946,6 +7946,32 @@ async def test_teammate_sends_the_full_snapshot_first_then_a_diff_and_full_again
 
 
 @test
+async def test_first_chat_turn_on_a_ticket_carries_the_ticket():
+    # JSV-1661 (2026-12-10): "why are both of these errors coming?" as the ticket's first turn reached the agent without the
+    # ticket, so it asked for the errors that were in the description.
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        desc = "[consumer] message moved to dlq: duplicate key value violates unique constraint \"scans_pkey\""
+        b.store.create_task("JSV-9", "jira", "PG writer errors", {"summary": "PG writer errors", "description": desc,
+                                                                   "comments": [{"author": "G", "body": "seen in prod"}]},
+                            status="triaged")
+        msg = "check why both of these errors are coming"
+        p = b.default_prompt(b.store.get("JSV-9"), botmod.Turn("JSV-9", "chat", msg, 0, 1, 0.0), fresh=True)
+        assert "scans_pkey" in p and "seen in prod" in p and "JSV-9" in p
+        assert p.rstrip().endswith(msg) and p.index("scans_pkey") < p.index(msg)                               # ticket first, his message last
+        assert "Do not start the full task" in p and "Work on Jira ticket" not in p
+        b.store.create_task("T-5", "adhoc", "Tidy", {"description": "tidy the logs"}, status="triaged")
+        pa = b.default_prompt(b.store.get("T-5"), botmod.Turn("T-5", "chat", "how?", 0, 1, 0.0), fresh=True)
+        assert "tidy the logs" in pa and pa.rstrip().endswith("how?")
+        # later chat turns resume the session that already has the ticket: just the message
+        b.store.update("JSV-9", session_id="S1")
+        assert b.default_prompt(b.store.get("JSV-9"), botmod.Turn("JSV-9", "chat", msg, 0, 1, 0.0), fresh=False) == msg
+        assert b.default_prompt(b.store.get("JSV-9"), botmod.Turn("JSV-9", "chat", msg, 0, 1, 0.0)) == msg       # fresh derived from the row
+        # other turns with an explicit prompt are unchanged
+        assert b.default_prompt(b.store.get("T-5"), botmod.Turn("T-5", "fix", "fix it", 0, 1, 0.0), fresh=True) == "fix it"
+
+
+@test
 async def test_task_notes_are_l1_ordered_stably_and_frozen_at_task_start():
     from friday import learn
     with tempfile.TemporaryDirectory() as d:
