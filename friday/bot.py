@@ -1834,12 +1834,20 @@ class Bot:
                 if turn.kind == "work":
                     await self.ensure_details(task)
                     task = self.store.get(tid)
+                elif turn.kind == "chat" and not task["session_id"]:
+                    try:                                 # a first chat turn gets the ticket too (chat_context): make sure it is here
+                        await self.ensure_details(task)
+                    except Exception as e:
+                        log.warning("ticket details for %s: %s", tid, type(e).__name__)
+                    task = self.store.get(tid)
                 if turn.kind == "work" and not task["session_id"]:
                     await self.say(tid, f"🚧 Starting on this now: {short(task['title'], 90)}", kind="status")
-            prompt = self.default_prompt(task, turn, fresh) if task else (turn.prompt or "")
+            mode = await self.ensure_session(sess, task)
+            # a chat turn carries the ticket only into a brand-new session: a resumed one has it and a seeded one gets seed_context,
+            # and a retry after a failed connect (started_at already stamped, no session yet) still counts as new
+            prompt = self.default_prompt(task, turn, mode == "fresh" if turn.kind == "chat" else fresh) if task else (turn.prompt or "")
             if task and turn.kind != "ship":
                 prompt = self.take_side_notes(tid) + prompt
-            mode = await self.ensure_session(sess, task)
             if sess.stop_requested or self.closed_status(tid):
                 # stopped or closed while the session was being set up (a /compact before the turn can take minutes): never run the prompt.
                 # The status is left as it is (closed_status); a stop leaves what the stop itself recorded.

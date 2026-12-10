@@ -7969,6 +7969,58 @@ async def test_first_chat_turn_on_a_ticket_carries_the_ticket():
         assert b.default_prompt(b.store.get("JSV-9"), botmod.Turn("JSV-9", "chat", msg, 0, 1, 0.0)) == msg       # fresh derived from the row
         # other turns with an explicit prompt are unchanged
         assert b.default_prompt(b.store.get("T-5"), botmod.Turn("T-5", "fix", "fix it", 0, 1, 0.0), fresh=True) == "fix it"
+        assert "Do not start the full task" in pa and "FIRST ACTION" not in pa                                   # a question needs no plan
+
+
+@test
+async def test_first_chat_turn_through_execute():
+    """The whole turn: the ticket reaches the first chat turn of a triaged ticket even though set_status(working) stamps
+    started_at, missing Jira details are fetched first, a retry after a failed connect still carries it, a follow-up does not,
+    a seeded session gets seed_context instead, and the scratch chat never gets it."""
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        seen, fetched, fail = [], [], [True]
+
+        async def fake_run_prompt(sess, prompt):
+            seen.append(prompt)
+            return botmod.Outcome(result("sid"), "ok\nWORKBOT: state=waiting", True)
+
+        async def fake_connect(sess, **kw):
+            if fail[0]:
+                fail[0] = False
+                raise RuntimeError("connect failed")
+            sess.client = object()
+
+        async def fake_details(keys):
+            fetched.extend(keys)
+            return {k: {"summary": "PG writer errors", "description": "closed pool; duplicate scans_pkey", "comments": []} for k in keys}
+        b.run_prompt, b._connect = fake_run_prompt, fake_connect  # type: ignore[assignment]
+        b.review_pass = None  # type: ignore[assignment]
+        old_td = botmod.ticket_details
+        botmod.ticket_details = fake_details
+        try:
+            b.store.create_task("JSV-7", "jira", "", {}, status="triaged")                  # created without details (/work KEY)
+
+            async def chat(tid, text):
+                t = b.enqueue_turn(tid, "chat", text, botmod.PRIO_CHAT)
+                b.turns.remove(t)
+                await b.execute(b.make_session(tid), t)
+            await chat("JSV-7", "why both errors?")                                          # connect fails: no prompt ran
+            assert seen == [] and fetched == ["JSV-7"] and b.store.get("JSV-7")["started_at"]
+            await chat("JSV-7", "why both errors?")                                          # the retry is still the first turn
+            assert "duplicate scans_pkey" in seen[0] and seen[0].rstrip().endswith("why both errors?"), seen[0]
+            await chat("JSV-7", "and the fix?")                                              # follow-up: resumed, just the message
+            assert seen[1].endswith("and the fix?") and "scans_pkey" not in seen[1]
+            # a task with earlier work but no session: seeded, so seed_context and not a second copy of the ticket
+            b.store.create_task("JSV-8", "jira", "t", {"description": "DESC-8"}, status="review")
+            b.store.update("JSV-8", summary="did half of it")
+            await chat("JSV-8", "status?")
+            assert seen[2].count("DESC-8") == 1 and "previous session is no longer available" in seen[2]
+            assert "Do not start the full task" not in seen[2]
+            await chat("chat", "hello")                                                       # the scratch chat: no ticket
+            assert "This conversation is about" not in seen[3]
+        finally:
+            botmod.ticket_details = old_td
 
 
 @test
