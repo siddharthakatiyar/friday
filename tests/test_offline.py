@@ -2779,6 +2779,46 @@ async def test_ship_from_pr_open_with_note_and_paused_notice():
 
 
 @test
+async def test_unreadable_pr_is_warned_once_after_30_min_with_the_real_cause():
+    # 2026-12-10: a 22-min network drop produced "I haven't been able to read <pr> for about an hour (gh keeps failing)"
+    # after 12 minutes. Short drops are now silent, and the warning names the real duration and cause.
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-1", "adhoc", "t", status="pr_open")
+        b.store.update("T-1", pr_url="https://github.com/o/r/pull/1")
+        err = ["gh pr view failed: error connecting to api.github.com check your internet connection"]
+
+        async def boom(url):
+            raise RuntimeError(err[0])
+        old_fetch, old_scan = botmod.prs.fetch_pr, b.scan_done_prs
+        botmod.prs.fetch_pr = boom
+
+        async def no_scan():
+            return None
+        b.scan_done_prs = no_scan  # type: ignore[assignment]
+        try:
+            for _ in range(10):                                                  # 10 polls, all within a few minutes
+                await b.check_prs()
+            assert not [m for m in b.tg.sent if "haven't been able" in str(m)]
+            b.pr_failures["T-1"]["since"] -= 31 * 60                             # 31 minutes of failures
+            await b.check_prs(); await b.check_prs()
+            warn = [m for m in b.tg.sent if "haven't been able" in str(m)]
+            assert len(warn) == 1, warn                                          # once
+            assert "can't reach GitHub" in str(warn[0]) and "31 min" in str(warn[0]) and "about an hour" not in str(warn[0])
+            # a success clears it; a later non-network failure says what gh said
+            b.pr_failures.pop("T-1")
+            err[0] = "gh pr view failed: GraphQL: Could not resolve to a PullRequest"
+            await b.check_prs()
+            b.pr_failures["T-1"]["since"] -= 31 * 60
+            await b.check_prs()
+            warn = [m for m in b.tg.sent if "haven't been able" in str(m)]
+            assert len(warn) == 2 and "gh keeps failing: " in str(warn[1]) and "Could not resolve" in str(warn[1])
+        finally:
+            botmod.prs.fetch_pr = old_fetch
+            b.scan_done_prs = old_scan  # type: ignore[assignment]
+
+
+@test
 def test_pr_create_needs_the_ship_turn_or_a_card():
     # 2026-12-10: agents opened a draft PR at the end of every work turn, duplicating the 🚀 Ship button. Only Ship opens PRs now.
     from friday import prompts
