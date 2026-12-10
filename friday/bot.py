@@ -154,6 +154,8 @@ def estimate_cost(usage: dict | None, model: str = MODEL) -> float:
 
 
 PR_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
+PR_UNREADABLE_WARN_S = 30 * 60                       # warn about an unreadable PR only after this long (short network drops are silent)
+GH_NET_ERR = re.compile(r"error connecting to|could not resolve host|no such host|i/o timeout|connection (?:refused|reset)|TLS handshake timeout", re.I)
 PARALLEL_RE = re.compile(r"\b(in parallel|parallel(ly)?|parallel process|meanwhile|side by side|at the same time|simultaneous(ly)?|alongside)\b", re.I)
 PR_CLOSE_STATUSES = ("pr_open", "review", "waiting", "job_wait", "deploy_wait", "error", "interrupted")
 JOB_CHECK_HEAD = "Check on the long-running job you were waiting for"
@@ -389,7 +391,7 @@ class Bot:
         self.started_at = dt.datetime.now()
         self.quit_at = compute_quit_at(self.started_at)
         self.cost_today = self.store.day_cost()
-        self.pr_failures: dict[str, int] = {}
+        self.pr_failures: dict[str, dict] = {}       # task id -> {since, n, warned}: a PR that gh cannot read right now
         self.bg: set[asyncio.Task] = set()
         self.projects_root: Path | None = None      # ~/.claude/projects (overridable for tests)
         self.stop_event = asyncio.Event()
@@ -3016,16 +3018,25 @@ class Bot:
             await asyncio.sleep(PR_POLL_SECONDS)
 
     async def check_prs(self) -> None:
+        """Snapshot every open task PR. A PR gh cannot read is warned about once, after PR_UNREADABLE_WARN_S of failures."""
         for t in self.store.by_status("pr_open"):
             if not t["pr_url"]:
                 continue
             try:
                 view, inline = await prs.fetch_pr(t["pr_url"])
             except Exception as e:
-                n = self.pr_failures[t["id"]] = self.pr_failures.get(t["id"], 0) + 1
-                log.warning("pr fetch %s failed (%d): %s", t["id"], n, short(e, 160))
-                if n == 6:
-                    await self.say(t["id"], f"⚠️ I haven't been able to read {t['pr_url']} for about an hour (gh keeps failing).", kind="pr")
+                f = self.pr_failures.setdefault(t["id"], {"since": time.time(), "n": 0, "warned": False})
+                f["n"] += 1
+                log.warning("pr fetch %s failed (%d): %s", t["id"], f["n"], short(e, 160))
+                if not f["warned"] and time.time() - f["since"] >= PR_UNREADABLE_WARN_S:
+                    # 2026-12-10: "for about an hour" was sent after 6 failures (12 min at the 2-min poll) of a 22-min network drop
+                    f["warned"] = True
+                    mins = int((time.time() - f["since"]) // 60)
+                    since = dt.datetime.fromtimestamp(f["since"]).strftime("%H:%M")
+                    why = ("I can't reach GitHub at all (a network problem on this machine, not the PR)" if GH_NET_ERR.search(str(e))
+                           else f"gh keeps failing: {short(e, 120)}")
+                    await self.say(t["id"], f"⚠️ I haven't been able to check {t['pr_url']} since {since} ({mins} min). {why}. "
+                                            "I'll keep trying.", kind="pr")
                 continue
             self.pr_failures.pop(t["id"], None)
             await self.apply_pr_snapshot(t["id"], view, inline)
