@@ -5587,6 +5587,62 @@ async def test_steer_never_read_is_queued_and_idle_task_is_queued():
             botmod.STEER_FOLLOW_WAIT = old
 
 
+@test
+async def test_task_chat_answers_the_tasks_open_question():
+    """JSV-1661 (2026-12-10): the task was blocked in ask_human, whose card says "or just tell me in chat"; his plain chat
+    message was steered into the running turn instead, so the tool call never returned and the message sat behind it."""
+    with tempfile.TemporaryDirectory() as d:
+        b, sess, run, SystemMessage, UserMessage = await _steer_setup(d)
+        asked = asyncio.ensure_future(b.ask("❓ Which errors?", None, "T-1"))
+        for _ in range(50):
+            if b.open_ask("T-1"):
+                break
+            await asyncio.sleep(0.01)
+        qid = b.open_ask("T-1")
+        assert qid and b.open_ask("T-2") is None
+        assert await b.queue_chat("T-1", "the ones in the ticket description", answer_open=True) == "answered"
+        assert await asyncio.wait_for(asked, 2) == "the ones in the ticket description"
+        assert b.open_ask("T-1") is None and sess.steers == []                                         # not steered as well
+        ev = [e["text"] for e in b.store.recent_events("T-1", 10) if e["kind"] == "answer"]
+        assert ev.count("the ones in the ticket description") == 1                                     # recorded once
+        # a message saying to work in parallel is a side job, never taken as the answer
+        asked2 = asyncio.ensure_future(b.ask("❓ Port?", None, "T-1"))
+        await asyncio.sleep(0.05)
+        started = []
+        async def fake_side(tid):
+            started.append(tid)
+            return "started"
+        b.start_side = fake_side  # type: ignore[assignment]
+        assert await b.queue_chat("T-1", "meanwhile check the logs", answer_open=True) == "side" and started == ["T-1"]
+        assert b.open_ask("T-1") and not asked2.done()
+        await b.resolve_ask(b.open_ask("T-1"), "8080")
+        assert await asyncio.wait_for(asked2, 2) == "8080"
+        # the two places he types into a task's thread both answer: the web UI and a threaded reply in the chat
+        from friday.web import portal
+        b.store.create_task("T-1", "adhoc", "x", {"description": "x"}, status="working")
+        asked3 = asyncio.ensure_future(b.ask("❓ Env?", None, "T-1"))
+        await asyncio.sleep(0.05)
+        await portal.Portal(b, port=0).text({"task": "T-1", "text": "staging"})
+        assert await asyncio.wait_for(asked3, 2) == "staging"
+        asked4 = asyncio.ensure_future(b.ask("❓ Region?", None, "T-1"))
+        await asyncio.sleep(0.05)
+        b.route = lambda reply_to: ("task", "T-1")  # type: ignore[assignment]
+        await b.deliver_text("ap-south-1", {"reply_to_message": {"message_id": 99}})
+        assert await asyncio.wait_for(asked4, 2) == "ap-south-1"
+        # the teammate's message_task does not: it decides with answer_question
+        asked5 = asyncio.ensure_future(b.ask("❓ Name?", None, "T-1"))
+        await asyncio.sleep(0.05)
+        assert await b.queue_chat("T-1", "a new instruction") != "answered" and not asked5.done()
+        await b.resolve_ask(b.open_ask("T-1"), "x")
+        await asyncio.wait_for(asked5, 2)
+        old_wait, botmod.STEER_FOLLOW_WAIT = botmod.STEER_FOLLOW_WAIT, 0.1     # "a new instruction" was steered: don't wait for its echo
+        try:
+            sess.client.q.put_nowait(result(text="done"))
+            await asyncio.wait_for(run, 2)
+        finally:
+            botmod.STEER_FOLLOW_WAIT = old_wait
+
+
 # ── matching our own result by prompt uuid (the CLI injects turns; `origin` cannot tell whose answer a result is) ──
 def uuid_result(text, uuids=None, uuid=None, origin=None, is_error=False, num=2):
     return ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=is_error, num_turns=num, session_id="s",

@@ -423,6 +423,11 @@ class Bot:
     def open_questions(self) -> list[tuple[str, str]]:
         return [self.ask_info[q] for q in self.ask_order if q in self.ask_info]
 
+    def open_ask(self, tid: str) -> str | None:
+        """The oldest ask_human question task `tid` is still waiting on, if any."""
+        return next((q for q in self.ask_order if self.ask_info.get(q, ("",))[0] == tid
+                     and q in self.pending and not self.pending[q].done()), None)
+
     def add_cost(self, tid: str | None, usd: float) -> None:
         self.cost_today = self.store.add_day_cost(usd)
         if tid and tid not in NO_TAG:
@@ -3302,16 +3307,25 @@ class Bot:
         elif kind == "orchid":
             await self.orchid.amend(target, text)
         elif kind == "task":
-            await self.queue_chat(target, shown)
+            await self.queue_chat(target, shown, answer_open=True)
         else:
             self.team.submit(text, via=via, quote=self.quote_of(msg), path=path, origin=msg.get("_slack_origin"))
 
-    async def queue_chat(self, tid: str, text: str, parallel: bool | None = None) -> str:
+    async def queue_chat(self, tid: str, text: str, parallel: bool | None = None, answer_open: bool = False) -> str:
         """Queue his message as the task's next step. While the task is busy, parallel=True (or None plus words like
-        "in parallel" / "meanwhile") runs it, and everything else he queued for it, NOW in a fork of the session instead."""
+        "in parallel" / "meanwhile") runs it, and everything else he queued for it, NOW in a fork of the session instead.
+        answer_open: he typed it himself in the task's thread, so it answers a question the task is blocked on (the teammate
+        decides that itself, with answer_question)."""
+        wants_side = parallel or (parallel is None and bool(PARALLEL_RE.search(text)))
+        if answer_open and tid != "chat" and not wants_side:
+            # the task is blocked in ask_human and its card says "or just tell me in chat": his message IS the answer. Steering
+            # it into the running turn instead left the tool call waiting and the message queued behind it (JSV-1661, 2026-12-10).
+            qid = self.open_ask(tid)
+            if qid and await self.resolve_ask(qid, text, via="chat"):
+                await self.say(tid, "↪️ Took that as your answer to my question.", kind="status")
+                return "answered"
         if tid != "chat":
             self.store.add_event(tid, "answer", f"(chat) {short(text, 300)}")
-        wants_side = parallel or (parallel is None and bool(PARALLEL_RE.search(text)))
         if tid != "chat" and not wants_side and await self.steer(tid, text):
             await self.say(tid, "↪️ Passed that straight into the step that's running now.", kind="status")
             return "steered"
