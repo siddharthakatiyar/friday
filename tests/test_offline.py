@@ -5605,18 +5605,47 @@ async def test_task_chat_answers_the_tasks_open_question():
         assert b.open_ask("T-1") is None and sess.steers == []                                         # not steered as well
         ev = [e["text"] for e in b.store.recent_events("T-1", 10) if e["kind"] == "answer"]
         assert ev.count("the ones in the ticket description") == 1                                     # recorded once
-        # a message saying to work in parallel is a side job, never taken as the answer
-        asked2 = asyncio.ensure_future(b.ask("❓ Port?", None, "T-1"))
+        # an open question wins over parallel wording (it may be the answer); only the explicit parallel button forks
+        asked2 = asyncio.ensure_future(b.ask("❓ Sequential or parallel?", ["one by one", "in parallel"], "T-1"))
         await asyncio.sleep(0.05)
         started = []
         async def fake_side(tid):
             started.append(tid)
             return "started"
         b.start_side = fake_side  # type: ignore[assignment]
-        assert await b.queue_chat("T-1", "meanwhile check the logs", answer_open=True) == "side" and started == ["T-1"]
-        assert b.open_ask("T-1") and not asked2.done()
+        assert await b.queue_chat("T-1", "in parallel", answer_open=True) == "answered" and started == []
+        assert await asyncio.wait_for(asked2, 2) == "in parallel"
+        asked2 = asyncio.ensure_future(b.ask("❓ Port?", None, "T-1"))
+        await asyncio.sleep(0.05)
+        assert await b.queue_chat("T-1", "check the logs", parallel=True, answer_open=True) == "side" and started == ["T-1"]
+        assert not asked2.done()
         await b.resolve_ask(b.open_ask("T-1"), "8080")
         assert await asyncio.wait_for(asked2, 2) == "8080"
+        # two open questions: the oldest is answered first, and a second message right behind the first (while the card edit
+        # is still in flight) answers the next one instead of being swallowed by the same question
+        edits, edited = asyncio.Event(), []
+        async def slow_edit(mid, text):
+            edited.append(text)
+            await edits.wait()
+        b.tg.edit = slow_edit  # type: ignore[assignment]
+        qa = asyncio.ensure_future(b.ask("❓ A?", None, "T-1")); await asyncio.sleep(0.02)
+        qb = asyncio.ensure_future(b.ask("❓ B?", None, "T-1")); await asyncio.sleep(0.02)
+        m1 = asyncio.ensure_future(b.queue_chat("T-1", "answer A", answer_open=True))
+        m2 = asyncio.ensure_future(b.queue_chat("T-1", "answer B", answer_open=True))
+        await asyncio.sleep(0.05)
+        assert len(edited) == 2                                                                         # both edits are in flight
+        edits.set()
+        assert await asyncio.wait_for(m1, 2) == "answered" and await asyncio.wait_for(m2, 2) == "answered"
+        assert (await asyncio.wait_for(qa, 2), await asyncio.wait_for(qb, 2)) == ("answer A", "answer B")
+        # a side job's question is answered only through its own card, never by a message meant for the main step
+        qs = asyncio.ensure_future(b.ask("❓ Side?", None, "T-1", side=True)); await asyncio.sleep(0.02)
+        assert b.open_ask("T-1") is None
+        qm = asyncio.ensure_future(b.ask("❓ Main?", None, "T-1")); await asyncio.sleep(0.02)
+        assert await b.queue_chat("T-1", "for the main step", answer_open=True) == "answered"
+        assert await asyncio.wait_for(qm, 2) == "for the main step" and not qs.done()
+        side_q = next(q for q in b.ask_order if q in b.side_asks)
+        await b.resolve_ask(side_q, "side answer")
+        assert await asyncio.wait_for(qs, 2) == "side answer" and not b.side_asks
         # the two places he types into a task's thread both answer: the web UI and a threaded reply in the chat
         from friday.web import portal
         b.store.create_task("T-1", "adhoc", "x", {"description": "x"}, status="working")
