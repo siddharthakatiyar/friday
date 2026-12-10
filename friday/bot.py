@@ -93,7 +93,7 @@ from friday.digest import ICON, render_digest, task_lines
 from friday import jira as jiramod
 from friday.jira import backlog_tickets, done_keys, list_open_tickets, ticket_details  # noqa: F401  (backlog_tickets: replaced in tests)
 from friday.prompts import (
-    CONFLICT_HEAD, conflict_prompt, dead_jobs_prompt, TRIAGE_PROMPT, TRIAGE_SCHEMA, continue_prompt, fix_prompt, initial_prompt, seed_context,
+    CONFLICT_HEAD, chat_context, conflict_prompt, dead_jobs_prompt, TRIAGE_PROMPT, TRIAGE_SCHEMA, continue_prompt, fix_prompt, initial_prompt, seed_context,
     ship_prompt, side_prompt, work_rules,
 )
 from friday.safety import devpolicy
@@ -1749,10 +1749,15 @@ class Bot:
     def default_prompt(self, task, turn: Turn, fresh: bool | None = None) -> str:
         """fresh = first ever run of this task (must be computed BEFORE the status flips to working, which
         stamps started_at)."""
-        if turn.prompt:
-            return turn.prompt
         if fresh is None:
             fresh = not (task["session_id"] or task["started_at"])
+        if turn.prompt:
+            if fresh and turn.kind == "chat":
+                # the ticket's first turn is his message: give it the ticket too, layered like a Start work prompt
+                return layers.Layers(l1=self.task_notes(task),
+                                     l2=chat_context(task["id"], task["source"], task["title"], self.store.details(task["id"])),
+                                     l4=turn.prompt).render().text()
+            return turn.prompt
         if not fresh:
             return continue_prompt(task["id"])
         # the lessons are L1 (repo) and the ticket is L2 (task): stable first (friday/layers.py, roadmap 7.5)
@@ -1829,12 +1834,20 @@ class Bot:
                 if turn.kind == "work":
                     await self.ensure_details(task)
                     task = self.store.get(tid)
+                elif turn.kind == "chat" and not task["session_id"]:
+                    try:                                 # a first chat turn gets the ticket too (chat_context): make sure it is here
+                        await self.ensure_details(task)
+                    except Exception as e:
+                        log.warning("ticket details for %s: %s", tid, type(e).__name__)
+                    task = self.store.get(tid)
                 if turn.kind == "work" and not task["session_id"]:
                     await self.say(tid, f"🚧 Starting on this now: {short(task['title'], 90)}", kind="status")
-            prompt = self.default_prompt(task, turn, fresh) if task else (turn.prompt or "")
+            mode = await self.ensure_session(sess, task)
+            # a chat turn carries the ticket only into a brand-new session: a resumed one has it and a seeded one gets seed_context,
+            # and a retry after a failed connect (started_at already stamped, no session yet) still counts as new
+            prompt = self.default_prompt(task, turn, mode == "fresh" if turn.kind == "chat" else fresh) if task else (turn.prompt or "")
             if task and turn.kind != "ship":
                 prompt = self.take_side_notes(tid) + prompt
-            mode = await self.ensure_session(sess, task)
             if sess.stop_requested or self.closed_status(tid):
                 # stopped or closed while the session was being set up (a /compact before the turn can take minutes): never run the prompt.
                 # The status is left as it is (closed_status); a stop leaves what the stop itself recorded.
