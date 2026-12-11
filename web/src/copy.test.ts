@@ -24,6 +24,8 @@ describe("her voice", () => {
   });
   it("words each status", () => {
     expect(railVoice(t({ status: "waiting" }))).toBe("needs a decision");
+    expect(railVoice(t({ status: "pr_open", conflict: true }))).toBe("merge conflicts");
+    expect(railVoice(t({ status: "pr_open", conflict: true, running: true, percent: 10 }))).toBe("10% in");
     expect(railVoice(t({ status: "working", running: true, percent: 60 }))).toBe("60% in");
     expect(railVoice(t({ status: "queued" }))).toBe("next in line");
     expect(railVoice(t({ status: "pr_open", handed_off: true }))).toBe("handed off");

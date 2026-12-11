@@ -33,8 +33,9 @@ export function mastLine(c: Counts, lead?: { id: string; title: string }): strin
 }
 
 /** The italic status words beside a task in the rail. */
-export function railVoice(t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "percent" | "ready">): string {
+export function railVoice(t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "percent" | "ready" | "conflict">): string {
   if (t.handed_off && !isSettled(t.status)) return "handed off";
+  if (t.conflict && !isSettled(t.status) && !t.running) return "merge conflicts";
   switch (t.status) {
     case "working": return t.running ? (t.percent != null ? `${t.percent}% in` : "working on it") : "paused";
     case "waiting": return "needs a decision";

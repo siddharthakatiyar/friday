@@ -6,7 +6,7 @@ export interface ChatMessage {
   buttons: [string, string][][] | null; attach: Attach | null; reply_to: number | null; edited: boolean;
 }
 export interface Task {
-  id: string; title: string; status: string; source: string; running: boolean; needs: boolean; ready: boolean | null;
+  id: string; title: string; status: string; source: string; running: boolean; conflict?: boolean; needs: boolean; ready: boolean | null;
   percent: number | null; repo: string; branch: string; updated: string; prs: number; rev: number; handed_off: boolean;
 }
 export interface Need { task: string; kind: string; text: string }

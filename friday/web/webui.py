@@ -117,6 +117,10 @@ def _needs(bot: Any) -> list[dict]:
     for cid, (tid, kind, text) in bot.card_info.items():
         if cid in bot.pending and not bot.pending[cid].done():
             out.append({"task": tid, "kind": kind or "card", "text": short(trace.redact(text or ""), 200)})
+    stuck = getattr(bot, "stuck_conflicts", None)
+    for row in (bot.store.open_tasks() if stuck else []):   # PRs whose merge conflicts I gave up on wait on the owner too
+        for u in stuck(row["id"]):
+            out.append({"task": row["id"], "kind": "conflict", "text": short(trace.redact(f"Merge conflicts on {u} need a look from you."), 200)})
     return out
 
 
@@ -151,7 +155,7 @@ def light_task(bot: Any, row: Any, needs: set[str]) -> dict:
         except OSError:
             rev = 0
     return {"id": tid, "title": row["title"] or d.get("summary") or "", "status": row["status"], "source": row["source"],
-            "running": sess is not None, "needs": tid in needs or (row["status"] == "triaged" and bool(d.get("question")) and not d.get("ready")),
+            "running": sess is not None, "conflict": bool(bot.stuck_conflicts(tid)), "needs": tid in needs or (row["status"] == "triaged" and bool(d.get("question")) and not d.get("ready")),
             "ready": bool(d.get("ready")) if row["status"] == "triaged" else None,
             "percent": prog.get("percent") if isinstance(prog.get("percent"), int) else None, "repo": row["repo"] or "", "branch": row["branch"] or "",
             "updated": row["updated_at"] or "", "prs": len(st.pr_urls(tid)), "rev": rev,
