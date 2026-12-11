@@ -169,6 +169,17 @@ def parse_remember(out: str) -> dict[str, Any] | None:
     return d if isinstance(d, dict) and not d.get("error") and d.get("id") else None
 
 
+def repo_dir(bot: Any, repo: str) -> str:
+    """The task's repo as a checkout path: tasks store the bare directory name (urlextractor-service), which lives under the bot's
+    workspace; an absolute path is taken as is. "" when there's no such directory."""
+    if not repo:
+        return ""
+    p = Path(repo).expanduser()
+    if not p.is_absolute():
+        p = Path(getattr(bot, "work_dir", "") or ".") / p
+    return str(p) if p.is_dir() else ""
+
+
 def propose_lesson(bot: Any, tid: str, text: str) -> None:
     """Hand a recorded lesson to ContextOS in the background. Does nothing when off, without text, or without a known repo checkout.
     Never raises, never blocks."""
@@ -176,8 +187,9 @@ def propose_lesson(bot: Any, tid: str, text: str) -> None:
         return
     try:
         task = bot.store.get(tid)
-        repo = str(task["repo"] or "") if task is not None else ""
-        if not repo or not Path(repo).is_dir():
+        repo = repo_dir(bot, str(task["repo"] or "") if task is not None else "")
+        if not repo:
+            log.info("contextos lesson %s: no repo checkout to propose it to", tid)
             return
         bot.spawn(_propose(bot, tid, repo, text))
     except Exception as e:  # noqa: BLE001

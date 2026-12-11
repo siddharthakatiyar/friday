@@ -5465,6 +5465,13 @@ async def test_learn_writes_dedupes_and_feeds_new_tasks():
         assert any(e["kind"] == "note" and e["text"].startswith("learned") for e in b.store.recent_events("T-9", 10))
         assert await L.reflect("T-9") == 0 and len(seen) == 1                     # nothing new since: the model is not asked again
         assert "please do step 3" in seen[0][1]
+        # a short exchange after the owner said something (a correction) is still read: 4 new events clear the owner-turn bar
+        more = [{"type": "user", "timestamp": "2026-01-01T00:02:00Z", "message": {"content": "no, you went too far: keep the fix"}},
+                {"type": "assistant", "timestamp": "2026-01-01T00:02:01Z", "message": {"content": [{"type": "text", "text": "restoring it"}]}}] * 2
+        f.write_text("\n".join(json.dumps(x) for x in lines + more))
+        assert await L.reflect("T-9") == 0 and len(seen) == 1                     # the ordinary bar (12 events) skips it
+        assert await L.reflect("T-9", min_new=3) >= 0 and len(seen) == 2 and "keep the fix" in seen[1][1]
+        assert "corrected the agent" in learn.PROMPT                              # corrections come first in what it extracts
         assert "Lessons your earlier tasks" in b.default_prompt(b.store.get("T-9"), botmod.Turn("T-9", "work", None, 0, 1, 0.0), fresh=True)
         old = learn.config.LEARN
         learn.config.LEARN = False
@@ -6273,7 +6280,7 @@ async def test_fake_executor_runs_a_task_and_pins_provider_and_model():
         assert b.executor.name == "local_claude"
         assert isinstance(b.executor, Executor)
         b.executor = ex
-        b.learner.schedule = lambda tid: None
+        b.learner.schedule = lambda tid, **k: None
         b.store.create_task("T-9", "adhoc", "Write a thing", {"description": "do the thing"}, status="triaged")
         assert b.store.get("T-9")["provider"] is None
         turn = b.enqueue_turn("T-9", "work", None, 0)
@@ -9222,10 +9229,17 @@ async def test_contextos_proposes_lessons_with_the_text_on_stdin():
             ctxmod.propose_lesson(b, "NOPE", text)
             await asyncio.gather(*b.bg)
             assert len(ctx_calls(log)) == 1
+            # tasks store the bare repo name: it resolves under the bot's workspace (it used to be skipped as "no directory")
+            (Path(b.work_dir) / "web-app").mkdir(parents=True, exist_ok=True)
+            b.store.create_task("ABC-7", "jira", "seven"); b.store.update("ABC-7", repo="web-app")
+            ctxmod.propose_lesson(b, "ABC-7", "Run pnpm, not npm.")
+            await asyncio.gather(*b.bg)
+            assert len(ctx_calls(log)) == 2 and ctx_calls(log)[1]["argv"][2] == str(Path(b.work_dir) / "web-app")
+            assert ctxmod.repo_dir(b, "missing-repo") == "" and ctxmod.repo_dir(b, "") == ""
             # the text is capped at ContextOS's 16 KiB, never mid-character
             ctxmod.propose_lesson(b, "ABC-5", "é" * 20000)
             await asyncio.gather(*b.bg)
-            sent = ctx_calls(log)[1]["stdin"]
+            sent = ctx_calls(log)[2]["stdin"]
             assert len(sent.encode()) == 16 * 1024 and set(sent) == {"é"}
         finally:
             config.CONTEXTOS = saved
