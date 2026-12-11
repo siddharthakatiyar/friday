@@ -8,7 +8,7 @@ export const GROUPS: { id: Group; label: string }[] = [
   { id: "progress", label: "In progress" },
   { id: "queued", label: "Queued" },
   { id: "backlog", label: "Backlog" },
-  { id: "settled", label: "Settled" },
+  { id: "settled", label: "Done" },
 ];
 
 const NEEDS_STATUS = new Set(["waiting", "error", "interrupted"]);

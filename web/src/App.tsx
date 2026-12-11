@@ -7,7 +7,7 @@ import { startStream } from "./sse";
 import { Shell } from "./Shell";
 import { TaskView } from "./TaskView";
 import type { ChatMessage, Me, Route, State } from "./types";
-import { errText, NotifyCtx, Toasts } from "./ui";
+import { ConfirmHost, errText, NotifyCtx, Toasts } from "./ui";
 
 const parseRoute = (): Route => {
   const m = /^#\/task\/([\w.-]+)$/.exec(location.hash);
@@ -140,6 +140,7 @@ export function App() {
 
   return (
     <NotifyCtx.Provider value={notify}>
+      <ConfirmHost>
       <Shell me={me} state={state} route={route} go={go} unread={unread} live={live} thinking={thinking} theme={effTheme} toggleTheme={toggleTheme} notify={notify} onPause={() => void pause()}>
         {route.kind === "chat" || (!task && !state) ? (
           <ChatView messages={messages} hasMore={more && !catchingUp} catchingUp={catchingUp} loadOlder={loadOlder} thinking={thinking} enabled={me.chat} maxUpload={me.max_upload} />
@@ -149,6 +150,7 @@ export function App() {
           <section className="pane"><p className="empty quiet">I don’t have a task called {route.id}. <button className="ghost" onClick={() => go({ kind: "chat" })}>Back to the conversation</button></p></section>
         )}
       </Shell>
+      </ConfirmHost>
       <Toasts items={toasts} />
     </NotifyCtx.Provider>
   );

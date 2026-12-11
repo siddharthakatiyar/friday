@@ -12,7 +12,7 @@ import { statusLabel } from "./tasks";
 import { jiraUrl } from "./ticket";
 import { Linkify, useTickets } from "./TicketCtx";
 import type { Task, TaskDetail, TraceEvent } from "./types";
-import { errText, useNotify } from "./ui";
+import { errText, useConfirm, useNotify, type ConfirmSpec } from "./ui";
 
 type Item =
   | { key: string; t: number; type: "event"; kind: string; text: string }
@@ -22,11 +22,11 @@ type Item =
 /** What Mark done and Discontinue do besides closing (friday/bot.py settle_task): said in the confirm step, before anything happens. */
 const CLOSE_NOTE = "A running agent session on it is stopped. If it is running in Orchid, that run is left alone. Jira is not changed.";
 
-const ACTION: Record<string, { label: string; tone?: string; confirm?: string; icon?: "play" | "stop" | "check" | "refresh" | "back" | "close" }> = {
+const ACTION: Record<string, { label: string; tone?: string; confirm?: ConfirmSpec; icon?: "play" | "stop" | "check" | "refresh" | "back" | "close" }> = {
   start: { label: "Start", tone: "pri", icon: "play" }, stop: { label: "Stop", tone: "danger", icon: "stop" },
-  done: { label: "Mark done", confirm: `Mark this task done? ${CLOSE_NOTE}`, icon: "check" },
-  discontinue: { label: "Discontinue", confirm: `Discontinue this task? It closes without being finished (shown as discontinued, not done). ${CLOSE_NOTE}`, icon: "close" },
-  skip: { label: "Skip", confirm: "Skip this task?" }, reopen: { label: "Reopen", icon: "refresh" }, handoff: { label: "Hand off for review", tone: "pri" },
+  done: { label: "Mark done", confirm: { title: "Mark this task done?", body: CLOSE_NOTE, ok: "Mark done" }, icon: "check" },
+  discontinue: { label: "Discontinue", confirm: { title: "Discontinue this task?", body: `It closes without being finished (shown as discontinued, not done). ${CLOSE_NOTE}`, ok: "Discontinue", danger: true }, icon: "close" },
+  skip: { label: "Skip", confirm: { title: "Skip this task?", ok: "Skip" } }, reopen: { label: "Reopen", icon: "refresh" }, handoff: { label: "Hand off for review", tone: "pri" },
   unreview: { label: "Back to in progress", icon: "back" },
 };
 
@@ -63,6 +63,7 @@ interface Props { task: Task; rowKey: string; lastMessageId: number; paused: boo
 
 export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   const notify = useNotify();
+  const confirm = useConfirm();
   const { site, view, draft } = useTickets();
   const [d, setD] = useState<TaskDetail | null>(null);
   const [trace, setTrace] = useState<TraceEvent[]>([]);
@@ -119,7 +120,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
 
   async function act(a: string) {
     const spec = ACTION[a];
-    if (spec?.confirm && !window.confirm(spec.confirm)) return;
+    if (spec?.confirm && !(await confirm(spec.confirm))) return;
     try {
       const r = await api.act(a, id);
       notify(r.message, r.ok ? "info" : "error");
