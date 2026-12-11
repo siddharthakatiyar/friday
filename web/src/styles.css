@@ -222,8 +222,8 @@ kbd { font: 500 9px var(--mono); color: var(--text-3); border: 1px solid var(--l
 .say li::before, .note li::before { content: ""; position: absolute; left: 2px; top: .78em; width: 10px; height: 1px; background: var(--line-3); }
 .say ol, .note ol { counter-reset: o; } .say ol li, .note ol li { counter-increment: o; }
 .say ol li::before, .note ol li::before { content: counter(o); width: auto; height: auto; background: none; font: 500 9.5px var(--mono); color: var(--text-3); top: .4em; }
-.say pre, .note pre, .rich pre { margin: .4em 0 .8em; padding: 11px 14px; background: var(--code-bg); border-left: 1px solid var(--line-3); border-radius: 0 6px 6px 0; font: 400 10.5px/1.6 var(--mono); color: var(--text-2); overflow: auto; white-space: pre; }
-.say pre code, .note pre code, .rich pre code { background: none; padding: 0; font: inherit; color: inherit; }
+.md pre { max-width: 100%; box-sizing: border-box; margin: .4em 0 .8em; padding: 11px 14px; background: var(--code-bg); border-left: 1px solid var(--line-3); border-radius: 0 6px 6px 0; font: 400 10.5px/1.6 var(--mono); color: var(--text-2); overflow: auto; white-space: pre; }
+.md pre code { background: none; padding: 0; font: inherit; color: inherit; }
 .say blockquote, .note blockquote, .rich blockquote { margin: .4em 0 .8em; padding: 2px 0 2px 14px; border-left: 2px solid var(--work); color: var(--text-2); }
 .say h3, .say h4, .say h5, .say h6 { font: 500 15px var(--serif); margin: .8em 0 .3em; }
 .say a, .me a, .note a, .rich a, .cardtext a, .ctext a { color: var(--idle); text-decoration-color: color-mix(in srgb, var(--idle) 40%, transparent); text-underline-offset: 3px; }
