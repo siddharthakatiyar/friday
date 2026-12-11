@@ -160,7 +160,7 @@ the bot at startup with the key named, and it never falls back to something loos
 | `[sessions]` | `chat_compact_tokens` (128000) and `task_compact_tokens` (256000): a Claude session whose context is over the limit gets `/compact` as its own turn, between turns (0 = off, otherwise at least 20000); see `friday/compaction.py` | none |
 | `[chat.slack]` | `enabled`, `owner_id`, `owner_name`, `reviewer_id`, `reviewer_name`, `bot_name`, `custom_name`, `handoff_channel`, `handoff_target`, `pr_post`, `test_notes`, `mention_poll_seconds`, `mention_backfill_hours`, `engage_minutes` | `WORKBOT_SLACK_*`, `WORKBOT_MENTION_*` |
 | `[chat.web]` | `attachment_retention_days` (default 90, 0 = keep) | `WORKBOT_WEB_ATTACHMENT_DAYS` |
-| `[jira]` | `project`, `jql`, `board_jql`, `site`, `board_column`, `poll_seconds`, `review_move`, `review_status`, `reviewer_id`, `close_on_done` (default true: a ticket in Jira's Done status category closes its task), `backlog_jql` (the web UI's Backlog; default `assignee = currentUser() AND statusCategory != Done ...`) | `WORKBOT_JQL`, `WORKBOT_JIRA_*` |
+| `[jira]` | `project`, `jql`, `board_jql`, `site`, `board_column`, `poll_seconds`, `review_move`, `review_status`, `reviewer_id`, `close_on_done` (default true: a ticket in Jira's Done status category closes its task), `backlog_jql` (the web UI's Backlog; default `assignee = currentUser() AND statusCategory != Done ...`), `done_statuses` (statuses such as `MERGED` that mean done although the workflow files them outside the Done category) | `WORKBOT_JQL`, `WORKBOT_JIRA_*` |
 | `[github]` | `accounts`, `alt_user`, `org` | `WORKBOT_GH_*` |
 
 `workspace.allowed_repos` (repo directory names) limits what `propose_plan` will approve. `workspace.allowed_paths` no longer

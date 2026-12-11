@@ -159,6 +159,8 @@ class Jira:
     reviewer_id: str = ""
     close_on_done: bool = True                           # a task whose ticket reaches the Jira status category Done is marked done here
     backlog_jql: str = "assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC"   # the web UI's Backlog
+    done_statuses: tuple[str, ...] = ()                  # extra statuses (names, case-insensitive, or ids) that count as done, for a
+                                                         # workflow that files a finished status (e.g. MERGED) outside the Done category
 
 
 @dataclass(frozen=True)
@@ -348,6 +350,7 @@ _FIELDS: tuple[_F, ...] = (
     _F(("jira", "reviewer_id"), "str", "WORKBOT_JIRA_REVIEWER_ID"),
     _F(("jira", "close_on_done"), "bool"),
     _F(("jira", "backlog_jql"), "str"),
+    _F(("jira", "done_statuses"), "strlist"),
     _F(("github", "accounts"), "strlist", "WORKBOT_GH_ACCOUNTS"),
     _F(("github", "alt_user"), "str", "WORKBOT_GH_ALT_USER"),
     _F(("github", "org"), "str", "WORKBOT_GH_ORG"),

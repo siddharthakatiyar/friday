@@ -146,6 +146,7 @@ JIRA_REVIEW_MOVE = _S.jira.review_move                         # hand-off moves 
 JIRA_REVIEW_STATUS = _S.jira.review_status                     # the status a ticket moves to on hand-off
 JIRA_REVIEWER_ID = _S.jira.reviewer_id                         # Atlassian account id the hand-off assigns (only with JIRA_REVIEW_MOVE)
 JIRA_CLOSE_ON_DONE = _S.jira.close_on_done                     # ticket in the Done status category -> task done (never a Jira write)
+JIRA_DONE_STATUSES = _S.jira.done_statuses                     # statuses outside the Done category that still mean done (e.g. MERGED)
 JIRA_BACKLOG_JQL = _S.jira.backlog_jql                         # the web UI's Backlog: open tickets assigned to the owner
 JIRA_POLL_SECONDS = _S.jira.poll_seconds                       # board check every 5 min
 LID_AWAKE = os.environ.get("WORKBOT_LID_AWAKE", "1") != "0"                      # keep awake with the lid closed (power.py)

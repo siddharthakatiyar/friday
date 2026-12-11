@@ -155,6 +155,8 @@ review_status = "PR Reviewing"
 reviewer_id = ""
 close_on_done = true          # a ticket moved to a Done-category status in Jira closes its task here (stops a local session; never cancels Orchid)
 backlog_jql = "assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC"   # web UI sidebar "Backlog"
+# done_statuses = ["MERGED"]  # statuses that mean done although Jira files them outside the Done category (names, or ids as strings such as "10655"): they close the task
+                              # like Done does, are never triaged, and are dropped from the Backlog
 
 [github]
 accounts = ["alex-work"]      # your own gh accounts (their reviews are not "feedback")
