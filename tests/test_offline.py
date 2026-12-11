@@ -4461,6 +4461,14 @@ async def test_conflict_watcher_queues_one_turn_and_limits_attempts():
             ms[A] = ("CONFLICTING", "h11"); b.turns.clear(); b.store.set_status("ABC-57", "done"); await b.scan_conflicts()
             assert not b.turns and sum("needs a look" in t for _, t, _ in b.tg.sent) == 2
             assert b.stuck_conflicts("ABC-57") == [A]
+            b.store.kv_set_json(f"pr_state:{A}", {"state": "MERGED"})            # merged elsewhere (the done-PR scan): never stuck
+            assert b.stuck_conflicts("ABC-57") == []
+            b.store.kv_set_json(f"pr_state:{A}", {"state": "OPEN"})
+            b.store.kv_set_json("prs_settled:ABC-57", {A: "MERGED"})            # settled on the task: never stuck either
+            assert b.stuck_conflicts("ABC-57") == []
+            b.store.kv_set_json("prs_settled:ABC-57", {})
+            ms[A] = ("UNKNOWN", "h11"); await b.scan_conflicts()               # GitHub still computing: stays stuck
+            assert b.stuck_conflicts("ABC-57") == [A]
             ms[A] = ("MERGEABLE", "h11"); await b.scan_conflicts()
             assert b.store.kv_json(f"conflict:{A}")["total"] == 0 and b.stuck_conflicts("ABC-57") == []   # clean: off "Needs you"
             ms[A] = ("CONFLICTING", "h12"); await b.scan_conflicts()

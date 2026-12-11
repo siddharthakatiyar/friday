@@ -8,7 +8,7 @@ export interface DeskRun { task: string; title: string; percent: number | null; 
 export interface DeskReview { task: string; title: string; prs: number; handedOff: boolean }
 export interface Desk { calls: DeskCall[]; running: DeskRun[]; review: DeskReview[] }
 
-const KIND: Record<string, string> = { question: "A question", handoff: "A hand-off", card: "A decision" };
+const KIND: Record<string, string> = { question: "A question", handoff: "A hand-off", card: "A decision", conflict: "Merge conflicts" };
 export const kindWord = (k: string): string => KIND[k] ?? "Your call";
 
 export function deskOf(state: State | null): Desk {

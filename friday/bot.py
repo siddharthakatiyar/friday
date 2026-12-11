@@ -2659,7 +2659,10 @@ class Bot:
 
     def stuck_conflicts(self, tid: str) -> list[str]:
         """The task's PRs whose merge conflicts I gave up on (check_conflicts): they wait on the owner until the PR is clean again."""
-        return [u for u in self.store.pr_urls(tid) if (self.store.kv_json(f"conflict:{u}", None) or {}).get("stuck")]
+        settled = self.store.kv_json(f"prs_settled:{tid}", None) or {}
+        return [u for u in self.store.pr_urls(tid)
+                if u not in settled and (self.store.kv_json(f"conflict:{u}", None) or {}).get("stuck")
+                and (self.store.kv_json(f"pr_state:{u}", None) or {}).get("state") not in ("MERGED", "CLOSED")]
 
     # ── ticket flow ──
     async def jira_watcher(self) -> None:
