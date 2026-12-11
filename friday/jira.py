@@ -213,7 +213,9 @@ def _issues(payload: dict) -> list[dict]:
 
 
 async def list_open_tickets() -> list[dict]:
-    return _issues(await twg_json("jira", "workitem", "query", JQL))
+    """The tickets `[jira] jql` matches, minus any that are done (is_done): a `[jira] done_statuses` status such as MERGED can sit in a
+    category the JQL lets through, and it must never be triaged or counted as open work."""
+    return [it for it in _issues(await twg_json("jira", "workitem", "query", JQL)) if not (isinstance(it, dict) and is_done(it))]
 
 
 # ── status categories (Jira done -> task done) and the web UI's Backlog; both read-only ──
@@ -253,7 +255,7 @@ def _flat(it: dict) -> dict:
 
 def status_of(it: dict) -> tuple[str, str]:
     """(status name, status category key) of a work item; the category is lower-case ("done", "indeterminate", "new") or "" when absent.
-    Only the category decides "done": status names differ per workflow ("Closed", "Released", "Won't do")."""
+    The category decides "done" (status names differ per workflow: "Closed", "Released", "Won't do"), plus `[jira] done_statuses`: is_done."""
     it = _flat(it)
     st = it.get("status")
     name = st.get("name") if isinstance(st, dict) else st if isinstance(st, str) else ""
@@ -276,7 +278,7 @@ def is_done(it: dict) -> bool:
     if not extra:
         return False
     st = it.get("status")
-    sid = str(st.get("id") or "") if isinstance(st, dict) else ""
+    sid = str(st.get("id") or "").strip() if isinstance(st, dict) else ""   # matching by id needs twg to return status.id
     return name.strip().lower() in extra or (bool(sid) and sid.lower() in extra)
 
 
@@ -294,8 +296,8 @@ async def done_keys(keys: list[str]) -> dict[str, str]:
 
 
 async def backlog_tickets(jql: str, limit: int = BACKLOG_LIMIT) -> list[dict]:
-    """Open tickets for the web UI's Backlog: key, summary, status, category, priority, type, updated. Tickets already in the Done category
-    are dropped even if the configured JQL lets them through."""
+    """Open tickets for the web UI's Backlog: key, summary, status, category, priority, type, updated. Done tickets (is_done: the Done category
+    or a `[jira] done_statuses` status) are dropped even if the configured JQL lets them through."""
     payload = await twg_json("jira", "workitem", "query", f"--jql={jql}", f"--fields={BACKLOG_FIELDS}", "--limit", str(limit))
     rows = []
     for it in _issues(payload):
@@ -304,7 +306,7 @@ async def backlog_tickets(jql: str, limit: int = BACKLOG_LIMIT) -> list[dict]:
             continue
         r = _ticket_row(it)
         r["category"] = r["category"].lower() or status_of(it)[1]
-        if r["category"] == DONE_CATEGORY or is_done(it):
+        if is_done(it):
             continue
         rows.append({k: r[k] for k in ("key", "summary", "status", "category", "priority", "type", "updated")})
     return rows
@@ -521,7 +523,7 @@ async def ticket_full(key: str) -> dict:
     items = _issues(await twg_json("jira", "workitem", "get", key))
     if not items:
         raise RuntimeError("ticket not found")
-    it = items[0]
+    it = _flat(items[0]) if isinstance(items[0], dict) else {}
     comments = (it.get("comment") or {}).get("comments") or []
     extra: dict[str, Any] = {"components": [], "sprint": "", "estimate": "", "parent": ""}
     for k, fn in (("components", lambda: _names(it.get("components"))), ("sprint", lambda: _sprint(it)), ("estimate", lambda: _estimate(it)),
@@ -530,7 +532,10 @@ async def ticket_full(key: str) -> dict:
             extra[k] = fn()
         except Exception:  # noqa: BLE001  (best effort: an odd field shape never breaks the ticket view)
             pass
-    return {**_ticket_row(it), **extra, "description": adf_text(it.get("description")).strip()[:12000], "url": it.get("url") or "",
+    row = _ticket_row(it)
+    if is_done(it):
+        row["category"] = DONE_CATEGORY            # a done_statuses status (e.g. MERGED) shows as done in the ticket drawer
+    return {**row, **extra, "description": adf_text(it.get("description")).strip()[:12000], "url": it.get("url") or "",
             "description_md": adf_markdown(it.get("description"))[:12000],
             "comments": [{"author": (c.get("author") or {}).get("displayName") or "?", "at": c.get("created") or "",
                           "text": adf_text(c.get("body")).strip()[:4000], "text_md": adf_markdown(c.get("body"))[:4000]} for c in comments[-50:]]}

@@ -14480,6 +14480,21 @@ async def test_jira_done_statuses_count_a_merged_status_as_done():
     with patched((jiramod, "twg_json", fake), (config, "JIRA_DONE_STATUSES", ("MERGED",))):
         assert await jiramod.done_keys(["ABC-1", "ABC-2"]) == {"ABC-1": "MERGED"}
         assert [r["key"] for r in await jiramod.backlog_tickets("x")] == ["ABC-2"]
+        assert [i["key"] for i in await jiramod.list_open_tickets()] == ["ABC-2"]       # never triaged as open work
+    with patched((config, "JIRA_DONE_STATUSES", ("", "  "))):                          # blank entries never match a blank status
+        for it in ({"key": "ABC-1"}, {"key": "ABC-1", "status": ""}, {"key": "ABC-1", "status": {"name": "", "statusCategory": {"key": "new"}}}):
+            assert not jiramod.is_done(it), it
+    with patched((config, "JIRA_DONE_STATUSES", ("10655",))):                          # an id needs status.id; a bare status name never matches it
+        assert not jiramod.is_done({"key": "ABC-1", "status": "MERGED"}) and not jiramod.is_done(st("MERGED", "", "new"))
+    s = _load(_FULL_TOML.replace("[github]", '[jira]\ndone_statuses = [" MERGED ", "", "10655"]\n[github]', 1) if "[jira]" not in _FULL_TOML
+              else _FULL_TOML.replace("[jira]", '[jira]\ndone_statuses = [" MERGED ", "", "10655"]', 1))
+    assert s.jira.done_statuses == ("MERGED", "10655"), s.jira.done_statuses           # trimmed, blanks dropped
+    assert _load().jira.done_statuses == ()
+    try:
+        _load(_FULL_TOML.replace("[jira]", "[jira]\ndone_statuses = [10655]", 1))
+        raise AssertionError("a bare number must be rejected")
+    except fsettings.SettingsError as e:
+        assert "done_statuses" in str(e)
 
 
 @test
