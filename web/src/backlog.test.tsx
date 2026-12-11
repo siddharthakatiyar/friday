@@ -34,8 +34,9 @@ describe("backlog", () => {
   });
   it("asks before starting and says Orchid needs its own Start", () => {
     const c = startConfirm({ key: "ABC-9", summary: "Fix it" });
-    expect(c).toContain("Start ABC-9 (Fix it)?");
-    expect(c).toContain("Orchid");
+    expect(c.title).toBe("Start ABC-9 (Fix it)?");
+    expect(c.body).toContain("Orchid");
+    expect(c.ok).toBe("Start");
   });
   it("the ticket drawer offers Start only when asked to", () => {
     const noop = () => undefined;

@@ -617,3 +617,12 @@ body { font-size: 13px; }
 .note, .rich, .askc .md { font-size: 13.5px; line-height: 1.6; }
 .tl .empty p { font-size: 13px; }
 .drop { font-size: 15px; }
+
+/* in-app confirm dialog (replaces the browser's confirm()) */
+.cwrap { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 16px; background: var(--scrim); animation: fade-in .16s; }
+.cdialog { width: min(400px, 100%); margin: 0; padding: 18px 18px 14px; background: var(--bg-1); border: 1px solid var(--line-3); border-radius: 10px; box-shadow: var(--shadow); animation: rise .24s cubic-bezier(.2, .8, .2, 1); }
+.cdialog h2 { margin: 0; font: 600 14px/1.35 var(--sans); color: var(--text); letter-spacing: 0; }
+.cdialog p { margin: 8px 0 0; font-size: 12px; line-height: 1.55; color: var(--text-2); }
+.cdialog .cacts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.btn.danger.solid { border-color: color-mix(in srgb, var(--err) 55%, transparent); color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); }
+.btn.danger.solid:hover:not(:disabled) { border-color: var(--err); background: color-mix(in srgb, var(--err) 18%, transparent); }

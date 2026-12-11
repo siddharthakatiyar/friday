@@ -17,7 +17,7 @@ import { groupOf } from "./tasks";
 import { TicketDrawer } from "./TicketDrawer";
 import { TicketCtx, type DraftFrom, type TicketApi } from "./TicketCtx";
 import type { Me, Route, State } from "./types";
-import { errText } from "./ui";
+import { errText, useConfirm } from "./ui";
 
 interface Props {
   me: Me;
@@ -88,10 +88,11 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
   useEffect(() => { setDrawer(null); setModal(null); }, [route]);
 
   const backlog = useBacklog();
+  const confirm = useConfirm();
   /** Backlog "Start": confirmed here, then the server's triage path (the Orchid card comes first when the rules route it there). */
   async function startTicket(key: string) {
     const t = backlog.data?.tickets.find((b) => b.key === key);
-    if (!window.confirm(startConfirm({ key, summary: t?.summary ?? "" }))) return;
+    if (!(await confirm(startConfirm({ key, summary: t?.summary ?? "" })))) return;
     try {
       const r = await api.backlogStart(key, t?.summary ?? "");
       notify(r.message, r.ok ? "info" : "error");

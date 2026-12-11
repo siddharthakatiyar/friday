@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { matches } from "./tasks";
 import type { BacklogState, BacklogTicket, Task } from "./types";
+import type { ConfirmSpec } from "./ui";
 import { errText } from "./ui";
 
 export const BACKLOG_EVERY = 5 * 60 * 1000;
@@ -60,5 +61,8 @@ export function backlogNote(data: BacklogState | null, failed: string, rows: num
   return empty;
 }
 
-export const startConfirm = (t: Pick<BacklogTicket, "key" | "summary">): string =>
-  `Start ${t.key}${t.summary ? ` (${t.summary})` : ""}? I’ll queue it like a triaged ticket. If it routes to Orchid you’ll get the confirmation card first; nothing is sent there before you tap Start on it.`;
+export const startConfirm = (t: Pick<BacklogTicket, "key" | "summary">): ConfirmSpec => ({
+  title: `Start ${t.key}${t.summary ? ` (${t.summary})` : ""}?`,
+  body: "I’ll queue it like a triaged ticket. If it routes to Orchid you’ll get the confirmation card first; nothing is sent there before you tap Start on it.",
+  ok: "Start",
+});
