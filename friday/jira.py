@@ -265,17 +265,31 @@ def status_of(it: dict) -> tuple[str, str]:
     return str(name or ""), (str(cat).strip().lower() if isinstance(cat, str) else "")
 
 
+def is_done(it: dict) -> bool:
+    """A work item is done when its status is in the Done category, or is one of `[jira] done_statuses` (by name, case-insensitive, or id):
+    some workflows file a finished status such as MERGED under "To Do" or "In Progress"."""
+    it = _flat(it)
+    name, cat = status_of(it)
+    if cat == DONE_CATEGORY:
+        return True
+    extra = {s.strip().lower() for s in config.JIRA_DONE_STATUSES if s and s.strip()}
+    if not extra:
+        return False
+    st = it.get("status")
+    sid = str(st.get("id") or "") if isinstance(st, dict) else ""
+    return name.strip().lower() in extra or (bool(sid) and sid.lower() in extra)
+
+
 async def done_keys(keys: list[str]) -> dict[str, str]:
-    """{key: status name} of the given tickets that are in the Done status category now. Batched: one `twg jira workitem get` per BATCH keys.
+    """{key: status name} of the given tickets that are done now (is_done: the Done category or a `[jira] done_statuses` status). Batched: one `twg jira workitem get` per BATCH keys.
     A key twg could not read is left out (never "done" by default). Raises when twg fails, so the caller can back off."""
     keys = [k for k in dict.fromkeys(keys) if valid_key(k)]
     out: dict[str, str] = {}
     for i in range(0, len(keys), BATCH):
         for it in _issues(await twg_json("jira", "workitem", "get", *keys[i:i + BATCH], "--fields", "status")):
             it = _flat(it) if isinstance(it, dict) else {}
-            name, cat = status_of(it)
-            if valid_key(it.get("key")) and cat == DONE_CATEGORY:
-                out[it["key"]] = name
+            if valid_key(it.get("key")) and is_done(it):
+                out[it["key"]] = status_of(it)[0]
     return out
 
 
@@ -290,7 +304,7 @@ async def backlog_tickets(jql: str, limit: int = BACKLOG_LIMIT) -> list[dict]:
             continue
         r = _ticket_row(it)
         r["category"] = r["category"].lower() or status_of(it)[1]
-        if r["category"] == DONE_CATEGORY:
+        if r["category"] == DONE_CATEGORY or is_done(it):
             continue
         rows.append({k: r[k] for k in ("key", "summary", "status", "category", "priority", "type", "updated")})
     return rows

@@ -14458,6 +14458,31 @@ async def test_jira_done_keys_reads_the_status_category_in_one_batched_get():
 
 
 @test
+async def test_jira_done_statuses_count_a_merged_status_as_done():
+    """A workflow that files MERGED under "To Do" (category new): `[jira] done_statuses` makes it done, by name (any case) or id; the
+    Backlog drops it too. Without the setting nothing changes."""
+    st = lambda name, sid, cat: {"key": "ABC-1", "status": {"name": name, "id": sid, "statusCategory": {"key": cat}}}
+    with patched((config, "JIRA_DONE_STATUSES", ())):
+        assert not jiramod.is_done(st("MERGED", "10655", "new")) and jiramod.is_done(st("Closed", "1", "done"))
+    with patched((config, "JIRA_DONE_STATUSES", ("merged",))):
+        assert jiramod.is_done(st("MERGED", "10655", "new")) and jiramod.is_done({"key": "ABC-1", "fields": st("Merged", "", "new")})
+        assert not jiramod.is_done(st("BACKLOG", "10654", "new")) and not jiramod.is_done(st("Merged later", "9", "new"))
+    with patched((config, "JIRA_DONE_STATUSES", (" 10655 ",))):
+        assert jiramod.is_done(st("Shipped", "10655", "indeterminate")) and not jiramod.is_done(st("Shipped", "10656", "indeterminate"))
+
+    async def fake(*args):
+        if args[:3] == ("jira", "workitem", "get"):
+            return {"data": [{"input": k, "ok": True, "data": {"key": k, "status": {"name": "MERGED" if k == "ABC-1" else "BACKLOG",
+                                                                                    "id": "x", "statusCategory": {"key": "new"}}}}
+                             for k in args if jiramod.valid_key(k)]}
+        return {"issues": [{"key": k, "fields": {"summary": k, "status": {"name": n, "id": "x", "statusCategory": {"key": "new"}}}}
+                           for k, n in (("ABC-1", "MERGED"), ("ABC-2", "BACKLOG"))]}
+    with patched((jiramod, "twg_json", fake), (config, "JIRA_DONE_STATUSES", ("MERGED",))):
+        assert await jiramod.done_keys(["ABC-1", "ABC-2"]) == {"ABC-1": "MERGED"}
+        assert [r["key"] for r in await jiramod.backlog_tickets("x")] == ["ABC-2"]
+
+
+@test
 def test_jira_backoff_doubles_and_resets():
     now = [100.0]
     b = jiramod.Backoff(300, cap=1000, clock=lambda: now[0])
