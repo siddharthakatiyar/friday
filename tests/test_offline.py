@@ -15468,6 +15468,427 @@ async def test_prompt_cache_hit_ratio_today_per_task_and_per_provider():
         ]
 
 
+# ───────────────────────── a Jira ticket linked to a task (Bot.link_ticket) ─────────────────────────
+
+def _link_details(missing=("JSV-9999",)):
+    asked: list = []
+
+    async def details(keys):
+        asked.append(list(keys))
+        return {k: {"key": k, "summary": f"Fix {k}", "priority": "P0", "status": "To Do", "description": f"text of {k}"} for k in keys if k not in missing}
+    return details, asked
+
+
+def _workbot_tools(b, tid):
+    """The workbot MCP tools a task session gets, by name (create_sdk_mcp_server is caught so the handlers can be called)."""
+    got: dict = {}
+
+    def grab(name, version="1.0.0", tools=None):
+        got.update({t.name: t for t in tools or []})
+        return {"type": "sdk", "name": name}
+    with patched((botmod, "create_sdk_mcp_server", grab)):
+        b._build_mcp(b.make_session(tid))
+    return got
+
+
+@test
+async def test_link_ticket_tool_links_refuses_bad_duplicate_and_conflicting_keys():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        st = b.store
+        st.create_task("T-25", "adhoc", "export fix", {"description": "fix the export"}, status="working")
+        st.create_task("T-26", "adhoc", "other work", status="review")
+        st.create_task("T-27", "adhoc", "third", status="review")
+        st.create_task("JSV-1666", "jira", "", status="skipped")                   # the triage made it; nobody started it
+        st.create_task("JSV-1667", "jira", "", status="queued")                    # queued, no session yet
+        b.enqueue_turn("JSV-1667", "work", None, 0)
+        st.create_task("JSV-1700", "jira", "started", status="review")
+        st.update("JSV-1700", session_id="s-1700", started_at="2026-12-01 10:00:00")
+        details, asked = _link_details()
+        tools = _workbot_tools(b, "T-25")
+        assert "link_ticket" in tools and "mcp__workbot__link_ticket" in b.TASK_MCP_TOOLS
+        with patched((botmod, "ticket_details", details)):
+            r = await tools["link_ticket"].handler({"key": "jsv-1666"})
+            out = r["content"][0]["text"]
+            assert not r.get("is_error") and out.startswith("Linked T-25 to Jira ticket JSV-1666.") and "text of JSV-1666" in out, r   # the ticket block, for the agent
+            assert b.ticket_key("T-25") == "JSV-1666" and st.details("T-25")["jira"]["summary"] == "Fix JSV-1666"
+            assert st.details("T-25")["description"] == "fix the export"                                      # the task's own text is kept
+            assert st.get("T-25")["id"] == "T-25" and st.get("T-25")["status"] == "working"                    # the primary key never changes
+            assert any(t.startswith("🔗 T-25 is now linked to JSV-1666 (P0: Fix JSV-1666)") for t in texts(b)), texts(b)
+            assert any("linked to Jira ticket JSV-1666" in e["text"] for e in st.recent_events("T-25", 5))
+            assert st.get("JSV-1666")["status"] == "skipped"                                                   # left closed, with a note
+            assert any("covered by T-25" in e["text"] for e in st.recent_events("JSV-1666", 5))
+            rec = [x for x in _audit_actions("task_link") if x.get("task") == "T-25"]
+            assert rec and rec[-1]["key"] == "JSV-1666" and rec[-1]["actor"] == "model"
+            # again: a no-op; another key while linked: refused
+            assert (await b.link_ticket("T-25", "JSV-1666"))[0] is True and len(asked) == 1
+            ok, why = await b.link_ticket("T-25", "JSV-1667")
+            assert not ok and "already linked to JSV-1666" in why
+            # bad keys: refused before Jira is asked
+            for bad in ("", "nope", "rm -rf /", "1666", "JSV-"):
+                r = await tools["link_ticket"].handler({"key": bad})
+                assert r.get("is_error") and "not a Jira key" in r["content"][0]["text"], (bad, r)
+            assert len(asked) == 1
+            # the ticket is linked to another open task: refused, says which
+            ok, why = await b.link_ticket("T-26", "JSV-1666")
+            assert not ok and "already linked to T-25" in why and b.ticket_key("T-26") == ""
+            # the ticket's own task has started work: refused
+            ok, why = await b.link_ticket("T-26", "JSV-1700")
+            assert not ok and "work on it has started" in why and st.get("JSV-1700")["status"] == "review"
+            # a Jira task can't be linked to another ticket; a ticket Jira doesn't know is refused
+            assert not (await b.link_ticket("JSV-1700", "JSV-1666"))[0]
+            ok, why = await b.link_ticket("T-26", "JSV-9999")
+            assert not ok and "can't find JSV-9999" in why and b.ticket_key("T-26") == ""
+            # a queued, never-started task for the ticket is closed quietly and leaves the queue
+            assert (await b.link_ticket("T-26", "JSV-1667"))[0]
+            assert st.get("JSV-1667")["status"] == "skipped" and not [t for t in b.turns if t.task_id == "JSV-1667"]
+            assert any("covered by T-26" in e["text"] for e in st.recent_events("JSV-1667", 5))
+            # twg down: refused (a link is only recorded for a ticket Jira confirmed), nothing changes
+            async def down(keys):
+                raise RuntimeError("twg: not signed in")
+            with patched((botmod, "ticket_details", down)):
+                r = await _workbot_tools(b, "T-27")["link_ticket"].handler({"key": "JSV-1800"})
+            assert r.get("is_error") and r["content"][0]["text"] == jiramod.UNREACHABLE and b.ticket_key("T-27") == ""
+            assert (await b.link_ticket("T-27", "JSV-1800"))[0] and st.details("T-27")["jira"]["summary"] == "Fix JSV-1800"
+            # a closed task can't be linked: reopen it first
+            st.create_task("T-28", "adhoc", "closed one", status="done")
+            ok, why = await b.link_ticket("T-28", "JSV-1801")
+            assert not ok and "reopen it first" in why and b.ticket_key("T-28") == ""
+            # a closed linked task no longer blocks the ticket
+            st.set_status("T-25", "done")
+            assert (await b.link_ticket("T-27", "JSV-1666"))[1].startswith("T-27 is already linked to JSV-1800")
+            # unlink clears the link and the hand-off's cached key for it
+            st.kv_set("jira_key:T-27", "JSV-1800")
+            assert (await b.unlink_ticket("T-27", actor="owner"))[0] and b.ticket_key("T-27") == "" and st.kv_get("jira_key:T-27") is None
+            assert not (await b.unlink_ticket("T-27"))[0]
+            assert b.ticket_key("JSV-1700") == "JSV-1700" and b.ticket_key("chat") == ""
+        # the prompts carry the linked ticket; the rules tell the agent when to call the tool
+        p = botmod.initial_prompt("T-26", "adhoc", "other work", st.details("T-26"))
+        assert "linked to Jira ticket JSV-1667" in p and "text of JSV-1667" in p
+        assert "linked to Jira ticket JSV-1667" in botmod.chat_context("T-26", "adhoc", "other work", st.details("T-26"))
+        assert "linked to Jira ticket" not in botmod.initial_prompt("T-9", "adhoc", "x", {"description": "y"})
+        assert "link_ticket(key)" in botmod.work_rules()
+
+
+@test
+async def test_linked_ticket_is_hidden_from_the_backlog_and_the_web_state_carries_the_key():
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        rows = [{"key": k, "summary": f"s {k}", "status": "To Do", "category": "new", "priority": "", "type": "", "updated": ""}
+                for k in ("JSV-1666", "JSV-1667", "JSV-1668")]
+
+        async def fetch():
+            return rows
+        bl = backlogmod.Backlog(fetch, clock=lambda: 1000.0)
+        await bl.refresh()
+        b.store.create_task("JSV-1666", "jira", "", status="skipped")
+        assert [t["key"] for t in bl.view(b.store)["tickets"]] == ["JSV-1666", "JSV-1667", "JSV-1668"]
+        b.store.create_task("T-25", "adhoc", "export", {"jira_key": "JSV-1666"}, status="working")
+        b.store.create_task("T-26", "adhoc", "old", {"jira_key": "JSV-1667"}, status="discontinued")      # a stopped link releases its ticket
+        b.store.create_task("T-27", "adhoc", "plain", status="review")
+        assert [t["key"] for t in bl.view(b.store)["tickets"]] == ["JSV-1667", "JSV-1668"]
+        assert b.store.linked_map() == {"JSV-1666": "T-25"} and b.store.linked_owner("JSV-1666") == "T-25"
+        rows_by_id = {t["id"]: t for t in webui.web_state(b)["tasks"]}
+        assert rows_by_id["T-25"]["ticket"] == "JSV-1666" and rows_by_id["T-27"]["ticket"] == "" and rows_by_id["JSV-1666"]["ticket"] == "JSV-1666"
+        assert webui.task_detail(b, b.store.get("T-25"))["ticket"] == "JSV-1666"
+
+
+@test
+async def test_triage_does_not_recreate_or_start_a_linked_ticket():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-25", "adhoc", "export", {"jira_key": "JSV-1666"}, status="working")
+        seen: list = []
+
+        async def board():
+            return [{"key": "JSV-1666"}, {"key": "JSV-1670"}]
+
+        async def details(keys):
+            seen.append(list(keys))
+            return {k: {"key": k, "summary": f"t {k}"} for k in keys}
+
+        async def fake_query(prompt, options):
+            yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1, session_id="s", total_cost_usd=0.0,
+                                result="", structured_output={"tickets": [{"key": k, "ready": True, "reason": "clear", "repos": ["alpha"]} for k in ("JSV-1666", "JSV-1670")]})
+        triaged = []
+
+        async def fake_triage(announce_empty=True):
+            triaged.append(1)
+        with patched((botmod, "list_open_tickets", board), (botmod, "ticket_details", details), (botmod, "query", fake_query)):
+            await b.triage()
+            assert seen == [["JSV-1670"]]                                                   # the linked ticket is not even looked at
+            assert b.store.get("JSV-1666") is None and b.store.get("JSV-1670")["status"] == "triaged"
+            assert not any("I looked at JSV-1666" in t for t in texts(b)) and any("I looked at JSV-1670" in t for t in texts(b))
+            # the board poll: a linked ticket is not a "brand-new ticket" that starts a triage
+            with patched((b, "triage", fake_triage)):
+                async def only_linked():
+                    return [{"key": "JSV-1666"}, {"key": "JSV-1670"}]
+                with patched((botmod, "list_open_tickets", only_linked)):
+                    await b.sync_jira()
+            assert triaged == []
+            # Start from the Backlog, the triage card's Start, or a bare enqueue: all refused while T-25 covers it
+            assert "linked to T-25" in await b.start_backlog_ticket("JSV-1666")
+            await b.enqueue("JSV-1666")
+            assert b.store.get("JSV-1666") is None and not [t for t in b.turns if t.task_id == "JSV-1666"]
+            assert "covered by T-25" in texts(b)[-1]
+            # once the link is released (T-25 discontinued), the ticket can be started again
+            b.store.set_status("T-25", "discontinued")
+            assert await b.start_backlog_ticket("JSV-1666") == "" and b.store.get("JSV-1666")["status"] == "queued"
+
+
+@test
+async def test_jira_done_poll_closes_the_task_linked_to_a_done_ticket():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("ABC-1", "jira", "own", status="review")
+        b.store.create_task("T-25", "adhoc", "linked", {"jira_key": "JSV-1666"}, status="pr_open")
+        b.store.create_task("T-26", "adhoc", "linked, open ticket", {"jira_key": "JSV-1667"}, status="review")
+        b.store.create_task("T-27", "adhoc", "plain", status="review")
+        asked: list = []
+
+        async def dk(keys):
+            asked.append(sorted(keys))
+            return {"JSV-1666": "Done"}
+        with patched((botmod, "done_keys", dk)):
+            assert await b.sync_jira_done() == ["T-25"]
+        assert asked == [["ABC-1", "JSV-1666", "JSV-1667"]]                                 # one batch: own keys and linked keys
+        assert b.store.get("T-25")["status"] == "done" and b.store.get("T-26")["status"] == "review" and b.store.get("ABC-1")["status"] == "review"
+        assert any("its linked Jira ticket JSV-1666 moved to Done" in e["text"] for e in b.store.recent_events("T-25", 5))
+
+
+@test
+async def test_handoff_comments_and_moves_the_linked_ticket():
+    from friday import handoff
+    from friday import jira
+    A = "https://github.com/o/r/pull/91"
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-25", "adhoc", "export fix", {"jira_key": "JSV-1666"}, status="review")
+        b.store.update("T-25", pr_url=A)
+        b.store.kv_set("jira_key:T-25", "JSV-1")                          # an older guess from a PR title: the explicit link wins
+        comments, moved = [], []
+
+        async def p_state(u): return ("OPEN", False)
+        async def c_text(k): return ""
+        async def c_add(k, t): comments.append(k)
+        async def move(k, status, who): moved.append(k); return ["moved"]
+        async def title(u): raise AssertionError("no PR title lookup for a linked task")
+        cfg = handoff.config
+        with patched((prs, "draft_state", p_state), (prs, "pr_title", title), (jira, "comments_text", c_text), (jira, "add_comment", c_add),
+                     (jira, "move_for_review", move), (cfg, "SLACK_BOT_TOKEN", ""), (cfg, "JIRA_REVIEW_MOVE", True), (cfg, "JIRA_REVIEWER_ID", "acct-r")):
+            _, res = await handoff.run_handoff(b.store, "T-25")
+        assert comments == ["JSV-1666"] and moved == ["JSV-1666"] and "JSV-1666" in res["jira"][1], res
+        assert await handoff.label(b.store, "T-25", [A]) == "JSV-1666"
+
+
+@test
+async def test_web_ui_link_ticket_endpoint_links_unlinks_and_is_guarded():
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        b.store.create_task("T-25", "adhoc", "export fix", status="working")
+        b.store.create_task("JSV-1666", "jira", "", status="triaged")
+        details, _ = _link_details()
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            ok = {"origin": f"http://127.0.0.1:{p.port}"}
+            path = "/api/web/link-ticket"
+            with patched((botmod, "ticket_details", details)):
+                # the guard: no X-Friday header, or another origin: refused, nothing linked
+                assert (await whttp(p.port, "POST", path, body={"task": "T-25", "key": "JSV-1666"}, ui=False))[0] == 403
+                assert (await whttp(p.port, "POST", path, body={"task": "T-25", "key": "JSV-1666"}, origin="http://evil.test"))[0] == 403
+                assert b.store.ticket_key("T-25") == ""
+                assert (await whttp(p.port, "POST", path, body={"task": "T-25", "key": "not a key"}, **ok))[0] == 400
+                assert (await whttp(p.port, "POST", path, body={"task": "T-404", "key": "JSV-1666"}, **ok))[0] == 404
+                code, _, body = await whttp(p.port, "POST", path, body={"task": "T-25", "key": "jsv-1666"}, **ok)
+                r = json.loads(body)
+                assert code == 200 and r["ok"] and r["ticket"] == "JSV-1666" and r["message"] == "Linked T-25 to Jira ticket JSV-1666.", r
+                assert b.store.get("JSV-1666")["status"] == "skipped"                                   # the never-started triage task is closed
+                rec = [x for x in _audit_actions("task_link") if x.get("task") == "T-25"]
+                assert rec[-1]["actor"] == "owner" and rec[-1]["via"] == "web-ui"
+                t = json.loads((await whttp(p.port, "GET", "/api/web/task?id=T-25"))[2])
+                assert t["ticket"] == "JSV-1666"
+                b.store.create_task("T-26", "adhoc", "other", status="review")
+                code, _, body = await whttp(p.port, "POST", path, body={"task": "T-26", "key": "JSV-1666"}, **ok)
+                assert code == 409 and "already linked to T-25" in json.loads(body)["error"]
+                code, _, body = await whttp(p.port, "POST", path, body={"task": "T-25", "unlink": True}, **ok)
+                assert code == 200 and json.loads(body)["ok"] and json.loads(body)["ticket"] == "" and b.store.ticket_key("T-25") == ""
+                assert (await whttp(p.port, "POST", path, body={"task": "T-25", "unlink": True}, **ok))[0] == 409
+                assert (await whttp(p.port, "POST", path, body={"task": "T-25", "unlink": True}, ui=False))[0] == 403
+
+            async def down(keys):
+                raise RuntimeError("twg: not signed in")
+            with patched((botmod, "ticket_details", down)):                 # Jira can't confirm the ticket: 503, nothing linked
+                code, _, body = await whttp(p.port, "POST", path, body={"task": "T-25", "key": "JSV-1700"}, **ok)
+            assert code == 503 and json.loads(body)["error"] == jiramod.UNREACHABLE and b.store.ticket_key("T-25") == ""
+        finally:
+            await p.stop()
+
+
+@orchid_test
+async def test_orchid_card_of_a_ticket_covered_by_a_link_is_stale():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = routed_setup(d)
+        try:
+            b.store.update(OTID, source="jira")
+            await b.enqueue(OTID)                                                           # the card is shown, nothing queued
+            start = last_card(b)[1][0][0][1]
+            assert b.orchid.awaiting(OTID)
+            for k in ("amend", "route", "extra"):
+                b.store.kv_set(f"orchid:{k}:{OTID}", "x")
+            b.store.create_task("T-25", "adhoc", "the same work", status="working")
+            details, _ = _link_details()
+            with patched((botmod, "ticket_details", details)):
+                assert (await b.link_ticket("T-25", OTID))[0]
+            assert b.store.get(OTID)["status"] == "skipped"
+            assert all(b.store.kv_get(f"orchid:{k}:{OTID}") is None for k in ("amend", "confirmed", "route", "extra"))
+            assert not b.orchid.awaiting(OTID)
+            n = len(b.tg.sent)
+            for data in (start, f"o:{OTID}:local:x"):
+                label, edit = await b.orchid.on_tap(data)
+                assert label == f"{OTID} is covered by T-25" and edit is False, label       # the card is not edited to "starting"
+            assert b.store.kv_get(f"orchid:confirmed:{OTID}") is None and b.store.kv_get(f"orchid:route:{OTID}") is None
+            assert not any(t.task_id == OTID for t in b.turns) and posts(fake) == [] and b.store.get(OTID)["status"] == "skipped"
+            assert "covered by T-25" in b.tg.sent[n][1]
+            b.store.set_status("T-25", "done")                                                  # a done linked task still covers it
+            assert not b.orchid.awaiting(OTID) and (await b.orchid.on_tap(start))[0] == f"{OTID} is covered by T-25"
+        finally:
+            fake.stop()
+
+
+@test
+async def test_orchid_routing_and_compile_use_the_linked_tickets_fields():
+    from friday.executors import orchid_routing as routing
+    d = {"description": "", "jira_key": "JSV-1666", "jira": {"labels": ["orchid"], "type": "Bug", "size": "s", "description": "fix src/auth/x.py", "summary": "S"}}
+    inp = routing.route_input({"id": "T-25"}, d)
+    assert inp.labels == ("orchid",) and inp.issue_type == "Bug" and inp.size == "S"
+    assert routing.route_input({"id": "T-26"}, {"labels": ["mine"]}).labels == ("mine",)                    # no link: unchanged
+    assert routing.route_input({"id": "T-27"}, {"labels": ["mine"], **{k: v for k, v in d.items() if k != "description"}}).labels == ("mine",)   # its own win
+    c = occ.compile_ticket("T-25", "", d, OREPO, orchidmod.OrchidConfig("http://x", "/t", repos=(OREPO,)))
+    assert "fix src/auth/x.py" in json.dumps(c.submission)
+
+
+@test
+async def test_link_races_triage_backlog_start_and_the_done_poll():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        st = b.store
+        st.create_task("T-25", "adhoc", "export", status="working")
+
+        # triage: the ticket is linked while the model is triaging -> no row, no card
+        async def board():
+            return [{"key": "JSV-1670"}, {"key": "JSV-1671"}]
+
+        async def details(keys):
+            return {k: {"key": k, "summary": f"t {k}"} for k in keys}
+
+        async def fake_query(prompt, options):
+            st.merge_details("T-25", jira_key="JSV-1670")                                  # Bot.link_ticket, while triage waits
+            yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1, session_id="s", total_cost_usd=0.0,
+                                result="", structured_output={"tickets": [{"key": "JSV-1670", "ready": True, "reason": "clear", "repos": ["a"]},
+                                                                          {"key": "JSV-1671", "ready": False, "reason": "vague", "repos": []}]})
+        with patched((botmod, "list_open_tickets", board), (botmod, "ticket_details", details), (botmod, "query", fake_query)):
+            await b.triage()
+        assert st.get("JSV-1670") is None and not any("JSV-1670" in t for t in texts(b)) and st.get("JSV-1671") is not None
+
+        # Backlog Start: linked while its details are read -> refused, nothing created
+        st.create_task("T-26", "adhoc", "other", status="working")
+
+        async def link_meanwhile(keys):
+            st.merge_details("T-26", jira_key="JSV-1680")
+            return {k: {"key": k, "summary": "x"} for k in keys}
+        with patched((botmod, "ticket_details", link_meanwhile)):
+            assert "linked to T-26" in await b.start_backlog_ticket("JSV-1680")
+        assert st.get("JSV-1680") is None and not [t for t in b.turns if t.task_id == "JSV-1680"]
+
+        # link_ticket: the ticket's own task starts while Jira is read -> refused
+        st.create_task("JSV-1690", "jira", "", status="triaged")
+        st.create_task("T-27", "adhoc", "third", status="working")
+
+        async def started_meanwhile(keys):
+            st.update("JSV-1690", session_id="s-1690", started_at="2026-12-11 09:00:00")
+            return {k: {"key": k, "summary": "x"} for k in keys}
+        with patched((botmod, "ticket_details", started_meanwhile)):
+            ok, why = await b.link_ticket("T-27", "JSV-1690")
+        assert not ok and "work on it has started" in why and b.ticket_key("T-27") == ""
+
+        # the done poll: unlinked (T-25) or relinked (T-26) while Jira was read -> not closed
+        async def dk(keys):
+            d25 = st.details("T-25"); d25.pop("jira_key"); st.update("T-25", details_json=d25)
+            st.merge_details("T-26", jira_key="JSV-1681")
+            return {"JSV-1670": "Done", "JSV-1680": "Done"}
+        with patched((botmod, "done_keys", dk)):
+            assert await b.sync_jira_done() == []
+        assert st.get("T-25")["status"] == "working" and st.get("T-26")["status"] == "working"
+
+
+@test
+async def test_reopen_refuses_a_covered_ticket_and_a_link_that_moved_on():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        st = b.store
+        st.create_task("JSV-1666", "jira", "", status="skipped")
+        st.create_task("T-25", "adhoc", "covers it", {"jira_key": "JSV-1666"}, status="done")
+        assert "covered by T-25" in await b.reopen_task("JSV-1666")                          # a done link still covers it
+        st.create_task("T-30", "adhoc", "old", {"jira_key": "JSV-1700"}, status="done")
+        st.create_task("T-31", "adhoc", "new", {"jira_key": "JSV-1700"}, status="working")
+        assert "unlink JSV-1700 from T-30 first" in await b.reopen_task("T-30") and st.get("T-30")["status"] == "done"
+        st.create_task("T-32", "adhoc", "old", {"jira_key": "JSV-1701"}, status="discontinued")
+        st.create_task("JSV-1701", "jira", "", status="working")
+        assert "unlink JSV-1701 from T-32 first" in await b.reopen_task("T-32")
+        assert await b.reopen_task("T-25") == "" and st.get("T-25")["status"] == "review"       # nothing else holds its ticket
+        st.set_status("T-25", "discontinued")
+        assert await b.reopen_task("JSV-1666") == ""                                           # a discontinued link releases it
+        # sync_jira never closes an ad-hoc task, linked or not, and never sends it the "left your board" note
+        st.create_task("T-40", "adhoc", "linked, ticket off the board", {"jira_key": "JSV-1900"}, status="triaged")
+
+        async def board():
+            return [{"key": "JSV-1"}]
+        with patched((botmod, "list_open_tickets", board), (b, "triage", lambda **k: asyncio.sleep(0))):
+            await b.sync_jira()
+        assert st.get("T-40")["status"] == "triaged" and not any("T-40 isn't on your Jira board" in t for t in texts(b))
+
+
+@test
+async def test_old_triage_card_and_teammate_start_refuse_a_covered_ticket():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-25", "adhoc", "covers it", {"jira_key": "JSV-1666"}, status="done")
+        await b.on_callback({"id": "cb", "data": "t:JSV-1666:go", "message": {"message_id": 1, "text": "card"}})
+        assert b.store.get("JSV-1666") is None and not b.turns and any("covered by T-25" in t for t in texts(b))
+        out = await b.team.tools["start_task"]({"id": "JSV-1666"})
+        assert out.startswith("not started:") and "covered by T-25" in out and b.store.get("JSV-1666") is None
+        assert "Jira JSV-1666" in teammate.task_line(b, b.store.get("T-25"))
+        # the owner's explicit /work KEY may start a follow-up of the finished linked task
+        assert await b.enqueue("JSV-1666", followup=True) == "" and b.store.get("JSV-1666")["status"] == "queued"
+        b.store.set_status("T-25", "review")                                                    # an open linked task: never, not even /work
+        b.store.set_status("JSV-1666", "skipped")
+        b.turns.clear()
+        assert "Tell T-25 instead" in await b.enqueue("JSV-1666", followup=True)
+
+
+@test
+async def test_ticket_drawer_shows_the_pr_of_a_done_linked_task():
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        b.store.create_task("T-25", "adhoc", "covers it", {"jira_key": "JSV-1666"}, status="done")
+        b.store.update("T-25", pr_url="https://github.com/o/r/pull/7", branch="jsv-1666-export", repo="r")
+        b.store.create_task("JSV-1666", "jira", "", status="skipped")
+
+        async def full(key):
+            return {"key": key, "summary": "S", "description": "", "comments": [], "url": ""}
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            with patched((jiramod, "ticket_full", full)):
+                r = json.loads((await whttp(p.port, "GET", "/api/web/ticket?key=JSV-1666"))[2])
+        finally:
+            await p.stop()
+        assert {"kind": "pr", "label": "o/r#7", "url": "https://github.com/o/r/pull/7"} in r["links"]
+        assert any(x["kind"] == "branch" and x["label"] == "jsv-1666-export" for x in r["links"])
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

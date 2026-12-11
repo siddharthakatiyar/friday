@@ -88,13 +88,13 @@ from friday.config import (
     PARALLEL, ALWAYS_ON, PRIO_FIX, PRIO_NORMAL, PRIO_SHIP, QUIT_HOUR, RL_PAUSE_UTIL, START_HOUR, STATE_DIR, WORK_DIR,
     MAX_DOC_BYTES, setup_logging, short,
 )
-from friday.db import CLOSED, NO_RETRIAGE, STATUSES, Store
+from friday.db import CLOSED, LINK_RELEASED, NO_RETRIAGE, STATUSES, Store, ticket_key_of
 from friday.digest import ICON, render_digest, task_lines
 from friday import jira as jiramod
 from friday.jira import backlog_tickets, done_keys, list_open_tickets, ticket_details  # noqa: F401  (backlog_tickets: replaced in tests)
 from friday.prompts import (
     CONFLICT_HEAD, chat_context, conflict_prompt, dead_jobs_prompt, TRIAGE_PROMPT, TRIAGE_SCHEMA, continue_prompt, fix_prompt, initial_prompt, seed_context,
-    ship_prompt, side_prompt, work_rules,
+    jira_ticket_block, ship_prompt, side_prompt, work_rules,
 )
 from friday.safety import devpolicy
 from friday.safety import repoguard
@@ -498,7 +498,7 @@ class Bot:
     TASK_MCP_TOOLS = (
         "mcp__workbot__ask_human", "mcp__workbot__notify", "mcp__workbot__send_photo", "mcp__workbot__send_file",
         "mcp__workbot__claim_deploy", "mcp__workbot__release_deploy", "mcp__workbot__deploy_status", "mcp__workbot__propose_plan",
-        "mcp__workbot__report_progress",
+        "mcp__workbot__report_progress", "mcp__workbot__link_ticket",
     )
 
     # Tools a work turn may not use before propose_plan has resolved the task's repo (a batched propose_plan + Bash must not
@@ -636,9 +636,22 @@ class Bot:
             text = bot.report_progress(sess.tid, args.get("percent"), args.get("done"), args.get("left"), args.get("note"))
             return {"content": [{"type": "text", "text": text}]}
 
+        @tool(
+            "link_ticket",
+            f"Record which Jira ticket this task is for, when {OWNER} tells you (\"the ticket for this is ABC-123\"). The task keeps its own id; "
+            "the bot then uses the ticket for the PR comment and review move at hand-off, closes the task when the ticket is done, and stops "
+            "the triage from starting the ticket as a separate task. Returns the ticket's details, or why it was refused (a bad key, a ticket "
+            "already linked to another open task, or one already being worked on as its own task).",
+            {"type": "object", "properties": {"key": {"type": "string", "description": "the Jira key, e.g. ABC-123"}}, "required": ["key"]},
+        )
+        async def link_ticket(args: dict) -> dict:
+            with audit.as_actor("model"):
+                ok, text = await bot.link_ticket(sess.tid, str(args.get("key") or ""), actor="model", via="agent tool")
+            return {"content": [{"type": "text", "text": text}], **({} if ok else {"is_error": True})}
+
         return create_sdk_mcp_server(
             "workbot", tools=[ask_human, notify, send_photo, send_file, claim_deploy, release_deploy, deploy_status,
-                   propose_plan, report_progress])
+                   propose_plan, report_progress, link_ticket])
 
     async def send_media(self, args: dict, as_photo: bool, tid: str = "chat") -> dict:
         raw = args.get("path", "")
@@ -1489,6 +1502,108 @@ class Bot:
                              + (f" · {rec['note']}" if rec["note"] else ""))
         return f"progress recorded: {pct}%"
 
+    # ── a Jira ticket linked to a task (the task keeps its id; db.ticket_key_of) ──
+    def ticket_key(self, tid: str) -> str:
+        """The Jira ticket a task is for: its own id for a Jira task, the ticket linked to it (link_ticket), else ""."""
+        return "" if tid in NO_TAG else self.store.ticket_key(tid)
+
+    async def link_ticket(self, tid: str, key: str, *, actor: str = "owner", via: str = "web-ui") -> tuple[bool, str]:
+        """Link Jira ticket `key` to task `tid` (details_json["jira_key"], the ticket's details under ["jira"]). Refused for a bad key, a Jira
+        task, a task already linked elsewhere, a ticket linked to another open task, or a ticket whose own task here has started work. The
+        ticket's own task, when it never started (or is closed), is closed quietly: the linked task covers it. Returns (ok, text)."""
+        key = (key or "").strip().upper()
+        row = self.store.get(tid) if tid not in NO_TAG else None
+        if row is None:
+            return False, "there is no task to link a ticket to"
+        if not jiramod.valid_key(key):
+            return False, f"{short(key, 40) or '(empty)'} is not a Jira key (expected like {config.example_ticket()})"
+        if row["source"] == "jira":
+            return False, f"{tid} is a Jira task: it already is ticket {tid}" if key == tid else f"{tid} is itself Jira ticket {tid}, so it can't be linked to {key}"
+        if row["status"] in CLOSED:
+            return False, f"{tid} is {row['status']}: reopen it first, then link the ticket"
+        cur = self.store.ticket_key(tid)
+        if cur == key:
+            return True, f"{tid} is already linked to {key}"
+        if cur:
+            return False, f"{tid} is already linked to {cur}; unlink it first (web UI) to link another ticket"
+        other = self.store.linked_owner(key)
+        if other:
+            return False, f"{key} is already linked to {other}, which is still open"
+        if why := self._own_task_started(key):
+            return False, why
+        try:
+            got = await ticket_details([key])
+        except Exception as e:  # noqa: BLE001  (twg down: refuse; a link is only recorded for a ticket Jira confirmed)
+            log.info("link %s -> %s: Jira unavailable (%s)", tid, key, type(e).__name__)
+            return False, jiramod.UNREACHABLE
+        d = got.get(key) or {}
+        if not d:
+            return False, f"I can't find {key} in Jira: check the key"
+        # Everything below re-reads what may have changed while Jira was being read (another link, a Start, a closed task)
+        row = self.store.get(tid)
+        if row is None or row["status"] in CLOSED:
+            return False, f"{tid} was closed meanwhile: reopen it first, then link the ticket"
+        if (other := self.store.linked_owner(key)) or self.store.ticket_key(tid):
+            return False, f"{key} was just linked to {other}" if other else f"{tid} was just linked to {self.store.ticket_key(tid)}"
+        if why := self._own_task_started(key):
+            return False, why
+        self.store.merge_details(tid, jira_key=key, jira=d)
+        covered = self._cover_linked_ticket(key, tid, actor)
+        what = (f"{d['priority']}: " if d.get("priority") else "") + short(d.get("summary") or "", 80)
+        self.store.add_event(tid, "note", f"linked to Jira ticket {key}" + (f" ({what})" if what else "")
+                             + (f"; its own task was {covered} here" if covered else ""))
+        audit.action("task_link", tid, actor=actor, via=via, key=key)
+        log.info("%s linked to %s (%s)", tid, key, via)
+        await self.say(tid, f"🔗 {tid} is now linked to {key}" + (f" ({what})" if what else "") + ".", kind="notify")
+        return True, f"Linked {tid} to Jira ticket {key}.\n\n" + jira_ticket_block(d, with_summary=True)
+
+    def _own_task_started(self, key: str) -> str:
+        """Why `key` can't be linked because its own task here is under way (open, and a session, a start, a slot or an Orchid run), or ""."""
+        own = self.store.get(key)
+        if own is None or own["status"] in CLOSED:
+            return ""
+        if own["session_id"] or own["started_at"] or key in self.slots or self.orchid_running(key):
+            return f"{key} is already its own task here and work on it has started ({own['status']}): carry on in {key}, or close it first"
+        return ""
+
+    def _cover_linked_ticket(self, key: str, tid: str, actor: str) -> str:
+        """The ticket's own task (never started, or closed) is now covered by `tid`: close it quietly, or leave it closed, with a note on its
+        timeline. Returns its status afterwards, or "" when it has none."""
+        own = self.store.get(key)
+        if own is None or own["source"] != "jira":
+            return ""
+        why = f"covered by {tid}, which is linked to {key}"
+        if own["status"] in CLOSED:
+            self.store.add_event(key, "note", f"left {own['status']}: {why}")
+            return own["status"]
+        self.turns = [t for t in self.turns if t.task_id != key or t.kind == "chat"]
+        self.store.kv_set(f"pending:{key}", None)
+        for k in ("amend", "confirmed", "route", "extra"):         # an open Orchid card for it must not confirm or route anything later
+            self.store.kv_set(f"orchid:{k}:{key}", None)
+        self.store.set_status(key, "skipped", priority=0)
+        self.store.add_event(key, "note", f"closed: {why}")
+        audit.action("task_skip", key, actor=actor, via="link", why=why)
+        return "skipped"
+
+    async def unlink_ticket(self, tid: str, *, actor: str = "owner", via: str = "web-ui") -> tuple[bool, str]:
+        """Remove a task's linked Jira ticket. The ticket's own task (closed by the link) stays closed; the Backlog offers the ticket again."""
+        row = self.store.get(tid) if tid not in NO_TAG else None
+        if row is None:
+            return False, "unknown task"
+        if row["source"] == "jira":
+            return False, f"{tid} is a Jira task: its ticket is its own id"
+        d = self.store.details(tid)
+        key = d.pop("jira_key", None)
+        if not key:
+            return False, f"{tid} has no linked ticket"
+        d.pop("jira", None)
+        self.store.update(tid, details_json=d)
+        if self.store.kv_get(f"jira_key:{tid}") == key:
+            self.store.kv_set(f"jira_key:{tid}", None)       # the hand-off's cached guess (handoff.ticket_key) must not keep the old ticket
+        self.store.add_event(tid, "note", f"unlinked from Jira ticket {key}")
+        audit.action("task_unlink", tid, actor=actor, via=via, key=key)
+        return True, f"{tid} is no longer linked to {key}"
+
     def record_turn(self, sess: "Session", m: Any, cost: float) -> None:
         """One `turn_usage` row per finished SDK turn (the tokens it used, the context it ended at), and the session's context size kept for the
         next resume's compaction check (kv `ctx:<session id>`). Never raises: accounting must not break a turn."""
@@ -1750,6 +1865,15 @@ class Bot:
 
     async def ensure_details(self, task) -> None:
         d = self.store.details(task["id"])
+        if task["source"] != "jira" and d.get("jira_key") and not (d.get("jira") or {}).get("summary"):
+            try:                                     # a linked ticket whose details were unavailable at link time: a nicety, never fatal
+                got = (await ticket_details([d["jira_key"]])).get(d["jira_key"], {})
+            except Exception as e:  # noqa: BLE001
+                log.info("linked ticket details for %s: %s", task["id"], type(e).__name__)
+                return
+            if got:
+                self.store.merge_details(task["id"], jira=got)
+            return
         if task["source"] == "jira" and "description" not in d:
             got = (await ticket_details([task["id"]])).get(task["id"], {})
             if got:
@@ -2686,23 +2810,29 @@ class Bot:
         Returns the task ids it closed."""
         if not config.JIRA_CLOSE_ON_DONE or self.net_down or not self.jira_done_backoff.ready():
             return []
-        open_ids = [r["id"] for r in self.store.by_status(*[s for s in STATUSES if s not in CLOSED])
-                    if r["source"] == "jira" and jiramod.valid_key(r["id"])]
-        if not open_ids:
+        by_key: dict[str, list[str]] = {}         # ticket -> open tasks for it: its own task, and any task linked to it
+        for r in self.store.by_status(*[s for s in STATUSES if s not in CLOSED]):
+            if jiramod.valid_key(k := ticket_key_of(r)):
+                by_key.setdefault(k, []).append(r["id"])
+        if not by_key:
             return []
         try:
-            done = await done_keys(open_ids)
+            done = await done_keys(list(by_key))
         except Exception as e:  # noqa: BLE001  (twg missing, signed out, Jira down: try again later, never close anything on it)
             delay = self.jira_done_backoff.fail(type(e).__name__)
             log.warning("jira done poll: twg failed (%s); next try in %ds", type(e).__name__, delay)
             return []
         self.jira_done_backoff.ok()
         closed = []
-        for tid, name in done.items():
-            if tid in open_ids and not await self.settle_task(tid, "done", via="jira", why=f"its Jira ticket moved to {name or 'a Done status'}",
-                                                              actor="system"):
-                closed.append(tid)
-                log.info("%s: Jira ticket is done (%s); task closed", tid, name)
+        for key, name in done.items():
+            for tid in by_key.get(key, []):
+                why = (f"its Jira ticket moved to {name or 'a Done status'}" if tid == key
+                       else f"its linked Jira ticket {key} moved to {name or 'a Done status'}")
+                if self.store.ticket_key(tid) != key:              # unlinked or relinked while Jira was being read
+                    continue
+                if not await self.settle_task(tid, "done", via="jira", why=why, actor="system"):
+                    closed.append(tid)
+                    log.info("%s: Jira ticket %s is done (%s); task closed", tid, key, name)
         return closed
 
     async def start_backlog_ticket(self, key: str, summary: str = "") -> str:
@@ -2712,6 +2842,8 @@ class Bot:
         key = (key or "").strip().upper()
         if not jiramod.valid_key(key):
             return "bad ticket key"
+        if other := self.store.linked_owner(key, LINK_RELEASED):
+            return f"{key} is linked to {other}: that task covers it"
         row = self.store.get(key)
         if row is not None and row["status"] not in ("skipped", "discontinued", "triaged", "error", "interrupted"):
             return f"{key} is already {row['status']}"     # done stays done: only a skipped/discontinued ticket is picked up again
@@ -2722,6 +2854,11 @@ class Bot:
             d = (await ticket_details([key])).get(key) or {}
         except Exception as e:  # noqa: BLE001  (the ticket text is a nicety: the agent reads the ticket itself anyway)
             log.info("backlog start %s: details unavailable (%s)", key, type(e).__name__)
+        if other := self.store.linked_owner(key, LINK_RELEASED):      # linked while Jira was being read
+            return f"{key} is linked to {other}: that task covers it"
+        row = self.store.get(key)
+        if row is not None and row["status"] not in ("skipped", "discontinued", "triaged", "error", "interrupted"):
+            return f"{key} is already {row['status']}"
         title = d.get("summary") or summary or ""
         if row is None:
             self.store.create_task(key, "jira", title, d, status="triaged")
@@ -2755,7 +2892,8 @@ class Bot:
                 self.store.add_event(tid, "note", "left his Jira board column")
                 await self.say(tid, f"📤 {tid} isn't on your Jira board any more, but I still have it open here "
                                     f"({r['status']}). Tap Done if it's finished.", [[("✅ Done", f"k:{tid}:done")]], kind="status")
-        if any(self.store.get(k) is None for k in on_board):      # a brand-new ticket on the board
+        linked = self.store.linked_map()
+        if any(self.store.get(k) is None and k not in linked for k in on_board):      # a brand-new ticket on the board (not one a task is linked to)
             await self.triage(announce_empty=False)
 
     async def triage(self, announce_empty: bool = True) -> None:
@@ -2765,8 +2903,11 @@ class Bot:
             await self.tg.send(f"⚠️ I couldn't read Jira just now ({short(e, 200)}).")
             return
         fresh = []
+        linked = self.store.linked_map()            # a ticket linked to a task here is that task's work: never triaged as its own
         for i in issues:
             r = self.store.get(i["key"])
+            if i["key"] in linked:
+                continue
             if r is None or r["status"] not in NO_RETRIAGE:
                 fresh.append(i["key"])
         self.store.kv_set("triage_date", dt.date.today().isoformat())
@@ -2800,6 +2941,8 @@ class Bot:
             return
         blocked = []
         for v in verdicts:
+            if v.get("key") in linked or self.store.linked_owner(v.get("key") or "", LINK_RELEASED):   # linked while triage ran
+                continue
             d = details.get(v["key"], {})
             row = self.store.get(v["key"])
             if row is None:
@@ -2823,26 +2966,38 @@ class Bot:
         if blocked:
             await self.tg.send(f"🟡 {len(blocked)} ticket(s) I wouldn't start without you. Tap Start anyway, or send me context first and I'll start it with that.")
             for key, title, why in blocked:   # one card per ticket so the buttons fit
+                if self.store.linked_owner(key, LINK_RELEASED):
+                    continue
                 await self.say(key, f"🟡 I looked at {title}. I'd hold off: {why}\n\nStart it anyway?", [[("▶️ Start anyway", f"t:{key}:go"), ("⏭ Skip", f"t:{key}:skip")], [("🔗 I'm already on it", f"t:{key}:mine")]], kind="triage")
 
     def position(self, t: Turn) -> int:
         return [x for x in self.ordered_turns() if x.kind != "chat"].index(t) + 1
 
-    async def enqueue(self, key: str, context: str = "") -> None:
+    async def enqueue(self, key: str, context: str = "", *, followup: bool = False) -> str:
+        """Queue a ticket or task (or show its Orchid card). Returns "" when it was queued or the card shown, else why not (also said).
+        A ticket covered by a task linked to it is refused: an open linked task always, a finished one unless `followup` (the owner's
+        explicit /work KEY), so an old triage card's Start can't start the ticket a second time."""
         key = key.upper()
+        if other := self.store.linked_owner(key, CLOSED if followup else LINK_RELEASED):
+            open_ = self.store.get(other)["status"] not in CLOSED
+            why = (f"{key} is covered by {other}, which is linked to it, so I won't start it as a separate task. "
+                   + (f"Tell {other} instead." if open_ else f"Use /work {key} for a follow-up, or reopen {other}."))
+            await self.reply(why)
+            return why
         row = self.store.get(key)
         if row and row["status"] in ("queued", "working", "shipping"):
             await self.reply(f"{key} is already {row['status']}.")
-            return
+            return f"{key} is already {row['status']}."
         if row is None:
             row = self.store.create_task(key, "jira", "", {"extra_context": context} if context else {}, status="triaged")
         elif context:
             self.store.merge_details(key, extra_context=context)
         if self.orchid is not None and await self.orchid.gate(key, context):      # routed to Orchid by the rules: the card comes first, nothing is queued
-            return
+            return ""
         prompt = continue_prompt(key, context) if (row["session_id"] or row["started_at"]) else None
         t = self.enqueue_turn(key, "work", prompt, PRIO_NORMAL)
         await self.say(key, f"📥 Queued: number {self.position(t)} in line.", kind="status")
+        return ""
 
     async def resume_task(self, tid: str, extra: str = "") -> None:
         row = self.store.get(tid)
@@ -2882,6 +3037,14 @@ class Bot:
             return "unknown task"
         if row["status"] not in CLOSED:
             return f"it is already {row['status']}"
+        if row["source"] == "jira" and (other := self.store.linked_owner(tid, LINK_RELEASED)):
+            return f"{tid} is covered by {other}, which is linked to it: work on it there (or unlink it from {other} first)"
+        if row["source"] != "jira" and (key := self.store.ticket_key(tid)):
+            if (other := self.store.linked_owner(key)) and other != tid:
+                return f"its ticket {key} is now linked to {other}: unlink {key} from {tid} first"
+            own = self.store.get(key)
+            if own is not None and own["status"] not in CLOSED:
+                return f"its ticket {key} is open here as its own task ({own['status']}): unlink {key} from {tid} first"
         self.store.update(tid, done_at=None)
         audit.action("task_reopen", tid)
         self.store.set_status(tid, "pr_open" if self.store.pr_urls(tid) else "review")
@@ -3738,7 +3901,7 @@ class Bot:
             asyncio.create_task(self.triage())
         elif cmd == "/work" and arg:
             key, _, ctx = arg.partition(" ")
-            await self.enqueue(key, ctx.strip())
+            await self.enqueue(key, ctx.strip(), followup=True)     # the owner's explicit ask may start a follow-up of a finished linked task
         elif cmd == "/route" and arg:
             key, _, val = arg.partition(" ")
             await self.reply(self.orchid.set_override(key.upper(), val) if self.orchid is not None else "Orchid is off (see docs/ORCHID.md).")

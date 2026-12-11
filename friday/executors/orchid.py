@@ -39,6 +39,7 @@ import httpx
 from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
 
 from friday import audit, config
+from friday.db import CLOSED, LINK_RELEASED
 from friday.executors import orchid_compile as oc
 from friday.executors import orchid_routing as routing
 from friday.settings import Orchid, OrchidBridgeCfg, OrchidRepo, OrchidRouting
@@ -670,10 +671,20 @@ class OrchidBridge:
         return True
 
     # ── the confirmation card: compile, show, and submit only on the owner's Start ──
+    def covered(self, tid: str) -> str:
+        """Why a card for `tid` is stale: the task is closed, or a task linked to its ticket covers it (Bot.link_ticket). "" otherwise."""
+        store = self.bot.store
+        task = store.get(tid)
+        if task is None:
+            return ""
+        if other := store.linked_owner(tid, LINK_RELEASED):
+            return f"covered by {other}"
+        return task["status"] if task["status"] in CLOSED else ""
+
     def awaiting(self, tid: str) -> bool:
-        """A task whose Orchid card is open: routed by the rules, not yet confirmed, not yet handed over."""
+        """A task whose Orchid card is open: routed by the rules, not yet confirmed, not yet handed over, not closed or covered by a link."""
         task = self.bot.store.get(tid)
-        return (self.cfg.routing is not None and task is not None and load_binding(self.bot.store, tid) is None
+        return (self.cfg.routing is not None and task is not None and not self.covered(tid) and load_binding(self.bot.store, tid) is None
                 and load_confirmed(self.bot.store, tid) is None and self.repo_for(task) is not None)
 
     def compile(self, tid: str) -> tuple[oc.Compiled, routing.Decision] | None:
@@ -732,6 +743,9 @@ class OrchidBridge:
             return "unknown task", False
         if load_binding(store, tid) is not None or load_confirmed(store, tid) is not None:
             return "already handed to Orchid", False
+        if why := self.covered(tid):                          # an old card: nothing is confirmed, routed or queued, the card stays as it was
+            await self.bot.say(tid, f"That card is out of date: {tid} is {why}. Nothing was started.", kind="status")
+            return f"{tid} is {why}", False
         if action == "local":
             store.kv_set(f"orchid:route:{tid}", "local")
             await self.bot.enqueue(tid)

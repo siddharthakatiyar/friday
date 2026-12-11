@@ -71,28 +71,101 @@ export function ConfirmDialog({ spec, onDone }: { spec: ConfirmSpec; onDone: (ok
   );
 }
 
-/** Provides useConfirm() to everything under it and draws one dialog at a time. A new ask, a route change (the step was about the
- * page you left) or unmounting answers the open one with "no", so no caller is left waiting. */
-export function ConfirmHost({ children }: { children: ReactNode }) {
-  const [open, setOpen] = useState<{ id: number; spec: ConfirmSpec } | null>(null);
-  const pending = useRef<((ok: boolean) => void) | null>(null);
-  const seq = useRef(0);
-  const settle = useCallback((ok: boolean) => { const r = pending.current; pending.current = null; r?.(ok); }, []);
-  const confirm = useCallback<Confirm>((spec) => new Promise<boolean>((resolve) => {
-    settle(false);
-    pending.current = resolve;
-    setOpen({ id: ++seq.current, spec });
-  }), [settle]);
-  const done = useCallback((ok: boolean) => { settle(ok); setOpen(null); }, [settle]);
+/** What an in-app prompt asks: a question, one single-line field, and the button that submits it. `check` returns why the value can't be
+ * used ("" when it can); the dialog stays open and shows it. */
+export interface PromptSpec { title: string; body?: string; label: string; placeholder?: string; initial?: string; ok?: string; check?: (value: string) => string }
+export type Prompt = (spec: PromptSpec) => Promise<string | null>;
+export const PromptCtx = createContext<Prompt>(async () => null);
+export const usePrompt = (): Prompt => useContext(PromptCtx);
+
+/** The in-app prompt (instead of the browser's prompt()): Enter or the action button submits the trimmed value; Escape, Cancel or the
+ * backdrop answers null. Keys are kept from the page's shortcuts like the confirm dialog's. */
+export function PromptDialog({ spec, onDone }: { spec: PromptSpec; onDone: (value: string | null) => void }) {
+  const [value, setValue] = useState(spec.initial ?? "");
+  const [err, setErr] = useState("");
+  const input = useRef<HTMLInputElement>(null);
+  const boxRef = useRef<HTMLFormElement>(null);
+  const opened = useRef(Date.now());
+  const armed = () => Date.now() - opened.current >= ARM_MS;
   useEffect(() => {
-    const away = () => done(false);
+    const back = document.activeElement as HTMLElement | null;
+    input.current?.focus();
+    input.current?.select();
+    const key = (e: KeyboardEvent) => {
+      e.stopPropagation();
+      if (e.key === "Escape") { e.preventDefault(); onDone(null); return; }
+      if (e.key === "Enter" && (e.repeat || !armed())) { e.preventDefault(); return; }
+      if (e.key === "Tab") {
+        const items = [...(boxRef.current?.querySelectorAll<HTMLElement>("input, button") ?? [])];
+        if (!items.length) return;
+        const i = items.indexOf(document.activeElement as HTMLElement);
+        e.preventDefault();
+        items[(i + (e.shiftKey ? -1 : 1) + items.length) % items.length].focus();
+      }
+    };
+    window.addEventListener("keydown", key, true);
+    return () => { window.removeEventListener("keydown", key, true); if (back?.isConnected) back.focus(); };
+  }, [onDone, spec]);
+  const submit = () => {
+    const v = value.trim();
+    const why = v ? (spec.check?.(v) ?? "") : "Enter a value first.";
+    if (why) { setErr(why); input.current?.focus(); return; }
+    onDone(v);
+  };
+  return (
+    <div className="cwrap" onMouseDown={(e) => { if (e.target === e.currentTarget && armed()) onDone(null); }}>
+      <form className="cdialog" ref={boxRef} role="dialog" aria-modal="true" aria-labelledby="prompt-t" aria-describedby={spec.body ? "prompt-b" : undefined}
+        noValidate onSubmit={(e) => { e.preventDefault(); if (armed()) submit(); }}>
+        <h2 id="prompt-t">{spec.title}</h2>
+        {spec.body && <p id="prompt-b">{spec.body}</p>}
+        <label className="cfield">
+          <span>{spec.label}</span>
+          <input ref={input} className="in mono" value={value} placeholder={spec.placeholder} spellCheck={false} autoComplete="off"
+            aria-invalid={err ? true : undefined} onChange={(e) => { setValue(e.target.value); setErr(""); }} />
+        </label>
+        {err && <p className="cerr" role="alert">{err}</p>}
+        <div className="cacts">
+          <button type="button" className="btn" onClick={() => onDone(null)}>Cancel</button>
+          <button type="submit" className="btn pri">{spec.ok ?? "OK"}</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+type Open = { id: number; kind: "confirm"; spec: ConfirmSpec } | { id: number; kind: "prompt"; spec: PromptSpec };
+
+/** Provides useConfirm() and usePrompt() to everything under it and draws one dialog at a time. A new ask, a route change (the step was
+ * about the page you left) or unmounting answers the open one with "no" (false, or null for a prompt), so no caller is left waiting. */
+export function ConfirmHost({ children }: { children: ReactNode }) {
+  const [open, setOpen] = useState<Open | null>(null);
+  const pending = useRef<((answer: boolean | string | null) => void) | null>(null);
+  const seq = useRef(0);
+  // "no" for whichever kind is open: a confirm resolves false, a prompt null
+  const settle = useCallback((answer: boolean | string | null) => { const r = pending.current; pending.current = null; r?.(answer); }, []);
+  const confirm = useCallback<Confirm>((spec) => new Promise<boolean>((resolve) => {
+    settle(null);
+    pending.current = (a) => resolve(a === true);
+    setOpen({ id: ++seq.current, kind: "confirm", spec });
+  }), [settle]);
+  const prompt = useCallback<Prompt>((spec) => new Promise<string | null>((resolve) => {
+    settle(null);
+    pending.current = (a) => resolve(typeof a === "string" ? a : null);
+    setOpen({ id: ++seq.current, kind: "prompt", spec });
+  }), [settle]);
+  const done = useCallback((answer: boolean | string | null) => { settle(answer); setOpen(null); }, [settle]);
+  useEffect(() => {
+    const away = () => done(null);
     window.addEventListener("hashchange", away);
-    return () => { window.removeEventListener("hashchange", away); settle(false); };
+    return () => { window.removeEventListener("hashchange", away); settle(null); };
   }, [done, settle]);
   return (
     <ConfirmCtx.Provider value={confirm}>
-      {children}
-      {open && <ConfirmDialog key={open.id} spec={open.spec} onDone={done} />}
+      <PromptCtx.Provider value={prompt}>
+        {children}
+        {open?.kind === "confirm" && <ConfirmDialog key={open.id} spec={open.spec} onDone={done} />}
+        {open?.kind === "prompt" && <PromptDialog key={open.id} spec={open.spec} onDone={done} />}
+      </PromptCtx.Provider>
     </ConfirmCtx.Provider>
   );
 }

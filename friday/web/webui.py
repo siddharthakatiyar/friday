@@ -12,6 +12,7 @@
                                 (action done | discontinue closes the task, stopping a local session, leaving an Orchid run alone; no Jira write)
   GET  /api/web/backlog?refresh=1   the sidebar's Backlog: open Jira tickets assigned to the owner with no active task here (backlog.py)
   POST /api/web/backlog-start {key, confirm: true}   start one of them through the triage's path (Bot.start_backlog_ticket)
+  POST /api/web/link-ticket {task, key} | {task, unlink: true}   link a Jira ticket to a task, or remove the link (Bot.link_ticket / unlink_ticket)
   GET  /api/web/ticket?key=ABC-1   one Jira ticket (read-only): fields, description, comments, its Jira url, and the local task's PR/branch links
   POST /api/web/draft-ticket {task?, message_id?, hint?}   a draft of ALL ticket fields from a task or the recent chat (model when available, else the context); sends nothing
   POST /api/web/create-ticket {confirm: true, fields, task?}   create the reviewed ticket in Jira (explicit confirm, audited, serialized, no double-clicks)
@@ -61,7 +62,7 @@ from friday import claudetrace as trace
 from friday import config
 from friday import jira
 from friday.config import short
-from friday.db import CLOSED
+from friday.db import CLOSED, LINK_RELEASED, ticket_key_of
 from friday.web import portal, ticketdraft
 from friday.web.backlog import Backlog
 from friday.web.hub import hub_of
@@ -167,7 +168,7 @@ def light_task(bot: Any, row: Any, needs: set[str], stuck: set[str] | None = Non
         except OSError:
             rev = 0
     return {"id": tid, "title": row["title"] or d.get("summary") or "", "status": row["status"], "source": row["source"],
-            "running": sess is not None, "conflict": tid in (stuck or ()), "needs": tid in needs or (row["status"] == "triaged" and bool(d.get("question")) and not d.get("ready")),
+            "ticket": ticket_key_of(row), "running": sess is not None, "conflict": tid in (stuck or ()), "needs": tid in needs or (row["status"] == "triaged" and bool(d.get("question")) and not d.get("ready")),
             "ready": bool(d.get("ready")) if row["status"] == "triaged" else None,
             "percent": prog.get("percent") if isinstance(prog.get("percent"), int) else None, "repo": row["repo"] or "", "branch": row["branch"] or "",
             "updated": row["updated_at"] or "", "prs": len(st.pr_urls(tid)), "rev": rev,
@@ -235,7 +236,7 @@ def task_detail(bot: Any, row: Any) -> dict:
     ev = st.db.execute("SELECT ts, kind, text FROM events WHERE task_id = ? ORDER BY id DESC LIMIT 200", (tid,)).fetchall()[::-1]
     msgs = [{**m, "t": _epoch(m["ts"]), "text": trace.redact(m["text"])} for m in st.chat_for_task(tid)]
     return {"id": tid, "title": row["title"] or "", "status": row["status"], "running": view["running"], "source": row["source"],
-            "repo": row["repo"] or "", "branch": row["branch"] or "", "pr": pr_header(row, urls), "prs": urls,
+            "ticket": ticket_key_of(row), "repo": row["repo"] or "", "branch": row["branch"] or "", "pr": pr_header(row, urls), "prs": urls,
             "percent": view["percent"], "note": view["note"], "why_waiting": view["why_waiting"], "spent": view["spent"], "cost": view["cost"],
             "summary": trace.redact(view["summary"]), "steps": view["steps"], "handed_off": view["handed_off"],
             "actions": actions_for(row, view["running"], bool(urls), view["handed_off"]), "events": clean_events(ev), "messages": msgs,
@@ -565,6 +566,8 @@ class WebUI:
                 return self._json(400, {"error": "bad ticket key (expected like ABC-101)"})
             why = await bot.start_backlog_ticket(key, ticketdraft.norm_line(data.get("summary"), 255))
             return self._json(200 if not why else 409, {"ok": not why, "message": why or f"{key} started", "task": key})
+        if path == "/api/web/link-ticket":
+            return await self._link_ticket(data)
         chat = self.chat
         if chat is None:
             return self._json(409, {"error": "the chat is not served here: set chat.adapter = \"web\" in friday.toml"})
@@ -580,6 +583,25 @@ class WebUI:
             ok = isinstance(mid, int) and isinstance(d, str) and chat.feed_click(mid, d)
             return self._json(200 if ok else 400, {"ok": ok})
         return self._json(404, {"error": "not found"})
+
+    async def _link_ticket(self, data: dict) -> bytes:
+        """POST /api/web/link-ticket: the owner links a Jira ticket to a task ({task, key}) or removes the link ({task, unlink: true}).
+        Nothing is written to Jira; the bot's checks (Bot.link_ticket) decide: a refusal is a 409 with the reason, a Jira that can't confirm
+        the ticket (twg failing) a 503."""
+        tid = self.portal.resolve(str(data.get("task") or ""))
+        if not tid:
+            return self._json(404, {"error": "no task matches"})
+        if data.get("unlink") is True:
+            ok, msg = await self.bot.unlink_ticket(tid, actor="owner", via="web-ui")
+        else:
+            key = str(data.get("key") or "").strip().upper()
+            if not jira.valid_key(key):
+                return self._json(400, {"error": "bad ticket key (expected like ABC-101)"})
+            ok, msg = await self.bot.link_ticket(tid, key, actor="owner", via="web-ui")
+            msg = msg.split("\n", 1)[0]                     # the ticket block is for the agent, not the toast
+            if not ok and msg == jira.UNREACHABLE:
+                return self._json(503, {"ok": False, "message": msg, "error": msg, "task": tid, "ticket": self.bot.store.ticket_key(tid)})
+        return self._json(200 if ok else 409, {"ok": ok, "message": msg, "task": tid, "ticket": self.bot.store.ticket_key(tid), **({} if ok else {"error": msg})})
 
     # ── Jira tickets: read one, draft one, create one (the only write, confirmed by the owner) ──
     @staticmethod
@@ -604,6 +626,8 @@ class WebUI:
         t["comments"] = [{**c, "text_text": c["text"], "text": c.get("text_md") or c["text"]} for c in t["comments"]]
         links: list[dict] = []
         row = self.bot.store.resolve(key)
+        if (lo := self.bot.store.linked_owner(key, LINK_RELEASED)) and (row is None or row["status"] in CLOSED):
+            row = self.bot.store.get(lo)                    # the ticket's work happens in the task linked to it
         if row is not None:
             links = [{"kind": "pr", "label": self._pr_label(u), "url": u} for u in self.bot.store.pr_urls(row["id"])]
             if row["branch"]:

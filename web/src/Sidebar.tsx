@@ -5,7 +5,7 @@ import { tokens } from "./format";
 import { Icon } from "./icons";
 import { Ring, stateColour, stateWord } from "./Presence";
 import { presenceLine, type PresenceState } from "./presenceState";
-import { GROUPS, groupOf, groupTasks, isSettled, type Group } from "./tasks";
+import { GROUPS, groupOf, groupTasks, isSettled, taskLabel, type Group } from "./tasks";
 import { TicketActions, useTickets } from "./TicketCtx";
 import type { BacklogTicket, BotInfo, Route, Task } from "./types";
 
@@ -147,20 +147,20 @@ export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleThem
                 <button type="button" className={`gh ${g.id === "needs" ? "need" : ""} ${expanded ? "open" : ""}`} onClick={() => setOpen({ ...open, [g.id]: !open[g.id] })} aria-expanded={expanded}>
                   <Icon name="chev" size={11} /><span>{g.label}</span><b>{rows.length}</b>
                 </button>
-                {expanded && rows.map((t) => (
+                {expanded && rows.map((t) => { const lab = taskLabel(t); return (
                   <div key={t.id} className={`row ${groupOf(t)} ${sel === t.id ? "sel" : ""}`}>
                     <button data-row type="button" className="row-main" onClick={() => go({ kind: "task", id: t.id })} aria-current={sel === t.id ? "page" : undefined}>
                       <Indicator t={t} />
                       <span className="rbody">
-                        <span className="r1"><span className="key">{t.id}</span><span className={`sw ${t.needs || t.status === "error" ? "need" : t.running ? "work" : ""}`}>{railVoice(t)}</span></span>
+                        <span className="r1"><span className="key" title={lab.sub ? `${lab.key}, task ${lab.sub}` : undefined}>{lab.key}{lab.sub && <span className="ksub">{lab.sub}</span>}</span><span className={`sw ${t.needs || t.status === "error" ? "need" : t.running ? "work" : ""}`}>{railVoice(t)}</span></span>
                         <span className="rt">{t.title || "(untitled)"}</span>
                         {t.running && t.repo && <span className="rm">{t.repo}{t.branch ? ` · ${t.branch}` : ""}</span>}
                         {t.percent != null && t.percent < 100 && !isSettled(t.status) && <span className="pbar"><i style={{ width: `${t.percent}%` }} /></span>}
                       </span>
                     </button>
-                    <TicketActions id={t.id} className="rowact" />
+                    <TicketActions id={lab.sub ? lab.key : t.id} className="rowact" />
                   </div>
-                ))}
+                ); })}
               </div>
             );
           })}

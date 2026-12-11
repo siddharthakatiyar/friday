@@ -413,6 +413,10 @@ KEY_RE = re.compile(r"[A-Z][A-Z0-9_]+-\d+")
 PROJECT_RE = re.compile(r"[A-Z][A-Z0-9_]+")
 
 
+# Bot.link_ticket's answer while twg fails: a link is only recorded for a ticket Jira confirmed (the web endpoint answers 503 with it)
+UNREACHABLE = "Jira isn't reachable right now, so I can't confirm the ticket exists. Try again shortly."
+
+
 def valid_key(key: object) -> bool:
     return isinstance(key, str) and KEY_RE.fullmatch(key) is not None
 

@@ -1,6 +1,6 @@
 /* "On my desk": what she is holding right now. A quiet right-hand rail: what waits on the owner, what she is running, what is out for review. */
 import { EMPTY } from "./copy";
-import { deskEmpty, deskOf, kindWord, type Desk as DeskData } from "./deskData";
+import { deskEmpty, deskKey, deskOf, kindWord, type Desk as DeskData } from "./deskData";
 import { api } from "./api";
 import { Icon } from "./icons";
 import { useShell } from "./shellctx";
@@ -24,7 +24,7 @@ export function DeskView({ desk, go, onUnreview }: { desk: DeskData; go: (id: st
             <div className="ditem" key={`${c.task}${c.kind}${c.text}`}>
               <div className="dtitle">{c.text ? kindWord(c.kind) : c.title}</div>
               <p><Linkify text={c.text || (c.kind === "error" ? "I’m stuck and I’ve kept everything as it was." : "I have a question before I can start.")} /></p>
-              <div className="dlinks"><button type="button" className="tklink" onClick={() => go(c.task)}>{c.task}<Icon name="chev" size={11} /></button><TicketActions id={c.task} /></div>
+              <div className="dlinks"><button type="button" className="tklink" onClick={() => go(c.task)}>{deskKey(c)}<Icon name="chev" size={11} /></button><TicketActions id={c.ticket || c.task} /></div>
             </div>
           ))}
         </section>
@@ -38,7 +38,7 @@ export function DeskView({ desk, go, onUnreview }: { desk: DeskData; go: (id: st
               <div className="dtitle">{r.title}</div>
               {r.percent != null && <Seg percent={r.percent} />}
               {r.repo && <p className="mono">{r.repo}{r.branch ? ` · ${r.branch}` : ""}</p>}
-              <div className="dlinks"><button type="button" className="tklink" onClick={() => go(r.task)}>{r.task}<Icon name="chev" size={11} /></button><TicketActions id={r.task} /></div>
+              <div className="dlinks"><button type="button" className="tklink" onClick={() => go(r.task)}>{deskKey(r)}<Icon name="chev" size={11} /></button><TicketActions id={r.ticket || r.task} /></div>
             </div>
           ))}
         </section>
@@ -51,9 +51,9 @@ export function DeskView({ desk, go, onUnreview }: { desk: DeskData; go: (id: st
               <div className="dtitle">{r.title}</div>
               <p>{r.handedOff ? "Handed off. I’m watching for comments." : `${r.prs === 1 ? "A pull request is" : `${r.prs} pull requests are`} up. I’m watching CI.`}</p>
               <div className="dlinks">
-                <button type="button" className="tklink" onClick={() => go(r.task)}>{r.task}<Icon name="chev" size={11} /></button>
+                <button type="button" className="tklink" onClick={() => go(r.task)}>{deskKey(r)}<Icon name="chev" size={11} /></button>
                 <span className="tkact">
-                  <TicketActions id={r.task} />
+                  <TicketActions id={r.ticket || r.task} />
                   {onUnreview && <button type="button" onClick={(e) => { e.stopPropagation(); onUnreview(r.task); }} title="Move back to in progress" aria-label={`Move ${r.task} back to in progress`}><Icon name="back" size={13} /></button>}
                 </span>
               </div>
