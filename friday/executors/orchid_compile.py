@@ -200,8 +200,9 @@ def compile_ticket(tid: str, title: str, details: Mapping[str, Any], repo: Orchi
                    amend: Amend | None = None, require_narrow: bool = False) -> Compiled:
     """Compile one triaged ticket. `cfg` carries attempts / wall_clock_seconds / usd (an OrchidConfig). Never raises on odd ticket text."""
     from friday.executors.orchid import build_submission           # lazy: orchid.py imports this module
+    from friday.executors.orchid_routing import linked_details
     amend = amend or Amend()
-    d = details or {}
+    d = linked_details(details)                                       # a linked ad-hoc task: its ticket's text where it has none
     desc = clean_block(d.get("description"))
     head = clean(title or d.get("summary") or tid, 500)
     sub = build_submission(tid, head, desc, repo, cfg, revision, frozen_required=False)

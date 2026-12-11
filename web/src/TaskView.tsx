@@ -8,11 +8,11 @@ import { Markdown } from "./markdown";
 import { Spark } from "./Spark";
 import { bucketize } from "./sparkMath";
 import { PrCell, prCellLabel, TokensCell } from "./TaskMeta";
-import { statusLabel } from "./tasks";
+import { linkedTicket, statusLabel, taskLabel, ticketKeyProblem } from "./tasks";
 import { jiraUrl } from "./ticket";
 import { Linkify, useTickets } from "./TicketCtx";
 import type { Task, TaskDetail, TraceEvent } from "./types";
-import { errText, useConfirm, useNotify, type ConfirmSpec } from "./ui";
+import { errText, useConfirm, useNotify, usePrompt, type ConfirmSpec } from "./ui";
 
 type Item =
   | { key: string; t: number; type: "event"; kind: string; text: string }
@@ -64,6 +64,7 @@ interface Props { task: Task; rowKey: string; lastMessageId: number; paused: boo
 export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   const notify = useNotify();
   const confirm = useConfirm();
+  const prompt = usePrompt();
   const { site, view, draft } = useTickets();
   const [d, setD] = useState<TaskDetail | null>(null);
   const [trace, setTrace] = useState<TraceEvent[]>([]);
@@ -128,6 +129,29 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
     } catch (e) { notify(errText(e), "error"); }
   }
 
+  async function linkTicket() {
+    const key = await prompt({
+      title: `Link a Jira ticket to ${id}`,
+      body: "The task keeps its id. Hand-off comments on this ticket and moves it to review, the task closes when the ticket is done, and the ticket leaves the Backlog.",
+      label: "Ticket key", placeholder: "ABC-123", ok: "Link", check: ticketKeyProblem,
+    });
+    if (!key) return;
+    try {
+      const r = await api.linkTicket(id, key.toUpperCase());
+      notify(r.message, r.ok ? "info" : "error");
+    } catch (e) { notify(errText(e), "error"); }
+    void loadDetail();
+  }
+
+  async function unlinkTicket(key: string) {
+    if (!(await confirm({ title: `Unlink ${key} from ${id}?`, body: "Nothing changes in Jira. The ticket shows in the Backlog again.", ok: "Unlink" }))) return;
+    try {
+      const r = await api.unlinkTicket(id);
+      notify(r.message, r.ok ? "info" : "error");
+    } catch (e) { notify(errText(e), "error"); }
+    void loadDetail();
+  }
+
   async function tap(messageId: number, data: string) {
     try { await api.click(messageId, data); } catch (e) { notify(errText(e), "error"); }
   }
@@ -142,7 +166,12 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   const running = d?.running ?? task.running;
   const tone = paused && running ? "paused" : running ? "work" : task.needs ? "need" : task.status === "queued" || task.status === "triaged" ? "queued" : task.status === "discontinued" ? "off" : task.status === "done" || task.status === "skipped" ? "done" : "work";
   const title = d?.title || task.title || "(untitled)";
-  const url = jiraUrl(site, id);
+  const named = { id, ticket: d?.ticket ?? task.ticket };
+  const label = taskLabel(named);
+  const linked = linkedTicket(named);
+  const ticketKey = named.ticket || id;
+  const canLink = (d?.source ?? task.source) !== "jira";
+  const url = jiraUrl(site, ticketKey);
   const percent = d?.percent ?? task.percent;
   const segs = (n: number, f: number) => Array.from({ length: n }, (_, i) => <i key={i} className={`${i < f ? "f" : ""} ${running && !paused && i === f ? "h" : ""}`} />);
 
@@ -151,12 +180,14 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
       <div className="colw thead">
         <div className="trow1">
           <div className="thead-l">
-            <div className="tkey"><b>{id}</b><span className={`st ${tone}`}><i />{paused && running ? "Paused" : running ? "Working" : statusLabel(task)}</span></div>
+            <div className="tkey"><b>{label.key}</b>{label.sub && <span className="tsub" title={`linked to task ${label.sub}`}>{label.sub}</span>}
+              {linked && <button type="button" className="tlink" onClick={() => void unlinkTicket(linked)} title={`Remove the link to ${linked}`}>unlink</button>}<span className={`st ${tone}`}><i />{paused && running ? "Paused" : running ? "Working" : statusLabel(task)}</span></div>
             <h1>{title}</h1>
             <p className="tvoice"><Linkify text={taskVoice(task, d, paused)} /></p>
           </div>
           <div className="tact" role="toolbar" aria-label="Task actions">
-            <button type="button" className="btn sm" onClick={() => view(id)}><Icon name="ticket" size={14} /><span className="l">View ticket</span></button>
+            <button type="button" className="btn sm" onClick={() => view(ticketKey)}><Icon name="ticket" size={14} /><span className="l">View ticket</span></button>
+            {canLink && !linked && <button type="button" className="btn sm" onClick={() => void linkTicket()} title="Record which Jira ticket this task is for"><Icon name="ticket" size={14} /><span className="l">Link ticket</span></button>}
             {url && <a className="btn sm" href={url} target="_blank" rel="noopener noreferrer" title="Open in Jira" aria-label="Open in Jira"><Icon name="ext" size={14} /><span className="l">Jira</span></a>}
             <button type="button" className="btn sm" onClick={() => draft({ task: id })} title="Draft a new ticket from this task"><Icon name="plus" size={14} /><span className="l">New ticket</span></button>
             {(d?.actions ?? []).map((a) => <button type="button" key={a} className={`btn sm ${ACTION[a]?.tone ?? ""}`} onClick={() => void act(a)}>{ACTION[a]?.icon && <Icon name={ACTION[a].icon!} size={13} />}<span className="l">{ACTION[a]?.label ?? a}</span></button>)}

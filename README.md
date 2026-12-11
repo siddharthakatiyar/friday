@@ -23,6 +23,11 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
 - **Tasks.** Jira tickets (read through the Atlassian `twg` CLI) and `/task` ad-hoc tasks live in a SQLite DB. Each task has its
   own Claude session, resumed across days. Any number of tasks run at once (`WORKBOT_PARALLEL` caps it), never two in the same
   repo or on the same deploy target.
+- **Linked tickets.** An ad-hoc task (T-25) can be linked to the Jira ticket it is for (JSV-1666) without being renamed: the agent calls
+  `link_ticket(key)` when you tell it the ticket, or you use **Link ticket** in the web UI's task view. The hand-off then comments on and moves that
+  ticket, the task closes when the ticket is done, the ticket leaves the Backlog, and the triage never starts it as a second task (a never-started
+  task for it is closed quietly). A ticket already linked to another open task, or already being worked on as its own task, is refused, and so is
+  any link while Jira can't confirm the ticket exists. A finished linked task still covers its ticket; `/work KEY` starts a follow-up explicitly.
 - **Plan first.** A new task must call `propose_plan(repos, summary)` before editing. It is approved at once; a multi-repo plan
   sends you a notice (say stop to hold it).
 - **Build, deploy to dev, verify.** Backend: calls the changed endpoints on the dev host. Frontend: starts `next dev` on the
@@ -285,7 +290,7 @@ tasks as *Needs you*, *In progress*, *Queued*, *Backlog* and *Settled* (the last
 the ticket drawer, which (like the row's play button) offers **Start** after a confirm, through the same path as the triage's Start (a ticket that routes
 to Orchid shows the Orchid card first). The list is read server-side, cached two minutes, refreshed every five and on the refresh button; when twg
 is unavailable it says so quietly;
-filter by key or title with `/`, arrow keys move through the rows), a **main pane**, and an **On my desk** rail (what waits on you, what she is
+a task linked to a Jira ticket shows that key first with its own id beside it; filter by key, linked key or title with `/`, arrow keys move through the rows), a **main pane**, and an **On my desk** rail (what waits on you, what she is
 running, what is out for review; hide it with the button in the top bar). `Ctrl/Cmd-K` opens the command palette, `N` starts a new ticket, `T`
 toggles the theme, `Esc` closes whatever is open.
 
@@ -295,7 +300,7 @@ toggles the theme, `Esc` closes whatever is open.
   voice note in the browser (MediaRecorder). **Voice caveat:** the bot has no transcription path yet (its `on_message` still answers
   "Voice notes aren't supported"), so a voice note is uploaded, stored and handed to the bot as a `voice` update; it starts to
   work in the UI the moment `on_message` learns to transcribe it.
-- **Task view.** Key, title, status, repo and branch, PR with CI and review state, progress; actions (start, stop, **Mark done**, **Discontinue**, reopen, skip, hand
+- **Task view.** Key (the linked ticket first, with **Link ticket** / *unlink* for an ad-hoc task: an in-app prompt asks for the key), title, status, repo and branch, PR with CI and review state, progress; actions (start, stop, **Mark done**, **Discontinue**, reopen, skip, hand
   off; pause or resume the whole bot). Mark done and Discontinue ask first, work on a running task too (its local agent session is stopped; a run
   in Orchid is left alone and the thread says so), never write to Jira, and are audited; a discontinued task is settled but shown as
   *discontinued*, not done. A task also closes by itself when its Jira ticket reaches the Done status category (`[jira] close_on_done`); a timeline merging the task's events, the bot's messages about it and the redacted transcript of what the

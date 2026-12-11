@@ -624,5 +624,12 @@ body { font-size: 13px; }
 .cdialog h2 { margin: 0; font: 600 14px/1.35 var(--sans); color: var(--text); letter-spacing: 0; }
 .cdialog p { margin: 8px 0 0; font-size: 12px; line-height: 1.55; color: var(--text-2); }
 .cdialog .cacts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.cdialog .cfield { display: grid; gap: 6px; margin-top: 14px; font: 500 9.5px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--text-3); }
+.cdialog .cfield .in { text-transform: none; letter-spacing: .04em; }
+.cdialog .cerr { color: var(--err); }
+.tkey .tsub { color: var(--text-3); letter-spacing: .14em; }
+.tkey .tlink { padding: 0; border: 0; background: none; font: inherit; letter-spacing: .12em; color: var(--text-3); cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+.tkey .tlink:hover { color: var(--text); }
+.key .ksub { margin-left: 6px; opacity: .7; }
 .btn.danger.solid { border-color: color-mix(in srgb, var(--err) 55%, transparent); color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); }
 .btn.danger.solid:hover:not(:disabled) { border-color: var(--err); background: color-mix(in srgb, var(--err) 18%, transparent); }

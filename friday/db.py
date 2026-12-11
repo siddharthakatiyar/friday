@@ -17,6 +17,9 @@ STATUSES = (
 # statuses that mean "this task is closed out". `discontinued`: the owner stopped it without finishing (web UI "Discontinue");
 # it is settled everywhere done/skipped are, but shown differently. The status column is plain TEXT, so no migration is needed.
 CLOSED = ("done", "skipped", "discontinued")
+# A task in one of these statuses no longer covers the Jira ticket linked to it: the Backlog lists that ticket again and the triage may take it
+# (as for the ticket's own task: one stopped this way is still the owner's open ticket, while one finished here stays finished).
+LINK_RELEASED = ("skipped", "discontinued")
 # statuses in which the daily Jira triage must not re-propose a ticket
 NO_RETRIAGE = ("queued", "working", "waiting", "review", "shipping", "pr_open", "done", "skipped", "interrupted",
                "deploy_wait", "job_wait", "discontinued")
@@ -142,6 +145,17 @@ _FIELDS = {
 # Migration default when an older DB has no model column. The bot passes config.MODEL explicitly;
 # this matches that constant so a Store opened elsewhere (the deploy guard) stamps the same value.
 _DEFAULT_MODEL = "claude-sonnet-5-5"
+
+
+def ticket_key_of(row: Any) -> str:
+    """A task row's Jira ticket: the row's own id for a Jira task, the key linked to it (details_json["jira_key"]), else ""."""
+    if row["source"] == "jira":
+        return row["id"]
+    try:
+        k = json.loads(row["details_json"] or "{}").get("jira_key")
+    except (ValueError, AttributeError):
+        return ""
+    return k if isinstance(k, str) else ""
 
 
 def now_str(now: dt.datetime | None = None) -> str:
@@ -360,6 +374,33 @@ class Store:
             self.kv_set(f"notes:{id}", None)   # the task's frozen lessons block (bot.task_notes) is no longer needed
             self.kv_set(f"orchid:extra:{id}", None)   # owner text stashed for a hand-off that will not happen now
         self.update(id, status=status, **extra)
+
+    # ── a Jira ticket linked to a task (details_json["jira_key"]): the task keeps its own id, the ticket is recorded beside it ──
+    def ticket_key(self, id: str) -> str:
+        """The Jira ticket a task is for: its own id for a Jira task, the linked key (details_json["jira_key"]) for a task linked to one, else ""."""
+        r = self.get(id)
+        return ticket_key_of(r) if r is not None else ""
+
+    def linked_tasks(self, key: str) -> list[sqlite3.Row]:
+        """Every task (any status) that is linked to Jira ticket `key`; not the ticket's own task."""
+        return self.db.execute(
+            "SELECT * FROM tasks WHERE json_valid(details_json) AND json_extract(details_json, '$.jira_key') = ? AND id != ? ORDER BY updated_at DESC, id",
+            (key, key)).fetchall()
+
+    def linked_owner(self, key: str, closed: tuple[str, ...] = CLOSED) -> str:
+        """The id of the task that covers ticket `key` by a link, or "". A task whose status is in `closed` does not count: the default (CLOSED)
+        asks for an open one; ("skipped", "discontinued") also counts one finished as done, as the Backlog and the triage do for a ticket's
+        own task."""
+        return next((r["id"] for r in self.linked_tasks(key) if r["status"] not in closed), "")
+
+    def linked_map(self, released: tuple[str, ...] = LINK_RELEASED) -> dict[str, str]:
+        """{ticket key: id of the task linked to it} for every link whose task's status is not in `released` (one query, for the Backlog)."""
+        out: dict[str, str] = {}
+        for r in self.db.execute("SELECT id, status, json_extract(details_json, '$.jira_key') AS k FROM tasks "
+                                 "WHERE json_valid(details_json) AND json_extract(details_json, '$.jira_key') IS NOT NULL ORDER BY updated_at, id"):
+            if isinstance(r["k"], str) and r["k"] != r["id"] and r["status"] not in released:
+                out[r["k"]] = r["id"]
+        return out
 
     def merge_details(self, id: str, **kw: Any) -> dict:
         d = self.details(id)

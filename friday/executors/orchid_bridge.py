@@ -84,11 +84,8 @@ class EventBridge:
         self.store.kv_set_json(f"orchid:view:{tid}", v)
 
     def label(self, tid: str) -> str:
-        """The ticket key for messages: the task's own id for a Jira task, else the key found for it earlier, else its id."""
-        row = self.store.get(tid)
-        if row is not None and row["source"] == "jira":
-            return tid
-        return self.store.kv_get(f"jira_key:{tid}") or tid
+        """The ticket key for messages: the task's own id for a Jira task, the ticket linked to it, else the key found for it earlier, else its id."""
+        return self.store.ticket_key(tid) or self.store.kv_get(f"jira_key:{tid}") or tid
 
     def begin(self, tid: str, ev: dict) -> bool:
         """Record that this event is being handled. False = already handled (sequence at or below the task's cursor, or id seen): drop it.

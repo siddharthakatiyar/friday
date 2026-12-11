@@ -29,11 +29,25 @@ export function groupOf(t: Pick<Task, "status" | "running" | "needs" | "handed_o
   return "progress";
 }
 
-/** A task matches the filter when every word of it appears in its key or title (case-insensitive). */
-export function matches(t: Pick<Task, "id" | "title">, query: string): boolean {
+/** A task matches the filter when every word of it appears in its key, its linked ticket or its title (case-insensitive). */
+export function matches(t: Pick<Task, "id" | "title"> & { ticket?: string }, query: string): boolean {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const hay = `${t.id} ${t.title}`.toLowerCase();
+  const hay = `${t.id} ${t.ticket ?? ""} ${t.title}`.toLowerCase();
   return words.every((w) => hay.includes(w));
+}
+
+/** A Jira ticket linked to a task that is not that ticket's own task (an ad-hoc T-25 the owner said is for JSV-1666), or "". */
+export const linkedTicket = (t: Pick<Task, "id"> & { ticket?: string }): string => (t.ticket && t.ticket !== t.id ? t.ticket : "");
+
+/** Why `raw` can't be linked as a Jira key ("" when it can): the server checks the same shape (friday/jira.py KEY_RE). */
+export function ticketKeyProblem(raw: string): string {
+  return /^[A-Z][A-Z0-9_]+-\d+$/.test(raw.trim().toUpperCase()) ? "" : "That isn’t a Jira key. Expected something like ABC-123.";
+}
+
+/** How a task is named in a row or header: its linked ticket first when it has one, with its own id beside it ("JSV-1666" · "T-25"). */
+export function taskLabel(t: Pick<Task, "id"> & { ticket?: string }): { key: string; sub: string } {
+  const linked = linkedTicket(t);
+  return linked ? { key: linked, sub: t.id } : { key: t.id, sub: "" };
 }
 
 const byRecent = (a: Task, b: Task): number => (a.updated < b.updated ? 1 : a.updated > b.updated ? -1 : a.id.localeCompare(b.id));

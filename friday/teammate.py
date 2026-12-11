@@ -31,6 +31,7 @@ from claude_agent_sdk import (
 from friday import attach as attach_mod
 from friday import audit, compaction, config, layers
 from friday import prs
+from friday.db import ticket_key_of
 from friday.chat import archive
 from friday.config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
 from friday.prompts import team_rules
@@ -224,7 +225,8 @@ def _first_line(text: str | None, n: int = 110) -> str:
 
 def task_line(bot: Any, t: Any, with_last: bool = True) -> str:
     live = bot.slots.get(t["id"])
-    bits = [f"{t['id']} {t['status']}" + (f" (RUNNING {live.kind} now)" if live and (live.turn or live.busy) else
+    linked = ticket_key_of(t)
+    bits = [f"{t['id']}" + (f" (Jira {linked})" if linked and linked != t["id"] else "") + f" {t['status']}" + (f" (RUNNING {live.kind} now)" if live and (live.turn or live.busy) else
                                           " (waiting on background jobs)" if live and live.bg_waiting else "")]
     if t["title"]:
         bits.append(f"\"{short(t['title'], 70)}\"")
@@ -392,6 +394,10 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         desc = d.get("description") or d.get("summary") or d.get("plan") or ""
         if desc:
             L.append("description: " + short(desc, 700))
+        if d.get("jira_key") and row["source"] != "jira":
+            j = d.get("jira") or {}
+            L.append(f"linked Jira ticket: {d['jira_key']}" + (f" \"{short(j.get('summary') or '', 120)}\"" if j.get("summary") else "")
+                     + (f" ({j['status']})" if j.get("status") else ""))
         if d.get("extra_context"):
             L.append("extra context: " + short(d["extra_context"], 500))
         if row["summary"]:
@@ -411,7 +417,9 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
             return f"error: {key or 'that'} is not a task or a Jira key. For new work use create_task."
         if row and row["status"] in ("queued", "working", "shipping"):
             return f"{key} is already {row['status']}."
-        await bot.enqueue(key, (a.get("notes") or "").strip())
+        why = await bot.enqueue(key, (a.get("notes") or "").strip())
+        if why:
+            return f"not started: {why}"
         return f"queued {key}." + wait_note(key)
 
     async def create_task(a: dict) -> str:
@@ -452,7 +460,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                     f"with force=true, and word the text as 'build on {dup}'s result' instead of repeating the question. If he really "
                     f"wants both to run, call again with force=true.")
         if row["status"] == "triaged" and not (row["session_id"] or row["started_at"]):
-            await bot.enqueue(tid, text)
+            if why := await bot.enqueue(tid, text):
+                return f"not started: {why}"
             return f"{tid} had not started yet, so I queued it to start with that note." + wait_note(tid)
         how = await bot.queue_chat(tid, text, parallel=bool(a.get("parallel")))
         if how == "steered":
