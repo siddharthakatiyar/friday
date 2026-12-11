@@ -36,6 +36,7 @@ export function mastLine(c: Counts, lead?: { id: string; title: string }): strin
 export function railVoice(t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "percent" | "ready" | "conflict">): string {
   if (t.conflict && !isSettled(t.status) && !t.running) return "merge conflicts";   // even after a hand-off: a conflict blocks the merge
   if (t.handed_off && !isSettled(t.status)) return "handed off";
+  if (t.running && !t.needs && t.status !== "working" && !isSettled(t.status)) return t.percent != null ? `${t.percent}% in` : "working on it";
   switch (t.status) {
     case "working": return t.running ? (t.percent != null ? `${t.percent}% in` : "working on it") : "paused";
     case "waiting": return "needs a decision";
@@ -63,7 +64,7 @@ export function taskVoice(t: Pick<Task, "status" | "running" | "needs" | "handed
   switch (t.status) {
     case "queued": return "Waiting in line. I’ve read it and I have no questions yet.";
     case "triaged": return "I’ve read this one. Say the word and I’ll start.";
-    case "waiting": return "I’m stopped on a question only you can answer.";
+    case "waiting": return t.running ? "Working on it." : "I’m stopped on a question only you can answer.";
     case "error": return "Something went wrong here. I’ve kept everything as it was.";
     case "pr_open": return "The PR is up. I’m watching it for CI and review.";
     case "done": return "Finished. Nothing left on my side.";

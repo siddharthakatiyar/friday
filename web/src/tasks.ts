@@ -23,8 +23,9 @@ export function groupOf(t: Pick<Task, "status" | "running" | "needs" | "handed_o
   if (SETTLED_STATUS.has(t.status)) return "settled";
   if (t.conflict && !t.running) return "needs";          // a PR's merge conflicts I gave up on block the merge, handed off or not
   if (t.handed_off) return "settled";
-  if (t.needs || NEEDS_STATUS.has(t.status)) return "needs";
-  if (t.running) return "progress";
+  if (t.needs) return "needs";                           // an open question or card on it
+  if (t.running) return "progress";                      // the agent is on it (e.g. answering him), whatever the status said last
+  if (NEEDS_STATUS.has(t.status)) return "needs";
   if (QUEUED_STATUS.has(t.status)) return "queued";
   return "progress";
 }
