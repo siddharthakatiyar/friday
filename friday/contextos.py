@@ -118,7 +118,7 @@ async def _promote(bot: Any, tid: str, urls: list[str]) -> None:
         raise RuntimeError("the merge commit is not known")
     task = store.get(tid)
     repo = str(task["repo"] or "") if task is not None else ""
-    cwd = repo if repo and Path(repo).is_dir() else None
+    cwd = repo_dir(bot, repo) or None
     promoted = dropped = 0
     for cid in context_task_ids(bot, tid):
         try:
@@ -169,6 +169,23 @@ def parse_remember(out: str) -> dict[str, Any] | None:
     return d if isinstance(d, dict) and not d.get("error") and d.get("id") else None
 
 
+def repo_dir(bot: Any, repo: str) -> str:
+    """The task's repo as a checkout path: tasks store the bare directory name (urlextractor-service), which lives under the bot's
+    workspace; an absolute path is taken as is. "" when there's no such directory."""
+    if not repo or not getattr(bot, "work_dir", ""):
+        return ""
+    base = Path(bot.work_dir).expanduser().resolve()
+    p = Path(repo).expanduser()
+    if not p.is_absolute():
+        name = Path(repo).name                       # a bare directory name only: no "..", no nested paths from an agent's trailer
+        if name in ("", ".", ".."):
+            return ""
+        p = base / name
+    p = p.resolve()
+    # only a checkout inside the workspace, never the workspace itself or anything outside it (the value can come from a trailer)
+    return str(p) if p.is_dir() and p != base and p.is_relative_to(base) else ""
+
+
 def propose_lesson(bot: Any, tid: str, text: str) -> None:
     """Hand a recorded lesson to ContextOS in the background. Does nothing when off, without text, or without a known repo checkout.
     Never raises, never blocks."""
@@ -176,25 +193,47 @@ def propose_lesson(bot: Any, tid: str, text: str) -> None:
         return
     try:
         task = bot.store.get(tid)
-        repo = str(task["repo"] or "") if task is not None else ""
-        if not repo or not Path(repo).is_dir():
+        repo = repo_dir(bot, str(task["repo"] or "") if task is not None else "")
+        if not repo:
+            log.info("contextos lesson %s: no repo checkout to propose it to", tid)
             return
         bot.spawn(_propose(bot, tid, repo, text))
     except Exception as e:  # noqa: BLE001
         log.warning("contextos lesson %s: %s", tid, type(e).__name__)
 
 
+NOT_A_PROJECT = re.compile(r"outside the workspace|no project matches|not a registered|unknown project", re.I)
+
+
+def project_candidates(bot: Any, repo: str) -> list[str]:
+    """Where to propose a lesson: the repo's own checkout first, then the workspace, which ContextOS may index as one project holding
+    every repo (e.g. ~/Documents/code registered as `code`). A ContextOS project selector does not resolve a subdirectory to its parent."""
+    out = [repo]
+    ws = str(Path(bot.work_dir).expanduser().resolve()) if getattr(bot, "work_dir", "") else ""
+    if ws and ws != repo and Path(ws).is_dir() and Path(repo).resolve().is_relative_to(Path(ws).resolve()):
+        out.append(ws)
+    return out
+
+
 async def _propose(bot: Any, tid: str, repo: str, text: str) -> None:
     cfg = config.CONTEXTOS
     try:
-        try:
-            rc, out, err = await run_cli(cfg.binary, lesson_args(repo, tid), cwd=repo, timeout=cfg.timeout_seconds, stdin=cap_text(text))
-        except FileNotFoundError:
-            raise RuntimeError(f"{cfg.binary!r} was not found") from None
-        except asyncio.TimeoutError:
-            raise RuntimeError(f"timed out after {cfg.timeout_seconds}s") from None
+        cands = project_candidates(bot, repo)
+        for i, proj in enumerate(cands):
+            # a lesson stored in a workspace-wide project names its repo, so it isn't mistaken for a rule about every repo
+            body = text if proj == repo else f"[{Path(repo).name}] {text}"
+            try:
+                rc, out, err = await run_cli(cfg.binary, lesson_args(proj, tid), cwd=proj, timeout=cfg.timeout_seconds, stdin=cap_text(body))
+            except FileNotFoundError:
+                raise RuntimeError(f"{cfg.binary!r} was not found") from None
+            except asyncio.TimeoutError:
+                raise RuntimeError(f"timed out after {cfg.timeout_seconds}s") from None
+            msg = (err or out).strip()
+            if rc != 0 and i + 1 < len(cands) and NOT_A_PROJECT.search(msg):
+                continue                                   # not a ContextOS project on its own: try the workspace
+            break
         if rc != 0:
-            raise RuntimeError(f"exit {rc}: {short((err or out).strip().splitlines()[-1] if (err or out).strip() else 'no output', 120)}")
+            raise RuntimeError(f"exit {rc}: {short(msg.splitlines()[-1] if msg else 'no output', 120)}")
         d = parse_remember(out)
         if d is None:
             raise RuntimeError("its output was not a remember result")
