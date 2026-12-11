@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { groupOf, groupTasks, matches, statusLabel } from "./tasks";
+import { GROUPS, groupOf, groupTasks, matches, statusLabel } from "./tasks";
 import type { Task } from "./types";
 
 const t = (o: Partial<Task>): Task => ({
@@ -49,5 +49,6 @@ describe("task grouping", () => {
     expect(statusLabel(t({ status: "pr_open" }))).toBe("PR open");
     expect(statusLabel(t({ status: "pr_open", handed_off: true }))).toBe("handed off");
     expect(statusLabel(t({ status: "odd" }))).toBe("odd");
+    expect(GROUPS.find((g) => g.id === "settled")?.label).toBe("Done");
   });
 });
