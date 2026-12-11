@@ -15857,6 +15857,7 @@ async def test_old_triage_card_and_teammate_start_refuse_a_covered_ticket():
         b.store.create_task("T-25", "adhoc", "covers it", {"jira_key": "JSV-1666"}, status="done")
         await b.on_callback({"id": "cb", "data": "t:JSV-1666:go", "message": {"message_id": 1, "text": "card"}})
         assert b.store.get("JSV-1666") is None and not b.turns and any("covered by T-25" in t for t in texts(b))
+        assert not any("queued" in t for _, t in b.tg.edits)                                  # the old card is never marked queued
         out = await b.team.tools["start_task"]({"id": "JSV-1666"})
         assert out.startswith("not started:") and "covered by T-25" in out and b.store.get("JSV-1666") is None
         assert "Jira JSV-1666" in teammate.task_line(b, b.store.get("T-25"))

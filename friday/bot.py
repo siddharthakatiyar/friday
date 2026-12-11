@@ -3662,8 +3662,8 @@ class Bot:
         if data.startswith("t:"):
             _, key, action = data.split(":", 2)
             if action == "go":
-                await mark("▶️ queued")
-                await self.enqueue(key)
+                why = await self.enqueue(key)            # an old card for a ticket that's covered or active now: say why, leave the card
+                await mark(short(why, 120) if why else "▶️ queued", edit=not why)
             elif action == "mine":
                 await self.offer_sessions(key)
             else:

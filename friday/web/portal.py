@@ -358,7 +358,8 @@ class Portal:
             if row["status"] in CLOSED:
                 return {"ok": False, "message": f"it is {row['status']}: reopen it first"}
             if row["status"] == "triaged" and not (row["session_id"] or row["started_at"]):
-                await bot.enqueue(tid)
+                if why := await bot.enqueue(tid):
+                    return {"ok": False, "message": why}
             else:
                 await bot.resume_task(tid)
             return {"ok": True, "message": f"{tid} queued"}

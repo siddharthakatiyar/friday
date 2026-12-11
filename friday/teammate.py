@@ -460,7 +460,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                     f"with force=true, and word the text as 'build on {dup}'s result' instead of repeating the question. If he really "
                     f"wants both to run, call again with force=true.")
         if row["status"] == "triaged" and not (row["session_id"] or row["started_at"]):
-            await bot.enqueue(tid, text)
+            if why := await bot.enqueue(tid, text):
+                return f"not started: {why}"
             return f"{tid} had not started yet, so I queued it to start with that note." + wait_note(tid)
         how = await bot.queue_chat(tid, text, parallel=bool(a.get("parallel")))
         if how == "steered":
