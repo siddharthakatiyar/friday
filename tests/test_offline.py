@@ -9185,6 +9185,8 @@ if mode == "slow":
     time.sleep(30)
 if mode == "dup":
     print(json.dumps({"id": "k1", "status": "proposed", "existing": True, "disposition": "duplicate"})); sys.exit(0)
+if mode == "ws" and sys.argv[sys.argv.index("--project") + 1] != os.environ["FAKE_CTX_WS"]:
+    print("Error: Selected repository/project is outside the workspace/group.", file=sys.stderr); sys.exit(1)
 print(json.dumps({"id": "k1", "status": "proposed", "existing": False, "disposition": "created"}))
 """
 
@@ -9243,6 +9245,31 @@ async def test_contextos_proposes_lessons_with_the_text_on_stdin():
             assert len(sent.encode()) == 16 * 1024 and set(sent) == {"é"}
         finally:
             config.CONTEXTOS = saved
+
+
+@test
+async def test_contextos_lesson_falls_back_to_the_workspace_project():
+    """~/Documents/code registered as ONE ContextOS project: a repo inside it is not a project of its own, so the lesson goes to the
+    workspace project, tagged with the repo's name."""
+    with tempfile.TemporaryDirectory() as d:
+        b, repo, log, saved = lesson_setup(d, mode="ws")
+        try:
+            ws = Path(b.work_dir); (ws / "urlextractor-service").mkdir(parents=True, exist_ok=True)
+            os.environ["FAKE_CTX_WS"] = str(ws)
+            b.store.create_task("T-25", "adhoc", "x"); b.store.update("T-25", repo="urlextractor-service")
+            ctxmod.propose_lesson(b, "T-25", "Keep the fix when slimming a PR.")
+            await asyncio.gather(*b.bg)
+            calls = ctx_calls(log)
+            assert [c["argv"][2] for c in calls] == [str(ws / "urlextractor-service"), str(ws)], calls
+            assert calls[1]["stdin"] == "[urlextractor-service] Keep the fix when slimming a PR."
+            assert not texts(b)                                                   # the fallback worked: no failure notice
+            # a repo outside the workspace has no fallback: the failure is told once, as before
+            ctxmod.propose_lesson(b, "ABC-5", "x")
+            await asyncio.gather(*b.bg)
+            assert len(ctx_calls(log)) == 3 and any("couldn't propose a lesson" in t for t in texts(b))
+        finally:
+            config.CONTEXTOS = saved
+            os.environ.pop("FAKE_CTX_WS", None)
 
 
 @test

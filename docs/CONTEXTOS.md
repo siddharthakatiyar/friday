@@ -50,7 +50,9 @@ contextos remember --project <repo path> --category lesson --proposed --author f
 * The text goes on **stdin**, never on the command line; the process is started from an argument list, never a shell, and is bound by `timeout_seconds`.
   The text is the cleaned, secret-redacted lesson, capped at ContextOS's 16 KiB limit.
 * `--project` is the task's repo path: tasks store the bare directory name, which resolves under the workspace (`contextos.repo_dir`).
-  (Before this, every lesson was skipped as "no directory" because the bare name was checked against the bot's cwd.) ContextOS `--view` takes only an exact view id. `--task-id` is the F.R.I.D.A.Y. task id. ContextOS writes straight to
+  (Before this, every lesson was skipped as "no directory" because the bare name was checked against the bot's cwd.) If ContextOS doesn't know the repo as a
+  project of its own (it may index the whole workspace, e.g. `~/Documents/code`, as one project), the lesson goes to the workspace project instead, prefixed
+  with `[<repo>]`. ContextOS `--view` takes only an exact view id. `--task-id` is the F.R.I.D.A.Y. task id. ContextOS writes straight to
   its home; no daemon is needed. Agent facts are always **proposed**: a human accepts them with `contextos review accept`.
 * **Additive.** The local notes and the first-prompt lessons are unchanged. A lesson with no known repo (or a repo directory that is gone) is skipped.
 * **Best effort.** A missing binary, a timeout, a non-zero exit (ContextOS prints `{"error": ...}`) or output that is not a result is logged and told to the

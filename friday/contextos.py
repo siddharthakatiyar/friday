@@ -196,17 +196,38 @@ def propose_lesson(bot: Any, tid: str, text: str) -> None:
         log.warning("contextos lesson %s: %s", tid, type(e).__name__)
 
 
+NOT_A_PROJECT = re.compile(r"outside the workspace|no project matches|not a registered|unknown project", re.I)
+
+
+def project_candidates(bot: Any, repo: str) -> list[str]:
+    """Where to propose a lesson: the repo's own checkout first, then the workspace, which ContextOS may index as one project holding
+    every repo (e.g. ~/Documents/code registered as `code`). A ContextOS project selector does not resolve a subdirectory to its parent."""
+    out = [repo]
+    ws = str(Path(getattr(bot, "work_dir", "") or "").expanduser()) if getattr(bot, "work_dir", "") else ""
+    if ws and ws != repo and Path(ws).is_dir() and Path(repo).resolve().is_relative_to(Path(ws).resolve()):
+        out.append(ws)
+    return out
+
+
 async def _propose(bot: Any, tid: str, repo: str, text: str) -> None:
     cfg = config.CONTEXTOS
     try:
-        try:
-            rc, out, err = await run_cli(cfg.binary, lesson_args(repo, tid), cwd=repo, timeout=cfg.timeout_seconds, stdin=cap_text(text))
-        except FileNotFoundError:
-            raise RuntimeError(f"{cfg.binary!r} was not found") from None
-        except asyncio.TimeoutError:
-            raise RuntimeError(f"timed out after {cfg.timeout_seconds}s") from None
+        cands = project_candidates(bot, repo)
+        for i, proj in enumerate(cands):
+            # a lesson stored in a workspace-wide project names its repo, so it isn't mistaken for a rule about every repo
+            body = text if proj == repo else f"[{Path(repo).name}] {text}"
+            try:
+                rc, out, err = await run_cli(cfg.binary, lesson_args(proj, tid), cwd=proj, timeout=cfg.timeout_seconds, stdin=cap_text(body))
+            except FileNotFoundError:
+                raise RuntimeError(f"{cfg.binary!r} was not found") from None
+            except asyncio.TimeoutError:
+                raise RuntimeError(f"timed out after {cfg.timeout_seconds}s") from None
+            msg = (err or out).strip()
+            if rc != 0 and i + 1 < len(cands) and NOT_A_PROJECT.search(msg):
+                continue                                   # not a ContextOS project on its own: try the workspace
+            break
         if rc != 0:
-            raise RuntimeError(f"exit {rc}: {short((err or out).strip().splitlines()[-1] if (err or out).strip() else 'no output', 120)}")
+            raise RuntimeError(f"exit {rc}: {short(msg.splitlines()[-1] if msg else 'no output', 120)}")
         d = parse_remember(out)
         if d is None:
             raise RuntimeError("its output was not a remember result")
