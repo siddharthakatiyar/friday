@@ -2310,7 +2310,7 @@ class Bot:
             log.info("job check %s: still waiting", tid)    # a re-check that found it still running: no chat noise
         else:
             await self.report(sess, tid, out.result, text, status, "report")
-        if ok and not sess.stop_requested and (status in ("review", "pr_open", "done") or turn.kind == "chat"):
+        if ok and not sess.stop_requested and (status in ("review", "pr_open", "done") or (turn.kind == "chat" and not waiting)):
             # write down what this turn taught (background, cheap, never blocks); a turn on something the owner said may hold a correction
             self.learner.schedule(tid, owner_turn=turn.kind == "chat")
 

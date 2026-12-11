@@ -118,7 +118,7 @@ async def _promote(bot: Any, tid: str, urls: list[str]) -> None:
         raise RuntimeError("the merge commit is not known")
     task = store.get(tid)
     repo = str(task["repo"] or "") if task is not None else ""
-    cwd = repo if repo and Path(repo).is_dir() else None
+    cwd = repo_dir(bot, repo) or None
     promoted = dropped = 0
     for cid in context_task_ids(bot, tid):
         try:
@@ -172,12 +172,18 @@ def parse_remember(out: str) -> dict[str, Any] | None:
 def repo_dir(bot: Any, repo: str) -> str:
     """The task's repo as a checkout path: tasks store the bare directory name (urlextractor-service), which lives under the bot's
     workspace; an absolute path is taken as is. "" when there's no such directory."""
-    if not repo:
+    if not repo or not getattr(bot, "work_dir", ""):
         return ""
+    base = Path(bot.work_dir).expanduser().resolve()
     p = Path(repo).expanduser()
     if not p.is_absolute():
-        p = Path(getattr(bot, "work_dir", "") or ".") / p
-    return str(p) if p.is_dir() else ""
+        name = Path(repo).name                       # a bare directory name only: no "..", no nested paths from an agent's trailer
+        if name in ("", ".", ".."):
+            return ""
+        p = base / name
+    p = p.resolve()
+    # only a checkout inside the workspace, never the workspace itself or anything outside it (the value can come from a trailer)
+    return str(p) if p.is_dir() and p != base and p.is_relative_to(base) else ""
 
 
 def propose_lesson(bot: Any, tid: str, text: str) -> None:
@@ -203,7 +209,7 @@ def project_candidates(bot: Any, repo: str) -> list[str]:
     """Where to propose a lesson: the repo's own checkout first, then the workspace, which ContextOS may index as one project holding
     every repo (e.g. ~/Documents/code registered as `code`). A ContextOS project selector does not resolve a subdirectory to its parent."""
     out = [repo]
-    ws = str(Path(getattr(bot, "work_dir", "") or "").expanduser()) if getattr(bot, "work_dir", "") else ""
+    ws = str(Path(bot.work_dir).expanduser().resolve()) if getattr(bot, "work_dir", "") else ""
     if ws and ws != repo and Path(ws).is_dir() and Path(repo).resolve().is_relative_to(Path(ws).resolve()):
         out.append(ws)
     return out
