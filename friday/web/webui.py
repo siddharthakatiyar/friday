@@ -117,6 +117,22 @@ def _needs(bot: Any) -> list[dict]:
     for cid, (tid, kind, text) in bot.card_info.items():
         if cid in bot.pending and not bot.pending[cid].done():
             out.append({"task": tid, "kind": kind or "card", "text": short(trace.redact(text or ""), 200)})
+    for tid, urls in _stuck(bot).items():             # PRs whose merge conflicts I gave up on wait on the owner too
+        for u in urls:
+            out.append({"task": tid, "kind": "conflict", "text": short(trace.redact(f"Merge conflicts on {u} need a look from you."), 200)})
+    return out
+
+
+def _stuck(bot: Any) -> dict[str, list[str]]:
+    """{open task id: PRs whose merge conflicts I gave up on} (Bot.stuck_conflicts), read once per state build."""
+    fn = getattr(bot, "stuck_conflicts", None)
+    if fn is None:
+        return {}
+    out = {}
+    for row in bot.store.open_tasks():
+        urls = fn(row["id"])
+        if urls:
+            out[row["id"]] = urls
     return out
 
 
@@ -139,7 +155,7 @@ def pr_header(row: Any, urls: list[str]) -> dict | None:
             "failing": list(fp.get("failing") or [])[:8], "review": review}
 
 
-def light_task(bot: Any, row: Any, needs: set[str]) -> dict:
+def light_task(bot: Any, row: Any, needs: set[str], stuck: set[str] | None = None) -> dict:
     st, tid = bot.store, row["id"]
     prog = st.kv_json(f"progress:{tid}", None) or {}
     sess = bot.slots.get(tid)
@@ -151,7 +167,7 @@ def light_task(bot: Any, row: Any, needs: set[str]) -> dict:
         except OSError:
             rev = 0
     return {"id": tid, "title": row["title"] or d.get("summary") or "", "status": row["status"], "source": row["source"],
-            "running": sess is not None, "needs": tid in needs or (row["status"] == "triaged" and bool(d.get("question")) and not d.get("ready")),
+            "running": sess is not None, "conflict": tid in (stuck or ()), "needs": tid in needs or (row["status"] == "triaged" and bool(d.get("question")) and not d.get("ready")),
             "ready": bool(d.get("ready")) if row["status"] == "triaged" else None,
             "percent": prog.get("percent") if isinstance(prog.get("percent"), int) else None, "repo": row["repo"] or "", "branch": row["branch"] or "",
             "updated": row["updated_at"] or "", "prs": len(st.pr_urls(tid)), "rev": rev,
@@ -178,7 +194,8 @@ def web_state(bot: Any) -> dict:
     rows = list(st.open_tasks()) + list(st.by_status("triaged")) + st.db.execute(
         "SELECT * FROM tasks WHERE status IN ('done','skipped','discontinued') AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?", (cutoff, SETTLED_MAX)).fetchall()
     day_tok = st.day_tokens()
-    return {"tasks": [light_task(bot, r, nset) for r in rows], "needs": needs,
+    stuck = {n["task"] for n in needs if n["kind"] == "conflict"}
+    return {"tasks": [light_task(bot, r, nset, stuck) for r in rows], "needs": needs,
             "bot": {"state": portal.bot_state_label(bot), "paused": bool(bot.paused), "spend_today": round(bot.cost_today, 2),
                     "tokens_today": day_tok["total"],
                     "cache_hit_today": round(day_tok["cache_hit"], 4) if day_tok["cache_hit"] is not None else None,

@@ -19,8 +19,10 @@ const QUEUED_STATUS = new Set(["queued", "triaged"]);
 
 /** Which sidebar group a task belongs to. Settled = done, skipped or handed off; then anything that waits on the owner; then work in
  * flight; then what has not started. Anything unknown counts as in progress so it is never hidden. */
-export function groupOf(t: Pick<Task, "status" | "running" | "needs" | "handed_off">): Group {
-  if (SETTLED_STATUS.has(t.status) || t.handed_off) return "settled";
+export function groupOf(t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "conflict">): Group {
+  if (SETTLED_STATUS.has(t.status)) return "settled";
+  if (t.conflict && !t.running) return "needs";          // a PR's merge conflicts I gave up on block the merge, handed off or not
+  if (t.handed_off) return "settled";
   if (t.needs || NEEDS_STATUS.has(t.status)) return "needs";
   if (t.running) return "progress";
   if (QUEUED_STATUS.has(t.status)) return "queued";

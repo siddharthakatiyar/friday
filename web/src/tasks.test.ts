@@ -12,6 +12,9 @@ describe("task grouping", () => {
     expect(groupOf(t({ status: "done" }))).toBe("settled");
     expect(groupOf(t({ status: "skipped" }))).toBe("settled");
     expect(groupOf(t({ status: "pr_open", handed_off: true }))).toBe("settled");
+    expect(groupOf(t({ status: "pr_open", conflict: true, needs: true }))).toBe("needs");
+    expect(groupOf(t({ status: "pr_open", conflict: true, needs: true, handed_off: true }))).toBe("needs");   // a conflict blocks the merge
+    expect(groupOf(t({ status: "done", conflict: true }))).toBe("settled");
     expect(groupOf(t({ status: "working", needs: true }))).toBe("needs");
     expect(groupOf(t({ status: "waiting" }))).toBe("needs");
     expect(groupOf(t({ status: "error" }))).toBe("needs");

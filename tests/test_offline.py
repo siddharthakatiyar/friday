@@ -4441,6 +4441,15 @@ async def test_conflict_watcher_queues_one_turn_and_limits_attempts():
             await b.scan_conflicts(); await b.scan_conflicts()
             assert not b.turns
             assert sum("needs a look" in t for _, t, _ in b.tg.sent) == 1
+            # given up: the task waits on the owner ("Needs you" in the web UI) until the PR is clean again
+            from friday.web import webui
+            assert b.stuck_conflicts("ABC-57") == [A]
+            b.store.set_status("ABC-57", "pr_open")
+            st = webui.web_state(b)
+            assert [n["kind"] for n in st["needs"] if n["task"] == "ABC-57"] == ["conflict"]
+            row = next(t for t in st["tasks"] if t["id"] == "ABC-57")
+            assert row["needs"] and row["conflict"]
+            b.store.set_status("ABC-57", "done")
             # a new head sha resets the attempts
             ms[A] = ("CONFLICTING", "h9")
             b.turns.clear(); b.store.set_status("ABC-57", "done")
@@ -4451,8 +4460,17 @@ async def test_conflict_watcher_queues_one_turn_and_limits_attempts():
             assert len(b.turns) == 1 and b.store.kv_json(f"conflict:{A}")["total"] == 4
             ms[A] = ("CONFLICTING", "h11"); b.turns.clear(); b.store.set_status("ABC-57", "done"); await b.scan_conflicts()
             assert not b.turns and sum("needs a look" in t for _, t, _ in b.tg.sent) == 2
+            assert b.stuck_conflicts("ABC-57") == [A]
+            b.store.kv_set_json(f"pr_state:{A}", {"state": "MERGED"})            # merged elsewhere (the done-PR scan): never stuck
+            assert b.stuck_conflicts("ABC-57") == []
+            b.store.kv_set_json(f"pr_state:{A}", {"state": "OPEN"})
+            b.store.kv_set_json("prs_settled:ABC-57", {A: "MERGED"})            # settled on the task: never stuck either
+            assert b.stuck_conflicts("ABC-57") == []
+            b.store.kv_set_json("prs_settled:ABC-57", {})
+            ms[A] = ("UNKNOWN", "h11"); await b.scan_conflicts()               # GitHub still computing: stays stuck
+            assert b.stuck_conflicts("ABC-57") == [A]
             ms[A] = ("MERGEABLE", "h11"); await b.scan_conflicts()
-            assert b.store.kv_json(f"conflict:{A}")["total"] == 0
+            assert b.store.kv_json(f"conflict:{A}")["total"] == 0 and b.stuck_conflicts("ABC-57") == []   # clean: off "Needs you"
             ms[A] = ("CONFLICTING", "h12"); await b.scan_conflicts()
             assert len(b.turns) == 1
 

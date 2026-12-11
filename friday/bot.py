@@ -2657,6 +2657,13 @@ class Bot:
             except Exception:
                 log.exception("terminal watcher failed")
 
+    def stuck_conflicts(self, tid: str) -> list[str]:
+        """The task's PRs whose merge conflicts I gave up on (check_conflicts): they wait on the owner until the PR is clean again."""
+        settled = self.store.kv_json(f"prs_settled:{tid}", None) or {}
+        return [u for u in self.store.pr_urls(tid)
+                if u not in settled and (self.store.kv_json(f"conflict:{u}", None) or {}).get("stuck")
+                and (self.store.kv_json(f"pr_state:{u}", None) or {}).get("state") not in ("MERGED", "CLOSED")]
+
     # ── ticket flow ──
     async def jira_watcher(self) -> None:
         """Every JIRA_POLL_SECONDS: tasks whose ticket reached the Done status category close (sync_jira_done), tickets that left his
@@ -3119,21 +3126,23 @@ class Bot:
                 rec["at"] = time.time()
                 state = (m.get("state") or "").upper()
                 if state in ("MERGED", "CLOSED"):
+                    rec["stuck"] = False
                     old = self.store.kv_json(f"pr_state:{u}", None) or {}
                     self.store.kv_set_json(f"pr_state:{u}", {"state": state, "draft": bool(old.get("draft")), "at": time.time()})
                     self.store.kv_set_json(key, rec)
                     continue
                 if (m.get("mergeable") or "").upper() != "CONFLICTING":
                     if (m.get("mergeable") or "").upper() == "MERGEABLE":
-                        rec["total"] = 0                  # clean again: a later conflict starts a fresh budget
+                        rec.update(total=0, stuck=False, notified=False)   # clean again: a later conflict starts a fresh budget
                     self.store.kv_set_json(key, rec)
                     continue
                 head, base = m.get("headRefOid") or "", m.get("baseRefName") or ""
                 if rec.get("head") != head or rec.get("base") != base:
-                    rec.update(head=head, base=base, attempts=0, notified=False)
+                    rec.update(head=head, base=base, attempts=0, notified=False, stuck=False)
                 # attempts: per head sha + base (a push resets it); total: every attempt since the PR was last clean, so a fix
                 # that keeps pushing a still-conflicting head can't loop forever
                 if rec.get("attempts", 0) >= 2 or rec.get("total", 0) >= 4:
+                    rec["stuck"] = True                   # the task shows under "Needs you" until the PR is clean, merged or closed
                     if not rec.get("notified"):
                         rec["notified"] = True
                         await self.say(tid, f"⚠️ I couldn't resolve the merge conflicts on {u} after several tries. It needs a look from you.", kind="pr")
