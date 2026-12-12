@@ -32,6 +32,7 @@ from friday import attach as attach_mod
 from friday import audit, compaction, config, layers
 from friday import prs
 from friday.db import ticket_key_of
+from friday.executors.orchid_plan_tools import team_tools as plan_tools
 from friday.chat import archive
 from friday.config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
 from friday.prompts import team_rules
@@ -65,6 +66,7 @@ TEAM_TOOLS = (
     "list_tasks", "task_detail", "start_task", "create_task", "message_task", "answer_question", "decide_card",
     "ship", "mark_tested", "mark_done", "skip", "stop", "pause", "resume", "set_overnight", "triage_now", "digest",
     "attach", "release_lock", "focus", "resume_task", "fix_pr", "send_anyway", "handoff_task", "remember_rule", "pending_rules",
+    "plan_objective", "plan_status", "plan_decide",
 )
 
 # ───────────────────────────── guard: what the teammate may run ─────────────────────────────
@@ -714,6 +716,7 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "pending_rules": ("Rules task agents suggested that wait for his OK (each task posts them with Accept/Dismiss buttons). action=list "
                           "shows them with ids; accept (only when he clearly said so) makes one his rule; dismiss drops one.",
                           _obj({"action": {"type": "string", "enum": ["list", "accept", "dismiss"]}, "id": S}, ("action",)), pending_rules),
+        **plan_tools(bot),
     }
 
 

@@ -7,10 +7,12 @@ import { Icon } from "./icons";
 import { TaskLessons } from "./LessonsView";
 import { useTaskVoice } from "./taskVoice";
 import { Markdown } from "./markdown";
+import { planRepoChoice, planStartSpec, planStatusLabel } from "./plans";
+import { useShell } from "./shellctx";
 import { Spark } from "./Spark";
 import { bucketize } from "./sparkMath";
 import { PrCell, prCellLabel, TokensCell } from "./TaskMeta";
-import { linkedTicket, statusLabel, taskLabel, ticketKeyProblem } from "./tasks";
+import { isSettled, linkedTicket, statusLabel, taskLabel, ticketKeyProblem } from "./tasks";
 import { jiraUrl } from "./ticket";
 import { Linkify, useTickets } from "./TicketCtx";
 import type { Task, TaskDetail, TraceEvent } from "./types";
@@ -68,6 +70,8 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   const confirm = useConfirm();
   const prompt = usePrompt();
   const { site, view, draft } = useTickets();
+  const { go, plans: planInfo } = useShell();
+  const planning = useRef(false);
   const [d, setD] = useState<TaskDetail | null>(null);
   const [trace, setTrace] = useState<TraceEvent[]>([]);
   const [total, setTotal] = useState(0);
@@ -155,6 +159,26 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
     void loadDetail();
   }
 
+  /** "Plan with Orchid": the repo (the task's own when Orchid may plan there, else asked), optional notes, then the request. */
+  async function planIt() {
+    if (!planInfo?.enabled || planning.current) return;
+    let repo = planRepoChoice(planInfo.repos, d?.repo || task.repo);
+    if (!repo) {
+      const r = await prompt({ title: "Which repo should Orchid plan in?", label: "Repo", placeholder: planInfo.repos.join(", "), ok: "Next",
+        check: (v) => (planInfo.repos.includes(v) ? "" : `Orchid can plan in: ${planInfo.repos.join(", ")}`) });
+      if (!r) return;
+      repo = r;
+    }
+    const notes = await prompt(planStartSpec(id));
+    if (notes === null) return;
+    planning.current = true;
+    try {
+      const r = await api.planStart({ task: id, repo, notes });
+      notify(r.message, r.ok ? "info" : "error");
+      if (r.plan) go({ kind: "plan", id: r.plan });
+    } catch (e) { notify(errText(e), "error"); } finally { planning.current = false; }
+  }
+
   async function tap(messageId: number, data: string) {
     try { await api.click(messageId, data); } catch (e) { notify(errText(e), "error"); }
   }
@@ -201,6 +225,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
             {canLink && !linked && <button type="button" className="btn sm" onClick={() => void linkTicket()} title="Record which Jira ticket this task is for"><Icon name="ticket" size={14} /><span className="l">Link ticket</span></button>}
             {url && <a className="btn sm" href={url} target="_blank" rel="noopener noreferrer" title="Open in Jira" aria-label="Open in Jira"><Icon name="ext" size={14} /><span className="l">Jira</span></a>}
             <button type="button" className="btn sm" onClick={() => draft({ task: id })} title="Draft a new ticket from this task"><Icon name="plus" size={14} /><span className="l">New ticket</span></button>
+            {planInfo?.enabled && !d?.plan && !isSettled(task.status) && <button type="button" className="btn sm" onClick={() => void planIt()} title="Ask Orchid to break this into small tasks; nothing runs until you approve"><Icon name="branch" size={14} /><span className="l">Plan with Orchid</span></button>}
             {(d?.actions ?? []).map((a) => <button type="button" key={a} className={`btn sm ${ACTION[a]?.tone ?? ""}`} onClick={() => void act(a)}>{ACTION[a]?.icon && <Icon name={ACTION[a].icon!} size={13} />}<span className="l">{ACTION[a]?.label ?? a}</span></button>)}
             <button type="button" className="btn sm icon-only" onClick={() => void act(paused ? "unpause" : "pause")} title={paused ? "Resume everything" : "Pause everything (nothing new starts)"} aria-label={paused ? "Resume the whole bot" : "Pause the whole bot"}><Icon name={paused ? "play" : "pause"} size={13} /></button>
           </div>
@@ -214,6 +239,14 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
           <div className="cell"><TokensCell t={d?.tokens} /></div>
           <div className="cell w2"><label>{prCellLabel(d?.prs ?? [])}</label>{d?.pr ? <PrCell pr={d.pr} prs={d.prs} /> : <div className="v none">No PR yet. Not before it’s ready.</div>}</div>
         </div>
+        {(d?.plan || (d?.plans?.length ?? 0) > 0) && (
+          <p className="tplans">
+            {d?.plan && <button type="button" className="tklink" onClick={() => go({ kind: "plan", id: d.plan!.id })} title={d.plan.title}>
+              Part of a plan ({planStatusLabel(d.plan.status)}), task {d.plan.node}<Icon name="chev" size={10} /></button>}
+            {d?.plans?.map((p) => <button type="button" key={p.id} className="tklink" onClick={() => go({ kind: "plan", id: p.id })} title={p.title}>
+              Plan {planStatusLabel(p.status)}<Icon name="chev" size={10} /></button>)}
+          </p>
+        )}
         <TaskLessons task={id} />
       </div>
 

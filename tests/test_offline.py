@@ -17205,6 +17205,281 @@ async def test_lessons_follow_their_task_context_to_contextos():
             pass
 
 
+# ───────────────────────── Orchid plans (fake Orchid with the planner endpoints, plan.v1.json pinned) ─────────────────────────
+
+from friday.executors import orchid_plans as oplans  # noqa: E402
+from friday.executors.orchid_plan_tools import team_tools as plan_team_tools  # noqa: E402
+from fake_orchid import NODES as PLAN_NODES  # noqa: E402
+
+PLAN_OBJ = "Add an /x endpoint and show it in the page"
+
+
+def plan_setup(d, *, web=False, **cfg_kw):
+    """A fake Orchid, and a bot following it (the web adapter when `web`); OTID's repo is the allowlisted acme-api."""
+    fake = FakeOrchid().start()
+    tokfile = Path(d) / "orchid.token"
+    tokfile.write_text(fake.token + "\n")
+    cfg = orchidmod.OrchidConfig(fake.url, str(tokfile), poll_seconds=1, retry_seconds=60, repos=(OREPO,), **cfg_kw)
+    b = web_bot(Path(d)) if web else new_bot(Path(d))
+    b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+    b.store.create_task(OTID, "adhoc", "x endpoint", {"description": PLAN_OBJ}, status="triaged")
+    b.store.update(OTID, repo="/x/code/acme-api")
+    return fake, cfg, b
+
+
+@test
+def test_orchid_plan_documents_match_the_plan_contract():
+    cfg = orchidmod.OrchidConfig("http://127.0.0.1:9", "/nonexistent", attempts=3, usd=2, repos=(OREPO,))
+    cid = oplans.plan_correlation_id("T-5", "acme-api", PLAN_OBJ, "")
+    assert cid == oplans.plan_correlation_id("T-5", "acme-api", PLAN_OBJ, "") != oplans.plan_correlation_id("T-5", "acme-api", PLAN_OBJ, "small")
+    assert cid != oplans.plan_correlation_id("chat", "acme-api", PLAN_OBJ, "") and cid.startswith("friday-T-5-")
+    sub = oplans.build_plan_submission(cid, OREPO, cfg, PLAN_OBJ, "keep it small")
+    assert orchid_errors("plan_submission", sub) == [] and oplans.validate_plan_submission(sub) == []
+    assert sub["task_defaults"]["frozen_interfaces"] == [dict(f) for f in OREPO.frozen_interfaces] and sub["budget"]["usd"] == 2
+    assert sub["task_defaults"]["required_commit"]["trailers"] == {"Task-Id": "${task_id}"} and sub["owner_notes"] == "keep it small"
+    bad = [{**sub, "kind": "task_submission"}, {**sub, "objective": ""}, {**sub, "draft": {}}, {**sub, "repo": {"url": "/local", "base_ref": "main"}},
+           {k: v for k, v in sub.items() if k != "budget"}, {**sub, "max_nodes": 13}, {**sub, "task_defaults": {**sub["task_defaults"], "risk": "x"}},
+           {**sub, "task_defaults": {**sub["task_defaults"], "prohibited_files": ["/etc"]}}, {**sub, "task_defaults": {**sub["task_defaults"], "x": 1}}]
+    for doc in bad:
+        assert orchid_errors("plan_submission", doc) != [] and oplans.validate_plan_submission(doc) != [], doc
+    req = {"schema_version": "orchid.execution-api/v1", "kind": "plan_action_request", "idempotency_key": oplans.action_key("plan-x", "approve", 1),
+           "action": "approve", "revision": 1}
+    assert orchid_errors("plan_action_request", req) == [] and oplans.validate_plan_action(req) == []
+    for doc in ({**req, "revision": 0}, {**req, "action": "cancel"}, {**req, "action": "revise"}, {**req, "notes": ""}, {**req, "extra": 1}):
+        assert orchid_errors("plan_action_request", doc) != [] and oplans.validate_plan_action(doc) != [], doc
+    assert oplans.action_key("plan-x", "approve", 1) == oplans.action_key("plan-x", "approve", 1) != oplans.action_key("plan-x", "approve", 2)
+    globs = OrchidRepo("acme-api", "https://github.com/acme/api.git", ("src/**",), OREPO.required_tests, "main", (".github/**",), ())
+    try:
+        oplans.build_plan_submission(cid, globs, cfg, PLAN_OBJ)
+        raise AssertionError("a glob must never be sent as a frozen location")
+    except orchidmod.OrchidAPIError as e:
+        assert e.code == "frozen_interfaces_missing"
+    ev = {"sequence": 5, "id": "e5", "type": "plan_status_changed", "plan_id": "plan-x", "timestamp": "2026-12-12T09:05:03Z",
+          "payload": {"plan_id": "plan-x", "revision": 1, "from": None, "to": "DRAFT", "reason": "<!channel> `x`"}}
+    assert orchid_errors("plan_event", ev) == []
+    got = oplans.validate_plan_event(ev)
+    assert got["payload"]["to"] == "DRAFT" and "<" not in got["payload"]["reason"] and "`" not in got["payload"]["reason"]
+    for broken in ({**ev, "plan_id": "x"}, {**ev, "sequence": 0}, {**ev, "payload": {**ev["payload"], "to": "NOPE"}}, {**ev, "task_id": "t"}):
+        assert oplans.validate_plan_event(broken) is None
+    try:
+        oplans.plan_view({"plan_id": "nope", "status": "DRAFT", "revision": 1, "nodes": []})
+        raise AssertionError("not a plan")
+    except orchidmod.OrchidProtocolError:
+        pass
+
+
+@orchid_test
+async def test_orchid_plan_from_ask_to_approval_children_and_done():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = plan_setup(d)
+        m = b.orchid.plans
+        try:
+            ok, msg, pid = await m.start("acme-api", PLAN_OBJ, "keep it small", task=OTID)
+            assert ok and pid and pid.startswith("plan-friday-FRIDAY-1421-") and "Nothing runs until you approve" in msg, msg
+            sub = [r[2] for r in fake.requests if r[:2] == ("POST", "/v1/plans")][0]
+            assert orchid_errors("plan_submission", sub) == [] and sub["owner_notes"] == "keep it small" and m.live() == [pid]
+            # the same request again (a double click, a retry): Orchid replays the same plan, nothing new
+            ok, msg, again = await m.start("acme-api", PLAN_OBJ, "keep it small", task=OTID)
+            assert ok and again == pid and "already has this plan" in msg and len(fake.plans) == 1
+            await b.orchid.poll_once()
+            assert "plans" in fake.include_seen and not any("Plan ready" in t for t in texts(b))
+            fake.draft_plan(pid, warnings=["api and ui share scope"])
+            await b.orchid.poll_once()
+            ready = [t for t in texts(b) if "Plan ready for your approval" in t]
+            assert len(ready) == 1 and "revision 1, 2 tasks" in ready[0] and "1 warning" in ready[0], ready
+            assert m.rows()[0]["status"] == "DRAFT" and m.rows()[0]["task"] == OTID
+            await b.orchid.poll_once()
+            assert len([t for t in texts(b) if "Plan ready" in t]) == 1                      # no repeat for the same status and revision
+            # the owner revises while a stale tab still shows revision 1: approving revision 1 is refused, nothing is approved
+            r = await m.decide(pid, "revise", 1, "split the ui node")
+            assert r["ok"] and "revision 2" in r["message"], r
+            r = await m.decide(pid, "approve", 1)
+            assert not r["ok"] and r["stale"] and r["status"] == 409 and "revision 2" in r["message"] and r["plan"]["revision"] == 2, r
+            assert fake.plans[pid]["doc"]["approved_revision"] is None and fake.plans[pid]["doc"]["status"] == "GENERATING"
+            fake.draft_plan(pid)
+            await b.orchid.poll_once()
+            assert len([t for t in texts(b) if "Plan ready" in t and "revision 2" in t]) == 1
+            r = await m.decide(pid, "approve", 2)
+            assert r["ok"] and r["status"] == 200 and "2 tasks" in r["message"], r
+            children = m.entry(pid)["children"]
+            assert sorted(children) == ["api", "ui"]
+            api_t, ui_t = children["api"], children["ui"]
+            assert orchidmod.load_binding(b.store, api_t)["task_id"] == f"{pid}-api" and b.store.get(api_t)["status"] == "queued"
+            assert b.store.get(api_t)["repo"] == "acme-api" and m.child_of(ui_t) == {"plan": pid, "node": "ui"}
+            # approving again (a double click, a retry with the same key): Orchid replays, no second set of tasks
+            r = await m.decide(pid, "approve", 2)
+            assert r["ok"] and m.entry(pid)["children"] == children and b.store.next_adhoc_id() == "T-3"
+            acts = [r[2] for r in fake.requests if r[0] == "POST" and r[1].endswith("/actions")]
+            assert all(orchid_errors("plan_action_request", a) == [] for a in acts) and acts[-1]["idempotency_key"] == acts[-2]["idempotency_key"]
+            # a plan task is never submitted as a task of its own, whatever turn reaches it
+            sess = b.make_session(api_t)
+            assert await b.orchid.route(sess, botmod.Turn(api_t, "work", None, 0, 1, 0.0), b.store.get(api_t)) is True
+            assert not [r for r in fake.requests if r[:2] == ("POST", "/v1/tasks")] and any("node api of Orchid plan" in t for t in texts(b))
+            # running: the child's events reach its task; a hold and the plan's BLOCKED reason reach the owner once
+            fake.roll(pid, {"api": "READY"}, status="RUNNING")
+            await b.orchid.poll_once()
+            assert b.store.get(api_t)["status"] == "working" and m.status(pid) == "RUNNING"
+            why = "dependency_blocked: depends on api, which is BLOCKED: tests fail"
+            fake.roll(pid, {"api": "BLOCKED"}, held={"ui": why}, status="BLOCKED", reason="task api is BLOCKED: tests fail")
+            await b.orchid.poll_once()
+            blocked = [t for t in texts(b) if "Plan blocked" in t]
+            assert len(blocked) == 1 and "tests fail" in blocked[0], blocked
+            node = next(n for n in m.entry(pid)["doc"]["nodes"] if n["id"] == "ui")
+            assert node["held"] and node["hold_reason"] == why and node["waiting_on"] == ["api"]
+            fake.roll(pid, {"api": "DONE"}, status="RUNNING")
+            await b.orchid.poll_once()
+            fake.roll(pid, {"ui": "DONE"}, status="DONE")
+            await b.orchid.poll_once()
+            assert any("Plan running again" in t for t in texts(b)) and len([t for t in texts(b) if "Plan done" in t]) == 1
+            assert m.live() == [] and m.entry(pid)["doc"]["counts"]["done"] == 2
+            n_inc = len(fake.include_seen)
+            await b.orchid.poll_once()
+            assert len(fake.include_seen) == n_inc + 1 and fake.include_seen[-1] is None       # nothing live: back to the plain feed
+            a = [x for x in _audit_actions("orchid_plan_approve") if x.get("plan") == pid]
+            assert a and a[-1]["accepted"] is True and a[-1]["revision"] == 2
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_plan_refusals_are_said_and_nothing_is_decided():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = plan_setup(d)
+        m = b.orchid.plans
+        try:
+            ok, msg, _ = await m.start("web-app", PLAN_OBJ)
+            assert not ok and "acme-api" in msg and not fake.plans
+            ok, msg, _ = await m.start("acme-api", "  ")
+            assert not ok and "objective" in msg
+            fake.fail_status = 503
+            ok, msg, _ = await m.start("acme-api", PLAN_OBJ)
+            assert not ok and "No plan was created" in msg and not fake.plans
+            fake.fail_status = None
+            ok, _, pid = await m.start("acme-api", PLAN_OBJ)
+            fake.draft_plan(pid)
+            await m.refresh(pid)
+            fake.pull_request_mode = True                        # dependency edges on a pull_request project: Orchid refuses the approval
+            r = await m.decide(pid, "approve", 1)
+            assert not r["ok"] and not r["stale"] and "integrates through pull requests" in r["message"], r
+            assert fake.plans[pid]["doc"]["status"] == "DRAFT" and not m.entry(pid).get("children")
+            r = await m.decide(pid, "approve", 1)                # Orchid replays a refusal under its key: the same decision again gets a new one
+            assert not r["ok"] and "integrates through pull requests" in r["message"]
+            keys = [x[2]["idempotency_key"] for x in fake.requests if x[0] == "POST" and x[1].endswith("/actions")]
+            assert len(set(keys)) == 2 and keys[1] == keys[0] + "-a1", keys
+            fake.pull_request_mode = False                       # the owner fixed the project's policy: approving now works
+            r = await m.decide(pid, "approve", 1)
+            assert r["ok"] and sorted(m.entry(pid)["children"]) == ["api", "ui"], r
+            ok, _, pid = await m.start("acme-api", PLAN_OBJ + " (second)")
+            fake.draft_plan(pid)
+            await m.refresh(pid)
+            assert (await m.decide(pid, "revise", 1, " "))["status"] == 400
+            assert (await m.decide(pid, "launch", 1))["status"] == 400 and (await m.decide("plan-nope", "approve", 1))["status"] == 404
+            assert (await m.decide(pid, "approve", "1"))["status"] == 400
+            r = await m.decide(pid, "reject", 1, "not now")
+            assert r["ok"] and m.status(pid) == "REJECTED" and pid not in m.live()
+            # a different document under the same correlation id (the repo's budget changed): Orchid's 409 is reported, not a crash
+            m.cfg = _dc.replace(cfg, attempts=5)
+            ok, msg, _ = await m.start("acme-api", PLAN_OBJ)
+            assert not ok and "idempotency_conflict" in msg, msg
+            m.cfg = cfg
+            # the teammate's tools say what happened and refuse what they cannot do
+            tools = plan_team_tools(b)
+            out = await tools["plan_decide"][2]({"plan_id": pid, "action": "approve", "revision": 1})
+            assert out.startswith("error:") and "did not approve" in out, out
+            assert pid in await tools["plan_status"][2]({}) and "REJECTED revision 1" in await tools["plan_status"][2]({"plan_id": pid})
+            b.orchid = None
+            assert "Orchid is off" in await tools["plan_objective"][2]({"repo": "acme-api", "objective": PLAN_OBJ})
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_plan_without_the_plan_feed_is_refreshed_by_polling():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = plan_setup(d)
+        m = b.orchid.plans
+        try:
+            fake.no_plan_feed = True                              # an Orchid without the planner's feed: ?include is an unknown parameter
+            ok, _, pid = await m.start("acme-api", PLAN_OBJ)
+            await b.orchid.poll_once()
+            assert m.feed_ok is False and fake.include_seen[-2:] == ["plans", None] and b.orchid.down == ""
+            fake.draft_plan(pid)
+            await b.orchid.poll_once()
+            await m.tick()
+            assert not any("Plan ready" in t for t in texts(b))   # read again only after REFRESH_SECONDS
+            e = m.entry(pid)
+            e["fetched"] = 0
+            m.save(pid, e)
+            await m.tick()
+            assert len([t for t in texts(b) if "Plan ready" in t]) == 1 and m.status(pid) == "DRAFT"
+            fake.fail_status = 503                                # Orchid away: the stored copy stays, no retry storm
+            e = m.entry(pid)
+            e["fetched"] = 0
+            m.save(pid, e)
+            await m.tick()
+            assert m.status(pid) == "DRAFT" and m.entry(pid)["fetched"] > 0
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_web_ui_plan_endpoints_are_guarded_and_decide_only_the_revision_shown():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = plan_setup(d, web=True)
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            ok = {"origin": f"http://127.0.0.1:{p.port}"}
+            me = json.loads((await whttp(p.port, "GET", "/api/web/me"))[2])
+            assert me["orchid_plans"] == {"enabled": True, "repos": ["acme-api"]}
+            start = {"task": OTID, "notes": "small steps", "confirm": True}
+            assert (await whttp(p.port, "POST", "/api/web/plan-start", body=start, ui=False))[0] == 403
+            assert (await whttp(p.port, "POST", "/api/web/plan-start", body=start, origin="http://evil.test"))[0] == 403
+            assert (await whttp(p.port, "POST", "/api/web/plan-start", body={**start, "confirm": False}, **ok))[0] == 400
+            assert (await whttp(p.port, "POST", "/api/web/plan-start", body={**start, "task": "T-404"}, **ok))[0] == 404
+            assert not fake.plans
+            code, _, body = await whttp(p.port, "POST", "/api/web/plan-start", body=start, **ok)
+            r = json.loads(body)
+            assert code == 200 and r["ok"] and r["plan"], r
+            pid = r["plan"]
+            sub = fake.plans[pid]["submission"]
+            assert sub["objective"].startswith("x endpoint") and PLAN_OBJ in sub["objective"] and sub["owner_notes"] == "small steps"
+            fake.draft_plan(pid)
+            code, _, body = await whttp(p.port, "GET", f"/api/web/plan?id={pid}")
+            r = json.loads(body)
+            assert code == 200 and r["plan"]["status"] == "DRAFT" and [n["id"] for n in r["plan"]["nodes"]] == ["api", "ui"] and not r["stale"]
+            assert r["plan"]["nodes"][1]["depends_on"] == ["api"] and r["task"] == OTID
+            assert (await whttp(p.port, "GET", "/api/web/plan?id=plan-nope"))[0] == 404
+            state = json.loads((await whttp(p.port, "GET", "/api/web/state"))[2])
+            assert [(x["id"], x["status"], x["revision"]) for x in state["plans"]] == [(pid, "DRAFT", 1)]
+            t = json.loads((await whttp(p.port, "GET", f"/api/web/task?id={OTID}"))[2])
+            assert t["plans"][0]["id"] == pid
+            act = {"plan": pid, "action": "approve", "revision": 1, "confirm": True}
+            assert (await whttp(p.port, "POST", "/api/web/plan-action", body=act, ui=False))[0] == 403
+            assert (await whttp(p.port, "POST", "/api/web/plan-action", body={**act, "confirm": None}, **ok))[0] == 400
+            # revised meanwhile (another tab): the page's revision 1 is stale, 409 with the current plan, nothing approved
+            with fake._lock:
+                fake.plan_action(pid, {"schema_version": "orchid.execution-api/v1", "kind": "plan_action_request", "idempotency_key": "other-tab",
+                                       "action": "revise", "revision": 1, "notes": "fewer nodes"})
+            fake.draft_plan(pid, nodes=PLAN_NODES[:1])
+            code, _, body = await whttp(p.port, "POST", "/api/web/plan-action", body=act, **ok)
+            r = json.loads(body)
+            assert code == 409 and r["stale"] and r["plan"]["revision"] == 2 and len(r["plan"]["nodes"]) == 1 and "revision 2" in r["error"], r
+            assert fake.plans[pid]["doc"]["approved_revision"] is None
+            code, _, body = await whttp(p.port, "POST", "/api/web/plan-action", body={**act, "revision": 2}, **ok)
+            r = json.loads(body)
+            assert code == 200 and r["ok"] and r["plan"]["approved_revision"] == 2, r
+            child = b.orchid.plans.entry(pid)["children"]["api"]
+            t = json.loads((await whttp(p.port, "GET", f"/api/web/task?id={child}"))[2])
+            assert t["plan"]["id"] == pid and t["plan"]["node"] == "api"
+            b.orchid = None
+            assert (await whttp(p.port, "POST", "/api/web/plan-start", body=start, **ok))[0] == 409
+            assert json.loads((await whttp(p.port, "GET", "/api/web/me"))[2])["orchid_plans"]["enabled"] is False
+        finally:
+            await p.stop()
+            fake.stop()
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

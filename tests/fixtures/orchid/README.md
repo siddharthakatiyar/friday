@@ -6,6 +6,7 @@ Copied verbatim from https://github.com/siddharthakatiyar/orchid (`contracts/`).
 - `execution-api.v1.json`: the Execution API v1 JSON Schema (draft 2020-12).
 - `task-submission.json`, `task-running.json`, `event-page.json`, `action-result.json`, `error-not-implemented.json`:
   `contracts/examples/valid/`.
+- `plan.v1.json`: the planner's documents (`contracts/plan.v1.json` at `ee040e4`, docs/PLANNER.md).
 - `submission-missing-objective.json`, `event-sequence-zero.json`: `contracts/examples/invalid/`.
 
 `tests/fake_orchid.py` builds its responses from these and validates every document it sends or receives against the schema.
