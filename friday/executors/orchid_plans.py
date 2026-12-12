@@ -28,7 +28,7 @@ from friday import audit
 from friday.config import short
 from friday.executors import orchid_compile as oc
 from friday.executors.orchid import (
-    GLOB_CHARS, SCHEMA_VERSION, TASK_ID_RE, OrchidAPIError, OrchidAuthError, OrchidError, OrchidNotImplemented, OrchidProtocolError, _s,
+    GLOB_CHARS, HIGH_RISK, SCHEMA_VERSION, TASK_ID_RE, OrchidAPIError, OrchidAuthError, OrchidError, OrchidNotImplemented, OrchidProtocolError, _s,
     clean_payload, load_binding, save_binding,
 )
 
@@ -601,7 +601,16 @@ class PlanManager:
                 store.add_event(tid, "note", f"node {n['id']} of Orchid plan {pid} (Orchid task {otask}); Orchid starts it once its "
                                              "dependencies are done")
             store.kv_set(f"orchid:tid:{otask}", tid)
-            save_binding(store, tid, {"task_id": otask, "revision": 1, "ended": False, "state": n.get("state") or "DRAFT"})
+            bind = {"task_id": otask, "revision": 1, "ended": False, "state": n.get("state") or "DRAFT"}
+            if n.get("state") == "BLOCKED" and n.get("state_reason") == HIGH_RISK:
+                # its block event came before this binding, so the follower skipped it: hold it here, with sequence 0 as the card's key
+                bind.update(hold=HIGH_RISK, hold_seq=0)
+            save_binding(store, tid, bind)
+            if bind.get("hold"):
+                store.set_status(tid, "waiting", priority=0)
+                await self.bot.say(tid, f"✋ Orchid needs your approval to run this high-risk task ({otask}). Nothing has run yet.\n"
+                                        "Tap Approve to let Orchid start it, or Skip to cancel it.",
+                                   self.br.hold_buttons(tid, HIGH_RISK, 0), kind="status")
 
     async def on_event(self, ev: dict) -> None:
         """A validated plan_status_changed event. Only plans F.R.I.D.A.Y. asked for are followed."""

@@ -141,15 +141,15 @@ class EventBridge:
         if queued:
             self.kick()
         if text:
-            buttons = self.o.bot.task_buttons(tid, up.status) if up.status and (up.needs_human or up.ended or up.status in ("pr_open", "error")) else None
-            await self.o.bot.say(tid, text, buttons, kind="status")
+            await self.o.bot.say(tid, text, self.o.buttons(tid, up, ev), kind="status")
 
     def thread_text(self, tid: str, v: dict, ev: dict, up: Any) -> str | None:
         """The message for the thread, or None: nothing to say, a repeat, or progress inside the rate-limit window (counted instead)."""
         if not up.text:
             return None
         text = cap(up.text, self.cfg.max_text)
-        digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+        # a hold (Approve/Retry card) is never a repeat: the same cause again is a new block with a new key, and its card must be shown
+        digest = hashlib.sha256((text + (f"\n#{ev['sequence']}" if getattr(up, "hold", None) else "")).encode()).hexdigest()[:16]
         if digest == v.get("last_digest"):
             return None
         now = self.clock()
