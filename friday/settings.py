@@ -242,11 +242,14 @@ class Orchid:
 
 @dataclass(frozen=True)
 class ContextOS:
-    """`[contextos]`: optional ContextOS hooks (docs/CONTEXTOS.md). Off by default; nothing here runs unless `promote_on_merge` or `propose_lessons` is true."""
+    """`[contextos]`: optional ContextOS hooks (docs/CONTEXTOS.md). Off by default; nothing here runs unless `promote_on_merge` or `propose_lessons`
+    is true or a `work_project` / `personal_project` is named."""
     promote_on_merge: bool = False                        # run `contextos task promote <id> --merge-commit <sha> --yes` when a task's PR merges
     binary: str = "contextos"                             # the executable (a name on PATH or a path)
     timeout_seconds: int = 120
     propose_lessons: bool = False                         # also propose each recorded lesson as a ContextOS fact (`contextos remember --proposed`)
+    work_project: str = ""                                # the ContextOS project that holds work rules and lessons (e.g. "code"); "" = local notes only
+    personal_project: str = ""                            # the same for personal rules; "" = personal rules stay in the local notes only
 
 
 @dataclass(frozen=True)
@@ -392,6 +395,8 @@ _FIELDS: tuple[_F, ...] = (
     _F(("contextos", "propose_lessons"), "bool"),
     _F(("contextos", "binary"), "str"),
     _F(("contextos", "timeout_seconds"), "int", lo=5, hi=3600),
+    _F(("contextos", "work_project"), "str"),
+    _F(("contextos", "personal_project"), "str"),
     _F(("sessions", "chat_compact_tokens"), "int", lo=0, hi=10_000_000),
     _F(("sessions", "task_compact_tokens"), "int", lo=0, hi=10_000_000),
     _F(("voice", "enabled"), "bool"),
@@ -762,6 +767,9 @@ def _orchid_routing(raw: Any) -> OrchidRouting:
     return OrchidRouting(tuple(rules), default, narrow)
 
 
+CONTEXTOS_PROJECT = re.compile(r"[A-Za-z0-9_~/][A-Za-z0-9._~/-]{0,199}")
+
+
 def _cross_check(s: Settings, path: str) -> None:
     """Rules that span keys."""
     if s.orchid.routing is not None and not s.orchid.enabled:
@@ -789,6 +797,11 @@ def _cross_check(s: Settings, path: str) -> None:
         raise SettingsError(f"{path}: voice.model must not be empty (default \"small\")")
     if s.voice.language and not re.fullmatch(r"[a-z]{2,3}", s.voice.language):
         raise SettingsError(f"{path}: voice.language must be an ISO language code such as \"en\", or \"\" to detect it, got {s.voice.language!r}")
+    for key, v in (("work_project", s.contextos.work_project), ("personal_project", s.contextos.personal_project)):
+        if v and not CONTEXTOS_PROJECT.fullmatch(v):
+            raise SettingsError(f"{path}: contextos.{key} must be a ContextOS project name, path or id, got {v!r}")
+    if s.contextos.work_project and s.contextos.work_project == s.contextos.personal_project:
+        raise SettingsError(f"{path}: contextos.work_project and contextos.personal_project must differ (work and personal rules never share a project)")
     if s.chat.archive_dir:
         p = Path(s.chat.archive_dir).expanduser()
         if not p.is_absolute():

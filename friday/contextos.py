@@ -9,6 +9,14 @@ result is a short digest (promoted and dropped counts). Nothing is written by F.
 Second hook (`[contextos] propose_lessons`): when `learn.py` records a lesson for a task with a known repo checkout, also propose it to ContextOS
 (`contextos remember --category lesson --proposed ...`, text on stdin). Additive and best effort; the local notes are unchanged.
 
+Owner rules (`[contextos] work_project` / `personal_project`): a rule the owner states in chat is saved in the local notes of its context
+(friday/learn.py) and, when that context names a ContextOS project, remembered there at PROJECT level (never group level, which would
+reach the other context's projects): `contextos remember --project <p> --level project --category owner-rule --proposed ...`, then, because
+these are the owner's own words, `contextos review accept <id> --scope all --json` (only for a new fact F.R.I.D.A.Y. just proposed). The CLI
+can only propose, so the accept is the step that makes it verified. A reworded rule rejects its old wording's fact. A rule a task agent
+suggested never reaches ContextOS until the owner accepts it. Lessons follow their task's context the same way:
+work lessons go to the repo's project or else `work_project` (or the workspace), personal lessons only to `personal_project`.
+
 Lesson review (web UI): the owner lists the lessons F.R.I.D.A.Y. proposed that are still waiting (`contextos review list --status proposed
 --scope all --json`, filtered to author friday) and accepts or rejects one
 (`contextos review accept|reject <id> --scope all --json`). Only ids that are in that list can be acted on, and an id must be a ContextOS
@@ -226,13 +234,28 @@ def repo_dir(bot: Any, repo: str) -> str:
     return str(p) if p.is_dir() and p != base and p.is_relative_to(base) else ""
 
 
+def context_project(ctx: str) -> str:
+    """The ContextOS project selector configured for a knowledge context ("" = that context's knowledge stays local)."""
+    cfg = config.CONTEXTOS
+    p = (cfg.work_project if ctx == "work" else cfg.personal_project if ctx == "personal" else "") or ""
+    return p if p and not p.startswith("-") else ""
+
+
 def propose_lesson(bot: Any, tid: str, text: str) -> None:
-    """Hand a recorded lesson to ContextOS in the background. Does nothing when off, without text, or without a known repo checkout.
-    Never raises, never blocks."""
+    """Hand a recorded lesson to ContextOS in the background. Does nothing when off, without text, or without a known repo checkout (a
+    work task) or a `personal_project` (a personal task). Never raises, never blocks."""
     if not propose_enabled() or not (text or "").strip():
         return
     try:
         task = bot.store.get(tid)
+        from friday import learn
+        if learn.context_of(task) != "work":
+            proj = context_project(learn.context_of(task))
+            if proj:
+                bot.spawn(_propose(bot, tid, "", text, [proj]))
+            else:
+                log.info("contextos lesson %s: personal lesson kept local (no personal_project)", tid)
+            return
         repo = repo_dir(bot, str(task["repo"] or "") if task is not None else "")
         if not repo:
             log.info("contextos lesson %s: no repo checkout to propose it to", tid)
@@ -249,21 +272,24 @@ def project_candidates(bot: Any, repo: str) -> list[str]:
     """Where to propose a lesson: the repo's own checkout first, then the workspace, which ContextOS may index as one project holding
     every repo (e.g. ~/Documents/code registered as `code`). A ContextOS project selector does not resolve a subdirectory to its parent."""
     out = [repo]
+    if work := context_project("work"):
+        return out + [work]
     ws = str(Path(bot.work_dir).expanduser().resolve()) if getattr(bot, "work_dir", "") else ""
     if ws and ws != repo and Path(ws).is_dir() and Path(repo).resolve().is_relative_to(Path(ws).resolve()):
         out.append(ws)
     return out
 
 
-async def _propose(bot: Any, tid: str, repo: str, text: str) -> None:
+async def _propose(bot: Any, tid: str, repo: str, text: str, cands: list[str] | None = None) -> None:
     cfg = config.CONTEXTOS
     try:
-        cands = project_candidates(bot, repo)
+        cands = cands or project_candidates(bot, repo)
         for i, proj in enumerate(cands):
             # a lesson stored in a workspace-wide project names its repo, so it isn't mistaken for a rule about every repo
-            body = text if proj == repo else f"[{Path(repo).name}] {text}"
+            body = text if not repo or proj == repo else f"[{Path(repo).name}] {text}"
+            cwd = proj if Path(proj).is_absolute() and Path(proj).is_dir() else (repo or None)
             try:
-                rc, out, err = await run_cli(cfg.binary, lesson_args(proj, tid), cwd=proj, timeout=cfg.timeout_seconds, stdin=cap_text(body))
+                rc, out, err = await run_cli(cfg.binary, lesson_args(proj, tid), cwd=cwd, timeout=cfg.timeout_seconds, stdin=cap_text(body))
             except FileNotFoundError:
                 raise RuntimeError(f"{cfg.binary!r} was not found") from None
             except asyncio.TimeoutError:
@@ -296,6 +322,100 @@ async def _propose(bot: Any, tid: str, repo: str, text: str) -> None:
                 await bot.say(tid, f"ℹ️ I couldn't propose a lesson to ContextOS ({short(why, 160)}). The local notes are unaffected.", kind="status")
         except Exception as e2:  # noqa: BLE001
             log.warning("contextos lesson %s: notice failed: %s", tid, type(e2).__name__)
+
+
+# ───────────────────────── owner rules ─────────────────────────
+
+RULE_CATEGORY = "owner-rule"
+
+
+def rule_args(project: str) -> list[str]:
+    """`remember` for an owner rule: always PROJECT level in the context's own project, no task id (so no task's promote can touch it);
+    the text goes on stdin."""
+    return ["remember", "--project", project, "--level", "project", "--category", RULE_CATEGORY, "--proposed", "--author", "friday", "--json"]
+
+
+def save_rule(bot: Any, text: str, ctx: str, *, replaces: str = ""):
+    """The ContextOS half of saving an owner rule, as a coroutine to run (it returns a one-line outcome and never raises), or None when
+    this context has no ContextOS project configured (the rule then stays in the local notes only). `replaces` = the rule's previous
+    wording: its fact is rejected once the new one is in, so ContextOS and the local notes agree."""
+    proj = context_project(ctx)
+    if not proj or not (text or "").strip():
+        return None
+    return _save_rule(bot, text, ctx, proj, replaces)
+
+
+async def _save_rule(bot: Any, text: str, ctx: str, proj: str, replaces: str) -> str:
+    from friday import audit, learn
+    cfg = config.CONTEXTOS
+    try:
+        try:
+            rc, out, err = await run_cli(cfg.binary, rule_args(proj), cwd=None, timeout=cfg.timeout_seconds, stdin=cap_text(text))
+        except FileNotFoundError:
+            raise RuntimeError(f"{cfg.binary!r} was not found") from None
+        except asyncio.TimeoutError:
+            raise RuntimeError(f"timed out after {cfg.timeout_seconds}s") from None
+        msg = (err or out).strip()
+        if rc != 0:
+            raise RuntimeError(f"exit {rc}: {short(msg.splitlines()[-1] if msg else 'no output', 120)}")
+        d = parse_remember(out)
+        if d is None or not valid_fact_id(d.get("id")):
+            raise RuntimeError("its output was not a remember result")
+        fid = valid_fact_id(d["id"])
+        status = str(d.get("status") or "")
+        if d.get("existing") or d.get("author") not in (None, "friday") or status != "proposed":
+            state = f"already known ({status or d.get('disposition') or 'existing'}); left as it is"
+        else:
+            bot.store.kv_set(learn.rule_fact_kv(ctx, text), fid)          # a new fact of F.R.I.D.A.Y.'s own: the only kind ever acted on later
+            try:
+                await _review_cli(["review", "accept", fid, "--scope", "all", "--json"])
+                state = "accepted"
+            except ReviewError as e:
+                remember_id(bot, fid, "")
+                state = f"proposed (accept failed: {e}; accept it in Lessons review)"
+        if replaces and state == "accepted":
+            state += _forget_note(await _forget_old(bot, ctx, replaces, fid))
+        audit.action("owner_rule_contextos", None, context=ctx, project=proj, fact=fid[:8], state=state)
+        log.info("contextos rule (%s) %s in %s: %s", ctx, fid[:8], proj, state)
+        return f"{state} in ContextOS project {proj}"
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        why = str(e) if isinstance(e, RuntimeError) else type(e).__name__
+        log.warning("contextos rule (%s) failed: %s", ctx, why)
+        try:
+            audit.action("owner_rule_contextos", None, context=ctx, project=proj, state="failed", why=short(why, 120))
+        except Exception as e2:  # noqa: BLE001
+            log.warning("contextos rule: bookkeeping failed: %s", type(e2).__name__)
+        return f"not saved to ContextOS ({short(why, 120)}); the local copy is kept"
+
+
+async def _forget_old(bot: Any, ctx: str, old: str, new_fid: str) -> str:
+    """Reject the previous wording's fact (its id was kept when it was saved). "" when there was none to drop."""
+    from friday import learn
+    key = learn.rule_fact_kv(ctx, old)
+    fid = valid_fact_id(bot.store.kv_get(key) or "")
+    if not fid or fid == new_fid:
+        return ""
+    try:
+        shown = json.loads(await _review_cli(["review", "show", fid, "--scope", "all", "--json"]))
+    except (ReviewError, ValueError) as e:
+        return f"failed (it could not be checked: {e if isinstance(e, ReviewError) else 'unreadable answer'})"
+    fact = shown.get("fact") if isinstance(shown, dict) and isinstance(shown.get("fact"), dict) else shown
+    payload = fact.get("payload") if isinstance(fact, dict) and isinstance(fact.get("payload"), dict) else {}
+    if not isinstance(fact, dict) or fact.get("author") != "friday" or payload.get("category", RULE_CATEGORY) != RULE_CATEGORY:
+        bot.store.kv_set(key, None)
+        return "kept (it is not F.R.I.D.A.Y.'s own fact)"
+    try:
+        await _review_cli(["review", "reject", fid, "--scope", "all", "--json"])
+    except ReviewError as e:
+        return f"failed ({e})"
+    bot.store.kv_set(key, None)
+    return "dropped"
+
+
+def _forget_note(r: str) -> str:
+    return "" if not r else "; the old wording's fact was dropped" if r == "dropped" else f"; the old wording's fact could not be dropped: {r}"
 
 
 # ───────────────────────── lesson review: list / accept / reject (the web UI) ─────────────────────────
@@ -374,7 +494,7 @@ def _lesson(bot: Any, r: dict, recorded: dict[str, str]) -> dict | None:
         return None
     payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
     author = str(r.get("author") or "")
-    if author != "friday" or payload.get("category", "lesson") != "lesson":          # F.R.I.D.A.Y.'s own lessons only, never anyone else's
+    if author != "friday" or payload.get("category", "lesson") not in ("lesson", RULE_CATEGORY):   # F.R.I.D.A.Y.'s own only, never anyone else's
         return None
     text = str(r.get("content") or "")
     tid = str(r.get("taskId") or recorded.get(fid) or "")

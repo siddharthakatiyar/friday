@@ -60,10 +60,11 @@ _FYI = re.compile(
 )
 UNANSWERED = "😕 I read that but didn't come up with an answer. Please send it again or rephrase it."
 SNAPSHOT_MAX = 7000
+RULE_WAIT = 30                       # seconds remember_rule waits for ContextOS before answering (it keeps going in the background)
 TEAM_TOOLS = (
     "list_tasks", "task_detail", "start_task", "create_task", "message_task", "answer_question", "decide_card",
     "ship", "mark_tested", "mark_done", "skip", "stop", "pause", "resume", "set_overnight", "triage_now", "digest",
-    "attach", "release_lock", "focus", "resume_task", "fix_pr", "send_anyway", "handoff_task",
+    "attach", "release_lock", "focus", "resume_task", "fix_pr", "send_anyway", "handoff_task", "remember_rule", "pending_rules",
 )
 
 # ───────────────────────────── guard: what the teammate may run ─────────────────────────────
@@ -618,6 +619,36 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         r = await bot.start_fix(tid)
         return "queued a fix for the PR feedback." if r == "queued" else f"error: {r}"
 
+    async def remember_rule(a: dict) -> str:
+        from friday import learn
+        ctx = learn.norm_context(a.get("context"))
+        if not ctx:
+            return "error: context must be work or personal. If it is unclear which, ask him in one short question."
+        r = await bot.learner.save_rule(str(a.get("text") or ""), ctx, via="chat", owner_said=True, wait=RULE_WAIT,
+                                        on_conflict=str(a.get("on_conflict") or ""))
+        out = r["outcome"]
+        if out == "conflicts":
+            return (f"not saved yet: it may conflict with his existing {ctx} rule \"{r['previous']}\". Ask him in one short question whether "
+                    "the new rule replaces it or both should stay, then call again with on_conflict=replace or on_conflict=keep_both.")
+        if out == "short":
+            return "error: that rule is too short to save; ask him to say it in a few more words."
+        if out == "full":
+            return f"error: the {ctx} rules file is full ({learn.MAX_RULES} rules); nothing was saved. Tell him to tidy it."
+        line = {"added": f"saved as a new {ctx} rule", "updated": f"updated an existing {ctx} rule (it said: {r['previous']})",
+                "unchanged": f"already saved as a {ctx} rule; nothing changed"}[out]
+        cos = r["contextos"]
+        return line + (f". ContextOS: {cos}." if cos and cos != "local only" else ". Kept in the local notes only (no ContextOS project for this context).")
+
+    async def pending_rules(a: dict) -> str:
+        action = str(a.get("action") or "list")
+        items = bot.learner.waiting_rules()
+        if action == "list":
+            return "\n".join(f"id={x['id']} [{x['context']}] from {x.get('task') or '?'}: {x['text']}" for x in items) or "no suggested rules are waiting"
+        hit = next((x for x in items if x["id"] == str(a.get("id") or "").strip()), None)
+        if hit is None:
+            return "error: no waiting rule with that id; call pending_rules with action=list"
+        return await bot.learner.review_pending(hit["context"], hit["id"], action == "accept")
+
     idp = {"id": {**S, "description": f"task id, e.g. T-3 or {config.example_ticket()}"}}
     return {
         "list_tasks": ("List the open tasks (id, status, title, repo@branch, PR and CI state, last summary line). "
@@ -673,6 +704,16 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "send_anyway": ("He said 'send it anyway': override the hold on a task whose session is open in a terminal and run the "
                         "held message now (may fork the session).", _obj(idp, ("id",)), send_anyway),
         "fix_pr": ("Queue a fix for the CI failure / review feedback on a task's open PR.", _obj(idp, ("id",)), fix_pr),
+        "remember_rule": ("Save a durable rule, preference or correction he stated about how work should be done (e.g. 'no more comments on "
+                          "new code'), so every new task of that context follows it. text = the rule as one self-contained imperative line "
+                          "in his words. context = work (his job: the repos, tickets, PRs) or personal (his own life and laptop). Saves to "
+                          "that context's notes and its ContextOS project; a near-identical saved rule is reworded, not duplicated. If it "
+                          "answers that it conflicts with an existing rule, ask him, then call again with on_conflict = replace or keep_both.",
+                          _obj({"text": S, "context": {"type": "string", "enum": ["work", "personal"]},
+                                "on_conflict": {"type": "string", "enum": ["replace", "keep_both"]}}, ("text", "context")), remember_rule),
+        "pending_rules": ("Rules task agents suggested that wait for his OK (each task posts them with Accept/Dismiss buttons). action=list "
+                          "shows them with ids; accept (only when he clearly said so) makes one his rule; dismiss drops one.",
+                          _obj({"action": {"type": "string", "enum": ["list", "accept", "dismiss"]}, "id": S}, ("action",)), pending_rules),
     }
 
 
