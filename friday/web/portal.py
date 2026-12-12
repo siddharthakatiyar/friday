@@ -7,6 +7,7 @@ Plain asyncio streams with a tiny HTTP/1.1 handler: no dependencies, loopback on
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -249,7 +250,29 @@ class Portal:
             body = await self._read_body(reader, n)
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError, UnicodeDecodeError):
             return self._json(400, {"error": "bad request"})
+        if big:
+            return await self._unless_gone(reader, self.route(method, target, headers, body))
         return await self.route(method, target, headers, body)
+
+    @staticmethod
+    async def _unless_gone(reader: asyncio.StreamReader, work: Any) -> Any:
+        """Run an upload's handler, but stop it if the client hangs up first (the UI's cancel aborts the fetch): a voice note being
+        transcribed for a task is then cancelled, which kills its worker and deletes its audio. The browser sends nothing after the body,
+        so the only thing the read can see is the end of the stream."""
+        job = asyncio.ensure_future(work)
+        gone = asyncio.ensure_future(reader.read(1))
+        try:
+            await asyncio.wait({job, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if not job.done() and gone.done() and not gone.cancelled() and gone.exception() is None and gone.result() == b"":
+                job.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await job
+                return b""                                # nobody is listening any more
+            return await job
+        finally:
+            gone.cancel()
+            if not job.done():
+                job.cancel()
 
     @property
     def webui_uploads(self) -> tuple[str, ...]:

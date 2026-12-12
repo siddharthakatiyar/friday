@@ -1391,6 +1391,16 @@ class FakeVoiceTG(FakeTG):
         return dest
 
 
+class VoiceNotesTG(FakeVoiceTG):
+    """A chat that takes voice notes (like the web chat): records the transcription states the bot sets."""
+    def __init__(self, src: Path | None = None):
+        super().__init__(src)
+        self.states: list = []
+
+    async def voice_status(self, message_id, state, text=None):
+        self.states.append((message_id, state, text))
+
+
 def write_wav(path: Path, secs: float = 0.5, rate: int = 22050) -> None:
     import math
     import struct
@@ -1989,22 +1999,33 @@ async def test_team_routing_text_voice_photo():
         await b.on_message({"text": "rename it", "reply_to_message": {"message_id": mid9}})
         assert (b.turns[-1].task_id, b.turns[-1].prompt) == ("ABC-9", "rename it") and len(b.team.pending) == 1
         b.team.pending.clear()
+        # voice on a chat that does not take voice notes (Slack: no voice_status): the old one-line reply, nothing downloaded or transcribed
+        got: list = []
+
+        async def never(*a, **k):
+            got.append(a)
+            return botmod.voice.Result(True, text="no")
+        with patched((botmod.voice, "status", lambda cfg: (True, "")), (botmod.voice, "transcribe", never)):
+            await b.on_message({"message_id": 4, "audio": {"file_id": "S1", "file_size": 10}})
+            await asyncio.gather(*list(b.bg))
+        assert "aren't supported" in b.tg.sent[-1][1] and not got and not b.team.pending and not (dd / "inbox").exists()
+        b.tg = VoiceNotesTG(src)                                                  # a chat that does (the web chat)
         # voice, not set up on this Mac: one line saying what to run, nothing routed
         with patched((botmod.voice, "status", lambda cfg: (False, "Voice notes need faster-whisper, which isn't installed. Run once: uv sync --extra voice"))):
             await b.on_message({"message_id": 5, "voice": {"file_id": "V1"}})
             await asyncio.gather(*list(b.bg))
-        assert "uv sync --extra voice" in b.tg.sent[-1][1] and not b.team.pending and len(b.turns) == 1
+        assert "uv sync --extra voice" in b.tg.sent[-1][1] and not b.team.pending and len(b.turns) == 1 and b.tg.states == [(5, "failed", None)]
         # voice, set up: transcribed (faked here) and then handled exactly like the same words typed
         seen: list = []
 
-        async def heard(path, cfg):
+        async def heard(path, cfg, budget=None):
             seen.append((path, path.read_bytes()))
             return botmod.voice.Result(True, text="what's left on nine?")
         with patched((botmod.voice, "status", lambda cfg: (True, "")), (botmod.voice, "transcribe", heard)):
             await b.on_message({"message_id": 6, "voice": {"file_id": "V2", "file_size": 1}})
             await asyncio.gather(*list(b.bg))
             assert [(m["text"], m["via"]) for m in b.team.pending] == [("what's left on nine?", "voice")]
-            assert "I heard: “what's left on nine?”" in b.tg.sent[-1][1]          # a chat without voice_status echoes what was heard
+            assert b.tg.states[-1] == (6, "done", "what's left on nine?")              # the note now reads as what was heard
             await b.on_message({"message_id": 7, "voice": {"file_id": "V3"}, "reply_to_message": {"message_id": mid9}})
             await asyncio.gather(*list(b.bg))
             assert (b.turns[-1].task_id, b.turns[-1].prompt) == ("ABC-9", "what's left on nine?")
@@ -11617,7 +11638,7 @@ async def test_web_adapter_buttons_callbacks_and_attachments_flow_through_the_bo
         row = b.store.chat_history(limit=1)[-1]
         assert u["message"]["voice"]["file_id"] == tok and row["attach"]["kind"] == "audio" and row["attach"]["stt"] == "pending"
 
-        async def heard(path, cfg):
+        async def heard(path, cfg, budget=None):
             assert path.parent == b.inbox_dir and path.read_bytes() == b"OggS...."
             return botmod.voice.Result(True, text="ship it after lunch")
         with patched((botmod.voice, "status", lambda cfg: (True, "")), (botmod.voice, "transcribe", heard)):
@@ -11633,7 +11654,7 @@ async def test_web_adapter_buttons_callbacks_and_attachments_flow_through_the_bo
         (u,) = await chat.updates(None, timeout=1)
         n = len(b.team.pending)
 
-        async def mumble(path, cfg):
+        async def mumble(path, cfg, budget=None):
             return botmod.voice.Result(False, error="silent", detail="I couldn't make out any words")
         with patched((botmod.voice, "status", lambda cfg: (True, "")), (botmod.voice, "transcribe", mumble)):
             await b.on_message(u["message"])
@@ -12490,7 +12511,7 @@ async def test_voice_worker_process_is_capped_killed_on_timeout_and_never_sees_s
     ready = (voice, "status", lambda c: (True, ""))
 
     def script(code):
-        return lambda path, c: [sys.executable, "-c", code, str(path)]
+        return lambda path, c, fmt: [sys.executable, "-c", code, str(path)]
     with tempfile.TemporaryDirectory() as d:
         note = Path(d) / "n.audio"
         note.write_bytes(b"OggS")
@@ -12529,13 +12550,13 @@ async def test_voice_worker_process_is_capped_killed_on_timeout_and_never_sees_s
 def test_voice_worker_refuses_long_and_empty_audio_and_joins_segments():
     import types
     from friday import voice
-    ns = types.SimpleNamespace(ffmpeg="ffmpeg", file="x", max_seconds=10, model="small", language="")
-    with patched((voice, "decode", lambda ff, p, m: [0.0] * (voice.SAMPLE_RATE * 12))):
+    ns = types.SimpleNamespace(ffmpeg="ffmpeg", file="x", max_seconds=10, model="small", language="", format="matroska")
+    with patched((voice, "decode", lambda ff, p, m, f: [0.0] * (voice.SAMPLE_RATE * 12))):
         assert voice._work(ns)["error"] == "too_long"
-    with patched((voice, "decode", lambda ff, p, m: [])):
+    with patched((voice, "decode", lambda ff, p, m, f: [])):
         assert voice._work(ns)["error"] == "silent"
 
-    def broken(ff, p, m):
+    def broken(ff, p, m, f):
         raise ValueError("Invalid data found when processing input")
     with patched((voice, "decode", broken)):
         assert voice._work(ns)["error"] == "decode"
@@ -12553,10 +12574,10 @@ def test_voice_worker_refuses_long_and_empty_audio_and_joins_segments():
     old = sys.modules.get("faster_whisper")
     sys.modules["faster_whisper"] = fake
     try:
-        with patched((voice, "decode", lambda ff, p, m: [0.0] * int(voice.SAMPLE_RATE * 10.6))):
+        with patched((voice, "decode", lambda ff, p, m, f: [0.0] * int(voice.SAMPLE_RATE * 10.6))):
             assert voice._work(ns)["seconds"] == 10.6                            # the browser's stop lands a moment after the limit: still fine
         calls.clear()
-        with patched((voice, "decode", lambda ff, p, m: [0.0] * (voice.SAMPLE_RATE * 3))):
+        with patched((voice, "decode", lambda ff, p, m, f: [0.0] * (voice.SAMPLE_RATE * 3))):
             out = voice._work(ns)
     finally:
         if old is None:
@@ -12565,6 +12586,202 @@ def test_voice_worker_refuses_long_and_empty_audio_and_joins_segments():
             sys.modules["faster_whisper"] = old
     assert out == {"text": "Hello Friday, check the build.", "language": "en", "seconds": 3.0}
     assert calls[0] == ("small", {"device": "cpu", "compute_type": "int8", "local_files_only": True}) and calls[1]["language"] is None
+
+
+@test
+async def test_voice_waits_for_the_lock_within_its_budget_and_says_when_the_timeout_was_cut():
+    from friday import voice
+    from friday.settings import Voice
+    with tempfile.TemporaryDirectory() as d:
+        note = Path(d) / "n.audio"
+        note.write_bytes(b"OggS" + b"\0" * 12)
+        gate = voice._gates.setdefault(asyncio.get_running_loop(), asyncio.Semaphore(1))
+        await gate.acquire()                                                         # another note is being transcribed
+        try:
+            t0 = time.monotonic()
+            with patched((voice, "status", lambda c: (True, ""))):
+                r = await voice.transcribe(note, Voice(), budget=0.3)
+            assert (r.ok, r.error) == (False, "busy") and time.monotonic() - t0 < 2 and "Another voice note" in voice.explain(r)
+        finally:
+            gate.release()
+        slow = lambda path, c, fmt: [sys.executable, "-c", "import time; time.sleep(60)"]  # noqa: E731
+        with patched((voice, "status", lambda c: (True, "")), (voice, "worker_cmd", slow)):
+            r = await voice.transcribe(note, Voice(timeout_seconds=120), budget=1.5)
+            assert r.error == "timeout" and "voice.timeout_seconds is 120 s" in r.detail          # the cut is said, not silent
+        assert gate._value == 1                                                       # released on every path
+
+
+@test
+async def test_voice_decodes_only_local_files_with_the_demuxer_the_bytes_name():
+    import subprocess as sp
+    import types
+    from friday import voice
+    from friday.settings import Voice
+    ran: list = []
+
+    def fake_run(args, **kw):
+        ran.append(args)
+        return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+    with patched((voice.subprocess, "run", fake_run)):
+        voice.decode("/x/ffmpeg", "/tmp/n.audio", 10, "matroska")
+        try:
+            voice.decode("/x/ffmpeg", "/tmp/n.audio", 10, "concat")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("decoded with a demuxer outside the list")
+    (args,) = ran
+    assert args[args.index("-protocol_whitelist") + 1] == "file" and args[args.index("-f") + 1] == "matroska"
+    assert set(args[args.index("-format_whitelist") + 1].split(",")) >= {"matroska", "webm", "ogg", "mov", "mp4", "wav", "mp3"}
+    assert args.index("-protocol_whitelist") < args.index("-i") and args.index("-f") < args.index("-i")
+    assert sp.run is not fake_run
+    # the container is sniffed from the bytes before any worker starts; anything else never reaches ffmpeg
+    with tempfile.TemporaryDirectory() as d:
+        started: list = []
+        with patched((voice, "status", lambda c: (True, "")), (voice, "worker_cmd", lambda path, c, fmt: started.append(fmt) or [sys.executable, "-c", "print('{\"text\": \"ok\"}')"])):
+            for name, head, fmt in (("a", b"\x1a\x45\xdf\xa3", "matroska"), ("b", b"OggS", "ogg"), ("c", b"\0\0\0\x20ftypM4A ", "mov"),
+                                    ("d", b"RIFF\0\0\0\0WAVEfmt ", "wav"), ("e", b"ID3\x04", "mp3")):
+                (Path(d) / name).write_bytes(head + b"\0" * 16)
+                assert (await voice.transcribe(Path(d) / name, Voice())).ok and started[-1] == fmt
+            n = len(started)
+            for junk in (b"#EXTM3U\nhttp://evil/x.ts\n", b"ffconcat version 1.0\nfile /etc/passwd\n", b"<html>", b"FORM\0\0\0\0AIFF"):
+                (Path(d) / "j").write_bytes(junk)
+                r = await voice.transcribe(Path(d) / "j", Voice())
+                assert (r.ok, r.error) == (False, "decode") and len(started) == n
+
+
+@test
+async def test_voice_temp_write_is_removed_even_when_cancelled_mid_write():
+    from friday import voice
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        p = dd / "big.audio"
+        job = asyncio.ensure_future(voice.write_private(p, b"\0" * (64 * 2**20)))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        job.cancel()
+        try:
+            await job
+        except asyncio.CancelledError:
+            pass
+        for _ in range(200):                                                          # the write thread finishes, then the file goes
+            if not p.exists():
+                break
+            await asyncio.sleep(0.02)
+        assert not p.exists() and not list(dd.iterdir())
+        await voice.write_private(p, b"OggS")
+        assert p.read_bytes() == b"OggS" and oct(p.stat().st_mode & 0o777) == "0o600"
+
+
+@test
+async def test_voice_note_never_stays_transcribing_and_keeps_the_chat_order():
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        src = dd / "in.bin"
+        src.write_bytes(b"OggS")
+        b = botmod.Bot(tg=VoiceNotesTG(src), store=Store(dd / "t.db"), force=True)
+        b.inbox_dir = dd / "inbox"
+        ready = (botmod.voice, "status", lambda cfg: (True, ""))
+
+        # anything unexpected while transcribing: the note ends "failed" and she says so
+        async def boom(path, cfg, budget=None):
+            raise RuntimeError("engine exploded")
+        with patched(ready, (botmod.voice, "transcribe", boom)):
+            await b.on_message({"message_id": 1, "voice": {"file_id": "V1"}})
+            await asyncio.gather(*list(b.bg))
+        assert b.tg.states == [(1, "failed", None)] and "went wrong" in b.tg.sent[-1][1] and not list((dd / "inbox").glob("*"))
+        # order: a typed message (and a shorter later note) sent while an earlier note is still transcribing waits for it
+        gates = {"long": asyncio.Event(), "short": asyncio.Event()}
+
+        async def slow(path, cfg, budget=None):
+            word = "long" if path.name.startswith("voice-2-") else "short"
+            await gates[word].wait()
+            return botmod.voice.Result(True, text=f"{word} note")
+        with patched(ready, (botmod.voice, "transcribe", slow)):
+            await b.on_message({"message_id": 2, "voice": {"file_id": "V2"}})
+            await b.on_message({"message_id": 3, "text": "typed after it"})
+            await b.on_message({"message_id": 4, "voice": {"file_id": "V4"}})
+            n_sent = len(b.tg.sent)
+            await b.on_message({"message_id": 5, "text": "/status"})                      # commands never wait
+            assert len(b.tg.sent) > n_sent and not b.team.pending
+            gates["short"].set()                                                          # the later, shorter note finishes first ...
+            await asyncio.sleep(0.05)
+            assert not b.team.pending                                                     # ... but is not delivered ahead of the first
+            gates["long"].set()
+            await asyncio.gather(*list(b.bg))
+        assert [m["text"] for m in b.team.pending] == ["long note", "typed after it", "short note"]
+        assert b.voice_tail is not None and b.voice_tail.done()
+        b.team.pending.clear()
+        await b.on_message({"message_id": 6, "text": "nothing waiting now"})               # no note in flight: straight through
+        assert [m["text"] for m in b.team.pending] == ["nothing waiting now"]
+
+
+@test
+async def test_web_voice_notes_left_transcribing_by_a_restart_are_marked_failed():
+    from friday.chat.webchat import WebChat
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        for _ in range(2):
+            tok = b.tg.stage_upload(b"OggS....")
+            b.tg.feed_file(tok, "voice-note", "audio/ogg", voice=True)
+        done = b.tg.stage_upload(b"OggS....")
+        mid = b.tg.feed_file(done, "voice-note", "audio/ogg", voice=True)
+        b.store.chat_update(mid, text="heard", attach={"stt": "done"})
+        assert len(b.store.chat_pending_voice()) == 2
+        again = WebChat(b)                                                                # the bot restarts
+        assert not b.store.chat_pending_voice()
+        rows = b.store.chat_history(limit=10)
+        assert [r["attach"]["stt"] for r in rows if r["attach"]] == ["failed", "failed", "done"]
+        assert "2 of your voice notes" in rows[-1]["text"] and rows[-1]["role"] == "bot"
+        assert again.strand_pending_voice() == 0 and len(b.store.chat_history(limit=10)) == len(rows)     # said once
+
+
+@test
+async def test_web_task_voice_note_answers_busy_in_time_and_is_cancelled_when_the_tab_hangs_up():
+    from friday import voice
+    from friday.web import portal, webui
+    webm = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01 opus"
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        b.store.create_task("T-3", "adhoc", "three", status="review")
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            ok = {"origin": f"http://127.0.0.1:{p.port}"}
+            # the one transcription slot is taken: a clear 503 inside the request's own limit, not a 500 at the portal's
+            gate = voice._gates.setdefault(asyncio.get_running_loop(), asyncio.Semaphore(1))
+            await gate.acquire()
+            try:
+                with patched((voice, "status", lambda c: (True, "")), (portal, "UPLOAD_TIMEOUT", webui.TASK_VOICE_MARGIN + 1.0)):
+                    t0 = time.monotonic()
+                    code, _, body = await whttp(p.port, "POST", "/api/web/audio?task=T-3&mime=audio/webm", raw=webm, **ok)
+                assert code == 503 and "Another voice note is being transcribed" in json.loads(body)["error"] and time.monotonic() - t0 < 5
+            finally:
+                gate.release()
+            assert not list(b.inbox_dir.glob("voice-*")) and not b.turns
+            # the tab cancels (closes the request) while it is being transcribed: the transcription is cancelled, nothing is routed or kept
+            started, stopped = asyncio.Event(), asyncio.Event()
+
+            async def forever(path, cfg, budget=None):
+                started.set()
+                try:
+                    await asyncio.sleep(60)
+                finally:
+                    stopped.set()
+            with patched((voice, "status", lambda c: (True, "")), (voice, "transcribe", forever)):
+                r, w = await asyncio.open_connection("127.0.0.1", p.port)
+                w.write((f"POST /api/web/audio?task=T-3&mime=audio/webm HTTP/1.1\r\nHost: 127.0.0.1:{p.port}\r\nX-Friday: 1\r\n"
+                         f"Origin: http://127.0.0.1:{p.port}\r\nContent-Length: {len(webm)}\r\n\r\n").encode() + webm)
+                await w.drain()
+                await asyncio.wait_for(started.wait(), 5)
+                w.close()                                                                 # AbortController.abort()
+                await asyncio.wait_for(stopped.wait(), 5)
+            await asyncio.sleep(0.05)
+            assert not list(b.inbox_dir.glob("voice-*")) and not b.turns
+        finally:
+            await p.stop()
 
 
 @test
@@ -12580,7 +12797,7 @@ async def test_web_voice_note_for_a_task_is_transcribed_routed_and_not_kept():
         await p.start()
         seen: list = []
 
-        async def heard(path, cfg):
+        async def heard(path, cfg, budget=None):
             seen.append((path, path.read_bytes(), oct(path.stat().st_mode & 0o777)))
             return voice.Result(True, text="use the staging bucket")
         try:
@@ -12610,7 +12827,7 @@ async def test_web_voice_note_for_a_task_is_transcribed_routed_and_not_kept():
             # a transcription failure is the owner's message, not a stack trace; nothing is routed
             n = len(b.turns)
 
-            async def mumble(path, cfg):
+            async def mumble(path, cfg, budget=None):
                 return voice.Result(False, error="silent", detail="no words")
             with patched((voice, "status", lambda c: (True, "")), (voice, "transcribe", mumble)):
                 code, _, body = await whttp(p.port, "POST", "/api/web/audio?task=T-3&mime=audio/webm", raw=webm, **ok)

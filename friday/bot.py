@@ -406,6 +406,7 @@ class Bot:
         self.term_force: dict[str, float] = {}      # task id -> epoch until which the terminal guard is overridden ("send it anyway")
         self.find_holders = termguard.find_holders  # (sid, jsonl path) -> [description]; injectable for tests
         self.inbox_dir = INBOX_DIR                  # photos he sends (tests/selftest point this at a temp dir)
+        self.voice_tail: asyncio.Future | None = None  # the newest message waiting behind a voice note (on_message keeps the chat's order)
         self.lid_awake = False                     # power_guard: pmset disablesleep currently on (set by us)
         self.learner = learn.Learner(self)              # lessons written after tasks -> state/notes/
         self.mentions = mentions.MentionWatcher(self)   # Slack mentions of the owner -> nudges (never starts work by itself)
@@ -3466,13 +3467,51 @@ class Bot:
     async def on_message(self, msg: dict) -> None:
         audit.set_actor("owner")                               # only the owner's chat reaches here (other Slack users get read-only status elsewhere)
         if msg.get("voice") or msg.get("audio"):
-            self.spawn(self.on_voice(msg))
+            if getattr(self.tg, "voice_status", None) is None:
+                # only the web chat takes voice notes: Slack audio is never downloaded or transcribed (Slack is off, and SOC2-sensitive)
+                await self.tg.send("🎙 Voice notes aren't supported, please type it.")
+                return
+            prev, done = self._ticket()
+            self.spawn(self.on_voice(msg, prev, done))
             return
+        text = (msg.get("text") or "").strip()
+        if self.voice_tail is not None and not self.voice_tail.done() and not text.startswith("/"):
+            # a voice note sent earlier is still being transcribed: this waits its turn, so it never overtakes the note (commands don't wait)
+            prev, done = self._ticket()
+            self.spawn(self._in_turn(msg, prev, done))
+            return
+        await self._dispatch(msg)
+
+    def _ticket(self) -> tuple["asyncio.Future | None", "asyncio.Future"]:
+        """A place in the owner's chat order: (what must be delivered first, what this message resolves when it has been)."""
+        prev, done = self.voice_tail, asyncio.get_running_loop().create_future()
+        self.voice_tail = done
+        return prev, done
+
+    @staticmethod
+    async def _wait_turn(prev: "asyncio.Future | None") -> None:
+        if prev is not None and not prev.done():
+            await asyncio.shield(prev)
+
+    @staticmethod
+    def _turn_over(done: "asyncio.Future") -> None:
+        if not done.done():
+            done.set_result(None)
+
+    async def _in_turn(self, msg: dict, prev: "asyncio.Future | None", done: "asyncio.Future") -> None:
+        try:
+            await self._wait_turn(prev)
+            await self._dispatch(msg, inline=True)
+        finally:
+            self._turn_over(done)
+
+    async def _dispatch(self, msg: dict, inline: bool = False) -> None:
+        """Everything but a voice note. inline: run a photo / document hand-over to the end here (it is holding the chat's order)."""
         if msg.get("photo") or ((msg.get("document") or {}).get("mime_type") or "").startswith("image/"):
-            self.spawn(self.on_photo(msg))
+            await self.on_photo(msg) if inline else self.spawn(self.on_photo(msg))
             return
         if (msg.get("document") or {}).get("file_id"):
-            self.spawn(self.on_document(msg))
+            await self.on_document(msg) if inline else self.spawn(self.on_document(msg))
             return
         text = (msg.get("text") or "").strip()
         if not text:
@@ -4132,8 +4171,9 @@ class Bot:
         await self.deliver_text(caption or "(no caption)", msg, via="photo", path=str(got))
 
     # ── voice notes: transcribed on this Mac (friday/voice.py), then handled exactly like the same words typed ──
-    async def on_voice(self, msg: dict) -> None:
-        v = msg.get("voice") or msg.get("audio") or {}
+    async def on_voice(self, msg: dict, prev: "asyncio.Future | None" = None, done: "asyncio.Future | None" = None) -> None:
+        """Transcribe while later messages wait (prev: delivered before this one; done: resolved once this one is), then deliver. Whatever
+        goes wrong, the note ends "failed" with a reason for the owner: never stuck at "transcribing"."""
         mid = msg.get("message_id")
         mark = getattr(self.tg, "voice_status", None)           # the web chat shows the state (and then the transcript) on the note itself
 
@@ -4146,35 +4186,57 @@ class Bot:
 
         async def fail(why: str) -> None:
             await state("failed")
+            await self._wait_turn(prev)                         # the explanation comes in order too
             await self.tg.send(f"🎙 {why}")
+        try:
+            text, why = await self._transcribe_note(msg)
+            if text is None:
+                await fail(why)
+                return
+            await self._wait_turn(prev)
+            await state("done", text)                           # the note now reads as what was heard
+            await self.deliver_text(text, msg, via="voice")
+        except asyncio.CancelledError:
+            await asyncio.shield(state("failed"))
+            raise
+        except Exception as e:  # noqa: BLE001  (never leave a note at "transcribing")
+            log.warning("voice note failed: %s", type(e).__name__)
+            try:
+                await fail("Something went wrong while I was transcribing that voice note. Could you send it again, or type it?")
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            if done is not None:
+                self._turn_over(done)
 
+    async def _transcribe_note(self, msg: dict) -> tuple[str | None, str]:
+        """(transcript, "") or (None, what to tell the owner). The inbox copy is always deleted, even if this is cancelled mid-download."""
+        v = msg.get("voice") or msg.get("audio") or {}
         cfg = config.VOICE
         cap = voice.max_bytes(cfg, MAX_DOC_BYTES)
         file_id = v.get("file_id")
         if not file_id:
-            return await fail("I couldn't open that voice note. Could you record it again?")
+            return None, "I couldn't open that voice note. Could you record it again?"
         if (v.get("file_size") or 0) > cap:
-            return await fail(f"That voice note is too big for me (limit {cap / 1048576:.1f} MB, about {cfg.max_seconds} s). Could you split it up?")
+            return None, f"That voice note is too big for me (limit {cap / 1048576:.1f} MB, about {cfg.max_seconds} s). Could you split it up?"
         ready, hint = voice.status(cfg)
         if not ready:
-            return await fail(hint)
+            return None, hint
         harden.ensure_dir(self.inbox_dir, self.inbox_dir)
-        dest = self.inbox_dir / f"voice-{mid or 0}-{uuid.uuid4().hex[:8]}.audio"
+        dest = self.inbox_dir / f"voice-{msg.get('message_id') or 0}-{uuid.uuid4().hex[:8]}.audio"
+        dl = asyncio.ensure_future(self.tg.download_file(file_id, dest, max_bytes=cap))
         try:
-            got = await self.tg.download_file(file_id, dest, max_bytes=cap)
+            got = await asyncio.shield(dl)
             if not got:
-                return await fail("I couldn't download that voice note (too big, or the chat service refused). Could you send it again?")
+                return None, "I couldn't download that voice note (too big, or the chat service refused). Could you send it again?"
             harden.private_file(got)
             res = await voice.transcribe(got, cfg)
         finally:
-            dest.unlink(missing_ok=True)                        # the inbox copy is temporary; the chat keeps its own file for playback
-        if not res.ok:
-            return await fail(voice.explain(res))
-        if mark and mid:
-            await state("done", res.text)                       # the note now reads as what was heard
-        else:
-            await self.tg.send(f"🎙 I heard: “{short(res.text, 3500)}”")
-        await self.deliver_text(res.text, msg, via="voice")
+            if dl.done():
+                dest.unlink(missing_ok=True)                    # the inbox copy is temporary; the chat keeps its own file for playback
+            else:                                               # cancelled while the copy thread runs: delete when it is done
+                dl.add_done_callback(lambda _: dest.unlink(missing_ok=True))
+        return (res.text, "") if res.ok else (None, voice.explain(res))
 
     # ── documents (PDFs, text, office files ...): same inbox, same hand-over by path ──
     async def on_document(self, msg: dict) -> None:

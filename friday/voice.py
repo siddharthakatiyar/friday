@@ -51,6 +51,9 @@ MODELS = {
     "distil-large-v3.5": "distil-whisper/distil-large-v3.5-ct2",
     "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo", "turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
 }
+# The container (webchat.sniff_audio's MIME type) -> the one ffmpeg demuxer allowed to open it.
+FORMATS = {"audio/webm": "matroska", "audio/ogg": "ogg", "audio/mp4": "mov", "audio/wav": "wav", "audio/mpeg": "mp3"}
+FORMAT_WHITELIST = "matroska,webm,ogg,mov,mp4,m4a,wav,mp3"
 # What the worker may see of the environment: enough to find the model cache and ffmpeg, never the bot's tokens.
 ENV_PASS = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "XDG_CACHE_HOME")
 
@@ -74,6 +77,8 @@ def explain(r: Result) -> str:
         return r.detail
     if r.error == "silent":
         return "I couldn't make out any words in that voice note. Could you try again, or type it?"
+    if r.error == "busy":
+        return "Another voice note is being transcribed right now. Try this one again in a moment."
     if r.error == "too_long":
         return f"That voice note is too long for me ({r.detail}). Could you split it up, or type it?"
     return f"I couldn't transcribe that voice note ({r.detail or r.error}). Could you type it instead?"
@@ -137,10 +142,41 @@ def status(cfg: Any) -> tuple[bool, str]:
     return True, ""
 
 
-def worker_cmd(path: Path, cfg: Any) -> list[str]:
-    """The worker process: this module, run by the bot's own interpreter (the venv that has the `voice` extra)."""
+def worker_cmd(path: Path, cfg: Any, fmt: str) -> list[str]:
+    """The worker process: this module, run by the bot's own interpreter (the venv that has the `voice` extra). `fmt` is the ffmpeg demuxer
+    for the container the bytes really are (FORMATS)."""
     return [sys.executable, "-m", "friday.voice", "--worker", "--model", cfg.model, "--language", cfg.language or "",
-            "--max-seconds", str(int(cfg.max_seconds)), "--ffmpeg", find_ffmpeg() or "ffmpeg", str(path)]
+            "--max-seconds", str(int(cfg.max_seconds)), "--ffmpeg", find_ffmpeg() or "ffmpeg", "--format", fmt, str(path)]
+
+
+def container_of(path: Path) -> str | None:
+    """The ffmpeg demuxer for the file, from its magic bytes (webchat.sniff_audio); None: not an audio container we take."""
+    from friday.chat.webchat import sniff_audio
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return None
+    return FORMATS.get(sniff_audio(head) or "")
+
+
+async def write_private(path: Path, data: bytes) -> None:
+    """Write `data` to a new 0600 file. If the caller is cancelled mid-write, the file is still removed once the write thread is done
+    (a plain to_thread write would race the caller's `finally: unlink` and could leave the audio behind)."""
+    def write() -> None:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+    job = asyncio.ensure_future(asyncio.to_thread(write))
+    try:
+        await asyncio.shield(job)
+    except asyncio.CancelledError:
+        job.add_done_callback(lambda _: path.unlink(missing_ok=True))
+        raise
 
 
 def _worker_env() -> dict[str, str]:
@@ -161,14 +197,32 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
             pass
 
 
-async def transcribe(path: Path, cfg: Any) -> Result:
-    """Transcribe the audio file at `path` in a worker process. Never raises; the caller owns (and deletes) `path`."""
+async def transcribe(path: Path, cfg: Any, budget: float | None = None) -> Result:
+    """Transcribe the audio file at `path` in a worker process. Never raises (a cancel kills the worker and propagates); the caller owns
+    (and deletes) `path`. `budget`: seconds the caller can wait in all, queueing for the one-at-a-time lock included. Without the lock in
+    time it answers `busy`; the worker gets what is left, and a timeout says when that was less than `voice.timeout_seconds`."""
     ready, hint = status(cfg)
     if not ready:
         return Result(False, error="off" if not cfg.enabled else "missing", detail=hint)
+    fmt = container_of(path)
+    if fmt is None:
+        return Result(False, error="decode", detail="that is not an audio recording I can read")
     gate = _gates.setdefault(asyncio.get_running_loop(), asyncio.Semaphore(1))
-    args = worker_cmd(path, cfg)
-    async with gate:
+    args = worker_cmd(path, cfg, fmt)
+    start = time.monotonic()
+    if budget is not None:
+        try:
+            await asyncio.wait_for(gate.acquire(), timeout=max(0.01, budget))
+        except asyncio.TimeoutError:
+            return Result(False, error="busy", detail="another voice note is being transcribed")
+    else:
+        await gate.acquire()
+    try:
+        limit = float(cfg.timeout_seconds)
+        if budget is not None:
+            limit = min(limit, budget - (time.monotonic() - start))
+            if limit < 1:
+                return Result(False, error="busy", detail="another voice note is being transcribed")
         t0 = time.monotonic()
         try:
             proc = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
@@ -178,14 +232,17 @@ async def transcribe(path: Path, cfg: Any) -> Result:
         except OSError as e:
             return Result(False, error="failed", detail=f"couldn't start the transcriber ({type(e).__name__})")
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=cfg.timeout_seconds)
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=limit)
         except (asyncio.TimeoutError, asyncio.CancelledError) as e:
             _kill(proc)
-            await proc.wait()
+            await asyncio.shield(proc.wait())
             if isinstance(e, asyncio.CancelledError):
                 raise
-            return Result(False, error="timeout", detail=f"transcribing took longer than {cfg.timeout_seconds} s")
+            cut = "" if limit >= cfg.timeout_seconds else f", all this request could wait (voice.timeout_seconds is {cfg.timeout_seconds} s)"
+            return Result(False, error="timeout", detail=f"transcribing took longer than {limit:.0f} s{cut}")
         took = time.monotonic() - t0
+    finally:
+        gate.release()
     line = (out or b"").decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
     try:
         r = json.loads(line[0])
@@ -205,10 +262,14 @@ async def transcribe(path: Path, cfg: Any) -> Result:
 
 # ───────────────────────── the worker (runs in its own process) ─────────────────────────
 
-def decode(ffmpeg: str, path: str, max_seconds: int) -> Any:
-    """16 kHz mono float32 samples of the file, at most max_seconds + 2 s of them (past the grace: "too long", not silently cut)."""
+def decode(ffmpeg: str, path: str, max_seconds: int, fmt: str) -> Any:
+    """16 kHz mono float32 samples of the file, at most max_seconds + 2 s of them (past the grace: "too long", not silently cut). ffmpeg may
+    only read the local file (no URLs, no playlists pulling in other files) and only with the demuxer of the container the bytes are."""
     import numpy as np
-    run = subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", path, "-t", str(max_seconds + 2 * GRACE_S),
+    if fmt not in FORMATS.values():
+        raise ValueError(f"unsupported container {fmt!r}")
+    run = subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file",
+                          "-format_whitelist", FORMAT_WHITELIST, "-f", fmt, "-i", path, "-t", str(max_seconds + 2 * GRACE_S),
                           "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le", "-"], capture_output=True, timeout=120)
     if run.returncode != 0:
         raise ValueError(run.stderr.decode("utf-8", "replace").strip()[-200:] or f"ffmpeg exit {run.returncode}")
@@ -217,7 +278,7 @@ def decode(ffmpeg: str, path: str, max_seconds: int) -> Any:
 
 def _work(ns: argparse.Namespace) -> dict:
     try:
-        audio = decode(ns.ffmpeg, ns.file, ns.max_seconds)
+        audio = decode(ns.ffmpeg, ns.file, ns.max_seconds, ns.format)
     except (ValueError, OSError, subprocess.TimeoutExpired) as e:
         return {"error": "decode", "detail": f"couldn't read the recording ({type(e).__name__})"}
     seconds = round(len(audio) / SAMPLE_RATE, 2)
@@ -267,11 +328,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--language", default=None)
     ap.add_argument("--max-seconds", type=int, default=None)
     ap.add_argument("--ffmpeg", default=None)
+    ap.add_argument("--format", default="", help=argparse.SUPPRESS)
     ap.add_argument("path", nargs="?")
     ns = ap.parse_args(argv)
     if ns.worker:                               # internal: called by transcribe(); one JSON line on stdout, nothing else
-        if not ns.path or not ns.model or ns.max_seconds is None or not ns.ffmpeg:
-            ap.error("--worker needs --model, --max-seconds, --ffmpeg and a path")
+        if not ns.path or not ns.model or ns.max_seconds is None or not ns.ffmpeg or not ns.format:
+            ap.error("--worker needs --model, --max-seconds, --ffmpeg, --format and a path")
         ns.file = ns.path
         logging.disable(logging.CRITICAL)
         try:

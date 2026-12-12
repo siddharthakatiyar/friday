@@ -364,9 +364,16 @@ uv run --frozen python -m friday.voice             # prints "voice notes: ready"
 Restart the bot afterwards. A later plain `uv sync` removes the extra again; re-run it with `--extra voice` (`uv run` alone leaves it in place).
 Until it is set up, the mic button says what to run instead of recording.
 
-How it runs: each note is decoded by ffmpeg into 16 kHz mono (capped at `[voice] max_seconds`, default 300; the browser stops recording at that
-length, and the upload is capped to match before a byte is read) and transcribed by a short-lived worker process (`python -m friday.voice
---worker`), so the bot's event loop never waits on it; one note at a time, killed at `[voice] timeout_seconds` (default 120). The worker sees
+How it runs: each note is checked by its magic bytes (webm, ogg, mp4, wav, mp3; anything else is refused), decoded by ffmpeg with only that
+container's demuxer and only local file access (`-protocol_whitelist file`, `-format_whitelist`, `-f`) into 16 kHz mono (capped at
+`[voice] max_seconds`, default 300; the browser stops recording at that length, and the upload is capped to match before a byte is read) and
+transcribed by a short-lived worker process (`python -m friday.voice --worker`), so the bot's event loop never waits on it; one note at a time,
+killed at `[voice] timeout_seconds` (default 120). Messages keep their order: anything you send while a note is still being transcribed waits
+for it (slash commands don't). A note that fails for any reason, or that a restart interrupted, is marked as not transcribed and she says so;
+none stays at *Transcribing…*. In a task's reply box the request has one deadline (the portal's 120 s upload limit): if another note holds
+the transcriber for too long you get "another voice note is being transcribed, try again", and a shortened timeout is named in the error.
+**Cancel** next to *Transcribing your voice note…* aborts it; the server sees the hang-up, kills the worker and keeps nothing. Voice notes
+are a web-chat feature: on Slack an audio message still gets "Voice notes aren't supported" and is never downloaded. The worker sees
 only the environment it needs (no tokens) and runs with `HF_HUB_OFFLINE=1`, so it only ever loads the model from the local cache. The temporary
 copy of the audio is deleted as soon as the note is transcribed; a chat note keeps its recording (playable) under the attachment retention above,
 a note sent from a task's reply box is not kept at all. `[voice] model` picks the size (`base` is faster and less accurate, `medium` slower

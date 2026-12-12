@@ -52,13 +52,11 @@ opened meanwhile, and whatever has not closed within STOP_GRACE is cut."""
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import datetime as dt
 import json
 import logging
 import mimetypes
 import re
-import os
 import time
 import uuid
 from pathlib import Path
@@ -81,6 +79,7 @@ log = logging.getLogger("workbot")
 
 STATIC = Path(__file__).resolve().parent / "static"
 UPLOAD_PATHS = ("/api/web/upload", "/api/web/audio")
+TASK_VOICE_MARGIN = 10.0            # seconds a task voice note leaves of the portal's UPLOAD_TIMEOUT for routing and the answer
 STOP_GRACE = 1.0                  # on shutdown, how long open streams get to say goodbye before their connections are cut
 STOP_CUT_WAIT = 0.5                 # ... and how long stop() then waits for the cut connections to report closed
 STOP_POLL = 0.02
@@ -841,6 +840,7 @@ class WebUI:
         process, so the loop never waits on it), then routed exactly like the same words typed in that box. The audio is kept only for the
         transcription: a private temp file, deleted at once. Returns the transcript so the box can show what was heard."""
         from friday.chat.webchat import sniff_audio
+        started = time.monotonic()
         tid = self.portal.resolve(task)
         if not tid:
             return self._json(404, {"error": "no task matches"})
@@ -851,23 +851,19 @@ class WebUI:
         ready, hint = voice.status(config.VOICE)
         if not ready:
             return self._json(503, {"error": hint})
+        # One deadline for the whole request: it must answer inside the portal's UPLOAD_TIMEOUT (else the owner gets a bare 500 and the note
+        # is lost), so queueing for the transcriber and the transcription itself share what is left; no lock in time = a clear 503 "busy".
+        budget = portal.UPLOAD_TIMEOUT - TASK_VOICE_MARGIN - (time.monotonic() - started)
         inbox = self.bot.inbox_dir
         harden.ensure_dir(inbox, inbox)
         tmp = inbox / f"voice-task-{uuid.uuid4().hex}.audio"
-
-        def write() -> None:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(body)
         try:
-            await asyncio.to_thread(write)
-            # the whole request must finish inside the portal's UPLOAD_TIMEOUT, or the owner gets a bare 500 instead of the reason
-            cfg = dataclasses.replace(config.VOICE, timeout_seconds=min(config.VOICE.timeout_seconds, int(portal.UPLOAD_TIMEOUT) - 15))
-            res = await voice.transcribe(tmp, cfg)
+            await voice.write_private(tmp, body)
+            res = await voice.transcribe(tmp, config.VOICE, budget=budget)
         finally:
-            tmp.unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)                 # a cancel mid-write is handled by write_private (the thread may still be writing)
         if not res.ok:
-            return self._json(503 if res.error in ("off", "missing") else 422, {"error": voice.explain(res)})
+            return self._json(503 if res.error in ("off", "missing", "busy") else 422, {"error": voice.explain(res)})
         routed = await self.bot.queue_chat(tid, res.text, answer_open=True)
         return self._json(200, {"ok": True, "text": res.text, "routed": f"task {tid}", "how": routed})
 

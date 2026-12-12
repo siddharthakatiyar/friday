@@ -258,6 +258,8 @@ kbd { font: 500 9px var(--mono); color: var(--text-3); border: 1px solid var(--l
 .stt { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; font: 500 9.5px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--text-3); }
 .stt[role="status"] { animation: blink 1.6s ease-in-out infinite; }
 .stt.off { color: var(--text-3); opacity: .8; }
+.stt-row { display: flex; align-items: center; gap: 10px; }
+.stt-row .stt { margin: 0; }
 @media (prefers-reduced-motion: reduce) { .stt[role="status"] { animation: none; } }
 .confirm { margin-top: 12px; max-width: 560px; padding: 16px 18px; border: 1px solid color-mix(in srgb, var(--attn) 38%, var(--line)); background: linear-gradient(180deg, color-mix(in srgb, var(--attn) 7%, var(--bg-2)), var(--bg-2)); --bc: var(--attn); }
 .eyebrow { --ec: var(--attn); display: flex; align-items: center; gap: 8px; font: 500 9px var(--mono); letter-spacing: .22em; text-transform: uppercase; color: var(--ec); }

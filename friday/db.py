@@ -572,6 +572,19 @@ class Store:
             self._chat_change("edit", rid)
         return True
 
+    def chat_pending_voice(self) -> list[int]:
+        """The owner's voice notes whose transcription never finished (attach.stt = "pending"), oldest first, as message ids."""
+        rows = self.db.execute("SELECT id, attach FROM chat_log WHERE role='user' AND attach LIKE '%\"stt\": \"pending\"%' ORDER BY id").fetchall()
+        out = []
+        for r in rows:
+            try:
+                a = json.loads(r["attach"])
+            except ValueError:
+                continue
+            if isinstance(a, dict) and a.get("kind") == "audio" and a.get("stt") == "pending":
+                out.append(CHAT_ID_BASE + r["id"])
+        return out
+
     def chat_get(self, message_id: int) -> dict | None:
         r = self.db.execute("SELECT * FROM chat_log WHERE id=?", (message_id - CHAT_ID_BASE,)).fetchone()
         return self._chat_row(r) if r else None

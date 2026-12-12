@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "./Composer";
 import { Message } from "./Message";
+import { useTaskVoice } from "./taskVoice";
 import { ShellCtx, type ShellApi } from "./shellctx";
 import type { ChatMessage, VoiceInfo } from "./types";
 import { NotifyCtx } from "./ui";
@@ -74,5 +75,39 @@ describe("the mic button", () => {
     box({ ready: true, hint: "", max_seconds: 300 }, notify);
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Record a voice note" })); });
     expect(getUserMedia).toHaveBeenCalledOnce();
+  });
+});
+
+describe("a voice note from a task's reply box", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("shows what was heard when the transcript comes back", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ok: true, text: "use the staging bucket", routed: "task T-3" }))));
+    const heard = vi.fn();
+    const { result } = renderHook(() => useTaskVoice("T-3", heard));
+    await act(async () => { await result.current.send(new Blob(["x"], { type: "audio/webm" })); });
+    expect(heard).toHaveBeenCalledWith("use the staging bucket");
+    expect(result.current.since).toBe(0);
+  });
+  it("can be cancelled while it is transcribing: the request is aborted and nothing is sent", async () => {
+    let signal: AbortSignal | undefined;
+    vi.stubGlobal("fetch", vi.fn((_: string, init: RequestInit) => new Promise<Response>((_res, rej) => {
+      signal = init.signal ?? undefined;
+      signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")));
+    })));
+    const heard = vi.fn();
+    const { result } = renderHook(() => useTaskVoice("T-3", heard));
+    let sent: Promise<void> = Promise.resolve();
+    act(() => { sent = result.current.send(new Blob(["x"], { type: "audio/webm" })); });
+    expect(result.current.since).toBeGreaterThan(0);                // "Transcribing your voice note…" with its Cancel
+    await act(async () => { result.current.cancel(); await sent; });   // no error surfaces: he asked for it
+    expect(signal?.aborted).toBe(true);
+    expect(heard).not.toHaveBeenCalled();
+    expect(result.current.since).toBe(0);
+  });
+  it("a real failure still surfaces (the reply box shows it)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "Another voice note is being transcribed right now." }), { status: 503 })));
+    const { result } = renderHook(() => useTaskVoice("T-3", vi.fn()));
+    await act(async () => { await expect(result.current.send(new Blob(["x"]))).rejects.toThrow("Another voice note"); });
+    expect(result.current.since).toBe(0);
   });
 });
