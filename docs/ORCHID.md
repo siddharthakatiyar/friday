@@ -106,8 +106,8 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
 
 | Orchid event | Task status | Thread message |
 |---|---|---|
-| `accepted` | `working` | accepted as `<id>` |
-| `state_changed` | `working` (RUNNING, SELF_TEST, REVIEW, INTEGRATION, RETRYABLE, PROVIDER_WAIT), `waiting` (BLOCKED, ESCALATED), `interrupted` (CANCELLED) | what Orchid is doing, with its reason |
+| `accepted` | `working` | accepted as `<id>`; Orchid checks the repository and the risk before it queues it. The recorded Orchid state is **not** changed (see *The accept step* below) |
+| `state_changed` | `working` (DRAFT, READY, RUNNING, SELF_TEST, REVIEW, INTEGRATION, RETRYABLE, PROVIDER_WAIT), `waiting` (BLOCKED, ESCALATED), `interrupted` (CANCELLED) | what Orchid is doing, with its reason; `DRAFT` → `READY` says *checks passed, queued in Orchid* |
 | `gate_result` | unchanged | `gate <name>: passed / failed / blocked / not run` |
 | `approval_required`, `question` | `waiting` | the summary or question and its options. **Answering from here is not wired yet** (see below) |
 | `artifact` | unchanged | kind, size, https link if any |
@@ -115,7 +115,10 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
 | `cost` | unchanged | none; added to the task's cost (treated as a **running total**, only an increase counts) |
 | `done` | `review` | Orchid's summary |
 | `state_changed` with the same state in and out and reason `revision requested …` | `working` | *Orchid queued the revision* |
-| `blocked` | `waiting` | the reason |
+| `state_changed` with the same state in and out and reason `retry requested …` / `retry refused …` | `working` / `waiting` | *Orchid queued the retry* / *Orchid did not apply the retry* |
+| `blocked` with `reason_code` `high_risk_requires_human` | `waiting` | *Orchid needs your approval to run this high-risk task* with **Approve** and **Skip** (see below) |
+| `blocked` with `reason_code` `repository_check_failed` | `waiting` | the cause, with **Retry**, Reply and Done (see below) |
+| `blocked` (any other, or no `reason_code`) | `waiting` | the reason |
 | `failed` | `error` | the reason; Resume submits a new revision |
 
   A task you already marked done, skipped or discontinued is never reopened by a late event.
@@ -126,6 +129,22 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
   appear. An event that does not fit the contract (not an object, no `payload`, `sequence` below 1, wrong payload shape, a non-https URL) is
   skipped with a log line and the stream carries on; an event type this code does not know is skipped with **one** note in the task's log; events for
   tasks F.R.I.D.A.Y. did not submit are ignored. A whole page that is not an `event_page` is treated like an outage: nothing is handled and the cursor stays.
+* **The accept step** (Orchid since its PR #35, `docs/EXECUTION_API.md` *Accept*). A submitted task is `DRAFT` until Orchid's supervisor
+  checks it: then `state_changed` `DRAFT` → `READY`, or `blocked`. The binding records the state from the submit answer (`DRAFT`, or `READY`
+  from an older Orchid that queued at once) and from later state changes; `accepted` (the task's creation) no longer records `READY`.
+  * **High-risk approval.** A task whose `risk` is not `ordinary` is `BLOCKED` with `reason_code: "high_risk_requires_human"`. The thread
+    (Slack and the web UI alike: they render the same buttons) shows *Orchid needs your approval to run this high-risk task* with
+    **👍 Approve** and **⏭ Skip**. Approve sends Orchid's `retry` action; Skip cancels as usual. There is no Reply: Orchid refuses `revise`
+    on that block (`409`), so a message sent meanwhile is **not** passed on: the thread says to approve first and shows the button again
+    (after Approve, it says Orchid has not started yet). If the message races the block event, Orchid's `409` is explained the same way.
+  * **Repository check failed.** `reason_code: "repository_check_failed"` (`reason` `repository_check_failed: <cause>`): the thread shows
+    the cause with **🔁 Retry** (Orchid's `retry`; it runs its checks again first), Reply (a `revise`, which Orchid accepts here) and Done.
+  * **Idempotent.** The button carries the block event's sequence (`or:<task>:approve|retry:<seq>`) and the request key is
+    `friday-retry-<orchid task>-<seq>`: a double tap sends nothing more, a tap again after a lost answer is the same key (Orchid replays it),
+    and a new block is a new card and key. A card for a block that is over (the task moved on, was revised or cancelled) sends nothing.
+    An Orchid that answers `501` for `retry` is said plainly (run `orchidctl retry <id>` there). Audited as `orchid_retry`.
+  * **Older Orchid.** A `blocked` without `reason_code` takes the generic path exactly as before (the reason, Reply and Done; a reply is a
+    `revise`).
 * **Cancel.** The existing `/stop` (and the teammate's stop tool) and Skip send the `cancel` action; the resulting `CANCELLED` event sets the
   task `interrupted`. If Orchid cannot be reached the thread says so and the task is not marked cancelled.
 
@@ -296,7 +315,7 @@ follow redirects. Contract documents are size-limited by Orchid (1 MiB bodies).
 
 * **Answering `approval_required` / `question` from Slack** (`POST /actions` `approve`): Orchid answers `501` for `approve` today and does not
   emit those events yet. The messages say to answer in Orchid.
-* `pause`, `resume` (Orchid implements them now; not wired here), `retry`, `continue_review` (`501` in Orchid), `GET /v1/capacity` in the availability model, SSE or signed webhooks
+* `pause`, `resume` (Orchid implements them now; not wired here), `retry` for blocks other than the accept step's two, `continue_review` (`501` in Orchid), `GET /v1/capacity` in the availability model, SSE or signed webhooks
   instead of polling, per-principal tokens and TLS (all Orchid-side first).
 * Compiler follow-ups: pinning `base_sha` (needs a git lookup), per-ticket test selection (ContextOS impact), scope suggestions from ContextOS
   rather than only from paths in the ticket, and answering the card from the portal.

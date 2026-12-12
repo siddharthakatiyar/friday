@@ -86,6 +86,9 @@ class FakeOrchid:
         self.plans: dict[str, dict] = {}            # plan_id -> {"submission", "doc", "drafts": {revision: nodes}}
         self.plan_ledger: dict[tuple[str, str], tuple[str, dict]] = {}
         self.pull_request_mode = False              # the project integrates through PRs: approving a plan with edges is refused
+        self.draft_intake = False                   # Orchid since its PR #35: a submitted task is DRAFT until `accept_step` (False: older, READY at once)
+        self.retries: dict[str, list[dict]] = {}    # task_id -> accepted retry requests {key, applied}
+        self.no_retry = False                       # an Orchid that answers `retry` with 501
         self._seq = 9040
         self._clock = 0                             # plan updated_at moves forward on every change, as in Orchid
         self._lock = threading.Lock()
@@ -224,8 +227,8 @@ class FakeOrchid:
             return (200, self.tasks[tid]) if have == body else (409, self.err(409, "idempotency_conflict",
                                                                                "a different document was already submitted for this (correlation_id, revision)"))
         task = copy.deepcopy(load("task-running"))
-        task.update(task_id=tid, correlation_id=body["correlation_id"], revision=body["revision"], state="READY",
-                    state_reason=None, pull_request=None, candidate=None)
+        task.update(task_id=tid, correlation_id=body["correlation_id"], revision=body["revision"],
+                    state="DRAFT" if self.draft_intake else "READY", state_reason=None, pull_request=None, candidate=None)
         task["attempts"] = {"limit": body["budget"]["attempts"], "used": 0, "items": []}
         self.tasks[tid], self.submissions[tid] = task, copy.deepcopy(body)
         return 201, task
@@ -260,6 +263,8 @@ class FakeOrchid:
             return 404, self.err(404, "not_found", "no such task")
         if body["action"] == "revise":
             return self.revise(task, body)
+        if body["action"] == "retry" and not self.no_retry:
+            return self.retry(task, body)
         if body["action"] != "cancel":
             ex = copy.deepcopy(load("error-not-implemented"))
             ex["message"] = f"action '{body['action']}' is defined by execution-api v1 but the engine cannot perform it yet"
@@ -290,6 +295,9 @@ class FakeOrchid:
         res["event_sequence"] = self.log[-1]["sequence"] if self.log else self._seq     # the contract requires one; a refusal reports the current head
         if not str(body.get("feedback") or "").strip():
             return 400, self.err(400, "invalid_action", "revise needs feedback")
+        if task["state"] == "BLOCKED" and task.get("state_reason") == "high_risk_requires_human":
+            res.update(accepted=False, reason="the task is blocked with high_risk_requires_human: approve it with retry before revising")
+            return 409, res
         if task["state"] not in ("DONE", "BLOCKED", "ESCALATED"):
             res.update(accepted=False, reason=f"cannot revise a task in state {task['state']}; revise needs one of: BLOCKED, DONE, ESCALATED")
             return 409, res                                       # only accepted outcomes are recorded: a refused one can be retried
@@ -302,6 +310,57 @@ class FakeOrchid:
         self.revisions.setdefault(tid, []).append({"key": key, "feedback": body["feedback"], "applied": False})
         self.ledger[(tid, key)] = (digest, res)
         return 200, res
+
+    # ── the accept step and the retry action (docs/EXECUTION_API.md "Accept", docs/SUPERVISOR_LOOP.md "The retry action") ──
+    def accept_step(self, task_id: str, outcome: str = "ready", cause: str = "base_sha is not reachable from main") -> dict:
+        """The supervisor's accept step for a DRAFT task: `ready` (DRAFT -> READY), `high_risk` or `repo_check` (-> BLOCKED with a reason_code)."""
+        t = self.tasks[task_id]
+        if outcome == "ready":
+            ev = self.push("state_changed", task_id, {"from": t["state"], "to": "READY", "reason": "accepted"})
+            t.update(state="READY", state_reason=None)
+            return ev
+        reason, code = (("high_risk_requires_human", "high_risk_requires_human") if outcome == "high_risk"
+                        else (f"repository_check_failed: {cause}", "repository_check_failed"))
+        ev = self.push("blocked", task_id, {"reason": reason, "reason_code": code})
+        t.update(state="BLOCKED", state_reason=reason)
+        return ev
+
+    def retry(self, task: dict, body: dict):
+        """`retry` as intake: BLOCKED/RETRYABLE only, one pending at a time, replayable by key. Applied by `reconcile_retries`."""
+        tid, key = task["task_id"], body["idempotency_key"]
+        digest = json.dumps({k: v for k, v in body.items() if k != "idempotency_key"}, sort_keys=True)
+        seen = self.ledger.get((tid, key))
+        if seen is not None:
+            if seen[0] != digest:
+                return 409, self.err(409, "idempotency_conflict", "this idempotency key was used with a different request")
+            return 200, seen[1]
+        res = copy.deepcopy(load("action-result"))
+        res.update(action="retry", task_id=tid, state=task["state"])
+        res["event_sequence"] = self.log[-1]["sequence"] if self.log else self._seq
+        if task["state"] not in ("BLOCKED", "RETRYABLE"):
+            res.update(accepted=False, reason=f"cannot retry a task in state {task['state']}")
+            return 409, res
+        if any(not r["applied"] for r in self.retries.get(tid, [])):
+            res.update(accepted=False, reason="a retry is already pending")
+            return 409, res
+        ev = self.push("state_changed", tid, {"from": task["state"], "to": task["state"], "reason": "retry requested"}, "operator")
+        res.update(accepted=True, event_sequence=ev["sequence"], status="pending")
+        res.pop("reason", None)
+        self.retries.setdefault(tid, []).append({"key": key, "applied": False})
+        self.ledger[(tid, key)] = (digest, res)
+        return 200, res
+
+    def reconcile_retries(self) -> int:
+        n = 0
+        for tid, items in self.retries.items():
+            for r in items:
+                if not r["applied"]:
+                    r["applied"] = True
+                    t = self.tasks[tid]
+                    self.push("state_changed", tid, {"from": t["state"], "to": "READY", "reason": "operator retry"})
+                    t.update(state="READY", state_reason=None)
+                    n += 1
+        return n
 
     def reconcile_revisions(self) -> int:
         """The supervisor's pass: every pending revision takes its task DONE/BLOCKED/ESCALATED -> READY (reason `revision`)."""
