@@ -16841,6 +16841,9 @@ if sys.argv[1] == "remember":
         print(json.dumps({"id": fid, "status": "verified", "existing": True, "author": "alice"})); sys.exit(0)
     print(json.dumps({"id": fid, "status": "proposed", "existing": False}))
 elif sys.argv[1] == "review":
+    if sys.argv[2] == "show":
+        print(json.dumps({"id": sys.argv[3], "author": os.environ.get("FAKE_SHOW_AUTHOR", "friday"), "payload": {"category": "owner-rule"}}))
+        sys.exit(0)
     if mode == "noaccept":
         print("Error: review is locked", file=sys.stderr); sys.exit(1)
     print(json.dumps({sys.argv[2]: [sys.argv[3]]}))
@@ -16999,8 +17002,8 @@ async def test_teammate_remember_rule_saves_locally_and_accepts_it_in_the_work_p
             out = await fn({"text": "Do not add any comments to newly written code, please.", "context": "work"})
             assert out.startswith("updated an existing work rule") and "old wording's fact was dropped" in out, out
             calls = ctx_calls(log)[2:]
-            assert [c["argv"][:2] for c in calls] == [["remember", "--project"], ["review", "accept"], ["review", "reject"]]
-            assert calls[1]["argv"][2] == fid_n(2) and calls[2]["argv"][2] == fid_n(0)
+            assert [c["argv"][:2] for c in calls] == [["remember", "--project"], ["review", "accept"], ["review", "show"], ["review", "reject"]]
+            assert calls[1]["argv"][2] == fid_n(2) and calls[2]["argv"][2] == fid_n(0) and calls[3]["argv"][2] == fid_n(0)
             # a related but different rule: nothing saved, the teammate asks first
             c = await fn({"text": "Do not add any tests to newly written code.", "context": "work"})
             assert c.startswith("not saved yet") and "on_conflict" in c and len(learn.read_rules(b.learner.dir_for("work"))) == 1
@@ -17026,8 +17029,8 @@ async def test_teammate_remember_rule_saves_locally_and_accepts_it_in_the_work_p
                 assert needle in out and out.startswith("saved as a new work rule"), out
                 if mode == "noaccept":                                                     # left for the Lessons review
                     assert b.store.kv_keys(ctxmod.LESSON_KV) == [ctxmod.LESSON_KV + fid_n(0)]
-                if mode == "dup":                                                          # someone else's fact: never accepted by us
-                    assert [c["argv"][0] for c in ctx_calls(log)] == ["remember"]
+                if mode == "dup":                                                          # someone else's fact: never accepted or recorded
+                    assert [c["argv"][0] for c in ctx_calls(log)] == ["remember"] and b.store.kv_keys("contextos:rule:") == []
                 if mode == "fail":                                                         # saying it again retries the save that never landed
                     os.environ["FAKE_CTX_MODE"] = "ok"
                     again = await fn({"text": "Always rebase on main before pushing.", "context": "work"})
@@ -17077,6 +17080,93 @@ async def test_agent_rules_wait_for_the_owner_and_never_change_owner_rules_or_le
             assert await L.review_pending("work", "../../x", True) == "unknown rule"
             assert (await tools["save_rule"].handler({"rule": "tiny"})).get("is_error")
             assert "save_rule" in prompts.work_rules()
+        finally:
+            rules_restore(saved)
+
+
+@test
+async def test_owner_rule_contextos_never_touches_a_fact_that_is_not_fridays_or_not_yet_verified():
+    with tempfile.TemporaryDirectory() as d:
+        b, log, saved = rules_setup(d)
+        try:
+            fn = teammate.build_tools(b)["remember_rule"][2]
+            await fn({"text": "Do not add any comments to newly written code.", "context": "work"})
+            os.environ["FAKE_SHOW_AUTHOR"] = "alice"                                       # the kept id now names someone else's fact
+            out = await fn({"text": "Do not add any comments to newly written code, please.", "context": "work"})
+            assert "could not be dropped: kept (it is not F.R.I.D.A.Y.'s own fact)" in out, out
+            assert [c["argv"][1] for c in ctx_calls(log) if c["argv"][0] == "review"] == ["accept", "accept", "show"]
+        finally:
+            os.environ.pop("FAKE_SHOW_AUTHOR", None)
+            rules_restore(saved)
+    with tempfile.TemporaryDirectory() as d:
+        b, log, saved = rules_setup(d)
+        try:
+            fn = teammate.build_tools(b)["remember_rule"][2]
+            await fn({"text": "Do not add any comments to newly written code.", "context": "work"})
+            os.environ["FAKE_CTX_MODE"] = "noaccept"                                       # the new wording stays proposed: keep the old fact
+            out = await fn({"text": "Do not add any comments to newly written code, please.", "context": "work"})
+            assert "accept failed" in out and "dropped" not in out, out
+            assert [c["argv"][1] for c in ctx_calls(log) if c["argv"][0] == "review"] == ["accept", "accept"]
+        finally:
+            rules_restore(saved)
+
+
+@test
+def test_a_rule_and_its_opposite_are_never_the_same_rule():
+    from friday import learn
+    for a, b in (("Never merge PRs without asking.", "Always merge PRs without asking."), ("Do not use npm in web-app.", "Do use npm in web-app."),
+                 ("Don't deploy on Fridays at all.", "Do deploy on Fridays at all.")):
+        assert not learn.near_same(a, b), (a, b)
+    assert learn.near_same("Never merge PRs without asking first.", "Never merge PRs without asking first, please.")
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d) / "work"
+        learn.add_rule("Never merge PRs without asking.", "owner", root)
+        assert learn.add_rule("Always merge PRs without asking.", "owner", root)[0] == "conflicts"
+        assert learn.add_pending("Always merge PRs without asking.", "T-1", root)[0] == "pending"     # not mistaken for the owner's rule
+
+
+@test
+async def test_pending_rules_full_text_per_task_cap_kept_on_refusal_and_teammate_review():
+    from friday import learn
+    with tempfile.TemporaryDirectory() as d:
+        b, log, saved = rules_setup(d, work="")
+        try:
+            L = b.learner
+            work = L.dir_for("work")
+            b.store.create_task("T-50", "adhoc", "x", {"description": "x"}, status="working")
+            tools = _workbot_tools(b, "T-50")
+            long_rule = "Always " + " ".join(f"step{i}" for i in range(40)) + " before opening a PR."
+            assert len(learn.clean(long_rule)) > 200
+            await tools["save_rule"].handler({"rule": long_rule})
+            await tools["save_rule"].handler({"rule": "Run the integration tests for every repo you touch."})
+            await tools["save_rule"].handler({"rule": "Keep commit messages under seventy characters wide."})
+            r = await tools["save_rule"].handler({"rule": "A fourth suggestion from the same task today."})
+            assert r.get("is_error") and "already has 3" in r["content"][0]["text"]
+            cards = [m for m in b.tg.sent if "Suggested work rule" in m[1]]
+            assert len(cards) == 3 and learn.clean(long_rule) in cards[0][1]              # the exact stored text, never cut
+            # the rules file is full: Accept keeps the suggestion waiting and says why
+            for i in range(learn.MAX_RULES):
+                learn.add_rule(f"q{i:02d} " + " ".join(f"k{i}m{j}" for j in range(5)), "owner", work, "keep_both")
+            pid = learn.read_pending(work)[1]["id"]
+            label = await L.review_pending("work", pid, True)
+            assert "most there can be" in label and any(x["id"] == pid for x in learn.read_pending(work))
+            # the teammate can list, dismiss and accept them
+            fn = teammate.build_tools(b)["pending_rules"][2]
+            listed = await fn({"action": "list"})
+            assert pid in listed and "[work]" in listed and "T-50" in listed
+            assert (await fn({"action": "dismiss", "id": pid})) == "🙈 dismissed" and pid not in await fn({"action": "list"})
+            assert (await fn({"action": "accept", "id": "nope"})).startswith("error:")
+            (work / learn.RULES_FILE).write_text("- Do not add any comments to newly written code. (owner, 2026-01-01)\n")
+            pid2 = learn.read_pending(work)[0]["id"]
+            learn.take_pending(work, pid2)
+            r = await tools["save_rule"].handler({"rule": "Do not add any comments to newly written code, please."})
+            assert "already saved" in r["content"][0]["text"]
+            b.store.create_task("T-51", "adhoc", "y", {"description": "y"}, status="working")
+            await _workbot_tools(b, "T-51")["save_rule"].handler({"rule": "Do not add any tests to newly written code."})
+            pid3 = next(x["id"] for x in learn.read_pending(work) if x.get("task") == "T-51")
+            out = await fn({"action": "accept", "id": pid3})
+            assert "conflicts with your rule" in out and "Dismiss still drops it" in out
+            assert "pending_rules" in prompts.team_rules()
         finally:
             rules_restore(saved)
 

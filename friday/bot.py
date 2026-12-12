@@ -700,13 +700,15 @@ class Bot:
                                                 owner_said=False)
             out, ctx = r["outcome"], r["context"]
             if out == "pending":
-                await bot.say(sess.tid, f"📌 Suggested {ctx} rule from this task: {short(learn.clean(str(args.get('rule') or '')), 200)}\n"
+                await bot.say(sess.tid, f"📌 Suggested {ctx} rule from this task: {r['text']}\n"
                                         "It applies to new tasks only once you accept it.",
                               buttons=[[("✅ Accept rule", f"rule:{ctx}:{r['id']}:accept"), ("🙈 Dismiss", f"rule:{ctx}:{r['id']}:dismiss")]])
             ok = out in ("pending", "unchanged")
             text = ({"pending": f"sent to {OWNER} to accept; it applies to new tasks once they do",
                      "unchanged": "already saved or already waiting for them"}[out] if ok
-                    else "not saved: " + {"short": "the rule is too short", "full": "too many suggested rules are waiting"}.get(out, out))
+                    else "not saved: " + {"short": "the rule is too short", "full": "too many suggested rules are waiting",
+                                          "task_full": f"this task already has {learn.MAX_PENDING_PER_TASK} rules waiting for {OWNER}; "
+                                                       "suggest no more"}.get(out, out))
             return {"content": [{"type": "text", "text": text}], **({} if ok else {"is_error": True})}
 
         return create_sdk_mcp_server(
@@ -1963,6 +1965,7 @@ class Bot:
         """The owner rules and lessons of this task's knowledge context (work or personal, never the other one), taken once at task start
         and kept (kv `notes:<id>`), so a lesson another task writes later cannot change the bytes of this task's prompt prefix. "" when
         learning is off."""
+        # a separate key with learning off: a block frozen with lessons must not be reused when lessons are switched off, nor the reverse
         key = f"notes:{task['id']}" if self.learner.enabled() else f"rules:{task['id']}"
         got = self.store.kv_get(key)
         if got is None:

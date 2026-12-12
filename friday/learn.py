@@ -33,6 +33,7 @@ RULES_FILE = "_owner_rules.md"   # no scope slug can start with "_", so a repo n
 PENDING_FILE = "_pending_rules.json"
 MAX_RULES = 30
 MAX_PENDING = 50
+MAX_PENDING_PER_TASK = 3
 MIN_RULE_CHARS = 8
 NOTE_CHARS = 240
 SOURCE_CHARS = 20
@@ -203,10 +204,22 @@ def _same(a: str, b: str) -> bool:
     return _norm(a) == _norm(b)
 
 
+NEGATIONS = frozenset({"never", "always", "not", "no", "dont", "doesnt", "didnt", "cannot", "cant", "wont", "shouldnt", "mustnt", "isnt",
+                       "arent", "without", "avoid", "stop", "none", "nothing", "only"})
+
+
+def polarity(s: str) -> frozenset[str]:
+    """The negation and absolute words in a rule ("never", "not", "don't", "always", ...)."""
+    return frozenset(w.replace("'", "").replace("’", "") for w in re.findall(r"[a-z'’]+", s.lower())) & NEGATIONS
+
+
 def near_same(a: str, b: str) -> bool:
-    """Only near-identical text: normalized equality, or a two-way word overlap (Jaccard) of at least 0.85."""
+    """Only near-identical text: normalized equality, or a two-way word overlap (Jaccard) of at least 0.85 with the same negation words
+    (a rule and its opposite are never the same rule)."""
     if _same(a, b):
         return True
+    if polarity(a) != polarity(b):
+        return False
     wa, wb = _words(a), _words(b)
     return bool(wa and wb) and len(wa & wb) / len(wa | wb) >= 0.85
 
@@ -275,25 +288,28 @@ def read_pending(root: Path) -> list[dict]:
     return [x for x in got if isinstance(x, dict) and isinstance(x.get("id"), str) and isinstance(x.get("text"), str)] if isinstance(got, list) else []
 
 
-def add_pending(text: str, tid: str, root: Path) -> tuple[str, str]:
-    """Queue an agent's rule for the owner. Returns (outcome, id): pending (new; id to accept or dismiss it), unchanged (the owner already has
-    that rule, or it is already waiting), short or full. Owner rules and lessons are never changed by it."""
+def add_pending(text: str, tid: str, root: Path) -> tuple[str, str, str]:
+    """Queue an agent's rule for the owner. Returns (outcome, id, stored text): pending (new; id to accept or dismiss it), unchanged (the
+    owner already has that rule, or it is already waiting), short, full, or task_full (this task already has MAX_PENDING_PER_TASK
+    waiting). Owner rules and lessons are never changed by it."""
     rule = clean(text)
     if len(rule) < MIN_RULE_CHARS:
-        return "short", ""
+        return "short", "", rule
     if any(near_same(rule, bare(r)) for r in read_rules(root)):
-        return "unchanged", ""
+        return "unchanged", "", rule
     items = read_pending(root)
     for x in items:
         if near_same(rule, x["text"]):
-            return "unchanged", x["id"]
+            return "unchanged", x["id"], x["text"]
+    if tid and sum(1 for x in items if x.get("task") == tid) >= MAX_PENDING_PER_TASK:
+        return "task_full", "", rule
     if len(items) >= MAX_PENDING:
-        return "full", ""
+        return "full", "", rule
     pid = audit.sha(f"{rule}|{tid}|{dt.datetime.now().isoformat()}")[:10]
     items.append({"id": pid, "text": rule, "task": tid, "date": dt.date.today().isoformat()})
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
     _write_atomic(root / PENDING_FILE, json.dumps(items, indent=1))
-    return "pending", pid
+    return "pending", pid, rule
 
 
 def take_pending(root: Path, pid: str) -> dict | None:
@@ -426,9 +442,9 @@ class Learner:
             return res
         rule = clean(text)
         if not owner_said:
-            outcome, pid = add_pending(text, tid or "", self.dir_for(c))
+            outcome, pid, stored = add_pending(text, tid or "", self.dir_for(c))
             audit.action("agent_rule_pending", tid, context=c, outcome=outcome, via=via, chars=len(rule), sha=audit.sha(rule))
-            return {**res, "outcome": outcome, "id": pid}
+            return {**res, "outcome": outcome, "id": pid, "text": stored}
         outcome, previous = add_rule(text, "owner", self.dir_for(c), on_conflict)
         audit.action("owner_rule_saved", tid, context=c, outcome=outcome, via=via, chars=len(rule), sha=audit.sha(rule))
         if tid and outcome in ("added", "updated"):
@@ -469,10 +485,22 @@ class Learner:
             audit.action("agent_rule_dismissed", item.get("task") or None, context=c)
             return "🙈 dismissed"
         r = await self.save_rule(item["text"], c, tid=item.get("task") or None, via="accepted from a task", owner_said=True)
-        if r["outcome"] == "conflicts":
-            return f"not saved yet: it conflicts with your rule \"{short_text(r['previous'])}\". Tell me in chat which to keep."
+        out = r["outcome"]
+        if out == "conflicts":
+            return (f"not saved yet: it conflicts with your rule \"{short_text(r['previous'])}\". Tell me in chat whether it replaces that "
+                    "rule or both stay; Dismiss still drops it.")
+        if out == "full":
+            return f"not saved: you already have {MAX_RULES} {c} rules, the most there can be. Remove one, then tap Accept again; it is still waiting."
+        if out not in ("added", "updated", "unchanged"):
+            return f"not saved ({out}); it is still waiting."
         take_pending(root, pid)
-        return {"added": f"📌 saved as a {c} rule", "updated": f"📌 updated a {c} rule", "unchanged": "already a rule"}.get(r["outcome"], r["outcome"])
+        if out == "updated":
+            return f"📌 updated a {c} rule (it replaced: \"{short_text(r['previous'])}\")"
+        return f"📌 saved as a {c} rule" if out == "added" else "already a rule"
+
+    def waiting_rules(self, ctx: str = "") -> list[dict]:
+        """Rules task agents suggested that wait for the owner, with their context, newest last."""
+        return [{**x, "context": c} for c in ([norm_context(ctx)] if norm_context(ctx) else list(CONTEXTS)) for x in read_pending(self.dir_for(c))]
 
     def repos_of(self, row: Any) -> list[str]:
         names = list(self.store.kv_json(f"approved_repos:{row['id']}", []) or [])

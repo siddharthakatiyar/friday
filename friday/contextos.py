@@ -366,14 +366,14 @@ async def _save_rule(bot: Any, text: str, ctx: str, proj: str, replaces: str) ->
         if d.get("existing") or d.get("author") not in (None, "friday") or status != "proposed":
             state = f"already known ({status or d.get('disposition') or 'existing'}); left as it is"
         else:
+            bot.store.kv_set(learn.rule_fact_kv(ctx, text), fid)          # a new fact of F.R.I.D.A.Y.'s own: the only kind ever acted on later
             try:
                 await _review_cli(["review", "accept", fid, "--scope", "all", "--json"])
                 state = "accepted"
             except ReviewError as e:
                 remember_id(bot, fid, "")
                 state = f"proposed (accept failed: {e}; accept it in Lessons review)"
-        bot.store.kv_set(learn.rule_fact_kv(ctx, text), fid)
-        if replaces:
+        if replaces and state == "accepted":
             state += _forget_note(await _forget_old(bot, ctx, replaces, fid))
         audit.action("owner_rule_contextos", None, context=ctx, project=proj, fact=fid[:8], state=state)
         log.info("contextos rule (%s) %s in %s: %s", ctx, fid[:8], proj, state)
@@ -397,6 +397,15 @@ async def _forget_old(bot: Any, ctx: str, old: str, new_fid: str) -> str:
     fid = valid_fact_id(bot.store.kv_get(key) or "")
     if not fid or fid == new_fid:
         return ""
+    try:
+        shown = json.loads(await _review_cli(["review", "show", fid, "--scope", "all", "--json"]))
+    except (ReviewError, ValueError) as e:
+        return f"failed (it could not be checked: {e if isinstance(e, ReviewError) else 'unreadable answer'})"
+    fact = shown.get("fact") if isinstance(shown, dict) and isinstance(shown.get("fact"), dict) else shown
+    payload = fact.get("payload") if isinstance(fact, dict) and isinstance(fact.get("payload"), dict) else {}
+    if not isinstance(fact, dict) or fact.get("author") != "friday" or payload.get("category", RULE_CATEGORY) != RULE_CATEGORY:
+        bot.store.kv_set(key, None)
+        return "kept (it is not F.R.I.D.A.Y.'s own fact)"
     try:
         await _review_cli(["review", "reject", fid, "--scope", "all", "--json"])
     except ReviewError as e:

@@ -122,14 +122,16 @@ the legacy files stay where they were.
 **Owner rules from the main chat.** When the owner states a rule, preference or correction about how work should be done ("no more comments on new
 code"), the teammate calls `remember_rule(text, context)` and confirms in one line ("Saved as a work rule."). Unsure which context: it asks. A one-off
 instruction for one task goes to that task instead. Duplicates: only near-identical text counts (equal after normalising case and punctuation, or
-a two-way word overlap of at least 0.85); it is reworded in place (`updated`) or left as is (`unchanged`). A related but different rule
+a two-way word overlap of at least 0.85, with the same negation words: "never …" and "always …", or "do not …" and "do …", are never the same
+rule); it is reworded in place (`updated`) or left as is (`unchanged`). A related but different rule
 (`Do not add comments…` vs `Do not add tests…`) is a `conflicts` answer: nothing is written and the teammate asks whether the new one replaces it
 or both stay (`on_conflict = replace | keep_both`). Lessons are never changed by a rule. Then, when the context names a ContextOS project:
 
 ```
 contextos remember --project <work_project> --level project --category owner-rule --proposed --author friday --json     (rule text on stdin)
 contextos review accept <id> --scope all --json        (only for a NEW fact: not existing, author friday, status proposed)
-contextos review reject <old id> --scope all --json    (a reworded or replaced rule: the old wording's fact, so ContextOS agrees with the notes)
+contextos review show <old id> --scope all --json      (a reworded or replaced rule, once the new fact is accepted: is the old one F.R.I.D.A.Y.'s?)
+contextos review reject <old id> --scope all --json    (only then: the old wording's fact, so ContextOS agrees with the notes)
 ```
 
 * Always **project** level in the context's own project, never group level: the owner's group also holds personal projects. No `--task-id`, so a
@@ -138,7 +140,9 @@ contextos review reject <old id> --scope all --json    (a reworded or replaced r
   **accepted at once**: that accept is what makes it verified, on the owner's word. The fact's category `owner-rule` marks it as the owner's.
   An answer that is an existing fact, someone else's, or not `proposed` is reported as "already known" and left alone.
   To do the same by hand: `contextos review list --status proposed --scope all --json`, then `contextos review accept <id> --scope all --json`.
-* The fact id is kept per rule (kv `contextos:rule:<context>:<hash>`). Saying an `unchanged` rule again retries ContextOS when the earlier save
+* The fact id is kept per rule (kv `contextos:rule:<context>:<hash>`), and only for a new fact F.R.I.D.A.Y. wrote itself: someone else's
+  fact is never recorded, accepted or rejected. The old wording's fact is rejected only when the new one was accepted (verified) and
+  `review show` says it is F.R.I.D.A.Y.'s own `owner-rule`; otherwise it is kept and the teammate says so. Saying an `unchanged` rule again retries ContextOS when the earlier save
   never landed. If the accept fails the rule stays proposed and appears in the Lessons review; if `remember` fails the local copy is kept and the
   teammate says so. The teammate waits at most 30 s for ContextOS (the call keeps running after that).
 * Audited: `owner_rule_saved` (context, outcome, via, length and sha256, never the text) and `owner_rule_contextos` (project, fact id prefix,
@@ -147,8 +151,10 @@ contextos review reject <old id> --scope all --json    (a reworded or replaced r
 **Rules a task agent suggests.** The task agent still writes its Claude feedback memory for a correction, and also calls the workbot tool
 `save_rule(rule)`. That rule only goes to the context's **pending** store (`_pending_rules.json`): it is never in a prompt, never changes an owner
 rule or a lesson, and never reaches ContextOS. The task's thread gets a "📌 Suggested work rule" message with **Accept rule** and **Dismiss**
-buttons. Accept saves it exactly as if the owner had said it in chat (owner rules, then ContextOS remember + accept); if it conflicts with an
-existing rule it stays pending and the owner is asked to settle it in chat. Dismiss drops it. Audited `agent_rule_pending` / `agent_rule_dismissed`.
+buttons; the message shows the exact stored text. At most 3 waiting rules per task: more are refused and post nothing. Accept saves it exactly
+as if the owner had said it in chat (owner rules, then ContextOS remember + accept); if it conflicts with an existing rule, or the rules file
+is full, it stays waiting and the answer says why (Dismiss still works). Dismiss drops it. The teammate's `pending_rules` tool lists them and
+accepts or dismisses one when the owner says so in chat. Audited `agent_rule_pending` / `agent_rule_dismissed`.
 
 **Lessons.** `learn.py` lessons go to their task's context notes. Proposed to ContextOS (`propose_lessons = true`): a work lesson needs the task's
 repo checkout (a work task without one is skipped, as before); it goes to the repo's own project, and when ContextOS doesn't know the repo as a
