@@ -477,12 +477,13 @@ class Bot:
     AGENT_ACTIONS: dict[str, tuple[str, str]] = {
         "ship": ("🚀 Ship", "ship"), "tested": ("🧪 Tested", "tested"), "followup": ("💬 Follow-up", "hint"), "reply": ("💬 Reply", "hint"),
         "done": ("✅ Done", "done"), "handoff": ("📣 Hand off for review", "handoff"), "checkjob": ("🔍 Check now", "jobcheck"),
-        "skip": ("⏭ Skip", "skip"), "resume": ("▶️ Resume", "resume"),
+        "skip": ("⏭ Skip", "skip"),
     }
 
     def agent_buttons(self, tid: str, status: str, actions: str) -> list[list[tuple[str, str]]] | None:
         """The buttons the agent chose for this report, in its order, two per row. Only ones that can work in this state: hand-off needs a PR,
-        Check now a job wait, Skip a deploy wait, Resume an error. None when nothing usable is left (the caller falls back to the defaults)."""
+        Check now a job wait, Skip a deploy wait; Ship only once there is something to ship
+        (review, pr_open, waiting: never mid job or deploy wait, where it would skip testing). None when nothing usable is left (the caller falls back to the defaults)."""
         ok: list[tuple[str, str]] = []
         seen: set[str] = set()
         for name in re.split(r"[,\s]+", (actions or "").lower()):
@@ -491,7 +492,7 @@ class Bot:
             if name not in self.AGENT_ACTIONS:
                 continue
             if (name == "handoff" and not self.store.pr_urls(tid)) or (name == "checkjob" and status != "job_wait") \
-                    or (name == "skip" and status != "deploy_wait") or (name == "resume" and status not in ("error", "interrupted")):
+                    or (name == "skip" and status != "deploy_wait") or (name == "ship" and status not in ("review", "pr_open", "waiting")):
                 continue
             label, act = self.AGENT_ACTIONS[name]
             if act in seen:
@@ -503,7 +504,7 @@ class Bot:
         return [ok[i:i + 2] for i in range(0, len(ok), 2)]
 
     def task_buttons(self, tid: str, status: str, actions: str | None = None) -> list[list[tuple[str, str]]] | None:
-        if actions and status not in ("error", "interrupted", "working", "shipping", "queued"):
+        if actions and status not in ("error", "interrupted", "working", "shipping", "queued", *CLOSED):   # a closed task gets no reopening buttons
             rows = self.agent_buttons(tid, status, actions)
             if rows:
                 return rows
@@ -2363,7 +2364,7 @@ class Bot:
             lead = REPORT_LEAD.get(status or "", "✅ Update")
             head = f"{lead} ({result.num_turns} steps{cost})"
         stopped = sess is not None and sess.stop_requested
-        actions = self.store.kv_get(f"actions:{tid}") if kind == "report" else None
+        actions = self.store.kv_get(f"actions:{tid}") if kind == "report" and status else None   # a side job's report (no status) leaves it
         if actions:
             self.store.kv_set(f"actions:{tid}", None)                   # one report only; later cards use the defaults
         btns = self.task_buttons(tid, status, actions) if status and tid != "chat" and not stopped else None

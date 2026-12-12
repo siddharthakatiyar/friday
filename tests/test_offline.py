@@ -15816,6 +15816,16 @@ async def test_the_agent_chooses_the_report_buttons():
         b.store.create_task("N-1", "adhoc", "no pr", status="review")
         assert [l for r in b.task_buttons("N-1", "review", "handoff,done") for l, _ in r] == ["✅ Done"]   # hand-off needs a PR
         assert b.task_buttons("T-25", "error", "ship") == b.task_buttons("T-25", "error")                # an error keeps Resume
+        for closed in ("done", "skipped", "discontinued"):                                                # a closed task is never reopened
+            assert b.task_buttons("T-25", closed, "ship,followup") == b.task_buttons("T-25", closed)
+        for wait in ("job_wait", "deploy_wait"):                                                           # Ship never skips testing
+            assert "🚀 Ship" not in [l for r in (b.task_buttons("T-25", wait, "ship,done") or []) for l, _ in r]
+        assert parse_trailer("x\nWORKBOT: state=review actions=ship, tested,  done pr=https://github.com/o/r/pull/1")[0]["actions"] == "ship,tested,done"
+        assert parse_trailer('x\nWORKBOT: state=review actions="ship, done"')[0]["actions"] in ("ship,done", "ship, done")
+        b.store.kv_set("actions:T-25", "ship")
+        await b.report(None, "T-25", result("s"), "side job", None, "report")                             # a side job's report leaves it
+        assert b.store.kv_get("actions:T-25") == "ship"
+        b.store.kv_set("actions:T-25", None)
         # no actions: the defaults for the state, as before
         await fin(b, botmod.Turn("T-25", "chat", "and now?", 0), b.store.get("T-25"), "pr_open", botmod.Outcome(result("s"), "Nothing else.\nWORKBOT: state=review", True))
         assert b.tg.sent[-1][2] == b.task_buttons("T-25", b.store.get("T-25")["status"]), b.tg.sent[-1]
