@@ -617,7 +617,7 @@ class WebUI:
     # ── ContextOS lessons: list the proposed ones, accept or reject one ──
     async def lessons(self, force: bool = False) -> dict:
         """GET /api/web/lessons. Never raises: ContextOS missing or failing is a `message` / `error` the UI shows quietly."""
-        why = contextos.review_unavailable()
+        why = contextos.review_unavailable(self.bot)
         if why:
             return {"available": False, "message": why, "error": "", "lessons": []}
         async with self._lessons_lock:
@@ -645,7 +645,7 @@ class WebUI:
         fid = contextos.valid_fact_id(data.get("id"))
         if not fid:
             return self._json(400, {"error": "bad lesson id"})
-        if (why := contextos.review_unavailable()):
+        if (why := contextos.review_unavailable(self.bot)):
             return self._json(503, {"error": why})
         what = f"contextos_lesson_{verdict}"
         async with self._lessons_lock:

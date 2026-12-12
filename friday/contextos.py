@@ -298,9 +298,17 @@ def remember_id(bot: Any, fid: str, tid: str) -> None:
         log.warning("contextos lesson %s: id not recorded: %s", tid, type(e).__name__)
 
 
-def review_unavailable() -> str:
-    """Why lesson review can't run, or "" when it can. It needs only the ContextOS command: lessons proposed before `propose_lessons` was
-    turned off can still be reviewed."""
+def review_unavailable(bot: Any = None) -> str:
+    """Why lesson review can't run, or "" when it can. The `[contextos]` hooks are off by default, so review runs only when
+    `propose_lessons` is on, or when lessons proposed before it was turned off are still recorded as waiting (their keys are dropped once
+    ContextOS no longer lists them). It also needs the ContextOS command."""
+    if not propose_enabled():
+        try:
+            pending = bool(bot is not None and bot.store.kv_keys(LESSON_KV))
+        except Exception:  # noqa: BLE001
+            pending = False
+        if not pending:
+            return "Lesson proposals are off ([contextos] propose_lessons = false in friday.toml), so there are no lessons to review."
     binary = config.CONTEXTOS.binary
     if not binary or shutil.which(binary) is None:
         return f"ContextOS isn't installed here (the {Path(binary).name or 'contextos'} command was not found), so there are no lessons to review."

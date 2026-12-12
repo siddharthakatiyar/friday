@@ -83,8 +83,9 @@ contextos review reject <id> --scope all --json                    (Reject: Cont
 * A lesson in a workspace-wide project starts with `[<repo>] `; the list strips that tag (and shows it as the repo) only when it is the task's
   repo or a checkout in the workspace.
 * API: `GET /api/web/lessons[?refresh=1]` → `{available, message, error, lessons: [{id, text, task, task_title, task_known, repo, author, created}]}`;
-  `POST /api/web/lesson {id, verdict: "accept" | "reject", confirm: true}` (the usual web guard: same origin, `X-Friday: 1`, JSON). Review needs
-  only the `contextos` binary, not `propose_lessons`: lessons proposed before the flag was turned off can still be reviewed. Without the binary
+  `POST /api/web/lesson {id, verdict: "accept" | "reject", confirm: true}` (the usual web guard: same origin, `X-Friday: 1`, JSON). Review runs
+  only when `propose_lessons` is on, or when lessons proposed before it was turned off are still recorded as waiting (so they can still be
+  reviewed); with the hooks off and nothing recorded it never runs ContextOS. It also needs the `contextos` binary. Otherwise
   the list says so (`available: false`) and runs nothing; an action is a 503. A timeout, a failing or unreadable answer is a quiet line in the
   list (`error`, redacted) and a short error on an action (504 / 502; 404 when the lesson is no longer waiting). After a timed-out accept or
   reject the list is read again: if the lesson is gone the action is reported as applied (audited `ok: true, confirmed: "after_timeout"`),

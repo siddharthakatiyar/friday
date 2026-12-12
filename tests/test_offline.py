@@ -16159,13 +16159,20 @@ async def test_web_ui_lesson_review_is_calm_when_contextos_is_missing_or_failing
 
 @test
 async def test_web_ui_lesson_review_works_with_proposals_turned_off():
-    """Review needs only the binary: lessons proposed before `propose_lessons` was turned off can still be accepted or rejected."""
+    """With `propose_lessons` off and nothing recorded, review stays off (the hooks are off by default and never touch ContextOS). Lessons
+    proposed before it was turned off (still recorded as waiting) can still be accepted or rejected."""
     with tempfile.TemporaryDirectory() as d:
         b, log, db, saved = review_setup(d, on=False)
         p = portal.Portal(b, port=0)
         await p.start()
         try:
             ok = {"origin": f"http://127.0.0.1:{p.port}"}
+            r = json.loads((await whttp(p.port, "GET", "/api/web/lessons", **ok))[2])
+            assert not r["available"] and "propose_lessons" in r["message"] and r["lessons"] == [], r
+            assert not log.exists() or "review" not in log.read_text(), "ContextOS must not run while the hooks are off"
+            code, _, _ = await whttp(p.port, "POST", "/api/web/lesson", body={"id": L1, "verdict": "accept", "confirm": True}, **ok)
+            assert code == 503
+            ctxmod.remember_id(b, L2, "T-25")                                   # proposed before the flag was turned off
             r = json.loads((await whttp(p.port, "GET", "/api/web/lessons", **ok))[2])
             assert r["available"] and [x["id"] for x in r["lessons"]] == [L2, L1], r
             code, _, body = await whttp(p.port, "POST", "/api/web/lesson", body={"id": L1, "verdict": "accept", "confirm": True}, **ok)
