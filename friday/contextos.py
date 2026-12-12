@@ -16,11 +16,13 @@ fact id (a UUID) before it reaches the command line."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import re
 import shutil
+import signal
 from pathlib import Path
 from typing import Any
 
@@ -114,15 +116,19 @@ async def ensure_commit(cwd: str | None, sha: str, timeout: float = 120) -> None
     if it still can't be found, promote reports that."""
     if not cwd:
         return
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
+           "GIT_CEILING_DIRECTORIES": str(Path(cwd).parent)}               # never fetch a parent repo when the task dir isn't one
 
     async def git(*args: str) -> int:
-        proc = await asyncio.create_subprocess_exec("git", "-C", cwd, *args, stdin=asyncio.subprocess.DEVNULL,
-                                                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=env)
+        # its own session: no controlling terminal, so ssh can't prompt for a passphrase or host key; a timeout kills git and its helpers
+        proc = await asyncio.create_subprocess_exec("git", "-C", cwd, "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args,
+                                                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                                                    stderr=asyncio.subprocess.DEVNULL, env=env, start_new_session=True)
         try:
             return await asyncio.wait_for(proc.wait(), timeout=timeout)
         except asyncio.TimeoutError:
-            proc.kill()
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
             await proc.wait()
             return -1
     try:

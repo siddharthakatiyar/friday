@@ -9191,7 +9191,8 @@ async def test_contextos_promote_fetches_a_merge_commit_the_checkout_does_not_ha
     """A PR merged on GitHub isn't in the local checkout until it fetches: promote used to fail with "Cannot resolve <sha> to a commit"."""
     import subprocess
     with tempfile.TemporaryDirectory() as d:
-        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x"}
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x",
+               "GIT_CONFIG_GLOBAL": os.devnull}
 
         def git(*a, cwd):
             return subprocess.run(["git", *a], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
@@ -9203,8 +9204,18 @@ async def test_contextos_promote_fetches_a_merge_commit_the_checkout_does_not_ha
         git("commit", "-q", "--allow-empty", "-m", "merged on the server", cwd=origin)
         sha = git("rev-parse", "HEAD", cwd=origin)
         assert subprocess.run(["git", "-C", str(clone), "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode != 0
+        (clone / "wip.txt").write_text("uncommitted")                      # the owner's own checkout: never touched
+        before = (git("for-each-ref", "refs/heads", cwd=clone), git("rev-parse", "HEAD", cwd=clone), git("status", "--porcelain", cwd=clone))
         await ctxmod.ensure_commit(str(clone), sha)
         assert subprocess.run(["git", "-C", str(clone), "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode == 0
+        assert (git("for-each-ref", "refs/heads", cwd=clone), git("rev-parse", "HEAD", cwd=clone), git("status", "--porcelain", cwd=clone)) == before
+        git("commit", "-q", "--allow-empty", "-m", "another", cwd=origin)    # fetch-by-SHA refused: the plain fetch brings it
+        sha2 = git("rev-parse", "HEAD", cwd=origin)
+        git("config", "uploadpack.allowReachableSHA1InWant", "false", cwd=origin)
+        git("config", "uploadpack.allowAnySHA1InWant", "false", cwd=origin)
+        git("config", "uploadpack.allowTipSHA1InWant", "false", cwd=origin)
+        await ctxmod.ensure_commit(str(clone), sha2)
+        assert subprocess.run(["git", "-C", str(clone), "cat-file", "-e", f"{sha2}^{{commit}}"], capture_output=True).returncode == 0
         await ctxmod.ensure_commit(str(clone), sha)                           # already there: a no-op
         await ctxmod.ensure_commit(None, sha)                                 # no checkout: nothing to do
         await ctxmod.ensure_commit(str(Path(d) / "not-a-repo"), sha)          # never raises
