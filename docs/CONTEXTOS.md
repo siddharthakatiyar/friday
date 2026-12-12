@@ -1,6 +1,6 @@
 # Optional ContextOS hooks
 
-F.R.I.D.A.Y. can talk to [ContextOS](https://github.com/siddharthakatiyar/ContextOS) in two ways (PLATFORM_ROADMAP 3.4, steps 4 and 7). Both are **off by
+F.R.I.D.A.Y. can talk to [ContextOS](https://github.com/siddharthakatiyar/ContextOS) in a few ways (PLATFORM_ROADMAP 3.4, steps 4 and 7). Both are **off by
 default** and use the ContextOS **command line only** (no MCP, no database access, nothing written to `~/.contextos` by F.R.I.D.A.Y. itself). With no
 `[contextos]` section nothing here runs.
 
@@ -92,6 +92,55 @@ contextos review reject <id> --scope all --json                    (Reject: Cont
   otherwise the timeout is the error.
 * Audited: `contextos_lesson_accept` / `contextos_lesson_reject`, actor `owner`, `source` web-ui, the task, the fact id, the repo and `ok` (with
   the error when it failed); never the lesson text. The task gets a note event. The local notes in `state/notes` are not changed.
+* A waiting owner rule (category `owner-rule`, see below) is listed here too: one a task agent saved, or one whose automatic accept failed.
+
+## 2b. Work and personal knowledge, and owner rules (implemented)
+
+Knowledge is kept apart by **context**: `work` (the owner's job: the repos under the workspace, Jira tickets) and `personal` (their own life and
+laptop, later). Every task has a `context` (a `tasks` column, default `work`; every task is `work` today). Work knowledge never reaches a personal task
+and the reverse.
+
+```toml
+[contextos]
+work_project = "code"           # the ContextOS project that holds ALL the work repos (~/Documents/code); default "" = local notes only
+# personal_project = ""         # default "": personal rules and lessons stay in the local notes only
+```
+
+**Local notes.** `state/notes/work/` (`general.md`, `<repo>.md`, `_owner_rules.md`) and `state/notes/personal/` (`general.md`,
+`_owner_rules.md`). A new task's first prompt gets only its own context's rules and lessons, each fenced as data (`<owner_rules>`, `<lessons>`; a
+`<` or `>` inside a saved line is shown as `‹ ›` so it cannot close the fence). Owner rules are never dropped to make room (at most 80; a full file
+refuses a new rule and says so); lessons keep their 40-per-file cap.
+
+**Migration.** On startup the notes written before contexts existed (`state/notes/*.md`) move into `state/notes/work/`. A copy of each file goes to
+`state/notes/_legacy-backup/<time>/` first (checked byte for byte); a file that already exists in `work/` is merged line by line (lines it already has
+are not repeated, none are dropped). Idempotent: a later start finds nothing to move. If anything fails, the legacy files stay where they were.
+
+**Owner rules from the main chat.** When the owner states a rule, preference or correction about how work should be done ("no more comments on new
+code"), the teammate calls `remember_rule(text, context)` and confirms in one line ("Saved as a work rule."). Unsure which context: it asks. A one-off
+instruction for one task goes to that task instead. An equivalent rule (70% word overlap) is **updated**, not appended; an equivalent lesson in the
+context's `general.md` is replaced by the rule. Then, when the context names a ContextOS project:
+
+```
+contextos remember --project <work_project> --level project --category owner-rule --proposed --author friday --json     (rule text on stdin)
+contextos review accept <id> --scope all --json
+```
+
+* Always **project** level in the context's own project, never group level: the owner's group also holds personal projects.
+* The `remember` CLI can only propose (`--proposed` is required and there is no provenance option), so the owner's own rule is proposed and then
+  **accepted at once**: that accept is what makes it verified, on the owner's word. The fact's category `owner-rule` marks it as the owner's.
+  To do the same by hand: `contextos review list --status proposed --scope all --json`, then `contextos review accept <id> --scope all --json`.
+* If the accept fails the rule stays proposed and appears in the Lessons review; if `remember` fails the local copy is kept and the teammate says so.
+  The teammate waits at most 30 s for ContextOS (the call keeps running after that).
+* Audited: `owner_rule_saved` (context, outcome added/updated/unchanged, via, length and sha256, never the text) and `owner_rule_contextos` (project,
+  fact id prefix, state accepted/proposed/failed).
+
+**Corrections inside a task.** The task agent still writes its Claude feedback memory, and also calls the workbot tool `save_rule(rule)`, which saves
+the rule in the task's context notes (so every new task sees it) and **proposes** it to that context's project (no accept: an agent chose it, so it
+waits for the Lessons review).
+
+**Lessons.** `learn.py` lessons go to their task's context notes. Proposed to ContextOS (`propose_lessons = true`): a work lesson goes to the repo's own
+project, else to `work_project` (when set) or the workspace path, tagged `[<repo>]`; a personal lesson goes only to `personal_project`, and nowhere
+when that is unset. They stay proposed for review as before.
 
 ## 3. Daily chat archive (implemented)
 

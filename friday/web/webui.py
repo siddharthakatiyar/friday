@@ -67,7 +67,7 @@ from friday import audit
 from friday import claudetrace as trace
 from friday import config, harden
 from friday import contextos
-from friday import jira
+from friday import jira, learn
 from friday import voice
 from friday.config import short
 from friday.db import CLOSED, LINK_RELEASED, ticket_key_of
@@ -178,7 +178,7 @@ def light_task(bot: Any, row: Any, needs: set[str], stuck: set[str] | None = Non
         except OSError:
             rev = 0
     return {"id": tid, "title": row["title"] or d.get("summary") or "", "status": row["status"], "source": row["source"],
-            "ticket": ticket_key_of(row), "running": sess is not None, "conflict": tid in (stuck or ()), "needs": tid in needs or (row["status"] == "triaged" and bool(d.get("question")) and not d.get("ready")),
+            "context": learn.context_of(row), "ticket": ticket_key_of(row), "running": sess is not None, "conflict": tid in (stuck or ()), "needs": tid in needs or (row["status"] == "triaged" and bool(d.get("question")) and not d.get("ready")),
             "ready": bool(d.get("ready")) if row["status"] == "triaged" else None,
             "percent": prog.get("percent") if isinstance(prog.get("percent"), int) else None, "repo": row["repo"] or "", "branch": row["branch"] or "",
             "updated": row["updated_at"] or "", "prs": len(st.pr_urls(tid)), "rev": rev,
@@ -246,7 +246,7 @@ def task_detail(bot: Any, row: Any) -> dict:
     ev = st.db.execute("SELECT ts, kind, text FROM events WHERE task_id = ? ORDER BY id DESC LIMIT 200", (tid,)).fetchall()[::-1]
     msgs = [{**m, "t": _epoch(m["ts"]), "text": trace.redact(m["text"])} for m in st.chat_for_task(tid)]
     return {"id": tid, "title": row["title"] or "", "status": row["status"], "running": view["running"], "source": row["source"],
-            "ticket": ticket_key_of(row), "repo": row["repo"] or "", "branch": row["branch"] or "", "pr": pr_header(row, urls), "prs": urls,
+            "context": learn.context_of(row), "ticket": ticket_key_of(row), "repo": row["repo"] or "", "branch": row["branch"] or "", "pr": pr_header(row, urls), "prs": urls,
             "percent": view["percent"], "note": view["note"], "why_waiting": view["why_waiting"], "spent": view["spent"], "cost": view["cost"],
             "summary": trace.redact(view["summary"]), "steps": view["steps"], "handed_off": view["handed_off"],
             "actions": actions_for(row, view["running"], bool(urls), view["handed_off"]), "events": clean_events(ev), "messages": msgs,

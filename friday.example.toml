@@ -105,9 +105,13 @@ api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x
 
 # Optional: after a task's PR merges, run `contextos task promote <task> --merge-commit <sha> --yes` (docs/CONTEXTOS.md). Off by default; best effort.
 # `propose_lessons` also proposes each recorded lesson via `contextos remember --proposed` (text on stdin, needs the task's repo).
+# `work_project` names the ContextOS project for work rules and lessons (rules you state in chat are saved there at project level and accepted);
+# `personal_project` the same for personal ones. Unset = that context's rules stay in the local notes only (state/notes/<context>/).
 # [contextos]
 # promote_on_merge = true
 # propose_lessons = true
+# work_project = "code"
+# personal_project = ""
 # binary = "contextos"
 # timeout_seconds = 120
 

@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     started_at TEXT,
     done_at TEXT,
     provider TEXT,
-    model TEXT
+    model TEXT,
+    context TEXT NOT NULL DEFAULT 'work'
 );
 CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
 CREATE TABLE IF NOT EXISTS sessions (
@@ -137,10 +138,11 @@ CHAT_TEXT_MAX = 20000
 # history instead of replaying (friday/web/webui.py).
 CHAT_CHANGES_KEEP = 5000
 
+CONTEXTS = ("work", "personal")         # which knowledge a task sees and writes (friday/learn.py); every task is work today
 _FIELDS = {
     "source", "title", "details_json", "status", "priority", "session_id", "repo", "branch",
     "worktree", "pr_url", "pr_state_json", "summary", "cost_usd", "started_at", "done_at",
-    "provider", "model",
+    "provider", "model", "context",
 }
 # Migration default when an older DB has no model column. The bot passes config.MODEL explicitly;
 # this matches that constant so a Store opened elsewhere (the deploy guard) stamps the same value.
@@ -199,6 +201,8 @@ class Store:
         if "model" not in cols:
             self.db.execute("ALTER TABLE tasks ADD COLUMN model TEXT")
             added = True
+        if "context" not in cols:
+            self.db.execute("ALTER TABLE tasks ADD COLUMN context TEXT NOT NULL DEFAULT 'work'")
         if added:
             # Only tasks that already started. A triaged ticket keeps NULL until its first turn.
             self.db.execute(
@@ -314,6 +318,8 @@ class Store:
             raise KeyError(f"unknown task fields: {bad}")
         if "status" in fields:
             assert fields["status"] in STATUSES, fields["status"]
+        if "context" in fields:
+            assert fields["context"] in CONTEXTS, fields["context"]
         if "details_json" in fields and not isinstance(fields["details_json"], str):
             fields["details_json"] = json.dumps(fields["details_json"])
         row = self.get(id)

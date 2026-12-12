@@ -60,10 +60,11 @@ _FYI = re.compile(
 )
 UNANSWERED = "😕 I read that but didn't come up with an answer. Please send it again or rephrase it."
 SNAPSHOT_MAX = 7000
+RULE_WAIT = 30                       # seconds remember_rule waits for ContextOS before answering (it keeps going in the background)
 TEAM_TOOLS = (
     "list_tasks", "task_detail", "start_task", "create_task", "message_task", "answer_question", "decide_card",
     "ship", "mark_tested", "mark_done", "skip", "stop", "pause", "resume", "set_overnight", "triage_now", "digest",
-    "attach", "release_lock", "focus", "resume_task", "fix_pr", "send_anyway", "handoff_task",
+    "attach", "release_lock", "focus", "resume_task", "fix_pr", "send_anyway", "handoff_task", "remember_rule",
 )
 
 # ───────────────────────────── guard: what the teammate may run ─────────────────────────────
@@ -618,6 +619,22 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         r = await bot.start_fix(tid)
         return "queued a fix for the PR feedback." if r == "queued" else f"error: {r}"
 
+    async def remember_rule(a: dict) -> str:
+        from friday import learn
+        ctx = learn.norm_context(a.get("context"))
+        if not ctx:
+            return "error: context must be work or personal. If it is unclear which, ask him in one short question."
+        r = await bot.learner.save_rule(str(a.get("text") or ""), ctx, via="chat", owner_said=True, wait=RULE_WAIT)
+        out = r["outcome"]
+        if out == "short":
+            return "error: that rule is too short to save; ask him to say it in a few more words."
+        if out == "full":
+            return f"error: the {ctx} rules file is full ({learn.MAX_RULES} rules); nothing was saved. Tell him to tidy it."
+        line = {"added": f"saved as a new {ctx} rule", "updated": f"updated an existing {ctx} rule (it said: {r['previous']})",
+                "unchanged": f"already saved as a {ctx} rule; nothing changed"}[out]
+        cos = r["contextos"]
+        return line + (f". ContextOS: {cos}." if cos and cos != "local only" else ". Kept in the local notes only (no ContextOS project for this context).")
+
     idp = {"id": {**S, "description": f"task id, e.g. T-3 or {config.example_ticket()}"}}
     return {
         "list_tasks": ("List the open tasks (id, status, title, repo@branch, PR and CI state, last summary line). "
@@ -673,6 +690,11 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "send_anyway": ("He said 'send it anyway': override the hold on a task whose session is open in a terminal and run the "
                         "held message now (may fork the session).", _obj(idp, ("id",)), send_anyway),
         "fix_pr": ("Queue a fix for the CI failure / review feedback on a task's open PR.", _obj(idp, ("id",)), fix_pr),
+        "remember_rule": ("Save a durable rule, preference or correction he stated about how work should be done (e.g. 'no more comments on "
+                          "new code'), so every new task of that context follows it. text = the rule as one self-contained imperative line "
+                          "in his words. context = work (his job: the repos, tickets, PRs) or personal (his own life and laptop). Saves to "
+                          "that context's notes and its ContextOS project; an equivalent saved rule is updated, not duplicated.",
+                          _obj({"text": S, "context": {"type": "string", "enum": ["work", "personal"]}}, ("text", "context")), remember_rule),
     }
 
 
