@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import shutil
 from pathlib import Path
@@ -107,6 +108,32 @@ async def _tell_once(bot: Any, tid: str, why: str) -> None:
                        "you can run `contextos task promote` yourself.", kind="status")
 
 
+async def ensure_commit(cwd: str | None, sha: str, timeout: float = 120) -> None:
+    """Make sure the merge commit is in the local checkout ContextOS resolves it in. A PR merged on GitHub isn't there until the checkout
+    fetches, so promote failed with "Cannot resolve <sha> to a commit". Fetch it by SHA from origin (no shell, never prompts); best effort:
+    if it still can't be found, promote reports that."""
+    if not cwd:
+        return
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+
+    async def git(*args: str) -> int:
+        proc = await asyncio.create_subprocess_exec("git", "-C", cwd, *args, stdin=asyncio.subprocess.DEVNULL,
+                                                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=env)
+        try:
+            return await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return -1
+    try:
+        if await git("cat-file", "-e", f"{sha}^{{commit}}") == 0:
+            return
+        if await git("fetch", "--quiet", "--no-tags", "origin", sha) != 0:
+            await git("fetch", "--quiet", "--no-tags", "origin")            # older servers refuse fetch-by-SHA: fetch the branches instead
+    except FileNotFoundError:
+        log.warning("contextos promote: git not found; can't fetch %s", sha[:10])
+
+
 async def _promote(bot: Any, tid: str, urls: list[str]) -> None:
     cfg = config.CONTEXTOS
     store = bot.store
@@ -125,6 +152,7 @@ async def _promote(bot: Any, tid: str, urls: list[str]) -> None:
     task = store.get(tid)
     repo = str(task["repo"] or "") if task is not None else ""
     cwd = repo_dir(bot, repo) or None
+    await ensure_commit(cwd, sha)
     promoted = dropped = 0
     for cid in context_task_ids(bot, tid):
         try:
