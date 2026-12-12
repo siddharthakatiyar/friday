@@ -624,8 +624,12 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         ctx = learn.norm_context(a.get("context"))
         if not ctx:
             return "error: context must be work or personal. If it is unclear which, ask him in one short question."
-        r = await bot.learner.save_rule(str(a.get("text") or ""), ctx, via="chat", owner_said=True, wait=RULE_WAIT)
+        r = await bot.learner.save_rule(str(a.get("text") or ""), ctx, via="chat", owner_said=True, wait=RULE_WAIT,
+                                        on_conflict=str(a.get("on_conflict") or ""))
         out = r["outcome"]
+        if out == "conflicts":
+            return (f"not saved yet: it may conflict with his existing {ctx} rule \"{r['previous']}\". Ask him in one short question whether "
+                    "the new rule replaces it or both should stay, then call again with on_conflict=replace or on_conflict=keep_both.")
         if out == "short":
             return "error: that rule is too short to save; ask him to say it in a few more words."
         if out == "full":
@@ -693,8 +697,10 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "remember_rule": ("Save a durable rule, preference or correction he stated about how work should be done (e.g. 'no more comments on "
                           "new code'), so every new task of that context follows it. text = the rule as one self-contained imperative line "
                           "in his words. context = work (his job: the repos, tickets, PRs) or personal (his own life and laptop). Saves to "
-                          "that context's notes and its ContextOS project; an equivalent saved rule is updated, not duplicated.",
-                          _obj({"text": S, "context": {"type": "string", "enum": ["work", "personal"]}}, ("text", "context")), remember_rule),
+                          "that context's notes and its ContextOS project; a near-identical saved rule is reworded, not duplicated. If it "
+                          "answers that it conflicts with an existing rule, ask him, then call again with on_conflict = replace or keep_both.",
+                          _obj({"text": S, "context": {"type": "string", "enum": ["work", "personal"]},
+                                "on_conflict": {"type": "string", "enum": ["replace", "keep_both"]}}, ("text", "context")), remember_rule),
     }
 
 

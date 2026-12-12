@@ -318,8 +318,8 @@ class Store:
             raise KeyError(f"unknown task fields: {bad}")
         if "status" in fields:
             assert fields["status"] in STATUSES, fields["status"]
-        if "context" in fields:
-            assert fields["context"] in CONTEXTS, fields["context"]
+        if "context" in fields and fields["context"] not in CONTEXTS:
+            raise ValueError(f"unknown task context: {fields['context']!r}")
         if "details_json" in fields and not isinstance(fields["details_json"], str):
             fields["details_json"] = json.dumps(fields["details_json"])
         row = self.get(id)
@@ -377,7 +377,8 @@ class Store:
         if status == "done":
             extra["done_at"] = now_str()
         if status in CLOSED:
-            self.kv_set(f"notes:{id}", None)   # the task's frozen lessons block (bot.task_notes) is no longer needed
+            self.kv_set(f"notes:{id}", None)
+            self.kv_set(f"rules:{id}", None)   # the task's frozen lessons block (bot.task_notes) is no longer needed
             self.kv_set(f"orchid:extra:{id}", None)   # owner text stashed for a hand-off that will not happen now
         self.update(id, status=status, **extra)
 

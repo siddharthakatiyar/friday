@@ -12,8 +12,9 @@ Second hook (`[contextos] propose_lessons`): when `learn.py` records a lesson fo
 Owner rules (`[contextos] work_project` / `personal_project`): a rule the owner states in chat is saved in the local notes of its context
 (friday/learn.py) and, when that context names a ContextOS project, remembered there at PROJECT level (never group level, which would
 reach the other context's projects): `contextos remember --project <p> --level project --category owner-rule --proposed ...`, then, because
-these are the owner's own words, `contextos review accept <id> --scope all --json`. The CLI can only propose, so the accept is the step that
-makes it verified. A rule a task agent saved stays proposed for the Lessons review. Lessons follow their task's context the same way:
+these are the owner's own words, `contextos review accept <id> --scope all --json` (only for a new fact F.R.I.D.A.Y. just proposed). The CLI
+can only propose, so the accept is the step that makes it verified. A reworded rule rejects its old wording's fact. A rule a task agent
+suggested never reaches ContextOS until the owner accepts it. Lessons follow their task's context the same way:
 work lessons go to the repo's project or else `work_project` (or the workspace), personal lessons only to `personal_project`.
 
 Lesson review (web UI): the owner lists the lessons F.R.I.D.A.Y. proposed that are still waiting (`contextos review list --status proposed
@@ -328,27 +329,28 @@ async def _propose(bot: Any, tid: str, repo: str, text: str, cands: list[str] | 
 RULE_CATEGORY = "owner-rule"
 
 
-def rule_args(project: str, tid: str | None) -> list[str]:
-    """`remember` for an owner rule: always PROJECT level in the context's own project (the text goes on stdin)."""
-    return (["remember", "--project", project, "--level", "project", "--category", RULE_CATEGORY, "--proposed", "--author", "friday"]
-            + (["--task-id", tid] if tid else []) + ["--json"])
+def rule_args(project: str) -> list[str]:
+    """`remember` for an owner rule: always PROJECT level in the context's own project, no task id (so no task's promote can touch it);
+    the text goes on stdin."""
+    return ["remember", "--project", project, "--level", "project", "--category", RULE_CATEGORY, "--proposed", "--author", "friday", "--json"]
 
 
-def save_rule(bot: Any, text: str, ctx: str, *, tid: str | None = None, accept: bool = True):
+def save_rule(bot: Any, text: str, ctx: str, *, replaces: str = ""):
     """The ContextOS half of saving an owner rule, as a coroutine to run (it returns a one-line outcome and never raises), or None when
-    this context has no ContextOS project configured (the rule then stays in the local notes only)."""
+    this context has no ContextOS project configured (the rule then stays in the local notes only). `replaces` = the rule's previous
+    wording: its fact is rejected once the new one is in, so ContextOS and the local notes agree."""
     proj = context_project(ctx)
     if not proj or not (text or "").strip():
         return None
-    return _save_rule(bot, text, ctx, proj, tid, accept)
+    return _save_rule(bot, text, ctx, proj, replaces)
 
 
-async def _save_rule(bot: Any, text: str, ctx: str, proj: str, tid: str | None, accept: bool) -> str:
-    from friday import audit
+async def _save_rule(bot: Any, text: str, ctx: str, proj: str, replaces: str) -> str:
+    from friday import audit, learn
     cfg = config.CONTEXTOS
     try:
         try:
-            rc, out, err = await run_cli(cfg.binary, rule_args(proj, tid), cwd=None, timeout=cfg.timeout_seconds, stdin=cap_text(text))
+            rc, out, err = await run_cli(cfg.binary, rule_args(proj), cwd=None, timeout=cfg.timeout_seconds, stdin=cap_text(text))
         except FileNotFoundError:
             raise RuntimeError(f"{cfg.binary!r} was not found") from None
         except asyncio.TimeoutError:
@@ -360,19 +362,20 @@ async def _save_rule(bot: Any, text: str, ctx: str, proj: str, tid: str | None, 
         if d is None or not valid_fact_id(d.get("id")):
             raise RuntimeError("its output was not a remember result")
         fid = valid_fact_id(d["id"])
-        state = "proposed"
-        if d.get("status") == "verified":
-            state = "already verified"
-        elif accept:
+        status = str(d.get("status") or "")
+        if d.get("existing") or d.get("author") not in (None, "friday") or status != "proposed":
+            state = f"already known ({status or d.get('disposition') or 'existing'}); left as it is"
+        else:
             try:
                 await _review_cli(["review", "accept", fid, "--scope", "all", "--json"])
                 state = "accepted"
             except ReviewError as e:
-                remember_id(bot, fid, tid or "")
+                remember_id(bot, fid, "")
                 state = f"proposed (accept failed: {e}; accept it in Lessons review)"
-        else:
-            remember_id(bot, fid, tid or "")
-        audit.action("owner_rule_contextos", tid, context=ctx, project=proj, fact=fid[:8], state=state)
+        bot.store.kv_set(learn.rule_fact_kv(ctx, text), fid)
+        if replaces:
+            state += _forget_note(await _forget_old(bot, ctx, replaces, fid))
+        audit.action("owner_rule_contextos", None, context=ctx, project=proj, fact=fid[:8], state=state)
         log.info("contextos rule (%s) %s in %s: %s", ctx, fid[:8], proj, state)
         return f"{state} in ContextOS project {proj}"
     except asyncio.CancelledError:
@@ -381,12 +384,29 @@ async def _save_rule(bot: Any, text: str, ctx: str, proj: str, tid: str | None, 
         why = str(e) if isinstance(e, RuntimeError) else type(e).__name__
         log.warning("contextos rule (%s) failed: %s", ctx, why)
         try:
-            audit.action("owner_rule_contextos", tid, context=ctx, project=proj, state="failed", why=short(why, 120))
-            if tid:
-                bot.store.add_event(tid, "note", f"contextos rule not saved: {short(why, 120)}")
+            audit.action("owner_rule_contextos", None, context=ctx, project=proj, state="failed", why=short(why, 120))
         except Exception as e2:  # noqa: BLE001
             log.warning("contextos rule: bookkeeping failed: %s", type(e2).__name__)
         return f"not saved to ContextOS ({short(why, 120)}); the local copy is kept"
+
+
+async def _forget_old(bot: Any, ctx: str, old: str, new_fid: str) -> str:
+    """Reject the previous wording's fact (its id was kept when it was saved). "" when there was none to drop."""
+    from friday import learn
+    key = learn.rule_fact_kv(ctx, old)
+    fid = valid_fact_id(bot.store.kv_get(key) or "")
+    if not fid or fid == new_fid:
+        return ""
+    try:
+        await _review_cli(["review", "reject", fid, "--scope", "all", "--json"])
+    except ReviewError as e:
+        return f"failed ({e})"
+    bot.store.kv_set(key, None)
+    return "dropped"
+
+
+def _forget_note(r: str) -> str:
+    return "" if not r else "; the old wording's fact was dropped" if r == "dropped" else f"; the old wording's fact could not be dropped: {r}"
 
 
 # ───────────────────────── lesson review: list / accept / reject (the web UI) ─────────────────────────
