@@ -148,7 +148,8 @@ class EventBridge:
         if not up.text:
             return None
         text = cap(up.text, self.cfg.max_text)
-        digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+        # a hold (Approve/Retry card) is never a repeat: the same cause again is a new block with a new key, and its card must be shown
+        digest = hashlib.sha256((text + (f"\n#{ev['sequence']}" if getattr(up, "hold", None) else "")).encode()).hexdigest()[:16]
         if digest == v.get("last_digest"):
             return None
         now = self.clock()

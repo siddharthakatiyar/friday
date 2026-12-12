@@ -407,10 +407,6 @@ def map_event(ev: Mapping[str, Any]) -> Update:
             tail = f": {_s(why)}" if why else ""
             if p.get("from") == to and str(why or "").startswith("revision requested"):
                 return Update(status="working", text="🔁 Orchid queued the revision.")      # same state in and out: not the end of the task
-            if p.get("from") == to and str(why or "").startswith("retry requested"):
-                return Update(status="working", text="🔁 Orchid queued the retry.", state=to)    # intake: the task moves at Orchid's next pass
-            if p.get("from") == to and str(why or "").startswith("retry refused"):
-                return Update(status="waiting", needs_human=True, state=to, text=f"⚠️ Orchid did not apply the retry{tail}")
             if to == "DRAFT":
                 return Update(status="working", text=f"📝 Orchid: waiting for its checks{tail}", state=to)
             if to in ("RUNNING", "SELF_TEST", "INTEGRATION", "RETRYABLE", "READY"):
@@ -483,6 +479,24 @@ def map_event(ev: Mapping[str, Any]) -> Update:
     except (KeyError, TypeError, ValueError):
         return Update(note=f"orchid {typ} event with a malformed payload was ignored")
     return Update(note=f"orchid event type {typ!r} is not handled")
+
+
+def held_update(up: Update, ev: Mapping[str, Any], b: dict) -> Update:
+    """The `retry` intake events of a task held at the accept step (binding `hold`), which `map_event` cannot tell apart from any other
+    BLOCKED -> BLOCKED change: `retry requested` is the owner's Approve/Retry on its way (working), and `retry refused` (Orchid's supervisor
+    refused a retry it had accepted as intake) puts the same hold back with a fresh card, keyed by the refusal's sequence because Orchid's
+    ledger answers the old key with that refusal forever. Every other event, and a task without a hold, maps exactly as before."""
+    hold, p = b.get("hold"), ev.get("payload") or {}
+    if hold not in HOLDS or b.get("ended") or ev.get("type") != "state_changed" or p.get("from") != p.get("to") or p.get("to") != "BLOCKED":
+        return up
+    why = str(p.get("reason") or "")
+    if why.startswith("retry requested"):
+        return Update(status="working", text="🔁 Orchid queued the retry.", state="BLOCKED")
+    if why.startswith("retry refused"):
+        tap = "Approve" if hold == HIGH_RISK else "Retry"
+        return Update(status="waiting", needs_human=True, state="BLOCKED", hold=hold,
+                      text=f"⚠️ Orchid did not apply the {'approval' if hold == HIGH_RISK else 'retry'}: {_s(why, 400)}\nTap {tap} to try again.")
+    return up
 
 
 # ───────────────────────────── the executor (seam) ─────────────────────────────
@@ -1212,7 +1226,7 @@ class OrchidBridge:
         if ev["type"] not in EVENT_TYPES:
             up = Update(note=f"orchid event type {ev['type']!r} is not handled")
         else:
-            up = map_event(ev)
+            up = held_update(map_event(ev), ev, b)
         if up.note and ev["type"] not in self._unknown_noted:        # one note per unhandled type, not one per event
             self._unknown_noted.add(ev["type"])
             store.add_event(tid, "note", up.note)
@@ -1278,7 +1292,8 @@ class OrchidBridge:
         b, row = load_binding(store, tid), store.get(tid)
         if b is None or row is None:
             return "unknown task", False
-        if row["status"] in ACTIVE_CLOSE or b.get("ended") or b.get("hold_seq") != seq or b.get("hold") not in HOLDS:
+        if row["status"] in ACTIVE_CLOSE or b.get("ended") or b.get("hold_seq") != seq or b.get("hold") not in HOLDS \
+                or action != ("approve" if b.get("hold") == HIGH_RISK else "retry"):
             return "that card is out of date", False
         if b.get("hold_sent"):
             return "already sent to Orchid", False

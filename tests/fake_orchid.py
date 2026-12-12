@@ -89,6 +89,7 @@ class FakeOrchid:
         self.draft_intake = False                   # Orchid since its PR #35: a submitted task is DRAFT until `accept_step` (False: older, READY at once)
         self.retries: dict[str, list[dict]] = {}    # task_id -> accepted retry requests {key, applied}
         self.no_retry = False                       # an Orchid that answers `retry` with 501
+        self.refuse_retry: str | None = None        # the supervisor refuses the next pending retry with this reason (`retry_refused`)
         self._seq = 9040
         self._clock = 0                             # plan updated_at moves forward on every change, as in Orchid
         self._lock = threading.Lock()
@@ -316,7 +317,7 @@ class FakeOrchid:
         """The supervisor's accept step for a DRAFT task: `ready` (DRAFT -> READY), `high_risk` or `repo_check` (-> BLOCKED with a reason_code)."""
         t = self.tasks[task_id]
         if outcome == "ready":
-            ev = self.push("state_changed", task_id, {"from": t["state"], "to": "READY", "reason": "accepted"})
+            ev = self.push("state_changed", task_id, {"from": t["state"], "to": "READY", "reason": None})     # Orchid gives no reason here
             t.update(state="READY", state_reason=None)
             return ev
         reason, code = (("high_risk_requires_human", "high_risk_requires_human") if outcome == "high_risk"
@@ -357,6 +358,14 @@ class FakeOrchid:
                 if not r["applied"]:
                     r["applied"] = True
                     t = self.tasks[tid]
+                    if self.refuse_retry:                   # refused at reconcile: the ledger now answers that key with the refusal, forever
+                        ev = self.push("state_changed", tid, {"from": t["state"], "to": t["state"],
+                                                              "reason": f"retry refused: {self.refuse_retry}"})
+                        digest, res = self.ledger[(tid, r["key"])]
+                        self.ledger[(tid, r["key"])] = (digest, {**res, "accepted": False, "status": "refused",
+                                                                 "reason": self.refuse_retry, "event_sequence": ev["sequence"]})
+                        self.refuse_retry = None
+                        continue
                     self.push("state_changed", tid, {"from": t["state"], "to": "READY", "reason": "operator retry"})
                     t.update(state="READY", state_reason=None)
                     n += 1

@@ -115,7 +115,7 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
 | `cost` | unchanged | none; added to the task's cost (treated as a **running total**, only an increase counts) |
 | `done` | `review` | Orchid's summary |
 | `state_changed` with the same state in and out and reason `revision requested …` | `working` | *Orchid queued the revision* |
-| `state_changed` with the same state in and out and reason `retry requested …` / `retry refused …` | `working` / `waiting` | *Orchid queued the retry* / *Orchid did not apply the retry* |
+| `state_changed` `BLOCKED` → `BLOCKED`, reason `retry requested …` / `retry refused …`, on a task held by the accept step | `working` / `waiting` | *Orchid queued the retry* / *Orchid did not apply the approval (retry)* with a fresh Approve (Retry) card. On any other block these read as before (*blocked: retry requested*) |
 | `blocked` with `reason_code` `high_risk_requires_human` | `waiting` | *Orchid needs your approval to run this high-risk task* with **Approve** and **Skip** (see below) |
 | `blocked` with `reason_code` `repository_check_failed` | `waiting` | the cause, with **Retry**, Reply and Done (see below) |
 | `blocked` (any other, or no `reason_code`) | `waiting` | the reason |
@@ -141,7 +141,13 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
     the cause with **🔁 Retry** (Orchid's `retry`; it runs its checks again first), Reply (a `revise`, which Orchid accepts here) and Done.
   * **Idempotent.** The button carries the block event's sequence (`or:<task>:approve|retry:<seq>`) and the request key is
     `friday-retry-<orchid task>-<seq>`: a double tap sends nothing more, a tap again after a lost answer is the same key (Orchid replays it),
-    and a new block is a new card and key. A card for a block that is over (the task moved on, was revised or cancelled) sends nothing.
+    and a new block is a new card and key. A card for a block that is over (the task moved on, was revised or cancelled), or whose
+    button does not fit the block (Retry on a high-risk hold, Approve on a repository check), sends nothing. If Orchid accepts the retry
+    as intake but its supervisor then refuses it (`retry refused: …`), Orchid's ledger answers that key with the refusal forever, so the
+    card comes back keyed by the refusal event's sequence. With the event bridge on, a hold card is never folded as a repeat (the same
+    cause twice is two blocks).
+  * **Plan children.** A plan node whose task is already `BLOCKED` `high_risk_requires_human` when F.R.I.D.A.Y. binds it (its block event
+    came before the binding) gets the Approve card at binding time, keyed by sequence `0`.
     An Orchid that answers `501` for `retry` is said plainly (run `orchidctl retry <id>` there). Audited as `orchid_retry`.
   * **Older Orchid.** A `blocked` without `reason_code` takes the generic path exactly as before (the reason, Reply and Done; a reply is a
     `revise`).

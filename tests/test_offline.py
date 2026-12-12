@@ -9262,6 +9262,117 @@ async def test_orchid_repository_check_failure_shows_the_cause_and_retry_sends_r
 
 
 @orchid_test
+async def test_orchid_a_retry_orchid_refuses_after_accepting_it_puts_a_fresh_card_back():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        fake.draft_intake = True
+        try:
+            await orchid_handoff(b)
+            tid = f"{OTID}-r1"
+            ev = fake.accept_step(tid, "high_risk")
+            await b.orchid.poll_once()
+            approve = f"or:{OTID}:approve:{ev['sequence']}"
+            await orchid_tap(b, approve)
+            await b.orchid.poll_once()                                                 # "retry requested"
+            fake.refuse_retry = "the task moved first"
+            assert fake.reconcile_retries() == 0
+            await b.orchid.poll_once()                                                 # BLOCKED -> BLOCKED "retry refused: ..."
+            assert "did not apply the approval" in b.tg.last() and "the task moved first" in b.tg.last()
+            refused = fake.log[-1]["sequence"]
+            again = f"or:{OTID}:approve:{refused}"
+            assert sent_buttons(b) == [again, f"k:{OTID}:skip"] and b.store.get(OTID)["status"] == "waiting"
+            bound = orchidmod.load_binding(b.store, OTID)
+            assert bound["hold"] == "high_risk_requires_human" and bound["hold_seq"] == refused and not bound.get("hold_sent")
+            # a message now says to approve, not that it was approved
+            await b.orchid.route(b.make_session(OTID), orchid_turn(b, "chat", "hm"), b.store.get(OTID))
+            assert "needs your approval" in b.tg.last() and "You approved" not in b.tg.last() and again in sent_buttons(b)
+            # the old card is stale (Orchid would answer its key with the refusal forever); the new one is a new key
+            await orchid_tap(b, approve)
+            assert len(retry_acts(fake)) == 1
+            await orchid_tap(b, again)
+            acts = retry_acts(fake)
+            assert len(acts) == 2 and acts[-1]["idempotency_key"] == f"friday-retry-{tid}-{refused}" and "Approved" in b.tg.last()
+            assert fake.reconcile_retries() == 1
+            await b.orchid.poll_once()
+            await b.orchid.poll_once()
+            assert orchidmod.load_binding(b.store, OTID)["state"] == "READY" and "hold" not in orchidmod.load_binding(b.store, OTID)
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_retry_after_a_repository_fix_can_lead_to_the_high_risk_approval():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        fake.draft_intake = True
+        try:
+            await orchid_handoff(b)
+            tid = f"{OTID}-r1"
+            ev = fake.accept_step(tid, "repo_check", cause="base_sha is not reachable from main")
+            await b.orchid.poll_once()
+            # the wrong button for the hold (approve on a repository check) sends nothing
+            await orchid_tap(b, f"or:{OTID}:approve:{ev['sequence']}")
+            assert retry_acts(fake) == []
+            await orchid_tap(b, f"or:{OTID}:retry:{ev['sequence']}")
+            assert len(retry_acts(fake)) == 1
+            await b.orchid.poll_once()
+            fake.reconcile_retries()
+            await b.orchid.poll_once()
+            assert "hold" not in orchidmod.load_binding(b.store, OTID)
+            # the checks run again before the first dispatch: now the high-risk gate holds it
+            ev2 = fake.accept_step(tid, "high_risk")
+            await b.orchid.poll_once()
+            approve = f"or:{OTID}:approve:{ev2['sequence']}"
+            assert "needs your approval" in b.tg.last() and sent_buttons(b) == [approve, f"k:{OTID}:skip"]
+            await orchid_tap(b, f"or:{OTID}:retry:{ev2['sequence']}")                 # the wrong kind again: nothing
+            assert len(retry_acts(fake)) == 1
+            await orchid_tap(b, approve)
+            assert len(retry_acts(fake)) == 2 and retry_acts(fake)[-1]["idempotency_key"] == f"friday-retry-{tid}-{ev2['sequence']}"
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_retry_requested_on_a_block_without_a_hold_reads_as_before():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            tid = f"{OTID}-r1"
+            fake.push("blocked", tid, {"reason": "retry_exhausted"})
+            fake.push("state_changed", tid, {"from": "BLOCKED", "to": "BLOCKED", "reason": "retry requested"})
+            await b.orchid.poll_once()
+            assert "Orchid: blocked: retry requested" in b.tg.last() and b.store.get(OTID)["status"] == "waiting"
+            fake.push("state_changed", tid, {"from": "BLOCKED", "to": "BLOCKED", "reason": "retry refused: not blocked"})
+            await b.orchid.poll_once()
+            assert "Orchid: blocked: retry refused" in b.tg.last() and not any(x.startswith("or:") for x in sent_buttons(b))
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_plan_child_bound_while_already_held_for_approval_gets_the_card():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            m, pid, otask = b.orchid.plans, "plan-acme-1", "plan-acme-1-api-r1"
+            node = {"id": "api", "title": "Add x", "description": "", "acceptance": [], "scope": [], "depends_on": [], "size": "s",
+                    "task_id": otask, "state": "BLOCKED", "state_reason": "high_risk_requires_human", "held": False, "hold_reason": "", "waiting_on": []}
+            m.save(pid, {"doc": {"plan_id": pid, "revision": 1, "approved_revision": 1, "objective": "x", "nodes": [node]}, "repo": "acme-api"})
+            fake.tasks[otask] = {"task_id": otask, "state": "BLOCKED", "state_reason": "high_risk_requires_human"}
+            await m.sync_children(pid)
+            tid = b.store.kv_get(f"orchid:tid:{otask}")
+            bound = orchidmod.load_binding(b.store, tid)
+            assert bound["hold"] == "high_risk_requires_human" and bound["hold_seq"] == 0 and b.store.get(tid)["status"] == "waiting"
+            assert "needs your approval" in b.tg.last() and sent_buttons(b) == [f"or:{tid}:approve:0", f"k:{tid}:skip"]
+            await orchid_tap(b, f"or:{tid}:approve:0")
+            (act,) = retry_acts(fake)
+            assert act["idempotency_key"] == f"friday-retry-{otask}-0" and "Approved" in b.tg.last()
+        finally:
+            fake.stop()
+
+
+@orchid_test
 async def test_orchid_block_without_a_reason_code_behaves_as_before_and_a_501_retry_is_said():
     with tempfile.TemporaryDirectory() as d:
         fake, cfg, b, tokfile = orchid_setup(d)
@@ -11534,6 +11645,30 @@ async def test_orchid_bridge_shows_the_approve_card_for_a_high_risk_block():
                 assert b.tg.last().startswith("ABC-7 · ") and "needs your approval" in b.tg.last()
                 assert sent_buttons(b) == [f"or:{OTID}:approve:{ev['sequence']}", f"k:{OTID}:skip"]
                 assert len(fj.comments) == 1 and "blocked or needs the owner" in fj.comments[0][1]
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_bridge_shows_a_second_identical_repository_check_card():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, "ABC-7")
+        fake.draft_intake = True
+        try:
+            with patch:
+                await orchid_handoff(b)
+                tid = f"{OTID}-r1"
+                fake.push("accepted", tid, {"revision": 1})                            # progress: the next progress lines fall in the rate-limit window
+                ev = fake.accept_step(tid, "repo_check", cause="base_sha is not reachable from main")
+                await b.orchid.poll_once()
+                await orchid_tap(b, f"or:{OTID}:retry:{ev['sequence']}")              # tapped before fixing anything
+                await b.orchid.poll_once()
+                fake.reconcile_retries()
+                await b.orchid.poll_once()
+                ev2 = fake.accept_step(tid, "repo_check", cause="base_sha is not reachable from main")
+                await b.orchid.poll_once()
+                await b.orchid.br.idle()
+                assert "could not check the repository" in b.tg.last() and f"or:{OTID}:retry:{ev2['sequence']}" in sent_buttons(b)
         finally:
             fake.stop()
 
