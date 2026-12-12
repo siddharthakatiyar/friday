@@ -10,7 +10,7 @@ Second hook (`[contextos] propose_lessons`): when `learn.py` records a lesson fo
 (`contextos remember --category lesson --proposed ...`, text on stdin). Additive and best effort; the local notes are unchanged.
 
 Lesson review (web UI): the owner lists the lessons F.R.I.D.A.Y. proposed that are still waiting (`contextos review list --status proposed
---scope all --json`, filtered to author friday plus the fact ids it recorded when proposing) and accepts or rejects one
+--scope all --json`, filtered to author friday) and accepts or rejects one
 (`contextos review accept|reject <id> --scope all --json`). Only ids that are in that list can be acted on, and an id must be a ContextOS
 fact id (a UUID) before it reaches the command line."""
 from __future__ import annotations
@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -242,7 +243,8 @@ async def _propose(bot: Any, tid: str, repo: str, text: str) -> None:
         d = parse_remember(out)
         if d is None:
             raise RuntimeError("its output was not a remember result")
-        remember_id(bot, str(d["id"]), tid)
+        if d.get("author") in (None, "friday"):                    # an existing fact someone else wrote first stays theirs: never listed as ours
+            remember_id(bot, str(d["id"]), tid)
         if d.get("existing"):
             log.info("contextos lesson %s: already known (%s)", tid, d.get("disposition") or "existing")
         else:
@@ -285,8 +287,8 @@ def valid_fact_id(raw: Any) -> str:
 
 
 def remember_id(bot: Any, fid: str, tid: str) -> None:
-    """Record which task proposed a fact, so review finds it even when ContextOS kept an earlier writer's author (duplicates are
-    first-writer-wins). Best effort."""
+    """Record which task proposed one of F.R.I.D.A.Y.'s facts (review falls back to it when ContextOS has no task id for it). Only for a fact
+    F.R.I.D.A.Y. wrote: `_propose` skips an existing fact another author wrote first. Best effort."""
     fid = valid_fact_id(fid)
     if not fid:
         return
@@ -297,9 +299,11 @@ def remember_id(bot: Any, fid: str, tid: str) -> None:
 
 
 def review_unavailable() -> str:
-    """Why lesson review is off, or "" when it is on."""
-    if not propose_enabled():
-        return "Lesson proposals are off. Turn on [contextos] propose_lessons in friday.toml to review them here."
+    """Why lesson review can't run, or "" when it can. It needs only the ContextOS command: lessons proposed before `propose_lessons` was
+    turned off can still be reviewed."""
+    binary = config.CONTEXTOS.binary
+    if not binary or shutil.which(binary) is None:
+        return f"ContextOS isn't installed here (the {Path(binary).name or 'contextos'} command was not found), so there are no lessons to review."
     return ""
 
 
@@ -327,39 +331,47 @@ def _lesson(bot: Any, r: dict, recorded: dict[str, str]) -> dict | None:
     if not fid or r.get("status") != "proposed" or r.get("kind") not in (None, "fact"):
         return None
     payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
-    ours = r.get("author") == "friday" and payload.get("category", "lesson") == "lesson"
-    if not ours and fid not in recorded:
+    author = str(r.get("author") or "")
+    if author != "friday" or payload.get("category", "lesson") != "lesson":          # F.R.I.D.A.Y.'s own lessons only, never anyone else's
         return None
     text = str(r.get("content") or "")
     tid = str(r.get("taskId") or recorded.get(fid) or "")
-    repo = ""
-    if (m := _REPO_TAG.match(text)):                               # a lesson stored in a workspace-wide project names its repo
-        repo, text = m.group(1), text[m.end():]
-    title = ""
+    title = repo = ""
     try:
         row = bot.store.get(tid) if tid else None
     except Exception:  # noqa: BLE001
         row = None
     if row is not None:
         title = str(row["title"] or "")
-        repo = repo or Path(str(row["repo"] or "")).name
+        repo = Path(str(row["repo"] or "")).name
+    # a lesson stored in a workspace-wide project starts with its repo's name (`_propose`): strip it only when it IS that repo (the task's,
+    # or a checkout in the workspace), never an arbitrary bracketed word the lesson happens to start with
+    if (m := _REPO_TAG.match(text)) and (m.group(1) == repo or repo_dir(bot, m.group(1))):
+        repo, text = m.group(1), text[m.end():]
     created = r.get("createdAt")
-    return {"id": fid, "text": text, "task": tid, "task_title": title, "task_known": row is not None, "repo": repo,
+    return {"id": fid, "text": text, "task": tid, "task_title": title, "task_known": row is not None, "repo": repo, "author": author,
             "created": int(created) // 1000 if isinstance(created, (int, float)) and not isinstance(created, bool) else 0}
 
 
 async def list_lessons(bot: Any) -> list[dict]:
     """The proposed lessons F.R.I.D.A.Y. wrote, newest first: {id, text, task, task_title, task_known, repo, created (epoch seconds)}."""
     # every proposed fact, filtered here: a duplicate keeps its first writer's author, and the ids F.R.I.D.A.Y. recorded still count as its own
-    out = await _review_cli(["review", "list", "--status", "proposed", "--scope", "all", "--json"])
+    recorded = {k[len(LESSON_KV):]: bot.store.kv_get(k) or "" for k in bot.store.kv_keys(LESSON_KV)}   # read first: one recorded while
+    out = await _review_cli(["review", "list", "--status", "proposed", "--scope", "all", "--json"])     # the list runs is not dropped below
     try:
         rows = json.loads(out)
     except ValueError:
         raise ReviewError("ContextOS's answer was not a list of facts.") from None
     if not isinstance(rows, list):
         raise ReviewError("ContextOS's answer was not a list of facts.")
-    recorded = {k[len(LESSON_KV):]: bot.store.kv_get(k) or "" for k in bot.store.kv_keys(LESSON_KV)}
-    items = [x for r in rows if isinstance(r, dict) and (x := _lesson(bot, r, recorded)) is not None]
+    rows = [r for r in rows if isinstance(r, dict)]
+    waiting = {valid_fact_id(r.get("id")) for r in rows}
+    for fid in recorded.keys() - waiting:                           # accepted, rejected or expired elsewhere: forget the task it came from
+        try:
+            bot.store.kv_set(LESSON_KV + fid, None)
+        except Exception as e:  # noqa: BLE001
+            log.warning("contextos review: stale lesson id not dropped: %s", type(e).__name__)
+    items = [x for r in rows if (x := _lesson(bot, r, recorded)) is not None]
     items.sort(key=lambda x: (-x["created"], x["id"]))
     return items[:MAX_LESSONS]
 
@@ -374,7 +386,20 @@ async def review_lesson(bot: Any, fid: str, verdict: str) -> dict:
     lesson = next((x for x in await list_lessons(bot) if x["id"] == fid), None)
     if lesson is None:
         raise ReviewError("That lesson isn't waiting for review any more.", 404)
-    await _review_cli(["review", verdict, fid, "--scope", "all", "--json"])
+    lesson = {**lesson, "after_timeout": False}
+    try:
+        await _review_cli(["review", verdict, fid, "--scope", "all", "--json"])
+    except ReviewError as e:
+        if e.status != 504:
+            raise
+        # it timed out: the command may still have done it. Ask again; gone from the waiting list means it was applied.
+        try:
+            still = any(x["id"] == fid for x in await list_lessons(bot))
+        except ReviewError:
+            raise e from None
+        if still:
+            raise
+        lesson["after_timeout"] = True
     try:
         bot.store.kv_set(LESSON_KV + fid, None)
         if lesson["task_known"]:

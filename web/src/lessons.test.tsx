@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "./api";
 import { DeskView } from "./Desk";
-import { lessonMeta, lessonsFor, LessonsCtx, lessonsNote, pendingCount, rejectConfirm, withoutLesson, type LessonsApi } from "./lessons";
+import { lessonMeta, lessonsFor, LessonsCtx, lessonsNote, pendingCount, rejectConfirm, useLessons, withoutLesson, type LessonsApi } from "./lessons";
 import { LessonList, LessonsView, TaskLessons } from "./LessonsView";
 import { TicketCtx } from "./TicketCtx";
 import type { Lesson, LessonsState } from "./types";
@@ -115,8 +115,8 @@ describe("the Lessons screen", () => {
     expect(acc.map((b) => b.disabled)).toEqual([true, false]);
   });
   it("shows the off / failing message instead of a list", () => {
-    mount(ctx(st([], { available: false, message: "Lesson proposals are off. Turn on [contextos] propose_lessons." })), <LessonsView />);
-    expect(screen.getByText(/propose_lessons/)).toBeTruthy();
+    mount(ctx(st([], { available: false, message: "ContextOS isn't installed here (the contextos command was not found)." })), <LessonsView />);
+    expect(screen.getByText(/isn’t installed|isn't installed/)).toBeTruthy();
     expect(screen.queryByRole("list")).toBeNull();
   });
   it("Refresh asks ContextOS again", () => {
@@ -164,5 +164,61 @@ describe("the lessons API", () => {
     expect((init.headers as Record<string, string>)["X-Friday"]).toBe("1");
     expect(JSON.parse(init.body as string)).toEqual({ id: A.id, verdict: "reject", confirm: true });
     vi.unstubAllGlobals();
+  });
+});
+
+/** A promise the test resolves by hand. */
+function deferred<T>() {
+  let resolve!: (v: T) => void, reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+describe("useLessons", () => {
+  it("drops a lesson on a successful review, clears its pending mark and asks again", async () => {
+    const list = vi.spyOn(api, "lessons").mockResolvedValueOnce(st([A, B])).mockResolvedValue(st([B]));
+    const answer = deferred<{ ok: boolean; message: string; id: string; task: string }>();
+    vi.spyOn(api, "reviewLesson").mockReturnValue(answer.promise);
+    const { result } = renderHook(() => useLessons());
+    await waitFor(() => expect(result.current.data?.lessons).toEqual([A, B]));
+    let done!: Promise<string>;
+    act(() => { done = result.current.review(A.id, "accept"); });
+    expect(result.current.pending.has(A.id)).toBe(true);
+    await act(async () => { answer.resolve({ ok: true, message: "Accepted.", id: A.id, task: "T-25" }); await done; });
+    await expect(done).resolves.toBe("Accepted.");
+    expect(result.current.pending.size).toBe(0);
+    expect(result.current.data?.lessons).toEqual([B]);
+    await waitFor(() => expect(list).toHaveBeenLastCalledWith(true));                       // a fresh list after the review
+  });
+  it("after a failed review: throws, clears the pending mark, and refreshes the list", async () => {
+    const list = vi.spyOn(api, "lessons").mockResolvedValueOnce(st([A])).mockResolvedValue(st([]));
+    vi.spyOn(api, "reviewLesson").mockRejectedValue(new Error("That lesson isn't waiting for review any more."));
+    const { result } = renderHook(() => useLessons());
+    await waitFor(() => expect(result.current.data?.lessons).toEqual([A]));
+    await act(async () => { await expect(result.current.review(A.id, "reject")).rejects.toThrow(/isn't waiting/); });
+    expect(result.current.pending.size).toBe(0);
+    await waitFor(() => expect(result.current.data?.lessons).toEqual([]));                // reviewed elsewhere: the fresh list drops it
+    expect(list).toHaveBeenLastCalledWith(true);
+  });
+  it("stays busy until the last of overlapping refreshes ends, and keeps the newest answer", async () => {
+    const first = deferred<LessonsState>(), second = deferred<LessonsState>();
+    const list = vi.spyOn(api, "lessons").mockResolvedValueOnce(st([])).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const { result } = renderHook(() => useLessons());
+    await waitFor(() => expect(result.current.busy).toBe(false));
+    act(() => { void result.current.refresh(true); void result.current.refresh(true); });
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(result.current.busy).toBe(true);
+    await act(async () => { second.resolve(st([B])); await second.promise; });
+    expect(result.current.busy).toBe(true);                                                  // the first is still running
+    expect(result.current.data?.lessons).toEqual([B]);
+    await act(async () => { first.resolve(st([A, B])); await first.promise; });
+    expect(result.current.busy).toBe(false);
+    expect(result.current.data?.lessons).toEqual([B]);                                      // the older answer, arriving late, is dropped
+  });
+  it("a failing request is `failed`, not a throw", async () => {
+    vi.spyOn(api, "lessons").mockRejectedValue(new Error("connect failed"));
+    const { result } = renderHook(() => useLessons());
+    await waitFor(() => expect(result.current.failed).toBe("connect failed"));
+    expect(result.current.busy).toBe(false);
   });
 });

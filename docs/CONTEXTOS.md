@@ -58,8 +58,9 @@ contextos remember --project <repo path> --category lesson --proposed --author f
 * **Best effort.** A missing binary, a timeout, a non-zero exit (ContextOS prints `{"error": ...}`) or output that is not a result is logged and told to the
   task's thread **at most once per task** (*I couldn't propose a lesson to ContextOS (reason). The local notes are unaffected*). A success posts nothing; an
   `existing` / duplicate disposition is logged as already known and is not an error. Nothing is retried and nothing blocks the turn.
-* On success F.R.I.D.A.Y. records the returned fact id (kv `contextos:lesson:<id>` = the task), so review still finds a lesson whose text
-  ContextOS already had under another author (duplicates keep their first writer).
+* On success F.R.I.D.A.Y. records the returned fact id (kv `contextos:lesson:<id>` = the task; review uses it when ContextOS has no task id for
+  the fact, and drops the key once the fact is no longer waiting). Not when the answer is an existing fact another author wrote first
+  (duplicates keep their first writer): that fact stays theirs and is never listed as F.R.I.D.A.Y.'s.
 
 ### Reviewing proposed lessons in the web UI
 
@@ -73,16 +74,21 @@ contextos review accept <id> --scope all --json                    (Accept)
 contextos review reject <id> --scope all --json                    (Reject: ContextOS deletes the proposal)
 ```
 
-* Only F.R.I.D.A.Y.'s own lessons are listed: author `friday` (category `lesson`), plus the ids it recorded when proposing. A human's proposal,
-  another agent's fact or anything already verified is never shown and can never be accepted or rejected from here: the endpoint re-reads the list
+* Only F.R.I.D.A.Y.'s own lessons are listed: author `friday`, category `lesson`. A human's proposal,
+  another agent's fact (also one whose text F.R.I.D.A.Y. proposed again later) or anything already verified is never shown and can never be accepted or rejected from here: the endpoint re-reads the list
   and acts only on an id that is in it.
 * The id must be a ContextOS fact id (a UUID, checked before anything runs); the commands are started from an argument list, never a shell, run
   one at a time and are bound by `min(timeout_seconds, 60)`. `--scope all` because the bot's own working directory says nothing about which
   project a lesson went to.
-* API: `GET /api/web/lessons[?refresh=1]` → `{available, message, error, lessons: [{id, text, task, task_title, task_known, repo, created}]}`;
-  `POST /api/web/lesson {id, verdict: "accept" | "reject", confirm: true}` (the usual web guard: same origin, `X-Friday: 1`, JSON). With
-  `propose_lessons` off, the list says how to turn it on and runs nothing. A missing binary, a timeout, a failing or unreadable answer is a quiet
-  line in the list (`error`, redacted) and a short error on an action (503 / 504 / 502; 404 when the lesson is no longer waiting).
+* A lesson in a workspace-wide project starts with `[<repo>] `; the list strips that tag (and shows it as the repo) only when it is the task's
+  repo or a checkout in the workspace.
+* API: `GET /api/web/lessons[?refresh=1]` → `{available, message, error, lessons: [{id, text, task, task_title, task_known, repo, author, created}]}`;
+  `POST /api/web/lesson {id, verdict: "accept" | "reject", confirm: true}` (the usual web guard: same origin, `X-Friday: 1`, JSON). Review needs
+  only the `contextos` binary, not `propose_lessons`: lessons proposed before the flag was turned off can still be reviewed. Without the binary
+  the list says so (`available: false`) and runs nothing; an action is a 503. A timeout, a failing or unreadable answer is a quiet line in the
+  list (`error`, redacted) and a short error on an action (504 / 502; 404 when the lesson is no longer waiting). After a timed-out accept or
+  reject the list is read again: if the lesson is gone the action is reported as applied (audited `ok: true, confirmed: "after_timeout"`),
+  otherwise the timeout is the error.
 * Audited: `contextos_lesson_accept` / `contextos_lesson_reject`, actor `owner`, `source` web-ui, the task, the fact id, the repo and `ok` (with
   the error when it failed); never the lesson text. The task gets a note event. The local notes in `state/notes` are not changed.
 

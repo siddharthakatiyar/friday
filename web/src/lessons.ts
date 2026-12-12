@@ -35,22 +35,31 @@ export function useLessons(): LessonsApi {
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<ReadonlySet<string>>(NONE);
   const alive = useRef(true);
+  const inflight = useRef(0);          // refreshes still running: busy until the last one ends, not the first
+  const issued = useRef(0);            // each refresh's number; an answer older than the newest one applied is dropped
+  const applied = useRef(0);
   const refresh = useCallback(async (force = false) => {
+    const n = ++issued.current;
+    inflight.current += 1;
     setBusy(true);
     try {
       const d = await api.lessons(force);
-      if (alive.current) { setData(d); setFailed(""); }
+      if (alive.current && n > applied.current) { applied.current = n; setData(d); setFailed(""); }
     } catch (e) {
-      if (alive.current) setFailed(errText(e));
+      if (alive.current && n > applied.current) { applied.current = n; setFailed(errText(e)); }
     } finally {
-      if (alive.current) setBusy(false);
+      inflight.current -= 1;
+      if (alive.current && inflight.current === 0) setBusy(false);
     }
   }, []);
   const review = useCallback(async (id: string, verdict: Verdict) => {
     setPending((p) => new Set(p).add(id));
     try {
       const r = await api.reviewLesson(id, verdict);
-      if (alive.current) setData((d) => (d ? { ...d, lessons: withoutLesson(d.lessons, id) } : d));
+      if (alive.current) {
+        applied.current = issued.current;          // a list asked for before this review landed is older than it: drop it
+        setData((d) => (d ? { ...d, lessons: withoutLesson(d.lessons, id) } : d));
+      }
       return r.message;
     } finally {                                   // also after a failure: "not waiting any more" (404) means it was reviewed elsewhere
 

@@ -17,7 +17,7 @@
   POST /api/web/draft-ticket {task?, message_id?, hint?}   a draft of ALL ticket fields from a task or the recent chat (model when available, else the context); sends nothing
   POST /api/web/create-ticket {confirm: true, fields, task?}   create the reviewed ticket in Jira (explicit confirm, audited, serialized, no double-clicks)
   GET  /api/web/lessons?refresh=1   the lessons F.R.I.D.A.Y. proposed to ContextOS that wait for review: {available, message, error, lessons}
-                                (friday/contextos.py list_lessons; cached briefly; ContextOS off or failing is a calm `message` / `error`, never a 5xx)
+                                (friday/contextos.py list_lessons; cached briefly; ContextOS missing or failing is a calm `message` / `error`, never a 5xx)
   POST /api/web/lesson {id, verdict: accept | reject, confirm: true}   accept or reject one of them (`contextos review accept|reject <id>`), audited
   GET  /api/web/audit?n=&kind=&since=   the audit log (friday/audit.py): newest n (default 100, max 1000), one kind (message | file |
                                         file_refused | action), records at or after an ISO time; 400 on a bad n, kind or since
@@ -616,7 +616,7 @@ class WebUI:
 
     # ── ContextOS lessons: list the proposed ones, accept or reject one ──
     async def lessons(self, force: bool = False) -> dict:
-        """GET /api/web/lessons. Never raises: ContextOS off, missing or failing is a `message` / `error` the UI shows quietly."""
+        """GET /api/web/lessons. Never raises: ContextOS missing or failing is a `message` / `error` the UI shows quietly."""
         why = contextos.review_unavailable()
         if why:
             return {"available": False, "message": why, "error": "", "lessons": []}
@@ -646,7 +646,7 @@ class WebUI:
         if not fid:
             return self._json(400, {"error": "bad lesson id"})
         if (why := contextos.review_unavailable()):
-            return self._json(409, {"error": why})
+            return self._json(503, {"error": why})
         what = f"contextos_lesson_{verdict}"
         async with self._lessons_lock:
             self._lessons = None                          # whatever happens, the next list is fresh
@@ -660,8 +660,12 @@ class WebUI:
                 log.warning("web lesson %s %s: %s", verdict, fid[:8], type(e).__name__)
                 audit.action(what, task=None, actor="owner", source="web-ui", fact=fid, ok=False, error=type(e).__name__)
                 return self._json(502, {"ok": False, "error": f"ContextOS couldn't {verdict} it ({type(e).__name__})."})
-        audit.action(what, task=lesson["task"] or None, actor="owner", source="web-ui", fact=fid, repo=lesson["repo"], ok=True)
+        late = bool(lesson.get("after_timeout"))
+        audit.action(what, task=lesson["task"] or None, actor="owner", source="web-ui", fact=fid, repo=lesson["repo"], ok=True,
+                     **({"confirmed": "after_timeout"} if late else {}))
         msg = "Accepted. ContextOS will use it from now on." if verdict == "accept" else "Rejected. ContextOS dropped it."
+        if late:
+            msg = f"Applied: ContextOS was slow to answer, but the lesson is no longer waiting. {msg.split('. ', 1)[1]}"
         return self._json(200, {"ok": True, "message": msg, "id": fid, "task": lesson["task"]})
 
     # ── Jira tickets: read one, draft one, create one (the only write, confirmed by the owner) ──
