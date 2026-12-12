@@ -62,4 +62,7 @@ export const api = {
   createTicket: (body: CreateBody) => call<{ ok: boolean; key: string; url: string; notes?: string[] }>("POST", "/api/web/create-ticket", body),
   audio: (blob: Blob, reply_to?: number) =>
     call<{ ok: boolean; id: number }>("POST", `/api/web/audio?name=voice-note&mime=${encodeURIComponent(blob.type || "audio/webm")}${reply_to ? `&reply_to=${reply_to}` : ""}`, blob),
+  /** A voice note for one task: transcribed on the bot's Mac, routed like a typed reply; resolves with what was heard. */
+  taskAudio: (task: string, blob: Blob) =>
+    call<{ ok: boolean; text: string; routed: string }>("POST", `/api/web/audio?task=${encodeURIComponent(task)}&mime=${encodeURIComponent(blob.type || "audio/webm")}`, blob),
 };

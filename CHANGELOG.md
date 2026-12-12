@@ -71,6 +71,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Voice notes work. A note recorded in the web UI (the central chat or a task's reply box) is transcribed on this Mac by faster-whisper
+  (`friday/voice.py`; optional extra `uv sync --extra voice`, then `python -m friday.voice --setup` downloads the model once) and handled
+  exactly like the same words typed. The chat shows *Transcribing…* on the note, then the transcript. Runs in a worker process (off the event
+  loop, killed at `[voice] timeout_seconds`, no secrets in its environment, model loaded offline only), capped at `[voice] max_seconds`;
+  the temporary audio is deleted after use. Not set up: the mic button says what to run. New `[voice]` section in `friday.toml`.
 - **Prompt-cache hit ratio.** Computes `cache_read / (input + cache_write + cache_read)` for today overall (`day_tokens` + `web_state`), per task
   (`task_tokens`), and per provider/model for direct API calls (`api_calls` today). The web UI shows today's ratio in the masthead next to "tokens today",
   the per-task ratio in the task view's Tokens cell, and an unobtrusive collapsible per-provider/model API cache breakdown under the masthead (and in the

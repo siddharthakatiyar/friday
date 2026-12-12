@@ -198,6 +198,15 @@ class WebChat:
         if self.store.chat_edit(message_id, text):
             self._publish()
 
+    async def voice_status(self, message_id: int, state: str, text: str | None = None) -> None:
+        """Where the transcription of the owner's voice note `message_id` stands: "pending" | "done" (text = the transcript, shown as the
+        message's text) | "failed". Only the owner's own audio messages are touched."""
+        row = self.store.chat_get(message_id)
+        if not row or row["role"] != "user" or (row["attach"] or {}).get("kind") != "audio":
+            return
+        if self.store.chat_update(message_id, text=text, attach={"stt": state}):
+            self._publish()
+
     async def typing(self, origin: dict | None = None) -> None:
         """The tab shows "thinking…" for a few seconds after each ping (the teammate pings every 4 s while it works)."""
         self.hub.publish("typing", {"at": time.time()})
@@ -276,8 +285,10 @@ class WebChat:
         if not img and not voice and mime.startswith("image/"):
             mime = "application/octet-stream"          # it said image, the bytes say otherwise: a plain document, never an image
         reply_to = reply_to if reply_to and self.store.chat_get(reply_to) else None
-        mid = self.store.chat_add("user", caption, attach={"kind": "audio" if voice else "image" if img else "file", "name": name,
-                                                           "file": token, "size": size, "mime": mime}, reply_to=reply_to)
+        attach = {"kind": "audio" if voice else "image" if img else "file", "name": name, "file": token, "size": size, "mime": mime}
+        if voice:
+            attach["stt"] = "pending"                    # the bot transcribes it next; voice_status records how that went
+        mid = self.store.chat_add("user", caption, attach=attach, reply_to=reply_to)
         self._publish()
         m = self._message(mid, reply_to)
         if voice:

@@ -297,14 +297,14 @@ toggles the theme, `Esc` closes whatever is open.
 - **Chat.** Markdown (safe: text is never rendered as HTML), Enter sends, Shift+Enter is a new line, confirmation cards and other buttons are
   clickable, a "thinking…" indicator while it works, reply to any message (a reply to a task's message goes to that task), drop, paste or pick
   files (images and documents take the same path as Slack attachments, size cap `FRIDAY_MAX_DOC_MB`), and a microphone button that records a
-  voice note in the browser (MediaRecorder). **Voice caveat:** the bot has no transcription path yet (its `on_message` still answers
-  "Voice notes aren't supported"), so a voice note is uploaded, stored and handed to the bot as a `voice` update; it starts to
-  work in the UI the moment `on_message` learns to transcribe it.
+  voice note in the browser (MediaRecorder). The note shows *Transcribing…* while the bot's Mac turns it into text, then reads as what was
+  heard (the recording stays playable), and the text is handled exactly as if you had typed it. See [Voice notes](#voice-notes).
 - **Task view.** Key (the linked ticket first, with **Link ticket** / *unlink* for an ad-hoc task: an in-app prompt asks for the key), title, status, repo and branch, PR with CI and review state, progress; actions (start, stop, **Mark done**, **Discontinue**, reopen, skip, hand
   off; pause or resume the whole bot). Mark done and Discontinue ask first, work on a running task too (its local agent session is stopped; a run
   in Orchid is left alone and the thread says so), never write to Jira, and are audited; a discontinued task is settled but shown as
   *discontinued*, not done. A task also closes by itself when its Jira ticket reaches the Done status category (`[jira] close_on_done`); a timeline merging the task's events, the bot's messages about it and the redacted transcript of what the
-  agent is doing (filters for agent steps, tool output, thinking, prompts); a reply box that sends to that task.
+  agent is doing (filters for agent steps, tool output, thinking, prompts); a reply box that sends to that task, by text or by voice note
+  (transcribed the same way, then shown in the timeline as your reply).
 - **Jira tickets.** Every ticket key in the chat, a task, the desk or the rail offers **View ticket** (an in-app drawer: status, priority,
   assignee, description, acceptance criteria, linked PRs and branches, comments, read through `twg`) and **Open in Jira** (a new tab; the site
   comes from `[jira] site`, nothing is hardcoded, and the link is simply absent when it is not set). **New ticket** (the rail, `N`, the task
@@ -347,6 +347,31 @@ header). Uploads are checked (origin and header) before a byte is read, are capp
 served back only as inline images or as downloads under `CSP: sandbox`. Staged files nobody used are swept hourly, and files in the chat history
 are deleted `[chat.web] attachment_retention_days` (default 90, `0` = keep) after their message; the text stays. The page itself runs under a
 strict CSP (no inline script, no CDN, nothing external). An old `state/portal.token` file is no longer read or written; delete it if you like.
+
+### Voice notes
+
+Voice notes are transcribed **on this Mac**: no cloud speech API, no API spend, and the audio never leaves the machine. The engine is
+[faster-whisper](https://github.com/SYSTRAN/faster-whisper) (Whisper on CTranslate2, int8 on the CPU), an optional dependency that the rest of
+the bot does not need. Setup, once, in the checkout the bot runs from:
+
+```bash
+brew install ffmpeg                       # decodes what the browser recorded (webm/opus, ogg, mp4/aac)
+uv sync --frozen --extra voice            # installs faster-whisper (about 150 MB)
+uv run --frozen python -m friday.voice --setup     # downloads the model once (small: about 460 MB, into ~/.cache/huggingface)
+uv run --frozen python -m friday.voice             # prints "voice notes: ready" or what is still missing
+```
+
+Restart the bot afterwards. A later plain `uv sync` removes the extra again; re-run it with `--extra voice` (`uv run` alone leaves it in place).
+Until it is set up, the mic button says what to run instead of recording.
+
+How it runs: each note is decoded by ffmpeg into 16 kHz mono (capped at `[voice] max_seconds`, default 300; the browser stops recording at that
+length, and the upload is capped to match before a byte is read) and transcribed by a short-lived worker process (`python -m friday.voice
+--worker`), so the bot's event loop never waits on it; one note at a time, killed at `[voice] timeout_seconds` (default 120). The worker sees
+only the environment it needs (no tokens) and runs with `HF_HUB_OFFLINE=1`, so it only ever loads the model from the local cache. The temporary
+copy of the audio is deleted as soon as the note is transcribed; a chat note keeps its recording (playable) under the attachment retention above,
+a note sent from a task's reply box is not kept at all. `[voice] model` picks the size (`base` is faster and less accurate, `medium` slower
+and better; `.en` variants are English-only) and `language` pins the language (`""` detects it). On an M-series Mac a 5-second note takes about
+2 seconds with `small`. `[voice] enabled = false` turns voice notes off.
 
 **Develop it.** The source is in `web/` (React, Vite, TypeScript, exact-pinned dependencies, `package-lock.json` committed). The build output in
 `friday/web/static/` **is committed**, so the bot runs without node:

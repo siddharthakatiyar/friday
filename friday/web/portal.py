@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from friday import attach
 from friday import claudetrace as trace
-from friday import config
+from friday import config, voice
 from friday.config import PORTAL_PORT, short
 from friday.db import CLOSED
 
@@ -238,10 +238,13 @@ class Portal:
                 early = self.webui.precheck(method, urlsplit(target).path, headers)
                 if early:
                     return early
-            limit = config.MAX_DOC_BYTES if big else MAX_BODY
+            audio = big and urlsplit(target).path.endswith("/audio")
+            limit = (voice.max_bytes(config.VOICE, config.MAX_DOC_BYTES) if audio else config.MAX_DOC_BYTES) if big else MAX_BODY
             if n > limit or n < 0:
                 if big and 0 < n <= 8 * limit:
                     await self._drain(reader, n)      # let the browser finish sending, so it reads our 413 instead of a reset
+                if audio:
+                    return self._json(413, {"error": f"that voice note is too big (limit {limit / 1048576:.1f} MB, about {config.VOICE.max_seconds} s)"})
                 return self._json(413, {"error": "body too large"})
             body = await self._read_body(reader, n)
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError, UnicodeDecodeError):

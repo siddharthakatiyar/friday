@@ -80,6 +80,7 @@ from friday import power
 from friday import prs
 from friday import sessions
 from friday import teammate
+from friday import voice
 from friday.chat import mentions
 from friday.chat import slackio
 from friday.chat import registry as chat_registry
@@ -3465,7 +3466,7 @@ class Bot:
     async def on_message(self, msg: dict) -> None:
         audit.set_actor("owner")                               # only the owner's chat reaches here (other Slack users get read-only status elsewhere)
         if msg.get("voice") or msg.get("audio"):
-            await self.tg.send("🎙 Voice notes aren't supported, please type it.")
+            self.spawn(self.on_voice(msg))
             return
         if msg.get("photo") or ((msg.get("document") or {}).get("mime_type") or "").startswith("image/"):
             self.spawn(self.on_photo(msg))
@@ -4129,6 +4130,51 @@ class Bot:
                 await self.deliver_text(caption, msg, via="text")   # the owner's words still reach the session
             return
         await self.deliver_text(caption or "(no caption)", msg, via="photo", path=str(got))
+
+    # ── voice notes: transcribed on this Mac (friday/voice.py), then handled exactly like the same words typed ──
+    async def on_voice(self, msg: dict) -> None:
+        v = msg.get("voice") or msg.get("audio") or {}
+        mid = msg.get("message_id")
+        mark = getattr(self.tg, "voice_status", None)           # the web chat shows the state (and then the transcript) on the note itself
+
+        async def state(s: str, text: str | None = None) -> None:
+            if mark and mid:
+                try:
+                    await mark(mid, s, text)
+                except Exception as e:  # noqa: BLE001  (a display update must not lose the note)
+                    log.warning("voice status: %s", type(e).__name__)
+
+        async def fail(why: str) -> None:
+            await state("failed")
+            await self.tg.send(f"🎙 {why}")
+
+        cfg = config.VOICE
+        cap = voice.max_bytes(cfg, MAX_DOC_BYTES)
+        file_id = v.get("file_id")
+        if not file_id:
+            return await fail("I couldn't open that voice note. Could you record it again?")
+        if (v.get("file_size") or 0) > cap:
+            return await fail(f"That voice note is too big for me (limit {cap / 1048576:.1f} MB, about {cfg.max_seconds} s). Could you split it up?")
+        ready, hint = voice.status(cfg)
+        if not ready:
+            return await fail(hint)
+        harden.ensure_dir(self.inbox_dir, self.inbox_dir)
+        dest = self.inbox_dir / f"voice-{mid or 0}-{uuid.uuid4().hex[:8]}.audio"
+        try:
+            got = await self.tg.download_file(file_id, dest, max_bytes=cap)
+            if not got:
+                return await fail("I couldn't download that voice note (too big, or the chat service refused). Could you send it again?")
+            harden.private_file(got)
+            res = await voice.transcribe(got, cfg)
+        finally:
+            dest.unlink(missing_ok=True)                        # the inbox copy is temporary; the chat keeps its own file for playback
+        if not res.ok:
+            return await fail(voice.explain(res))
+        if mark and mid:
+            await state("done", res.text)                       # the note now reads as what was heard
+        else:
+            await self.tg.send(f"🎙 I heard: “{short(res.text, 3500)}”")
+        await self.deliver_text(res.text, msg, via="voice")
 
     # ── documents (PDFs, text, office files ...): same inbox, same hand-over by path ──
     async def on_document(self, msg: dict) -> None:

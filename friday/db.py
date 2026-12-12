@@ -545,6 +545,33 @@ class Store:
             self._chat_change("edit", message_id - CHAT_ID_BASE)
         return True
 
+    def chat_update(self, message_id: int, text: str | None = None, attach: dict | None = None) -> bool:
+        """Change a message in place, keeping its buttons: a new text and/or keys merged into its attachment (a voice note's transcript and
+        its transcription state). False: no such message, or it has no attachment to merge into."""
+        rid = message_id - CHAT_ID_BASE
+        with self._tx():
+            row = self.db.execute("SELECT attach FROM chat_log WHERE id=?", (rid,)).fetchone()
+            if row is None:
+                return False
+            sets, args = [], []
+            if attach:
+                try:
+                    cur = json.loads(row["attach"]) if row["attach"] else None
+                except ValueError:
+                    cur = None
+                if not isinstance(cur, dict):
+                    return False
+                sets.append("attach=?")
+                args.append(json.dumps({**cur, **attach}))
+            if text is not None:
+                sets.append("text=?")                     # not an "edit" of his words: edited_at stays unset
+                args.append(text[:CHAT_TEXT_MAX])
+            if not sets:
+                return False
+            self.db.execute(f"UPDATE chat_log SET {', '.join(sets)} WHERE id=?", (*args, rid))
+            self._chat_change("edit", rid)
+        return True
+
     def chat_get(self, message_id: int) -> dict | None:
         r = self.db.execute("SELECT * FROM chat_log WHERE id=?", (message_id - CHAT_ID_BASE,)).fetchone()
         return self._chat_row(r) if r else None
@@ -579,7 +606,7 @@ class Store:
                 continue
             if a.get("file"):
                 out.append(str(a["file"]))
-            keep = {k: a[k] for k in ("kind", "name", "size", "mime") if k in a}
+            keep = {k: a[k] for k in ("kind", "name", "size", "mime", "stt") if k in a}
             with self._tx():                              # a mutation like any other: open tabs get it as an edit
                 self.db.execute("UPDATE chat_log SET attach=? WHERE id=?", (json.dumps({**keep, "file": "", "expired": True}), r["id"]))
                 self._chat_change("edit", r["id"])

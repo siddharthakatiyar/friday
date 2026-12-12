@@ -143,6 +143,14 @@ engage_minutes = 120          # a channel thread you tagged me in stays followed
 [chat.web]
 attachment_retention_days = 90   # files in the web chat history are deleted this long after their message; the text stays (0 = keep forever)
 
+[voice]                       # voice notes from the web UI, transcribed on this Mac (the audio never leaves it); README "Voice notes"
+enabled = true                # needs the optional extra + a one-time model download: uv sync --frozen --extra voice && uv run --frozen python -m friday.voice --setup
+backend = "faster-whisper"    # the local engine (the only one today)
+model = "small"               # tiny | base | small | medium | turbo ... (.en = English only), a Hugging Face repo id, or a local model dir
+language = ""                 # "en", "de", ... ; "" = detect it from the audio
+max_seconds = 300             # longer notes are refused (the web UI stops recording at this length)
+timeout_seconds = 120         # a transcription that takes longer is stopped
+
 [jira]
 project = "ABC"               # examples
 jql = "assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC"   # 09:00 triage

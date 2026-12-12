@@ -273,8 +273,10 @@ async def responder(b: botmod.Bot) -> None:
                 for _ in range(2):
                     await tg.typing()
                     await asyncio.sleep(1.2)
-                if m.get("photo") or m.get("document") or m.get("voice"):
-                    kind = "voice note" if m.get("voice") else "image" if m.get("photo") else (m["document"].get("file_name") or "file")
+                if m.get("voice"):                     # the real path: transcribed on this Mac when the `voice` extra is set up, else the hint
+                    await b.on_voice(m)
+                elif m.get("photo") or m.get("document"):
+                    kind = "image" if m.get("photo") else (m["document"].get("file_name") or "file")
                     await tg.send(f"Got your {kind}.")
                 elif "button" in (m.get("text") or ""):
                     await tg.send("Pick one:", [[("Yes", "demo:y"), ("No", "demo:n")]])
@@ -295,6 +297,10 @@ async def main() -> None:
     b.tg = WebChat(b)
     b.tg.files_dir = tmp / "files"
     b.small = DemoSmall()
+
+    async def echo(text: str, msg: dict, via: str = "text", **_: object) -> None:   # what on_voice hands on: echoed, never a real session
+        await b.tg.send(f"You said ({via}):\n\n> {text}")
+    b.deliver_text = echo  # type: ignore[method-assign]
     seed(b, tmp)
     if args.thinking:
         b.team.turn_active = True

@@ -159,6 +159,19 @@ _cfg0.JIRA_REVIEW_MOVE = False   # tests for the original three hand-off steps; 
 PASSED, FAILED = [], []
 
 
+@__import__("contextlib").contextmanager
+def patched(*pairs):
+    """patched((obj, "attr", value), ...): monkeypatch, always restored."""
+    old = [(o, a, getattr(o, a)) for o, a, _ in pairs]
+    for o, a, v in pairs:
+        setattr(o, a, v)
+    try:
+        yield
+    finally:
+        for o, a, v in reversed(old):
+            setattr(o, a, v)
+
+
 def test(fn):
     try:
         r = fn()
@@ -1976,9 +1989,33 @@ async def test_team_routing_text_voice_photo():
         await b.on_message({"text": "rename it", "reply_to_message": {"message_id": mid9}})
         assert (b.turns[-1].task_id, b.turns[-1].prompt) == ("ABC-9", "rename it") and len(b.team.pending) == 1
         b.team.pending.clear()
-        # voice: not supported, one-line reply, nothing routed
-        await b.on_message({"message_id": 5, "voice": {"file_id": "V1"}})
-        assert "aren't supported" in b.tg.sent[-1][1] and not b.team.pending and len(b.turns) == 1
+        # voice, not set up on this Mac: one line saying what to run, nothing routed
+        with patched((botmod.voice, "status", lambda cfg: (False, "Voice notes need faster-whisper, which isn't installed. Run once: uv sync --extra voice"))):
+            await b.on_message({"message_id": 5, "voice": {"file_id": "V1"}})
+            await asyncio.gather(*list(b.bg))
+        assert "uv sync --extra voice" in b.tg.sent[-1][1] and not b.team.pending and len(b.turns) == 1
+        # voice, set up: transcribed (faked here) and then handled exactly like the same words typed
+        seen: list = []
+
+        async def heard(path, cfg):
+            seen.append((path, path.read_bytes()))
+            return botmod.voice.Result(True, text="what's left on nine?")
+        with patched((botmod.voice, "status", lambda cfg: (True, "")), (botmod.voice, "transcribe", heard)):
+            await b.on_message({"message_id": 6, "voice": {"file_id": "V2", "file_size": 1}})
+            await asyncio.gather(*list(b.bg))
+            assert [(m["text"], m["via"]) for m in b.team.pending] == [("what's left on nine?", "voice")]
+            assert "I heard: “what's left on nine?”" in b.tg.sent[-1][1]          # a chat without voice_status echoes what was heard
+            await b.on_message({"message_id": 7, "voice": {"file_id": "V3"}, "reply_to_message": {"message_id": mid9}})
+            await asyncio.gather(*list(b.bg))
+            assert (b.turns[-1].task_id, b.turns[-1].prompt) == ("ABC-9", "what's left on nine?")
+        assert len(seen) == 2 and seen[0][1] == b"x" and seen[0][0].parent == dd / "inbox"
+        assert not any(p_.exists() for p_, _ in seen)                              # the temporary copy is gone
+        # too big for the voice cap: refused before anything is downloaded
+        seen.clear()
+        with patched((botmod.voice, "status", lambda cfg: (True, "")), (botmod.voice, "transcribe", heard)):
+            await b.on_message({"message_id": 8, "voice": {"file_id": "V4", "file_size": 10**9}})
+            await asyncio.gather(*list(b.bg))
+        assert not seen and "too big" in b.tg.sent[-1][1]
         b.team.pending.clear()
         # photo: saved under the inbox, path + caption go to the teammate
         await b.on_message({"message_id": 8, "photo": [{"file_id": "s", "file_size": 10}, {"file_id": "big", "file_size": 99}],
@@ -3824,17 +3861,7 @@ import contextlib  # noqa: E402
 import itertools  # noqa: E402
 
 
-@contextlib.contextmanager
-def patched(*pairs):
-    """patched((obj, "attr", value), ...): monkeypatch, always restored."""
-    old = [(o, a, getattr(o, a)) for o, a, _ in pairs]
-    for o, a, v in pairs:
-        setattr(o, a, v)
-    try:
-        yield
-    finally:
-        for o, a, v in reversed(old):
-            setattr(o, a, v)
+# patched(): defined near the top (used by tests above and below)
 
 
 class FakeSlack:
@@ -11583,13 +11610,36 @@ async def test_web_adapter_buttons_callbacks_and_attachments_flow_through_the_bo
         chat.feed_file(tok, "x.png", "image/png", "")                      # claims to be an image, is not: a plain document
         (u,) = await chat.updates(None, timeout=1)
         assert "photo" not in u["message"] and u["message"]["document"]["mime_type"] == "application/octet-stream" and b.store.chat_history(limit=1)[-1]["attach"]["kind"] == "file"
-        # a voice note reaches the bot as `voice`, which today it declines in on_message (no transcription path exists yet)
+        # a voice note reaches the bot as `voice`, shown as "transcribing" until the bot has turned it into text on this Mac (faked here)
         tok = chat.stage_upload(b"OggS....")
         chat.feed_file(tok, "voice-note", "audio/ogg", voice=True)
         (u,) = await chat.updates(None, timeout=1)
-        assert u["message"]["voice"]["file_id"] == tok and b.store.chat_history(limit=1)[-1]["attach"]["kind"] == "audio"
-        await b.on_message(u["message"])
-        assert "Voice notes aren't supported" in b.store.chat_history(limit=1)[-1]["text"]
+        row = b.store.chat_history(limit=1)[-1]
+        assert u["message"]["voice"]["file_id"] == tok and row["attach"]["kind"] == "audio" and row["attach"]["stt"] == "pending"
+
+        async def heard(path, cfg):
+            assert path.parent == b.inbox_dir and path.read_bytes() == b"OggS...."
+            return botmod.voice.Result(True, text="ship it after lunch")
+        with patched((botmod.voice, "status", lambda cfg: (True, "")), (botmod.voice, "transcribe", heard)):
+            await b.on_message(u["message"])
+            await asyncio.gather(*list(b.bg))
+        row = b.store.chat_get(u["message"]["message_id"])
+        assert row["text"] == "ship it after lunch" and row["attach"]["stt"] == "done" and not row["edited"] and row["attach"]["file"] == tok
+        assert b.team.pending[-1]["text"] == "ship it after lunch" and b.team.pending[-1]["via"] == "voice"
+        assert chat.file_path(tok) is not None and not list(b.inbox_dir.glob("voice-*"))    # the recording stays for playback; the temp copy is gone
+        # a note the transcriber can't make out: marked failed, she says why, nothing routed
+        tok = chat.stage_upload(b"OggS....")
+        chat.feed_file(tok, "voice-note", "audio/ogg", voice=True)
+        (u,) = await chat.updates(None, timeout=1)
+        n = len(b.team.pending)
+
+        async def mumble(path, cfg):
+            return botmod.voice.Result(False, error="silent", detail="I couldn't make out any words")
+        with patched((botmod.voice, "status", lambda cfg: (True, "")), (botmod.voice, "transcribe", mumble)):
+            await b.on_message(u["message"])
+            await asyncio.gather(*list(b.bg))
+        assert b.store.chat_get(u["message"]["message_id"])["attach"]["stt"] == "failed" and len(b.team.pending) == n
+        assert "couldn't make out any words" in b.store.chat_history(limit=1)[-1]["text"]
         # download_file: cap, unknown token and path tricks
         assert await chat.download_file(tok, dd / "x", max_bytes=3) is None and not (dd / "x").exists()
         assert await chat.download_file("../../t.db", dd / "y") is None and await chat.download_file("0" * 32, dd / "y") is None
@@ -12365,6 +12415,226 @@ async def test_web_voice_uploads_are_checked_by_magic_bytes():
             assert b.store.chat_history(limit=1)[-1]["attach"]["kind"] == "audio"
         finally:
             await p.stop()
+
+
+@test
+def test_voice_settings_are_typed_and_strict():
+    from friday import settings
+    v = settings.load_settings({}, Path(tempfile.gettempdir())).voice
+    assert (v.enabled, v.backend, v.model, v.language, v.max_seconds, v.timeout_seconds) == (True, "faster-whisper", "small", "", 300, 120)
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "friday.toml"
+
+        def load(body: str):
+            f.write_text(body)
+            return settings.load_settings({"FRIDAY_CONFIG": str(f)}, Path(d))
+        v = load('[voice]\nenabled = false\nmodel = "base.en"\nlanguage = "EN"\nmax_seconds = 90\ntimeout_seconds = 30\n').voice
+        assert (v.enabled, v.model, v.language, v.max_seconds, v.timeout_seconds) == (False, "base.en", "en", 90, 30)
+        for bad, why in (('backend = "openai"', "voice.backend"), ('language = "english"', "voice.language"), ("max_seconds = 0", "voice.max_seconds"),
+                         ('model = ""', "voice.model"), ('api_key = "x"', "unknown key"), ("timeout_seconds = 1", "voice.timeout_seconds")):
+            try:
+                load(f"[voice]\n{bad}\n")
+            except settings.SettingsError as e:
+                assert why in str(e), (bad, str(e))
+            else:
+                raise AssertionError(f"accepted {bad}")
+
+
+@test
+def test_voice_readiness_says_what_to_run_and_finds_the_cached_model():
+    from friday import voice
+    from friday.settings import Voice
+    cfg = Voice()
+    assert voice.status(Voice(enabled=False)) == (False, "Voice notes are off (voice.enabled = false in friday.toml).")
+    with patched((voice, "engine_installed", lambda: False)):
+        ok, hint = voice.status(cfg)
+        assert not ok and "faster-whisper" in hint and voice.SETUP_CMD in hint
+    with tempfile.TemporaryDirectory() as d:
+        cache = Path(d) / "hub"
+        old = os.environ.get("HF_HUB_CACHE")
+        os.environ["HF_HUB_CACHE"] = str(cache)
+        try:
+            with patched((voice, "engine_installed", lambda: True), (voice, "find_ffmpeg", lambda: "/usr/bin/ffmpeg")):
+                ok, hint = voice.status(cfg)
+                assert not ok and "'small'" in hint and voice.SETUP_CMD in hint          # installed, model never downloaded
+                snap = cache / "models--Systran--faster-whisper-small" / "snapshots" / "abc"
+                snap.mkdir(parents=True)
+                (snap / "model.bin").symlink_to(cache / "missing-blob")                    # a dangling link is not a model
+                assert not voice.model_ready("small")
+                (cache / "missing-blob").write_bytes(b"w")
+                assert voice.model_ready("small") and voice.status(cfg) == (True, "")
+                assert not voice.model_ready("medium") and not voice.model_ready("nonsense")
+                assert not voice.model_ready("org/custom")
+                local = Path(d) / "mymodel"
+                local.mkdir()
+                assert not voice.model_ready(str(local))
+                (local / "model.bin").write_bytes(b"w")
+                assert voice.model_ready(str(local))
+            with patched((voice, "engine_installed", lambda: True), (voice, "find_ffmpeg", lambda: None)):
+                assert "brew install ffmpeg" in voice.status(cfg)[1]
+        finally:
+            if old is None:
+                os.environ.pop("HF_HUB_CACHE", None)
+            else:
+                os.environ["HF_HUB_CACHE"] = old
+    # the upload cap follows the allowed length, never above the general cap
+    assert voice.max_bytes(Voice(max_seconds=300), 25 * 2**20) == 300 * voice.BYTES_PER_SECOND
+    assert voice.max_bytes(Voice(max_seconds=1800), 25 * 2**20) == 25 * 2**20 and voice.max_bytes(Voice(max_seconds=1), 25 * 2**20) == voice.MIN_BYTES
+
+
+@test
+async def test_voice_worker_process_is_capped_killed_on_timeout_and_never_sees_secrets():
+    from friday import voice
+    from friday.settings import Voice
+    cfg = Voice(timeout_seconds=5)
+    ready = (voice, "status", lambda c: (True, ""))
+
+    def script(code):
+        return lambda path, c: [sys.executable, "-c", code, str(path)]
+    with tempfile.TemporaryDirectory() as d:
+        note = Path(d) / "n.audio"
+        note.write_bytes(b"OggS")
+        old = os.environ.get("WORKBOT_SLACK_BOT_TOKEN")
+        os.environ["WORKBOT_SLACK_BOT_TOKEN"] = "xoxb-secret"
+        try:
+            env_probe = "import json, os; print(json.dumps({'text': ' '.join(sorted(os.environ))}))"
+            with patched(ready, (voice, "worker_cmd", script(env_probe))):
+                r = await voice.transcribe(note, cfg)
+            assert r.ok and "HF_HUB_OFFLINE" in r.text.split() and "WORKBOT_SLACK_BOT_TOKEN" not in r.text and "ANTHROPIC_API_KEY" not in r.text
+        finally:
+            if old is None:
+                os.environ.pop("WORKBOT_SLACK_BOT_TOKEN", None)
+            else:
+                os.environ["WORKBOT_SLACK_BOT_TOKEN"] = old
+        with patched(ready, (voice, "worker_cmd", script("print('noise'); print('{\"text\": \"  ship it  \", \"seconds\": 2.5}')"))):
+            r = await voice.transcribe(note, cfg)
+        assert (r.ok, r.text, r.seconds) == (True, "ship it", 2.5)
+        with patched(ready, (voice, "worker_cmd", script("print('{\"error\": \"too_long\", \"detail\": \"longer than 300 s\"}')"))):
+            r = await voice.transcribe(note, cfg)
+        assert not r.ok and r.error == "too_long" and "too long" in voice.explain(r)
+        for out in ("import sys; sys.exit(3)", "print('[1, 2]')", "print('{\"text\": \"\"}')"):
+            with patched(ready, (voice, "worker_cmd", script(out))):
+                r = await voice.transcribe(note, cfg)
+            assert not r.ok and r.error in ("failed", "silent"), out
+        t0 = time.monotonic()
+        with patched(ready, (voice, "worker_cmd", script("import time; time.sleep(60)"))):
+            r = await voice.transcribe(note, Voice(timeout_seconds=1))
+        assert not r.ok and r.error == "timeout" and time.monotonic() - t0 < 10
+        with patched((voice, "status", lambda c: (False, "run X"))):
+            r = await voice.transcribe(note, cfg)
+        assert (r.ok, r.error, voice.explain(r)) == (False, "missing", "run X")
+
+
+@test
+def test_voice_worker_refuses_long_and_empty_audio_and_joins_segments():
+    import types
+    from friday import voice
+    ns = types.SimpleNamespace(ffmpeg="ffmpeg", file="x", max_seconds=10, model="small", language="")
+    with patched((voice, "decode", lambda ff, p, m: [0.0] * (voice.SAMPLE_RATE * 12))):
+        assert voice._work(ns)["error"] == "too_long"
+    with patched((voice, "decode", lambda ff, p, m: [])):
+        assert voice._work(ns)["error"] == "silent"
+
+    def broken(ff, p, m):
+        raise ValueError("Invalid data found when processing input")
+    with patched((voice, "decode", broken)):
+        assert voice._work(ns)["error"] == "decode"
+    calls = []
+
+    class Model:
+        def __init__(self, name, **kw):
+            calls.append((name, kw))
+
+        def transcribe(self, audio, **kw):
+            calls.append(kw)
+            return iter([types.SimpleNamespace(text=" Hello Friday,"), types.SimpleNamespace(text=" check the build. ")]), types.SimpleNamespace(language="en")
+    fake = types.ModuleType("faster_whisper")
+    fake.WhisperModel = Model
+    old = sys.modules.get("faster_whisper")
+    sys.modules["faster_whisper"] = fake
+    try:
+        with patched((voice, "decode", lambda ff, p, m: [0.0] * int(voice.SAMPLE_RATE * 10.6))):
+            assert voice._work(ns)["seconds"] == 10.6                            # the browser's stop lands a moment after the limit: still fine
+        calls.clear()
+        with patched((voice, "decode", lambda ff, p, m: [0.0] * (voice.SAMPLE_RATE * 3))):
+            out = voice._work(ns)
+    finally:
+        if old is None:
+            sys.modules.pop("faster_whisper", None)
+        else:
+            sys.modules["faster_whisper"] = old
+    assert out == {"text": "Hello Friday, check the build.", "language": "en", "seconds": 3.0}
+    assert calls[0] == ("small", {"device": "cpu", "compute_type": "int8", "local_files_only": True}) and calls[1]["language"] is None
+
+
+@test
+async def test_web_voice_note_for_a_task_is_transcribed_routed_and_not_kept():
+    from friday import voice
+    from friday.web import portal
+    webm = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01 opus"
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = web_bot(dd)
+        b.store.create_task("T-3", "adhoc", "three", status="review")
+        p = portal.Portal(b, port=0)
+        await p.start()
+        seen: list = []
+
+        async def heard(path, cfg):
+            seen.append((path, path.read_bytes(), oct(path.stat().st_mode & 0o777)))
+            return voice.Result(True, text="use the staging bucket")
+        try:
+            ok = {"origin": f"http://127.0.0.1:{p.port}"}
+            with patched((voice, "status", lambda c: (False, "Voice notes need faster-whisper. Run: uv sync --extra voice"))):
+                me = json.loads((await whttp(p.port, "GET", "/api/web/me"))[2])
+                assert me["voice"] == {"ready": False, "hint": "Voice notes need faster-whisper. Run: uv sync --extra voice", "max_seconds": 300}
+                code, _, body = await whttp(p.port, "POST", "/api/web/audio?task=T-3&mime=audio/webm", raw=webm, **ok)
+                assert code == 503 and "uv sync --extra voice" in json.loads(body)["error"]
+            with patched((voice, "status", lambda c: (True, "")), (voice, "transcribe", heard)):
+                code, _, body = await whttp(p.port, "POST", "/api/web/audio?task=T-3&mime=audio/webm", raw=webm, **ok)
+                r = json.loads(body)
+                assert code == 200 and r["text"] == "use the staging bucket" and r["routed"] == "task T-3"
+                assert (b.turns[-1].task_id, b.turns[-1].prompt) == ("T-3", "use the staging bucket")
+                assert seen[0][1] == webm and seen[0][2] == "0o600" and not seen[0][0].exists()     # private while it existed, gone now
+                assert not b.store.chat_history(limit=5)                                                 # nothing lands in the central chat
+                assert (await whttp(p.port, "POST", "/api/web/audio?task=NOPE-1&mime=audio/webm", raw=webm, **ok))[0] == 404
+                code, _, body = await whttp(p.port, "POST", "/api/web/audio?task=T-3&mime=audio/webm", raw=b"<html>not audio", **ok)
+                assert code == 400 and len(seen) == 1
+                # the voice cap is checked from Content-Length, before the body is buffered, with a message that says why
+                from friday.settings import Voice
+                with patched((config, "VOICE", Voice(max_seconds=10))):
+                    cap = voice.max_bytes(config.VOICE, config.MAX_DOC_BYTES)
+                    assert cap == voice.MIN_BYTES < config.MAX_DOC_BYTES
+                    code, _, body = await whttp(p.port, "POST", "/api/web/audio?task=T-3&mime=audio/webm", raw=webm + b"\0" * cap, **ok)
+                assert code == 413 and "voice note is too big" in json.loads(body)["error"] and len(seen) == 1
+            # a transcription failure is the owner's message, not a stack trace; nothing is routed
+            n = len(b.turns)
+
+            async def mumble(path, cfg):
+                return voice.Result(False, error="silent", detail="no words")
+            with patched((voice, "status", lambda c: (True, "")), (voice, "transcribe", mumble)):
+                code, _, body = await whttp(p.port, "POST", "/api/web/audio?task=T-3&mime=audio/webm", raw=webm, **ok)
+            assert code == 422 and "couldn't make out any words" in json.loads(body)["error"] and len(b.turns) == n
+            assert not list(b.inbox_dir.glob("voice-*"))
+        finally:
+            await p.stop()
+
+
+@test
+def test_chat_update_merges_attachment_keys_and_expiry_keeps_the_transcription_state():
+    from friday.db import CHAT_ID_BASE
+    with tempfile.TemporaryDirectory() as d:
+        st = Store(Path(d) / "t.db")
+        mid = st.chat_add("user", "", attach={"kind": "audio", "name": "voice-note", "file": "a" * 32, "size": 9, "mime": "audio/webm", "stt": "pending"})
+        rev = st.chat_head_rev()
+        assert st.chat_update(mid, text="hello", attach={"stt": "done"})
+        row = st.chat_get(mid)
+        assert row["text"] == "hello" and row["attach"]["stt"] == "done" and row["attach"]["file"] == "a" * 32 and not row["edited"]
+        assert [c["kind"] for c in st.chat_changes_since(rev, 10)] == ["edit"]
+        plain = st.chat_add("bot", "no attachment")
+        assert not st.chat_update(plain, attach={"stt": "done"}) and not st.chat_update(CHAT_ID_BASE + 999, text="x")
+        assert st.chat_expire_attachments("9999-01-01 00:00:00") == ["a" * 32]
+        assert st.chat_get(mid)["attach"]["stt"] == "done" and st.chat_get(mid)["attach"]["expired"]
 
 
 @test

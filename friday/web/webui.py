@@ -21,7 +21,9 @@
   POST /api/web/lesson {id, verdict: accept | reject, confirm: true}   accept or reject one of them (`contextos review accept|reject <id>`), audited
   GET  /api/web/audit?n=&kind=&since=   the audit log (friday/audit.py): newest n (default 100, max 1000), one kind (message | file |
                                         file_refused | action), records at or after an ISO time; 400 on a bad n, kind or since
-  POST /api/web/upload?name=&mime=&caption=&reply_to=   raw body = the file;  /api/web/audio?mime=   raw body = a voice note
+  POST /api/web/upload?name=&mime=&caption=&reply_to=   raw body = the file;  /api/web/audio?mime=&reply_to=   raw body = a voice note for
+                                the chat (the bot transcribes it locally, friday/voice.py);  /api/web/audio?task=X   a voice note for task X:
+                                transcribed here, routed like /reply, the transcript returned
 
 THERE IS NO LOGIN. This is the single-user build: the listener is bound to 127.0.0.1 and any process on this Mac can reach it, so anything that
 can open a socket here can message the bot as the owner, create Jira tickets and upload files. Sign-in comes back with multi-user support
@@ -50,21 +52,25 @@ opened meanwhile, and whatever has not closed within STOP_GRACE is cut."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime as dt
 import json
 import logging
 import mimetypes
 import re
+import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
 from friday import audit
 from friday import claudetrace as trace
-from friday import config
+from friday import config, harden
 from friday import contextos
 from friday import jira
+from friday import voice
 from friday.config import short
 from friday.db import CLOSED, LINK_RELEASED, ticket_key_of
 from friday.web import portal, ticketdraft
@@ -496,8 +502,10 @@ class WebUI:
         bot = self.bot
         if path == "/api/web/me":
             chat = self.chat
+            ready, hint = voice.status(config.VOICE)
             return self._json(200, {"user": sess["user"], "chat": chat is not None, "max_upload": config.MAX_DOC_BYTES,
-                                    "owner": config.OWNER_NAME, "adapter": config.CHAT, "jira_site": config.JIRA_SITE or ""})
+                                    "owner": config.OWNER_NAME, "adapter": config.CHAT, "jira_site": config.JIRA_SITE or "",
+                                    "voice": {"ready": ready, "hint": hint, "max_seconds": config.VOICE.max_seconds}})
         if path == "/api/web/state":
             return self._json(200, web_state(bot))
         if path == "/api/web/task":
@@ -806,6 +814,13 @@ class WebUI:
         return self._json(200, out)
 
     async def _upload(self, path: str, q: dict, body: bytes) -> bytes:
+        if path.endswith("/audio"):
+            cap = voice.max_bytes(config.VOICE, config.MAX_DOC_BYTES)
+            if len(body) > cap:
+                return self._json(413, {"error": f"that voice note is too big (limit {cap / 1048576:.1f} MB, about {config.VOICE.max_seconds} s)"})
+            task = (q.get("task") or [""])[0]
+            if task:
+                return await self._task_voice(task, body)
         chat = self.chat
         if chat is None:
             return self._json(409, {"error": "the chat is not served here: set chat.adapter = \"web\" in friday.toml"})
@@ -818,9 +833,43 @@ class WebUI:
             return (q.get(k) or [""])[0]
         token = await asyncio.to_thread(chat.stage_upload, body)
         rt = int(arg("reply_to")) if arg("reply_to").isdigit() else None
-        voice = path.endswith("/audio")
-        mid = chat.feed_file(token, arg("name"), arg("mime") or "application/octet-stream", arg("caption")[:4000], rt, voice=voice)
+        mid = chat.feed_file(token, arg("name"), arg("mime") or "application/octet-stream", arg("caption")[:4000], rt, voice=path.endswith("/audio"))
         return self._json(200 if mid else 400, {"ok": bool(mid), "id": mid})
+
+    async def _task_voice(self, task: str, body: bytes) -> bytes:
+        """POST /api/web/audio?task=X: a voice note recorded in a task's reply box. Transcribed here on this Mac (friday/voice.py, a worker
+        process, so the loop never waits on it), then routed exactly like the same words typed in that box. The audio is kept only for the
+        transcription: a private temp file, deleted at once. Returns the transcript so the box can show what was heard."""
+        from friday.chat.webchat import sniff_audio
+        tid = self.portal.resolve(task)
+        if not tid:
+            return self._json(404, {"error": "no task matches"})
+        if not body:
+            return self._json(400, {"error": "empty recording"})
+        if sniff_audio(body[:16]) is None:
+            return self._json(400, {"error": "that is not an audio recording"})
+        ready, hint = voice.status(config.VOICE)
+        if not ready:
+            return self._json(503, {"error": hint})
+        inbox = self.bot.inbox_dir
+        harden.ensure_dir(inbox, inbox)
+        tmp = inbox / f"voice-task-{uuid.uuid4().hex}.audio"
+
+        def write() -> None:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(body)
+        try:
+            await asyncio.to_thread(write)
+            # the whole request must finish inside the portal's UPLOAD_TIMEOUT, or the owner gets a bare 500 instead of the reason
+            cfg = dataclasses.replace(config.VOICE, timeout_seconds=min(config.VOICE.timeout_seconds, int(portal.UPLOAD_TIMEOUT) - 15))
+            res = await voice.transcribe(tmp, cfg)
+        finally:
+            tmp.unlink(missing_ok=True)
+        if not res.ok:
+            return self._json(503 if res.error in ("off", "missing") else 422, {"error": voice.explain(res)})
+        routed = await self.bot.queue_chat(tid, res.text, answer_open=True)
+        return self._json(200, {"ok": True, "text": res.text, "routed": f"task {tid}", "how": routed})
 
     # ── live task changes: one server-side check for all tabs, pushed as `tasks` events ──
     def ensure_watcher(self) -> None:

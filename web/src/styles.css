@@ -254,6 +254,11 @@ kbd { font: 500 9px var(--mono); color: var(--text-3); border: 1px solid var(--l
 .att-gone { display: block; margin-top: 8px; font: italic 400 12px var(--serif); color: var(--text-3); }
 .att-file { margin-top: 10px; }
 .att-audio { margin-top: 10px; max-width: 100%; }
+/* a voice note's transcription: a quiet label above what was heard ("Transcribing…" breathes while the bot's Mac works on it) */
+.stt { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; font: 500 9.5px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--text-3); }
+.stt[role="status"] { animation: blink 1.6s ease-in-out infinite; }
+.stt.off { color: var(--text-3); opacity: .8; }
+@media (prefers-reduced-motion: reduce) { .stt[role="status"] { animation: none; } }
 .confirm { margin-top: 12px; max-width: 560px; padding: 16px 18px; border: 1px solid color-mix(in srgb, var(--attn) 38%, var(--line)); background: linear-gradient(180deg, color-mix(in srgb, var(--attn) 7%, var(--bg-2)), var(--bg-2)); --bc: var(--attn); }
 .eyebrow { --ec: var(--attn); display: flex; align-items: center; gap: 8px; font: 500 9px var(--mono); letter-spacing: .22em; text-transform: uppercase; color: var(--ec); }
 .eyebrow i { width: 5px; height: 5px; border-radius: 50%; background: var(--ec); box-shadow: 0 0 8px var(--ec); animation: blink 2.2s ease-in-out infinite; }
