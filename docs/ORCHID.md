@@ -246,7 +246,8 @@ safe (the same key). Approving a revision that was already approved elsewhere is
 task of its own per node (`T-n`, status *triaged* ("not started" until Orchid starts it, never restored as a local work turn after a restart),
 the node's title, description, acceptance and scope as its description) bound to that Orchid task exactly like a hand-off, so the event follower above maps its events to status, thread messages, PRs and cost; `/stop` and **Skip** cancel
 it, a follow-up message is a `revise` once Orchid can take one. Such a task is **never submitted again from here** (a Start or Resume says it
-belongs to the plan, with or without `[orchid.routing]`). The task id is stored with the plan before the task is written, and a task already
+belongs to the plan, with or without `[orchid.routing]`, even before its binding is written). The chat lists such a task as open and *held
+in Orchid plan …*; asking it to start it, or messaging it before Orchid starts it, gets that answer instead of a queued turn (nothing is sent). The task id is stored with the plan before the task is written, and a task already
 bound to the node's Orchid task is adopted, so a crash midway never creates a second set of tasks. The plan screen links every node to its task, and the task links back to its plan; a task you asked for a plan from lists
 its plans. While it runs the screen shows each node's state, whether it is **held** and why (`dependency_blocked: …`,
 `dependency_not_integrated: …`), what it waits on, and the plan's counts (done, active, waiting, blocked).

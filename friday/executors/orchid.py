@@ -679,6 +679,13 @@ class OrchidBridge:
         `extra` is owner text folded into the hand-off / card / revise (queued messages a takeover must not drop)."""
         tid, store = turn.task_id, self.bot.store
         bound = load_binding(store, tid)
+        child = self.plans.child_of(tid)
+        if child is not None and turn.kind != "ship" and not (bound is not None and revisable(bound) and turn.kind in ("chat", "fix")):
+            if (row := store.get(tid)) is not None and row["status"] == "queued":
+                store.set_status(tid, "triaged", priority=0)
+            await self.bot.say(tid, f"This task is node {child.get('node')} of Orchid plan {child['plan']}: Orchid starts and runs it, so I "
+                                    "don't submit it from here. Retry or revise it in Orchid, or send feedback here once it is done.", kind="status")
+            return True
         routed = self.repo_for(task) is not None
         if turn.kind in ("fix", "ship") and bound is None:
             return False                                     # only a task Orchid owns is kept out of the local fix/ship path
@@ -690,13 +697,6 @@ class OrchidBridge:
                 await self.offer(tid, note=f"{note}\n\n{extra}".strip() if extra else note)
                 return True
             return False
-        if bound is not None and (child := self.plans.child_of(tid)) is not None and not (revisable(bound) and turn.kind in ("chat", "fix")) \
-                and turn.kind != "ship":
-            if (row := store.get(tid)) is not None and row["status"] == "queued":
-                store.set_status(tid, "triaged", priority=0)
-            await self.bot.say(tid, f"This task is node {child.get('node')} of Orchid plan {child['plan']}: Orchid starts and runs it, so I "
-                                    "don't submit it from here. Retry or revise it in Orchid, or send feedback here once it is done.", kind="status")
-            return True
         if turn.kind == "ship":
             store.set_status(tid, "review", priority=0)
             await self.bot.say(tid, "Orchid owns this task's branch and draft PR, so I'm not shipping it from here.", kind="status")

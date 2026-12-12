@@ -591,6 +591,7 @@ class PlanManager:
                 ("Acceptance:\n" + "\n".join(f"- {a}" for a in n["acceptance"])) if n.get("acceptance") else "",
                 ("Scope: " + ", ".join(n["scope"])) if n.get("scope") else "",
                 f"Part of Orchid plan {pid}: {short(view.get('objective') or '', 300)}") if x)
+            store.kv_set_json(f"orchid:plan_child:{tid}", {"plan": pid, "node": n["id"]})     # first: route() refuses it from here on
             if store.get(tid) is None:
                 # "triaged", not "queued": Orchid starts it, so a restart must not turn it into a local work turn
                 store.create_task(tid, "adhoc", short(n["title"], 80), {"description": desc, "orchid_plan": pid, "plan_node": n["id"]},
@@ -599,7 +600,6 @@ class PlanManager:
                 store.repin_provider(tid, "orchid", "orchid")
                 store.add_event(tid, "note", f"node {n['id']} of Orchid plan {pid} (Orchid task {otask}); Orchid starts it once its "
                                              "dependencies are done")
-            store.kv_set_json(f"orchid:plan_child:{tid}", {"plan": pid, "node": n["id"]})
             store.kv_set(f"orchid:tid:{otask}", tid)
             save_binding(store, tid, {"task_id": otask, "revision": 1, "ended": False, "state": n.get("state") or "DRAFT"})
 

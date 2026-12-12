@@ -17534,6 +17534,27 @@ async def test_orchid_plan_children_survive_a_restart_a_crash_and_routing():
             assert b.store.kv_get("adhoc_seq") == seq and m.entry(pid)["children"] == children
             await m.sync_children(pid)
             assert len([x for x in b.store.recent_events(api_t, 50) if "node api of Orchid plan" in x["text"]]) == 1
+            # the teammate sees held plan tasks as open and held, and neither starts nor messages them locally
+            snap = teammate.render_snapshot(b)
+            tri_part = snap.split("Triaged tickets not started", 1)[1] if "Triaged tickets not started" in snap else ""
+            assert f"held in Orchid plan {pid} (node ui)" in snap.split("Open tasks", 1)[1] and ui_t not in tri_part, snap
+            tools = teammate.build_tools(b)
+            out = await tools["start_task"][2]({"id": ui_t})
+            assert f"{ui_t} is node ui of Orchid plan {pid}" in out and "nothing was sent" in out, out
+            out = await tools["message_task"][2]({"id": ui_t, "text": "also add a docstring to the endpoint please"})
+            assert f"is node ui of Orchid plan {pid}" in out and "revise the plan" in out, out
+            assert not [t for t in b.turns if t.task_id == ui_t] and b.store.get(ui_t)["status"] == "triaged"
+            # a parked work turn for a plan task is dropped on restart
+            b.store.kv_set_json(f"parked:{ui_t}", {"kind": "work", "prompt": None, "priority": 0})
+            b.restore_queue()
+            assert not [t for t in b.turns if t.task_id == ui_t] and b.store.kv_get(f"parked:{ui_t}") is None
+            # a crash gap (plan_child written, binding not yet): route() still refuses to run it here
+            b.store.kv_set(f"orchid:task:{ui_t}", None)
+            n_sent = len(texts(b))
+            assert await b.orchid.route(b.make_session(ui_t), botmod.Turn(ui_t, "work", None, 0, 1, 0.0), b.store.get(ui_t)) is True
+            assert "node ui of Orchid plan" in texts(b)[n_sent] and not posts(fake)
+            await m.sync_children(pid)
+            assert orchidmod.load_binding(b.store, ui_t)["task_id"] == f"{pid}-ui"
             # a plan task cannot itself ask for a plan
             code, msg, _ = await m.start("acme-api", "more", task=api_t)
             assert code == 400 and "node api" in msg and len(fake.plans) == 1

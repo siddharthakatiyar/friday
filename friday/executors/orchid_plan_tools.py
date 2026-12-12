@@ -8,6 +8,23 @@ S = {"type": "string"}
 ACTIONS = ("approve", "reject", "revise")
 
 
+def plan_child(store: Any, tid: str) -> dict | None:
+    """{plan, node} when `tid` is a task F.R.I.D.A.Y. created for a node of an Orchid plan, else None."""
+    c = store.kv_json(f"orchid:plan_child:{tid}", None)
+    return c if isinstance(c, dict) and str(c.get("plan") or "").startswith("plan-") else None
+
+
+def held_label(c: dict) -> str:
+    return f"held in Orchid plan {c['plan']} (node {c.get('node')}): Orchid starts it once its dependencies are done"
+
+
+def node_notice(tid: str, c: dict) -> str:
+    """What starting or messaging a plan task that Orchid has not started says instead (route() refuses to run it here)."""
+    return (f"{tid} is node {c.get('node')} of Orchid plan {c['plan']}: Orchid starts and runs it once its dependencies are done, so I "
+            "can't start it or pass it a message from here, and nothing was sent. To change what it does, revise the plan in Orchid "
+            "(an approved plan can't be revised from here); once it runs, messages to it go to Orchid as revise feedback.")
+
+
 def team_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitable[str]]]]:
     """`plan_objective`, `plan_status` and `plan_decide` for the main chat (teammate.build_tools adds them)."""
 

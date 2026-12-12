@@ -2449,6 +2449,9 @@ class Bot:
                 p = {}
             if tid in have or not p.get("kind") or not self.store.get(tid):
                 continue
+            if p["kind"] == "work" and self.store.kv_get(f"orchid:plan_child:{tid}"):
+                self.store.kv_set(k, None)                  # a plan's task: Orchid starts it, never a parked local work turn
+                continue
             self.turns.append(self._restored_by(Turn(tid, p["kind"], p.get("prompt"), int(p.get("priority") or 0), next(self.seq),
                                                      float(p.get("not_before") or 0)), p))
         self.wake.set()
