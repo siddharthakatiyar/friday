@@ -147,7 +147,8 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
     card comes back keyed by the refusal event's sequence. With the event bridge on, a hold card is never folded as a repeat (the same
     cause twice is two blocks).
   * **Plan children.** A plan node whose task is already `BLOCKED` `high_risk_requires_human` when F.R.I.D.A.Y. binds it (its block event
-    came before the binding) gets the Approve card at binding time, keyed by sequence `0`.
+    came before the binding) gets the Approve card at binding time, keyed by sequence `0`. If that block event reaches the follower
+    later, it is the same block: the hold, its key and an approval already sent are kept, and no second card is posted.
     An Orchid that answers `501` for `retry` is said plainly (run `orchidctl retry <id>` there). Audited as `orchid_retry`.
   * **Older Orchid.** A `blocked` without `reason_code` takes the generic path exactly as before (the reason, Reply and Done; a reply is a
     `revise`).

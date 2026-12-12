@@ -1227,6 +1227,12 @@ class OrchidBridge:
             up = Update(note=f"orchid event type {ev['type']!r} is not handled")
         else:
             up = held_update(map_event(ev), ev, b)
+        # A plan child bound while already held (orchid_plans.sync_children: hold_seq 0, card shown then) and its own block event arriving
+        # later: the same block. Keep the hold, its key and whether it was approved; say nothing (a second card would be a second request).
+        same_block = (up.hold == HIGH_RISK and ev["type"] == "blocked" and b.get("hold") == HIGH_RISK and b.get("hold_seq") == 0
+                      and not b.get("ended"))
+        if same_block:
+            up = Update(state="BLOCKED", hold=HIGH_RISK)
         if up.note and ev["type"] not in self._unknown_noted:        # one note per unhandled type, not one per event
             self._unknown_noted.add(ev["type"])
             store.add_event(tid, "note", up.note)
@@ -1249,7 +1255,9 @@ class OrchidBridge:
             nb = {k: v for k, v in b.items() if k != "failed_end"}
             if over and up.state not in TERMINAL_STATES and (up.state == "FAILED" or failed_end):
                 nb["failed_end"] = True
-            if up.hold:                                      # the block an Approve/Retry button answers: its sequence is the action's key
+            if same_block:
+                pass
+            elif up.hold:                                    # the block an Approve/Retry button answers: its sequence is the action's key
                 nb.update(hold=up.hold, hold_seq=ev["sequence"])
                 nb.pop("hold_sent", None)
             elif ev["type"] == "blocked" or (up.state and up.state != "BLOCKED"):

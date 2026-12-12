@@ -9368,6 +9368,17 @@ async def test_orchid_plan_child_bound_while_already_held_for_approval_gets_the_
             await orchid_tap(b, f"or:{tid}:approve:0")
             (act,) = retry_acts(fake)
             assert act["idempotency_key"] == f"friday-retry-{otask}-0" and "Approved" in b.tg.last()
+            # the child's own block event arrives after that: the same block, so no second card and the approval stands
+            await b.orchid.poll_once()                                                 # "retry requested"
+            assert "queued the retry" in b.tg.last()
+            n = len(b.tg.sent)
+            fake.push("blocked", otask, {"reason": "high_risk_requires_human", "reason_code": "high_risk_requires_human"})
+            await b.orchid.poll_once()
+            assert len(b.tg.sent) == n and b.store.get(tid)["status"] == "working"
+            bound = orchidmod.load_binding(b.store, tid)
+            assert bound["hold"] == "high_risk_requires_human" and bound["hold_seq"] == 0 and bound["hold_sent"] is True
+            await orchid_tap(b, f"or:{tid}:approve:0")
+            assert len(retry_acts(fake)) == 1                                          # "already sent": nothing more reaches Orchid
         finally:
             fake.stop()
 
