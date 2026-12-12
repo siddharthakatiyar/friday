@@ -16,10 +16,13 @@ fact id (a UUID) before it reaches the command line."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import os
 import re
 import shutil
+import signal
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +110,36 @@ async def _tell_once(bot: Any, tid: str, why: str) -> None:
                        "you can run `contextos task promote` yourself.", kind="status")
 
 
+async def ensure_commit(cwd: str | None, sha: str, timeout: float = 120) -> None:
+    """Make sure the merge commit is in the local checkout ContextOS resolves it in. A PR merged on GitHub isn't there until the checkout
+    fetches, so promote failed with "Cannot resolve <sha> to a commit". Fetch it by SHA from origin (no shell, never prompts); best effort:
+    if it still can't be found, promote reports that."""
+    if not cwd:
+        return
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
+           "GIT_CEILING_DIRECTORIES": str(Path(cwd).parent)}               # never fetch a parent repo when the task dir isn't one
+
+    async def git(*args: str) -> int:
+        # its own session: no controlling terminal, so ssh can't prompt for a passphrase or host key; a timeout kills git and its helpers
+        proc = await asyncio.create_subprocess_exec("git", "-C", cwd, "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args,
+                                                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                                                    stderr=asyncio.subprocess.DEVNULL, env=env, start_new_session=True)
+        try:
+            return await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            await proc.wait()
+            return -1
+    try:
+        if await git("cat-file", "-e", f"{sha}^{{commit}}") == 0:
+            return
+        if await git("fetch", "--quiet", "--no-tags", "origin", sha) != 0:
+            await git("fetch", "--quiet", "--no-tags", "origin")            # older servers refuse fetch-by-SHA: fetch the branches instead
+    except FileNotFoundError:
+        log.warning("contextos promote: git not found; can't fetch %s", sha[:10])
+
+
 async def _promote(bot: Any, tid: str, urls: list[str]) -> None:
     cfg = config.CONTEXTOS
     store = bot.store
@@ -125,6 +158,7 @@ async def _promote(bot: Any, tid: str, urls: list[str]) -> None:
     task = store.get(tid)
     repo = str(task["repo"] or "") if task is not None else ""
     cwd = repo_dir(bot, repo) or None
+    await ensure_commit(cwd, sha)
     promoted = dropped = 0
     for cid in context_task_ids(bot, tid):
         try:
