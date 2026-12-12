@@ -4103,7 +4103,21 @@ class Bot:
             return f"all {self.parallel} workers busy ({', '.join(self.slots)})"
         return None
 
+    async def strand_voice_notes(self) -> int:
+        """At start: voice notes a restart interrupted are marked failed by the chat (web only) and the owner is told once, through the
+        normal outbound path (redacted, audited)."""
+        strand = getattr(self.tg, "strand_pending_voice", None)
+        n = strand() if strand else 0
+        if n:
+            what, again = ("your last voice note", "it") if n == 1 else (f"{n} of your voice notes", "them")
+            await self.tg.send(f"🎙 I restarted before I could transcribe {what}. Could you send {again} again?")
+        return n
+
     async def poll(self) -> None:
+        try:
+            await self.strand_voice_notes()
+        except Exception as e:  # noqa: BLE001  (never keeps the chat from starting)
+            log.warning("voice notes at start: %s", type(e).__name__)
         # skip anything sent while the bot was offline
         old = await self.tg.updates(offset=-1, timeout=0)
         offset = old[-1]["update_id"] + 1 if old else None

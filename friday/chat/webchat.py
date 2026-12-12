@@ -78,19 +78,14 @@ class WebChat:
         self.uid = 0
         self.files_dir: Path = config.STATE_DIR / "web" / "files"     # tests point this at a temp dir
         self.max_upload = config.MAX_DOC_BYTES
-        if hasattr(bot.store, "chat_pending_voice"):    # a real store (registry checks build this with a stub)
-            self.strand_pending_voice()
 
     def strand_pending_voice(self) -> int:
         """Voice notes still "transcribing" from before this process started were lost with it (the update queue is in memory): mark them
-        failed and say so once, so none stays "transcribing" forever. Returns how many."""
+        failed so none stays "transcribing" forever. Returns how many; the bot tells the owner (Bot.strand_voice_notes, the audited path)."""
         ids = self.store.chat_pending_voice()
         for mid in ids:
             self.store.chat_update(mid, attach={"stt": "failed"})
         if ids:
-            n = len(ids)
-            what, again = ("your last voice note", "it") if n == 1 else (f"{n} of your voice notes", "them")
-            self.store.chat_add("bot", f"🎙 I restarted before I could transcribe {what}. Could you send {again} again?")
             self._publish()
         return len(ids)
 

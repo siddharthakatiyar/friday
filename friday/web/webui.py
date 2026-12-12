@@ -840,7 +840,7 @@ class WebUI:
         process, so the loop never waits on it), then routed exactly like the same words typed in that box. The audio is kept only for the
         transcription: a private temp file, deleted at once. Returns the transcript so the box can show what was heard."""
         from friday.chat.webchat import sniff_audio
-        started = time.monotonic()
+        started = portal.REQUEST_START.get(None) or time.monotonic()      # the deadline runs from when the portal took the request
         tid = self.portal.resolve(task)
         if not tid:
             return self._json(404, {"error": "no task matches"})
@@ -864,7 +864,8 @@ class WebUI:
             tmp.unlink(missing_ok=True)                 # a cancel mid-write is handled by write_private (the thread may still be writing)
         if not res.ok:
             return self._json(503 if res.error in ("off", "missing", "busy") else 422, {"error": voice.explain(res)})
-        routed = await self.bot.queue_chat(tid, res.text, answer_open=True)
+        # once transcribed, the words go to the task in full even if the tab hangs up now (a cancel must not cut routing half-way)
+        routed = await asyncio.shield(self.bot.queue_chat(tid, res.text, answer_open=True))
         return self._json(200, {"ok": True, "text": res.text, "routed": f"task {tid}", "how": routed})
 
     # ── live task changes: one server-side check for all tabs, pushed as `tasks` events ──

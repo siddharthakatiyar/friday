@@ -251,7 +251,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
               if (it.kind === "note") return <Row key={it.key} time={it.t} node="dot" kind="note"><div className="note"><Markdown text={it.text} /></div></Row>;
               return <Row key={it.key} time={it.t} node="sq" kind="step"><div className="step"><span className="vb">{it.kind}</span><span className="tg">{it.text}</span></div></Row>;
             })}
-            {hear.since > 0 && <Row time={hear.since} node="you" kind="you"><div className="youm"><div className="who">YOU</div><div className="stt-row"><div className="stt" role="status"><Icon name="mic" size={12} />Transcribing your voice note…</div><button type="button" className="mini ghost" onClick={hear.cancel}>Cancel</button></div></div></Row>}
+            {hear.since > 0 && <Row time={hear.since} node="you" kind="you"><div className="youm"><div className="who">YOU</div><div className="stt-row"><div className="stt" role="status"><Icon name="mic" size={12} />Transcribing your voice note…</div><button type="button" className="mini ghost" onClick={() => { hear.cancel(); window.setTimeout(() => void loadDetail(), 1500); }}>Cancel</button></div></div></Row>}
           </div>
         </div>
       </div>

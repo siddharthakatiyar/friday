@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import datetime as dt
 import json
 import logging
@@ -27,6 +28,7 @@ from friday.db import CLOSED
 log = logging.getLogger("workbot")
 
 MAX_BODY = 64 * 1024
+REQUEST_START: contextvars.ContextVar[float] = contextvars.ContextVar("portal_request_start")   # monotonic time the current request began
 REQ_TIMEOUT = 10.0
 UPLOAD_TIMEOUT = 120.0          # a whole file upload (loopback, so this is generous)
 STOP_IDLE = 0.5                 # on stop, after the event streams are gone: how long other connections get before they are cut
@@ -216,6 +218,7 @@ class Portal:
             writer.close()
 
     async def _serve(self, reader: asyncio.StreamReader) -> bytes:
+        REQUEST_START.set(time.monotonic())             # the same clock UPLOAD_TIMEOUT runs on (handlers with their own deadline read it)
         try:
             line = await asyncio.wait_for(reader.readline(), REQ_TIMEOUT)
             parts = line.decode("latin-1").split()

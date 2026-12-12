@@ -12664,11 +12664,8 @@ async def test_voice_temp_write_is_removed_even_when_cancelled_mid_write():
             await job
         except asyncio.CancelledError:
             pass
-        for _ in range(200):                                                          # the write thread finishes, then the file goes
-            if not p.exists():
-                break
-            await asyncio.sleep(0.02)
-        assert not p.exists() and not list(dd.iterdir())
+        await voice.finish_writes()                                                   # the write thread finishes, and then the file goes
+        assert not voice._finishing and not p.exists() and not list(dd.iterdir())
         await voice.write_private(p, b"OggS")
         assert p.read_bytes() == b"OggS" and oct(p.stat().st_mode & 0o777) == "0o600"
 
@@ -12729,12 +12726,23 @@ async def test_web_voice_notes_left_transcribing_by_a_restart_are_marked_failed(
         mid = b.tg.feed_file(done, "voice-note", "audio/ogg", voice=True)
         b.store.chat_update(mid, text="heard", attach={"stt": "done"})
         assert len(b.store.chat_pending_voice()) == 2
-        again = WebChat(b)                                                                # the bot restarts
+        from friday.chat.guard import Guarded
+        b.tg = Guarded(WebChat(b), "web", b)                                              # the bot restarts (the registry wraps every adapter)
+        b.tg.inner.files_dir = dd / "web-files"
+        assert len(b.store.chat_pending_voice()) == 2                                     # building the adapter changes nothing by itself
+        sent: list = []
+        orig = b.tg.inner.send_ids
+
+        async def spy(text, buttons=None):
+            sent.append(text)
+            return await orig(text, buttons)
+        with patched((b.tg.inner, "send_ids", spy)):
+            assert await b.strand_voice_notes() == 2
         assert not b.store.chat_pending_voice()
         rows = b.store.chat_history(limit=10)
         assert [r["attach"]["stt"] for r in rows if r["attach"]] == ["failed", "failed", "done"]
-        assert "2 of your voice notes" in rows[-1]["text"] and rows[-1]["role"] == "bot"
-        assert again.strand_pending_voice() == 0 and len(b.store.chat_history(limit=10)) == len(rows)     # said once
+        assert "2 of your voice notes" in rows[-1]["text"] and rows[-1]["role"] == "bot" and len(sent) == 1   # through Guarded.send, like any reply
+        assert await b.strand_voice_notes() == 0 and len(b.store.chat_history(limit=10)) == len(rows)           # said once
 
 
 @test
@@ -12780,6 +12788,26 @@ async def test_web_task_voice_note_answers_busy_in_time_and_is_cancelled_when_th
                 await asyncio.wait_for(stopped.wait(), 5)
             await asyncio.sleep(0.05)
             assert not list(b.inbox_dir.glob("voice-*")) and not b.turns
+            # a hang-up after the transcript is back: the words still reach the task in full (routing is never cut half-way)
+            routing, routed = asyncio.Event(), []
+
+            async def heard(path, cfg, budget=None):
+                return voice.Result(True, text="ship it")
+
+            async def slow_queue(tid, text, parallel=None, answer_open=False):
+                routing.set()
+                await asyncio.sleep(0.3)
+                routed.append((tid, text, answer_open))
+                return "queued"
+            with patched((voice, "status", lambda c: (True, "")), (voice, "transcribe", heard), (b, "queue_chat", slow_queue)):
+                r, w = await asyncio.open_connection("127.0.0.1", p.port)
+                w.write((f"POST /api/web/audio?task=T-3&mime=audio/webm HTTP/1.1\r\nHost: 127.0.0.1:{p.port}\r\nX-Friday: 1\r\n"
+                         f"Origin: http://127.0.0.1:{p.port}\r\nContent-Length: {len(webm)}\r\n\r\n").encode() + webm)
+                await w.drain()
+                await asyncio.wait_for(routing.wait(), 5)
+                w.close()
+                await asyncio.sleep(0.6)
+            assert routed == [("T-3", "ship it", True)]
         finally:
             await p.stop()
 

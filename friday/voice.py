@@ -13,6 +13,7 @@ Try a file:                                 uv run --frozen python -m friday.voi
 from __future__ import annotations
 
 import argparse
+import array
 import asyncio
 import importlib.util
 import json
@@ -160,6 +161,16 @@ def container_of(path: Path) -> str | None:
     return FORMATS.get(sniff_audio(head) or "")
 
 
+_finishing: set = set()                         # writes still running after their caller was cancelled (each deletes its file when done)
+
+
+async def finish_writes() -> None:
+    """Wait until every write a cancel left running has finished and removed its file."""
+    while _finishing:
+        await asyncio.gather(*list(_finishing), return_exceptions=True)
+        await asyncio.sleep(0)
+
+
 async def write_private(path: Path, data: bytes) -> None:
     """Write `data` to a new 0600 file. If the caller is cancelled mid-write, the file is still removed once the write thread is done
     (a plain to_thread write would race the caller's `finally: unlink` and could leave the audio behind)."""
@@ -175,7 +186,8 @@ async def write_private(path: Path, data: bytes) -> None:
     try:
         await asyncio.shield(job)
     except asyncio.CancelledError:
-        job.add_done_callback(lambda _: path.unlink(missing_ok=True))
+        _finishing.add(job)
+        job.add_done_callback(lambda _: (path.unlink(missing_ok=True), _finishing.discard(job)))
         raise
 
 
@@ -265,7 +277,6 @@ async def transcribe(path: Path, cfg: Any, budget: float | None = None) -> Resul
 def decode(ffmpeg: str, path: str, max_seconds: int, fmt: str) -> Any:
     """16 kHz mono float32 samples of the file, at most max_seconds + 2 s of them (past the grace: "too long", not silently cut). ffmpeg may
     only read the local file (no URLs, no playlists pulling in other files) and only with the demuxer of the container the bytes are."""
-    import numpy as np
     if fmt not in FORMATS.values():
         raise ValueError(f"unsupported container {fmt!r}")
     run = subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file",
@@ -273,7 +284,11 @@ def decode(ffmpeg: str, path: str, max_seconds: int, fmt: str) -> Any:
                           "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le", "-"], capture_output=True, timeout=120)
     if run.returncode != 0:
         raise ValueError(run.stderr.decode("utf-8", "replace").strip()[-200:] or f"ffmpeg exit {run.returncode}")
-    return np.frombuffer(run.stdout, dtype=np.float32)
+    samples = array.array("f")                  # stdlib, so this module never needs numpy (it comes with the voice extra)
+    samples.frombytes(run.stdout[: len(run.stdout) - len(run.stdout) % samples.itemsize])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples
 
 
 def _work(ns: argparse.Namespace) -> dict:
@@ -290,6 +305,11 @@ def _work(ns: argparse.Namespace) -> dict:
         from faster_whisper import WhisperModel
     except ImportError:
         return {"error": "missing", "detail": f"faster-whisper isn't installed; run {SETUP_CMD}"}
+    try:
+        import numpy as np                      # always there with the real faster-whisper (a stand-in in the tests may come without)
+        audio = np.asarray(audio, dtype=np.float32)
+    except ImportError:
+        pass
     try:
         model = WhisperModel(ns.model, device="cpu", compute_type="int8", local_files_only=True)
     except Exception as e:  # noqa: BLE001  (a missing or broken model is reported, not raised)
