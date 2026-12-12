@@ -42,6 +42,12 @@ describe("plans: where they sit and what can be done", () => {
     expect(planActions("REJECTED")).toEqual(["revise"]);
     for (const s of ["APPROVED", "RUNNING", "BLOCKED", "DONE"]) expect(planActions(s)).toEqual([]);
   });
+  it("a plan Orchid no longer has is settled and offers nothing; a newer revision not read yet cannot be approved", () => {
+    expect(planGroupOf({ status: "RUNNING", gone: true })).toBe("settled");
+    expect(planActions("DRAFT", { gone: true })).toEqual([]);
+    expect(planActions("DRAFT", { unverified: { status: "DRAFT", revision: 2 } })).toEqual(["reject"]);
+    expect(planActions("FAILED", { unverified: { status: "DRAFT", revision: 2 } })).toEqual([]);
+  });
   it("says how a node stands and how far the plan is", () => {
     expect(nodeState(node({}))).toBe("");
     expect(nodeState(node({ task_id: "p-api", state: "SELF_TEST", held: false }))).toBe("self test");
@@ -91,6 +97,20 @@ describe("the plan screen", () => {
     await waitFor(() => expect(act1).toHaveBeenCalledWith("plan-friday-T-5-abc", "approve", 1, undefined));
     await waitFor(() => expect(notify).toHaveBeenCalledWith("Approved revision 1.", "info"));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Approve" })).toBeNull());     // approved: no more decisions
+  });
+  it("an unverified newer revision hides Approve and says why; a gone plan says so and offers nothing", async () => {
+    vi.spyOn(api, "plan").mockResolvedValueOnce({ ...detail(), stale: true, unverified: { status: "DRAFT", revision: 2 } });
+    const { unmount } = render(<Host notify={vi.fn()} />);
+    await screen.findByText("Add the endpoint");
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeTruthy();
+    expect(screen.getByText(/reported revision 2 \(awaiting approval\), but I couldn’t read it yet/)).toBeTruthy();
+    unmount();
+    vi.spyOn(api, "plan").mockResolvedValueOnce({ ...detail({ status: "RUNNING" }), gone: true });
+    render(<Host notify={vi.fn()} />);
+    await screen.findByText(/Orchid no longer has this plan/);
+    expect(screen.getByText("gone from Orchid")).toBeTruthy();
+    expect(screen.queryByRole("toolbar", { name: "Plan decision" })).toBeNull();
   });
   it("cancelling the confirm sends nothing", async () => {
     vi.spyOn(api, "plan").mockResolvedValue(detail());

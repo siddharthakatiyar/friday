@@ -24,8 +24,8 @@ def team_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitabl
         task = str(a.get("task") or "").strip().upper()
         if task and bot.store.get(task) is None:
             return f"error: no task called {task}."
-        ok, msg, _ = await m.start(str(a.get("repo") or ""), str(a.get("objective") or ""), str(a.get("notes") or ""), task=task, via="chat")
-        return msg if ok else f"error: {msg}"
+        code, msg, _ = await m.start(str(a.get("repo") or ""), str(a.get("objective") or ""), str(a.get("notes") or ""), task=task, via="chat")
+        return msg if code == 200 else f"error: {msg}"
 
     async def plan_status(a: dict) -> str:
         m = mgr()
@@ -40,6 +40,9 @@ def team_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitabl
             return f"error: I don't know a plan called {pid}."
         v = (await m.refresh(pid)) or m.entry(pid)["doc"]
         children = (m.entry(pid) or {}).get("children") or {}
+        e = m.entry(pid) or {}
+        if e.get("gone"):
+            return f"{pid}: Orchid no longer has this plan (it answered 404); I stopped following it."
         lines = [f"{pid}: {v['status']} revision {v['revision']}" + (f" ({_s(v['status_reason'], 200)})" if v.get("status_reason") else ""),
                  f"objective: {_s(v.get('objective') or '', 300)}"]
         lines += [f"warning: {_s(w, 200)}" for w in v.get("warnings") or []]

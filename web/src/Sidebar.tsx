@@ -81,7 +81,7 @@ function PlanRowView({ p, sel, go }: { p: PlanRow; sel: boolean; go: (r: Route) 
       <button data-row type="button" className="row-main" onClick={() => go({ kind: "plan", id: p.id })} aria-current={sel ? "page" : undefined} title={p.id}>
         <svg className={`ind ${g === "needs" ? "need" : g === "settled" ? "done" : "queued"}`} viewBox="0 0 18 18" aria-hidden><rect x="3" y="3" width="5" height="5" rx="1" /><rect x="10" y="10" width="5" height="5" rx="1" /><path d="M8 5.5h2.5a1.5 1.5 0 0 1 1.5 1.5v3" strokeLinecap="round" /></svg>
         <span className="rbody">
-          <span className="r1"><span className="key">Plan<span className="ksub">r{p.revision}</span></span><span className={`sw ${g === "needs" ? "need" : g === "progress" ? "work" : ""}`}>{planStatusLabel(p.status)}</span></span>
+          <span className="r1"><span className="key">Plan<span className="ksub">r{p.revision}</span></span><span className={`sw ${g === "needs" ? "need" : g === "progress" ? "work" : ""}`}>{planStatusLabel(p.status, p.gone)}</span></span>
           <span className="rt">{p.title || p.id}</span>
           {(p.counts || p.repo) && <span className="rm">{[p.repo, countsLine(p.counts)].filter(Boolean).join(" · ")}</span>}
         </span>

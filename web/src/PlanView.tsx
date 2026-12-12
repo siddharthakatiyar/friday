@@ -75,14 +75,14 @@ export function PlanView({ id, rowKey = "", go }: { id: string; rowKey?: string;
   if (!d) return <section className="pane"><p className="empty quiet">{failed || "Reading the plan…"}</p></section>;
   const p = d.plan;
   const [head, ...rest] = p.objective.split("\n");
-  const acts = planActions(p.status);
+  const acts = planActions(p.status, { gone: d.gone, unverified: d.unverified });
   return (
     <section className="pane plan-pane">
       <div className="scroll">
         <div className="colw">
           <div className="phead">
             <div className="tkey"><b>Plan</b><span className="tsub">{p.plan_id}</span>
-              <span className={`st ${TONE[p.status] ?? ""}`}><i />{planStatusLabel(p.status)}</span></div>
+              <span className={`st ${d.gone ? "" : TONE[p.status] ?? ""}`}><i />{planStatusLabel(p.status, d.gone)}</span></div>
             <h1>{head}</h1>
             {rest.join("\n").trim() && <p className="pobj">{rest.join("\n").trim()}</p>}
             <p className="pmeta">
@@ -93,7 +93,9 @@ export function PlanView({ id, rowKey = "", go }: { id: string; rowKey?: string;
               {p.counts && <span>{countsLine(p.counts)}</span>}
             </p>
             {p.status_reason && <p className={`preason ${TONE[p.status] === "need" ? "need" : ""}`} role="status">{p.status_reason}</p>}
-            {d.stale && <p className="quiet small">Orchid didn’t answer; this is the copy I had.</p>}
+            {d.gone && <p className="preason need" role="status">Orchid no longer has this plan (its database was probably rebuilt). I stopped following it; ask for it again if you still want it.</p>}
+            {!d.gone && d.unverified && <p className="preason need" role="status">Orchid reported revision {d.unverified.revision} ({planStatusLabel(d.unverified.status)}), but I couldn’t read it yet, so it can’t be approved here. This is revision {p.revision}.</p>}
+            {d.stale && !d.gone && <p className="quiet small">Orchid didn’t answer; this is the copy I had.</p>}
             {acts.length > 0 && (
               <div className="tact pacts" role="toolbar" aria-label="Plan decision">
                 {acts.map((a) => (

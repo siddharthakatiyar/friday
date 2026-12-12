@@ -1,14 +1,15 @@
 /* Orchid plans in the UI: which sidebar group a plan sits in, what it is called, what the owner may do with it, and the words of the
  * confirm steps. Pure functions, tested in plans.test.tsx. */
 import type { Group } from "./tasks";
-import type { PlanCounts, PlanNode, PlanRow, PlanStatus } from "./types";
+import type { PlanCounts, PlanNode, PlanRow, PlanStatus, PlanUnverified } from "./types";
 import type { ConfirmSpec, PromptSpec } from "./ui";
 
 export type PlanAction = "approve" | "revise" | "reject";
 
 /** Waiting on the owner (a draft to approve, a blocked or failed plan) is "Needs you"; planning and running is "In progress"; done or
  * rejected is "Done". Anything unknown counts as in progress so it is never hidden. */
-export function planGroupOf(p: Pick<PlanRow, "status">): Group {
+export function planGroupOf(p: Pick<PlanRow, "status"> & { gone?: boolean }): Group {
+  if (p.gone) return "settled";
   switch (p.status) {
     case "DRAFT": case "BLOCKED": case "FAILED": return "needs";
     case "DONE": case "REJECTED": return "settled";
@@ -20,11 +21,13 @@ const LABEL: Record<PlanStatus, string> = {
   GENERATING: "planning", DRAFT: "awaiting approval", REJECTED: "rejected", FAILED: "planning failed", APPROVED: "approved",
   RUNNING: "running", BLOCKED: "blocked", DONE: "done",
 };
-export const planStatusLabel = (s: string): string => LABEL[s as PlanStatus] ?? s.toLowerCase();
+export const planStatusLabel = (s: string, gone = false): string => (gone ? "gone from Orchid" : LABEL[s as PlanStatus] ?? s.toLowerCase());
 
 /** What the owner may do in this status (Orchid refuses the rest): a draft can be approved, revised or rejected; a plan being written can
  * only be rejected (revise with notes is refused mid-generation); a failed or rejected one can be revised. Approved plans are final. */
-export function planActions(status: string): PlanAction[] {
+export function planActions(status: string, opts: { gone?: boolean; unverified?: PlanUnverified | null } = {}): PlanAction[] {
+  if (opts.gone) return [];
+  if (opts.unverified) return status === "DRAFT" || status === "GENERATING" ? ["reject"] : [];
   if (status === "DRAFT") return ["approve", "revise", "reject"];
   if (status === "GENERATING") return ["reject"];
   if (status === "FAILED" || status === "REJECTED") return ["revise"];

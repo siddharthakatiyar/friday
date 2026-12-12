@@ -210,7 +210,7 @@ def web_state(bot: Any) -> dict:
         "SELECT * FROM tasks WHERE status IN ('done','skipped','discontinued') AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?", (cutoff, SETTLED_MAX)).fetchall()
     day_tok = st.day_tokens()
     stuck = {n["task"] for n in needs if n["kind"] == "conflict"}
-    return {"tasks": [light_task(bot, r, nset, stuck) for r in rows], "needs": needs, "plans": _plans(bot).rows() if _plans(bot) else [],
+    return {"tasks": [light_task(bot, r, nset, stuck) for r in rows], "needs": needs, "plans": plan_rows(bot),
             "bot": {"state": portal.bot_state_label(bot), "paused": bool(bot.paused), "spend_today": round(bot.cost_today, 2),
                     "tokens_today": day_tok["total"],
                     "cache_hit_today": round(day_tok["cache_hit"], 4) if day_tok["cache_hit"] is not None else None,
@@ -221,6 +221,15 @@ def web_state(bot: Any) -> dict:
 def _plans(bot: Any) -> Any | None:
     """The PlanManager (friday/executors/orchid_plans.py), or None when Orchid is off."""
     return getattr(getattr(bot, "orchid", None), "plans", None)
+
+
+def plan_rows(bot: Any) -> list[dict]:
+    """The sidebar's plans: every live one, and a settled (or gone) one for SETTLED_DAYS after its last change, like settled tasks."""
+    m = _plans(bot)
+    if m is None:
+        return []
+    cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=SETTLED_DAYS)).strftime("%Y-%m-%dT%H:%M:%S")
+    return [r for r in m.rows() if (m.is_live(r["id"])) or str(r.get("updated") or "")[:19] >= cutoff]
 
 
 def plan_links(bot: Any, tid: str) -> dict:
@@ -660,8 +669,10 @@ class WebUI:
             return self._json(404, {"error": "I don't know that plan"})
         view = None if self.bot.orchid.down else await m.refresh(pid.strip())
         e = m.entry(pid.strip()) or e
+        from friday.executors.orchid_plans import unverified as unverified_of
+        u = unverified_of(e)
         return self._json(200, {"plan": e["doc"], "stale": view is None, "repo": e.get("repo") or "", "task": e.get("task") or "",
-                                "children": e.get("children") or {}})
+                                "children": e.get("children") or {}, "gone": bool(e.get("gone")), "unverified": u})
 
     async def _plan_start(self, data: dict) -> bytes:
         """POST /api/web/plan-start: the owner asks Orchid to plan a task's work (its title and description are the objective) or a
@@ -686,8 +697,9 @@ class WebUI:
             repo = Path(str(self.bot.store.get(tid)["repo"] or "")).name
         if not repo and len(m.plannable()) == 1:
             repo = m.plannable()[0]
-        ok, msg, pid = await m.start(repo, objective, str(data.get("notes") or ""), task=tid, via="web-ui")
-        return self._json(200 if ok else 409, {"ok": ok, "message": msg, "plan": pid, **({} if ok else {"error": msg})})
+        code, msg, pid = await m.start(repo, objective, str(data.get("notes") or ""), task=tid, via="web-ui")
+        ok = code == 200
+        return self._json(code, {"ok": ok, "message": msg, "plan": pid, **({} if ok else {"error": msg})})
 
     async def _plan_action(self, data: dict) -> bytes:
         """POST /api/web/plan-action: approve, reject or revise the revision the page showed (never "whatever is current")."""

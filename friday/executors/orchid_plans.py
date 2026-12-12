@@ -28,8 +28,8 @@ from friday import audit
 from friday.config import short
 from friday.executors import orchid_compile as oc
 from friday.executors.orchid import (
-    GLOB_CHARS, SCHEMA_VERSION, TASK_ID_RE, OrchidAPIError, OrchidError, OrchidNotImplemented, OrchidProtocolError, _s, clean_payload,
-    save_binding,
+    GLOB_CHARS, SCHEMA_VERSION, TASK_ID_RE, OrchidAPIError, OrchidAuthError, OrchidError, OrchidNotImplemented, OrchidProtocolError, _s,
+    clean_payload, load_binding, save_binding,
 )
 
 log = logging.getLogger("workbot")
@@ -43,6 +43,7 @@ SIZES = ("xs", "s", "m", "l")
 TASK_STATES = ("DRAFT", "READY", "RUNNING", "SELF_TEST", "REVIEW", "INTEGRATION", "DONE", "PROVIDER_WAIT", "RETRYABLE", "BLOCKED",
                "ESCALATED", "CANCELLED")
 REFRESH_SECONDS = 60                    # a live plan is re-read at least this often, events or not
+FEED_RETRY_SECONDS = 3600               # after Orchid refused ?include=plans, ask for the plan feed again this much later
 MAX_TRACKED = 50
 _REPO_URL = re.compile(r"^(https://|ssh://|git@)[^\s]+$")
 _BRANCH = re.compile(r"^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]+$")
@@ -238,6 +239,12 @@ def validate_plan_event(ev: Any) -> dict | None:
     return {"sequence": seq, "type": "plan_status_changed", "plan_id": ev["plan_id"], "payload": p}
 
 
+def unverified(e: dict) -> dict | None:
+    """The newer revision an event announced but no read has shown yet ({status, revision}), else None."""
+    u = e.get("unverified")
+    return u if isinstance(u, dict) and _int(u.get("revision"), 1) and u["revision"] > (e.get("doc") or {}).get("revision", 0) else None
+
+
 def is_plan_event(ev: Any) -> bool:
     return isinstance(ev, dict) and "task_id" not in ev and "plan_id" in ev
 
@@ -250,9 +257,17 @@ class PlanManager:
     def __init__(self, bridge: Any) -> None:
         self.br, self.bot = bridge, bridge.bot
         self.cfg = bridge.cfg
-        self.feed_ok = True                                  # Orchid accepts ?include=plans (an Orchid without the planner refuses it)
+        self.feed_off_until = 0.0                            # monotonic time before which ?include=plans is not sent (Orchid refused it)
         self._locks: dict[str, asyncio.Lock] = {}
         self._dirty: set[str] = set()
+        self._retry_at: dict[str, float] = {}                # plan -> when a failed re-read may be tried again (in memory, never kv)
+
+    @property
+    def feed_ok(self) -> bool:
+        return time.monotonic() >= self.feed_off_until
+
+    def feed_refused(self) -> None:
+        self.feed_off_until = time.monotonic() + FEED_RETRY_SECONDS
 
     @property
     def client(self) -> Any:
@@ -270,17 +285,37 @@ class PlanManager:
         store = self.bot.store
         store.kv_set_json(f"orchid:plan:{pid}", e)
         ids = [pid] + [p for p in self.ids() if p != pid]
-        keep = [p for i, p in enumerate(ids) if i < MAX_TRACKED or self.status(p) in LIVE]
+        keep = [p for i, p in enumerate(ids) if i < MAX_TRACKED or self.is_live(p)]
         for gone in set(ids) - set(keep):
             store.kv_set(f"orchid:plan:{gone}", None)
+            self.forget(gone)
         store.kv_set_json("orchid:plans", keep)
+
+    def forget(self, pid: str) -> None:
+        """Drop what deciding on `pid` left behind: refusal counters and the in-memory lock."""
+        store = self.bot.store
+        rows = store.db.execute("SELECT k FROM kv WHERE k LIKE 'orchid:plan_try:friday-plan-%'").fetchall()
+        for (k,) in rows:
+            for a in ACTIONS:
+                head = f"orchid:plan_try:friday-plan-{a}-{pid}-r"
+                if k.startswith(head) and re.fullmatch(r"\d+-[0-9a-f]{12}", k[len(head):]):
+                    store.kv_set(k, None)
+        lock = self._locks.get(pid)
+        if lock is not None and not lock.locked():
+            self._locks.pop(pid, None)
+        self._retry_at.pop(pid, None)
+        self._dirty.discard(pid)
 
     def status(self, pid: str) -> str:
         e = self.entry(pid)
         return str(e["doc"].get("status") or "") if e else ""
 
+    def is_live(self, pid: str) -> bool:
+        e = self.entry(pid)
+        return bool(e) and e["doc"].get("status") in LIVE and not e.get("gone")
+
     def live(self) -> list[str]:
-        return [p for p in self.ids() if self.status(p) in LIVE]
+        return [p for p in self.ids() if self.is_live(p)]
 
     def child_of(self, tid: str) -> dict | None:
         c = self.bot.store.kv_json(f"orchid:plan_child:{tid}", None)
@@ -305,7 +340,9 @@ class PlanManager:
             out.append({"id": p, "title": short((d.get("objective") or "").strip().splitlines()[0] if d.get("objective") else p, 120),
                         "status": d["status"], "revision": d["revision"], "repo": e.get("repo") or "", "task": e.get("task") or "",
                         "nodes": len(d.get("nodes") or []), "counts": d.get("counts"), "reason": short(d.get("status_reason") or "", 200),
-                        "updated": d.get("updated_at") or e.get("created_iso") or ""})
+                        "updated": (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(e["gone"]))) if e.get("gone")
+                                    else d.get("updated_at") or e.get("created_iso") or ""), "gone": bool(e.get("gone")),
+                        "unverified": unverified(e)})
         return out
 
     def _lock(self, pid: str) -> asyncio.Lock:
@@ -315,36 +352,43 @@ class PlanManager:
     def plannable(self) -> list[str]:
         return [r.name for r in self.cfg.repos]
 
-    async def start(self, repo_name: str, objective: str, notes: str = "", *, task: str = "", via: str = "chat") -> tuple[bool, str, str | None]:
-        """Ask Orchid to plan `objective` in `repo_name`. Returns (ok, a line for the owner, plan id)."""
+    async def start(self, repo_name: str, objective: str, notes: str = "", *, task: str = "", via: str = "chat") -> tuple[int, str, str | None]:
+        """Ask Orchid to plan `objective` in `repo_name`. Returns (HTTP-like status, a line for the owner, plan id): 200 asked or
+        already asked, 400 a bad request (nothing sent), 409 Orchid refused, 503 no answer."""
         repo = self.cfg.repo((repo_name or "").strip())
         if repo is None:
             allowed = ", ".join(self.plannable()) or "none configured"
-            return False, f"Orchid can only plan for the repos under [orchid.repos] ({allowed}); {repo_name or 'no repo'} is not one.", None
+            return 400, f"Orchid can only plan for the repos under [orchid.repos] ({allowed}); {repo_name or 'no repo'} is not one.", None
+        if task and (child := self.child_of(task)) is not None:
+            return 400, (f"{task} is itself node {child.get('node')} of Orchid plan {child['plan']}; a plan is asked for from the chat or "
+                         "an ordinary task, not from one of a plan's tasks."), None
         objective = oc.clean_block(objective, 20000)
         notes = oc.clean_block(notes, 20000)
         if not objective:
-            return False, "Tell me what the plan should achieve (the objective).", None
+            return 400, "Tell me what the plan should achieve (the objective).", None
         cid = plan_correlation_id(task or "chat", repo.name, objective, notes)
         try:
             sub = build_plan_submission(cid, repo, self.cfg, objective, notes)
         except OrchidAPIError as e:
-            return False, f"I can't ask Orchid for a plan in {repo.name} yet: {e.message}", None
+            return 400, f"I can't ask Orchid for a plan in {repo.name} yet: {e.message}", None
         if problems := validate_plan_submission(sub):
-            return False, f"The plan request is not valid ({'; '.join(problems[:4])}); nothing was sent.", None
+            return 400, f"The plan request is not valid ({'; '.join(problems[:4])}); nothing was sent.", None
         try:
             doc, created = await self.client.create_plan(sub)
             view = plan_view(doc)
         except OrchidNotImplemented as e:
-            return False, f"This Orchid cannot plan yet ({e.code}). Nothing was created.", None
+            return 409, f"This Orchid cannot plan yet ({e.code}). Nothing was created.", None
         except OrchidAPIError as e:
             detail = ("\n" + "\n".join(f"• {_s(d, 200)}" for d in e.details[:6])) if e.details else ""
-            return False, f"Orchid refused the plan ({e.code}): {_s(e.message, 300)}{detail}", None
+            return 409, f"Orchid refused the plan ({e.code}): {_s(e.message, 300)}{detail}", None
+        except OrchidAuthError as e:
+            return 503, f"Orchid refused the token ({_s(e, 160)}). No plan was created.", None
         except OrchidError as e:
-            return False, f"I couldn't reach Orchid ({_s(e, 160)}). No plan was created; try again.", None
+            return 503, (f"I couldn't reach Orchid ({_s(e, 160)}), so I don't know whether it created the plan. Asking again is safe: "
+                         "it is the same request, so Orchid makes at most one plan."), None
         pid = view["plan_id"]
         known = self.entry(pid)
-        e = known or {"repo": repo.name, "task": task, "created": time.time(), "created_iso": time.strftime("%Y-%m-%dT%H:%M:%S"), "children": {}}
+        e = known or {"repo": repo.name, "task": task, "created": time.time(), "created_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "children": {}}
         if known is None and view["status"] != "DRAFT":
             e["seen"] = f"{view['status']}:{view['revision']}"           # nothing to announce yet: the next change is the news
         e["doc"] = e.get("doc") or view
@@ -354,9 +398,18 @@ class PlanManager:
             self.bot.store.add_event(task, "note", f"asked Orchid for a plan: {pid}")
         await self.apply_doc(pid, view)
         if created:
-            return True, (f"📋 Asked Orchid for a plan ({pid}) in {repo.name}. Nothing runs until you approve it; "
-                          "I'll tell you when it is ready."), pid
-        return True, f"📋 Orchid already has this plan ({pid}, {view['status'].lower()}, revision {view['revision']}).", pid
+            return 200, (f"📋 Asked Orchid for a plan ({pid}) in {repo.name}. Nothing runs until you approve it; "
+                         "I'll tell you when it is ready."), pid
+        st = view["status"]
+        if st in ("REJECTED", "FAILED"):
+            how = "rejected" if st == "REJECTED" else "failed"
+            return 200, (f"📋 You already asked for this exact plan ({pid}) and it {how} at revision {view['revision']}. Asking again "
+                         "gives the same plan: revise it with notes to get a new revision, or ask again with notes that say what is "
+                         "different (that is a new plan)."), pid
+        if st == "DONE":
+            return 200, (f"📋 You already asked for this exact plan ({pid}) and it is done. To plan more work, ask again with notes that "
+                         "say what is new (that is a new plan)."), pid
+        return 200, f"📋 Orchid already has this plan ({pid}, {st.lower()}, revision {view['revision']}).", pid
 
     # ── decide ──
     async def decide(self, pid: str, action: str, revision: Any, notes: str = "", *, via: str = "web-ui") -> dict:
@@ -364,6 +417,9 @@ class PlanManager:
         e = self.entry(pid)
         if e is None:
             return {"ok": False, "status": 404, "message": "I don't know that plan.", "stale": False, "plan": None}
+        if e.get("gone"):
+            return {"ok": False, "status": 410, "message": "Orchid no longer has this plan; nothing was decided.", "stale": False,
+                    "plan": e["doc"]}
         if action not in ACTIONS:
             return {"ok": False, "status": 400, "message": "action must be approve, reject or revise", "stale": False, "plan": e["doc"]}
         if not _int(revision, 1):
@@ -382,20 +438,33 @@ class PlanManager:
         if problems := validate_plan_action(body):
             return {"ok": False, "status": 400, "message": f"bad request ({'; '.join(problems[:3])})", "stale": False, "plan": e["doc"]}
         async with self._lock(pid):
+            if action == "approve" and unverified(e):
+                e = self.entry(pid) if await self.refresh(pid) is not None else e
+                if unverified(e or {}):
+                    return {"ok": False, "status": 409, "stale": True, "plan": (e or {}).get("doc"),
+                            "message": "Orchid reported a newer revision that I couldn't read yet, so I can't show you what you would "
+                                       "approve. Nothing was approved; try again once Orchid answers."}
             try:
                 res = await self.client.plan_action(pid, body)
             except OrchidAPIError as err:
                 audit.action(f"orchid_plan_{action}", e.get("task") or None, plan=pid, revision=revision, accepted=False, via=via, error=err.code)
                 return {"ok": False, "status": 409, "message": f"Orchid refused it ({err.code}): {_s(err.message, 300)}", "stale": False,
                         "plan": (await self.refresh(pid)) or e["doc"]}
-            except OrchidError as err:
-                return {"ok": False, "status": 503, "message": f"I couldn't reach Orchid ({_s(err, 160)}). Nothing was decided; try again.",
+            except OrchidAuthError as err:
+                return {"ok": False, "status": 503, "message": f"Orchid refused the token ({_s(err, 160)}). Nothing was decided.",
                         "stale": False, "plan": e["doc"]}
+            except OrchidError as err:
+                return {"ok": False, "status": 503, "stale": False, "plan": e["doc"],
+                        "message": f"I couldn't reach Orchid ({_s(err, 160)}), so I don't know if it was decided. Retrying is safe: it is "
+                                   "the same request, so Orchid decides it at most once."}
             accepted = res.get("accepted") is True
             if not accepted:
                 self.bot.store.kv_set(f"orchid:plan_try:{base}", str(tries + 1))
             audit.action(f"orchid_plan_{action}", e.get("task") or None, plan=pid, revision=revision, accepted=accepted, via=via)
             view = (await self.refresh(pid)) or self.entry(pid)["doc"]
+        if accepted and res.get("reason") in ("already approved", "already rejected"):
+            return {"ok": True, "status": 200, "stale": False, "plan": view,
+                    "message": f"Revision {revision} was {res['reason']}; nothing changed."}
         if accepted:
             msg = {"approve": f"Approved revision {revision}. Orchid creates the plan's {len(view.get('nodes') or [])} tasks and starts the first ones.",
                    "reject": f"Rejected revision {revision}. Nothing will run.",
@@ -415,15 +484,38 @@ class PlanManager:
         """Re-read the plan from Orchid and apply it (notices, children). None when Orchid could not be asked (the stored copy stays)."""
         try:
             view = plan_view(await self.client.plan(pid))
+        except OrchidAPIError as err:
+            if err.status != 404:
+                log.info("orchid plan %s refresh refused: %s", pid, err.code)
+                return None
+            return await self.lost(pid)
         except OrchidError as err:
             log.info("orchid plan %s refresh failed: %s", pid, type(err).__name__)
             return None
         self._dirty.discard(pid)
+        self._retry_at.pop(pid, None)
         await self.apply_doc(pid, view, reason)
         e = self.entry(pid)
         return e["doc"] if e else view                       # the stored copy: a late, older read does not replace a newer one
 
-    async def apply_doc(self, pid: str, view: dict, reason: str = "") -> None:
+    async def lost(self, pid: str) -> dict | None:
+        """Orchid answered 404 for a plan it gave us (its database was rebuilt): stop following it and say so once."""
+        e = self.entry(pid)
+        if e is None:
+            return None
+        self._dirty.discard(pid)
+        if not e.get("gone"):
+            e["gone"] = time.time()
+            self.save(pid, e)
+            audit.action("orchid_plan_gone", e.get("task") or None, plan=pid)
+            where = e.get("task") if e.get("task") and self.bot.store.get(e["task"]) is not None else "chat"
+            await self.bot.say(where, f"⚠️ Orchid no longer has plan {pid} (it answered 404; its database was probably rebuilt). I stopped "
+                                      "following it; its tasks here stay as they are. Ask for the plan again if you still want it.",
+                               kind="status")
+        return e["doc"]
+
+    async def apply_doc(self, pid: str, view: dict, reason: str = "", *, read: bool = True) -> None:
+        """Store `view` and act on it. `read` is False for a copy patched from an event (Orchid could not be asked)."""
         e = self.entry(pid)
         if e is None:
             return
@@ -431,7 +523,12 @@ class PlanManager:
         if prev.get("plan_id") == pid and (view["revision"] < prev.get("revision", 0)
                                           or (view.get("updated_at") and view["updated_at"] < (prev.get("updated_at") or ""))):
             return                                           # an older read that arrived late (two refreshes crossed): keep the newer one
-        e["doc"], e["fetched"] = view, time.time()
+        e["doc"] = view
+        if read:
+            e["fetched"] = time.time()
+            if (u := e.get("unverified")) and u.get("revision", 0) <= view["revision"]:
+                e.pop("unverified", None)
+            e.pop("gone", None)
         self.save(pid, e)
         await self.sync_children(pid)
         mark = f"{view['status']}:{view['revision']}"
@@ -476,23 +573,35 @@ class PlanManager:
         children = e.setdefault("children", {})
         for n in view.get("nodes") or []:
             otask = n.get("task_id")
-            if not otask or n["id"] in children:
+            if not otask:
                 continue
-            tid = store.next_adhoc_id()
+            tid = children.get(n["id"])
+            if tid is None:
+                had = store.kv_get(f"orchid:tid:{otask}")
+                if had and (self.child_of(had) or {}).get("node") == n["id"] and store.get(had) is not None:
+                    tid = had                                # created before a crash that lost the plan entry's write: adopt it
+                else:
+                    tid = store.next_adhoc_id()
+                children[n["id"]] = tid
+                self.save(pid, e)                            # the id first: a crash from here on reuses it, never allocates another
+            if store.get(tid) is not None and load_binding(store, tid) is not None:
+                continue
             desc = "\n\n".join(x for x in (
                 n.get("description") or n["title"],
                 ("Acceptance:\n" + "\n".join(f"- {a}" for a in n["acceptance"])) if n.get("acceptance") else "",
                 ("Scope: " + ", ".join(n["scope"])) if n.get("scope") else "",
                 f"Part of Orchid plan {pid}: {short(view.get('objective') or '', 300)}") if x)
-            store.create_task(tid, "adhoc", short(n["title"], 80), {"description": desc, "orchid_plan": pid, "plan_node": n["id"]}, status="queued")
-            store.update(tid, repo=e.get("repo") or "")
-            store.repin_provider(tid, "orchid", "orchid")
+            if store.get(tid) is None:
+                # "triaged", not "queued": Orchid starts it, so a restart must not turn it into a local work turn
+                store.create_task(tid, "adhoc", short(n["title"], 80), {"description": desc, "orchid_plan": pid, "plan_node": n["id"]},
+                                  status="triaged")
+                store.update(tid, repo=e.get("repo") or "")
+                store.repin_provider(tid, "orchid", "orchid")
+                store.add_event(tid, "note", f"node {n['id']} of Orchid plan {pid} (Orchid task {otask}); Orchid starts it once its "
+                                             "dependencies are done")
             store.kv_set_json(f"orchid:plan_child:{tid}", {"plan": pid, "node": n["id"]})
-            save_binding(store, tid, {"task_id": otask, "revision": 1, "ended": False, "state": n.get("state") or "DRAFT"})
             store.kv_set(f"orchid:tid:{otask}", tid)
-            store.add_event(tid, "note", f"node {n['id']} of Orchid plan {pid} (Orchid task {otask}); Orchid starts it once its dependencies are done")
-            children[n["id"]] = tid
-            self.save(pid, e)
+            save_binding(store, tid, {"task_id": otask, "revision": 1, "ended": False, "state": n.get("state") or "DRAFT"})
 
     async def on_event(self, ev: dict) -> None:
         """A validated plan_status_changed event. Only plans F.R.I.D.A.Y. asked for are followed."""
@@ -500,26 +609,43 @@ class PlanManager:
         e = self.entry(pid)
         if e is None:
             return
+        if e.get("gone"):
+            return
         p = ev["payload"]
-        if await self.refresh(pid, str(p.get("reason") or "")) is None:
-            view = {**e["doc"], "status": p["to"], "revision": p["revision"], "status_reason": _clean(p.get("reason"), 2000)}
-            if isinstance(p.get("counts"), dict):
-                view["counts"] = p["counts"]
-            await self.apply_doc(pid, view, str(p.get("reason") or ""))
-            self._dirty.add(pid)
+        if await self.refresh(pid, str(p.get("reason") or "")) is not None:
+            return
+        self._dirty.add(pid)
+        e = self.entry(pid)
+        if e is None:
+            return
+        if p["revision"] != e["doc"].get("revision"):
+            # Orchid could not be asked and the event is about another revision: its nodes are unknown, so nothing is patched and
+            # Approve stays hidden until a real read
+            if p["revision"] > e["doc"].get("revision", 0):
+                e["unverified"] = {"status": p["to"], "revision": p["revision"]}
+                self.save(pid, e)
+            return
+        view = {**e["doc"], "status": p["to"], "status_reason": _clean(p.get("reason"), 2000)}
+        if isinstance(p.get("counts"), dict) and all(_int(p["counts"].get(k), 0) for k in ("total", "done", "active", "waiting", "blocked")):
+            view["counts"] = {k: p["counts"][k] for k in ("total", "done", "active", "waiting", "blocked")}
+        await self.apply_doc(pid, view, str(p.get("reason") or ""), read=False)
 
     def on_child_event(self, tid: str) -> None:
         if c := self.child_of(tid):
             self._dirty.add(c["plan"])
 
     async def tick(self) -> None:
-        """From the follower loop: re-read plans a child event touched, and every live plan not read for REFRESH_SECONDS."""
+        """From the follower loop: re-read plans a child event touched, and every live plan not read for REFRESH_SECONDS. Nothing
+        while the follower finds Orchid down; a plan whose re-read failed waits retry_seconds."""
+        if self.br.down:
+            return
         now = time.time()
         for pid in self.ids():
             e = self.entry(pid)
-            if e is None:
+            if e is None or e.get("gone") or now < self._retry_at.get(pid, 0):
                 continue
-            if pid in self._dirty or (e["doc"].get("status") in LIVE and now - float(e.get("fetched") or 0) >= REFRESH_SECONDS):
+            if pid in self._dirty or (self.is_live(pid) and now - float(e.get("fetched") or 0) >= REFRESH_SECONDS):
                 if await self.refresh(pid) is None:
-                    e["fetched"] = now                       # unreachable: try again after REFRESH_SECONDS, not every poll
-                    self.save(pid, e)
+                    self._retry_at[pid] = now + max(REFRESH_SECONDS, self.cfg.retry_seconds)
+        for pid in [p for p, lk in self._locks.items() if not lk.locked() and not self.is_live(p)]:
+            self._locks.pop(pid, None)

@@ -87,6 +87,7 @@ class FakeOrchid:
         self.plan_ledger: dict[tuple[str, str], tuple[str, dict]] = {}
         self.pull_request_mode = False              # the project integrates through PRs: approving a plan with edges is refused
         self._seq = 9040
+        self._clock = 0                             # plan updated_at moves forward on every change, as in Orchid
         self._lock = threading.Lock()
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
@@ -347,8 +348,13 @@ class FakeOrchid:
         self.push_plan(pid, 1, None, "GENERATING")
         return 201, self.plans[pid]["doc"]
 
+    def _touch(self, d: dict) -> None:
+        self._clock += 1
+        d["updated_at"] = f"2026-12-12T{10 + self._clock // 3600:02d}:{self._clock // 60 % 60:02d}:{self._clock % 60:02d}Z"
+
     def _set(self, pid: str, status: str, reason=None, rev_status: str | None = None) -> None:
         d = self.plans[pid]["doc"]
+        self._touch(d)
         frm = d["status"]
         d["status"], d["status_reason"] = status, reason
         if rev_status:
@@ -383,6 +389,7 @@ class FakeOrchid:
                 else:
                     n.pop("hold_reason", None)
                 n["waiting_on"] = [x for x in n["depends_on"] if next(m for m in d["nodes"] if m["id"] == x)["state"] != "DONE"]
+            self._touch(d)
             ss = [n["state"] for n in d["nodes"]]
             d["counts"] = {"total": len(ss), "done": ss.count("DONE"), "active": sum(s in ("READY", "RUNNING", "REVIEW") for s in ss),
                            "waiting": ss.count("DRAFT"), "blocked": sum(s in ("BLOCKED", "ESCALATED", "CANCELLED") for s in ss)}
@@ -415,6 +422,8 @@ class FakeOrchid:
         if body["revision"] != d["revision"]:
             return done(False, f"revision {body['revision']} is not the current revision {d['revision']}")
         if action == "approve":
+            if d["status"] in ("APPROVED", "RUNNING", "BLOCKED", "DONE") and d["approved_revision"] == body["revision"]:
+                return done(True, "already approved")
             if d["status"] != "DRAFT":
                 return done(False, f"plan is {d['status']}; only a DRAFT can be approved")
             if self.pull_request_mode and any(n["depends_on"] for n in d["nodes"]):
@@ -431,6 +440,8 @@ class FakeOrchid:
             self._set(pid, "APPROVED", rev_status="approved")
             return done(True)
         if action == "reject":
+            if d["status"] == "REJECTED":
+                return done(True, "already rejected")
             if d["status"] not in ("GENERATING", "DRAFT"):
                 return done(False, f"plan is {d['status']}; it cannot be rejected")
             self._set(pid, "REJECTED", body.get("notes"), "rejected")

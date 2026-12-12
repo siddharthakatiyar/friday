@@ -223,7 +223,9 @@ the chat tool says so and the web UI shows no plan action).
 * The request is a `plan_submission`: the task defaults every child task shares (risk, prohibited files, frozen interfaces, required tests,
   budget, provider) come from `[orchid.repos.<name>]` exactly as for a single task; each node brings its own scope and acceptance criteria. Its
   `correlation_id` (`friday-<task or chat>-<hash of repo, objective and notes>`) is the idempotency key: the same request again (a double
-  click, a retry) is the same plan, which Orchid replays.
+  click, a retry) is the same plan, which Orchid replays. Asking again for a plan that was rejected, failed or is done says so: revise it with
+  notes, or ask with notes that say what is different (that is a new plan). A task that is itself a node of a plan cannot ask for a plan (`400`),
+  nor can a repo outside `[orchid.repos]` or an empty objective. When Orchid does not answer, nothing is known: asking again is safe.
 
 **Reviewing it.** Plans appear in the sidebar beside the tasks: **Needs you** while a draft waits for approval (and when it is blocked or its
 generation failed), **In progress** while Orchid writes or runs it, **Done** when it is done or rejected. The plan screen (`#/plan/<id>`) shows
@@ -236,13 +238,16 @@ another tab or the chat), Orchid refuses it (`409`), F.R.I.D.A.Y. re-reads the p
 revision N now. Nothing was approved*, and the screen shows the current revision. Each decision has one idempotency key
 (`friday-plan-<action>-<plan>-r<revision>-<hash of the notes>`), so a double click or a retry is decided once and replays the same receipt.
 Approving a plan with dependency edges for a project that integrates through pull requests is refused by Orchid; the reason is shown and nothing
-changes. A refusal Orchid gives for any other reason is shown with its reason.
+changes. A refusal Orchid gives for any other reason is shown with its reason; a key reused with a different request (`409
+idempotency_conflict`) likewise. When Orchid does not answer a decision, F.R.I.D.A.Y. says it doesn't know whether it was decided: retrying is
+safe (the same key). Approving a revision that was already approved elsewhere is accepted by Orchid as a no-op and said so.
 
 **After approval.** Orchid creates one task per node (`<plan id>-<node id>`, held until its dependencies are `DONE`). F.R.I.D.A.Y. creates one
-task of its own per node (`T-n`, status *queued*, the node's title, description, acceptance and scope as its description) bound to that Orchid
-task exactly like a hand-off, so the event follower above maps its events to status, thread messages, PRs and cost; `/stop` and **Skip** cancel
+task of its own per node (`T-n`, status *triaged* ("not started" until Orchid starts it, never restored as a local work turn after a restart),
+the node's title, description, acceptance and scope as its description) bound to that Orchid task exactly like a hand-off, so the event follower above maps its events to status, thread messages, PRs and cost; `/stop` and **Skip** cancel
 it, a follow-up message is a `revise` once Orchid can take one. Such a task is **never submitted again from here** (a Start or Resume says it
-belongs to the plan). The plan screen links every node to its task, and the task links back to its plan; a task you asked for a plan from lists
+belongs to the plan, with or without `[orchid.routing]`). The task id is stored with the plan before the task is written, and a task already
+bound to the node's Orchid task is adopted, so a crash midway never creates a second set of tasks. The plan screen links every node to its task, and the task links back to its plan; a task you asked for a plan from lists
 its plans. While it runs the screen shows each node's state, whether it is **held** and why (`dependency_blocked: …`,
 `dependency_not_integrated: …`), what it waits on, and the plan's counts (done, active, waiting, blocked).
 
@@ -250,12 +255,19 @@ its plans. While it runs the screen shows each node's state, whether it is **hel
 (the same feed and cursor, plus every plan's `plan_status_changed` events) every `poll_seconds`. A plan event, an event of one of its tasks, or a
 live plan not read for a minute re-reads `GET /v1/plans/{id}`. You get one notice per change, in the thread of the task it came from (else the
 chat): *Plan ready for your approval* (with the number of tasks and warnings), *Plan blocked: <reason>*, *Plan running again*, *Plan done*, and
-*Orchid couldn't write the plan* (revise it to try again). An Orchid without the planner's feed refuses `include` (`400`): F.R.I.D.A.Y. then
-follows the plain feed and refreshes plans by polling only. Plan texts are the planner's: the web UI shows them as plain text and chat notices pass
+*Orchid couldn't write the plan* (revise it to try again). An Orchid without the planner's feed refuses `include` (`400 invalid_query` naming
+`include`): F.R.I.D.A.Y. then follows the plain feed, refreshes plans by polling, and asks for the plan feed again an hour later; any other refusal
+is an outage. While the follower finds Orchid down no plan is re-read, and a plan whose re-read failed waits `retry_seconds` (at least a minute).
+If a plan event arrives while the plan cannot be read: for the revision on screen its status and counts are taken from the event; for a newer
+revision nothing is patched (its nodes are unknown), the plan is marked *unverified* and **Approve is hidden** (and refused) until a real read.
+A plan Orchid answers `404` for (its database was rebuilt) is marked **gone**: you are told once, it is no longer followed or decidable, and the
+sidebar shows it as settled. Plan texts are the planner's: the web UI shows them as plain text and chat notices pass
 them through the same neutralizer as event text.
 
 State is in kv: `orchid:plans` (ids, newest first, the last 50 plus every live one), `orchid:plan:<id>` (the stored plan, origin task, repo,
-children) and `orchid:plan_child:<task>`. Decisions and requests are audited (`orchid_plan_create`, `orchid_plan_approve|reject|revise`).
+children, `unverified`, `gone`), `orchid:plan_child:<task>` and `orchid:plan_try:<key>` (refusals per decision, removed with the plan). A settled
+plan stays in the sidebar for 30 days after its last change, like a settled task. Decisions and requests are audited (`orchid_plan_create`,
+`orchid_plan_approve|reject|revise`, `orchid_plan_gone`).
 
 Not done yet: a hand-written draft (`draft`), plan-level cancel (Orchid has none: cancel the tasks), and approving from a Slack button (the
 chat tool and the web UI do it).

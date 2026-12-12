@@ -27,7 +27,9 @@ export interface State { tasks: Task[]; needs: Need[]; bot: BotInfo; plans?: Pla
 export type PlanStatus = "GENERATING" | "DRAFT" | "REJECTED" | "FAILED" | "APPROVED" | "RUNNING" | "BLOCKED" | "DONE";
 export interface PlanCounts { total: number; done: number; active: number; waiting: number; blocked: number }
 /** A plan in the sidebar. `task` is the task it was asked for from ("" from the chat). */
-export interface PlanRow { id: string; title: string; status: PlanStatus; revision: number; repo: string; task: string; nodes: number; counts: PlanCounts | null; reason: string; updated: string }
+export interface PlanRow { id: string; title: string; status: PlanStatus; revision: number; repo: string; task: string; nodes: number; counts: PlanCounts | null; reason: string; updated: string; gone?: boolean; unverified?: PlanUnverified | null }
+/** An event announced this revision but Orchid could not be read since: its tasks are unknown, so it cannot be approved yet. */
+export interface PlanUnverified { status: PlanStatus; revision: number }
 /** One node: a future task. The task fields come once the current revision is approved; `held` = not released yet, `hold_reason` why not. */
 export interface PlanNode {
   id: string; title: string; description: string; acceptance: string[]; scope: string[]; depends_on: string[]; size: string;
@@ -38,8 +40,9 @@ export interface PlanDoc {
   warnings: string[]; nodes: PlanNode[]; counts: PlanCounts | null; revisions: { revision: number; status: string; source: string; reason: string }[];
   updated_at: string; created_at: string;
 }
-/** GET /api/web/plan. `stale`: Orchid did not answer, this is the stored copy. `children`: node id -> the task here that follows it. */
-export interface PlanDetail { plan: PlanDoc; stale: boolean; repo: string; task: string; children: Record<string, string> }
+/** GET /api/web/plan. `stale`: Orchid did not answer, this is the stored copy. `children`: node id -> the task here that follows it.
+ * `gone`: Orchid answered 404 (its database was rebuilt); the plan is no longer followed. */
+export interface PlanDetail { plan: PlanDoc; stale: boolean; repo: string; task: string; children: Record<string, string>; gone?: boolean; unverified?: PlanUnverified | null }
 export interface PlanActionResult { ok: boolean; message: string; stale: boolean; plan: PlanDoc | null }
 export interface PrHeader { url: string; more: string[]; state: string; ci: string; failing: string[]; review: string }
 export interface TaskEvent { t: number; kind: string; text: string }

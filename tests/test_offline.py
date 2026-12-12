@@ -17274,13 +17274,13 @@ async def test_orchid_plan_from_ask_to_approval_children_and_done():
         fake, cfg, b = plan_setup(d)
         m = b.orchid.plans
         try:
-            ok, msg, pid = await m.start("acme-api", PLAN_OBJ, "keep it small", task=OTID)
-            assert ok and pid and pid.startswith("plan-friday-FRIDAY-1421-") and "Nothing runs until you approve" in msg, msg
+            code, msg, pid = await m.start("acme-api", PLAN_OBJ, "keep it small", task=OTID)
+            assert code == 200 and pid and pid.startswith("plan-friday-FRIDAY-1421-") and "Nothing runs until you approve" in msg, msg
             sub = [r[2] for r in fake.requests if r[:2] == ("POST", "/v1/plans")][0]
             assert orchid_errors("plan_submission", sub) == [] and sub["owner_notes"] == "keep it small" and m.live() == [pid]
             # the same request again (a double click, a retry): Orchid replays the same plan, nothing new
-            ok, msg, again = await m.start("acme-api", PLAN_OBJ, "keep it small", task=OTID)
-            assert ok and again == pid and "already has this plan" in msg and len(fake.plans) == 1
+            code, msg, again = await m.start("acme-api", PLAN_OBJ, "keep it small", task=OTID)
+            assert code == 200 and again == pid and "already has this plan" in msg and len(fake.plans) == 1
             await b.orchid.poll_once()
             assert "plans" in fake.include_seen and not any("Plan ready" in t for t in texts(b))
             fake.draft_plan(pid, warnings=["api and ui share scope"])
@@ -17304,7 +17304,7 @@ async def test_orchid_plan_from_ask_to_approval_children_and_done():
             children = m.entry(pid)["children"]
             assert sorted(children) == ["api", "ui"]
             api_t, ui_t = children["api"], children["ui"]
-            assert orchidmod.load_binding(b.store, api_t)["task_id"] == f"{pid}-api" and b.store.get(api_t)["status"] == "queued"
+            assert orchidmod.load_binding(b.store, api_t)["task_id"] == f"{pid}-api" and b.store.get(api_t)["status"] == "triaged"
             assert b.store.get(api_t)["repo"] == "acme-api" and m.child_of(ui_t) == {"plan": pid, "node": "ui"}
             # approving again (a double click, a retry with the same key): Orchid replays, no second set of tasks
             r = await m.decide(pid, "approve", 2)
@@ -17347,15 +17347,15 @@ async def test_orchid_plan_refusals_are_said_and_nothing_is_decided():
         fake, cfg, b = plan_setup(d)
         m = b.orchid.plans
         try:
-            ok, msg, _ = await m.start("web-app", PLAN_OBJ)
-            assert not ok and "acme-api" in msg and not fake.plans
-            ok, msg, _ = await m.start("acme-api", "  ")
-            assert not ok and "objective" in msg
+            code, msg, _ = await m.start("web-app", PLAN_OBJ)
+            assert code == 400 and "acme-api" in msg and not fake.plans
+            code, msg, _ = await m.start("acme-api", "  ")
+            assert code == 400 and "objective" in msg
             fake.fail_status = 503
-            ok, msg, _ = await m.start("acme-api", PLAN_OBJ)
-            assert not ok and "No plan was created" in msg and not fake.plans
+            code, msg, _ = await m.start("acme-api", PLAN_OBJ)
+            assert code == 503 and "don't know whether it created the plan" in msg and "Asking again is safe" in msg and not fake.plans
             fake.fail_status = None
-            ok, _, pid = await m.start("acme-api", PLAN_OBJ)
+            code, _, pid = await m.start("acme-api", PLAN_OBJ)
             fake.draft_plan(pid)
             await m.refresh(pid)
             fake.pull_request_mode = True                        # dependency edges on a pull_request project: Orchid refuses the approval
@@ -17369,7 +17369,7 @@ async def test_orchid_plan_refusals_are_said_and_nothing_is_decided():
             fake.pull_request_mode = False                       # the owner fixed the project's policy: approving now works
             r = await m.decide(pid, "approve", 1)
             assert r["ok"] and sorted(m.entry(pid)["children"]) == ["api", "ui"], r
-            ok, _, pid = await m.start("acme-api", PLAN_OBJ + " (second)")
+            code, _, pid = await m.start("acme-api", PLAN_OBJ + " (second)")
             fake.draft_plan(pid)
             await m.refresh(pid)
             assert (await m.decide(pid, "revise", 1, " "))["status"] == 400
@@ -17379,8 +17379,8 @@ async def test_orchid_plan_refusals_are_said_and_nothing_is_decided():
             assert r["ok"] and m.status(pid) == "REJECTED" and pid not in m.live()
             # a different document under the same correlation id (the repo's budget changed): Orchid's 409 is reported, not a crash
             m.cfg = _dc.replace(cfg, attempts=5)
-            ok, msg, _ = await m.start("acme-api", PLAN_OBJ)
-            assert not ok and "idempotency_conflict" in msg, msg
+            code, msg, _ = await m.start("acme-api", PLAN_OBJ)
+            assert code == 409 and "idempotency_conflict" in msg, msg
             m.cfg = cfg
             # the teammate's tools say what happened and refuse what they cannot do
             tools = plan_team_tools(b)
@@ -17400,7 +17400,7 @@ async def test_orchid_plan_without_the_plan_feed_is_refreshed_by_polling():
         m = b.orchid.plans
         try:
             fake.no_plan_feed = True                              # an Orchid without the planner's feed: ?include is an unknown parameter
-            ok, _, pid = await m.start("acme-api", PLAN_OBJ)
+            code, _, pid = await m.start("acme-api", PLAN_OBJ)
             await b.orchid.poll_once()
             assert m.feed_ok is False and fake.include_seen[-2:] == ["plans", None] and b.orchid.down == ""
             fake.draft_plan(pid)
@@ -17417,7 +17417,7 @@ async def test_orchid_plan_without_the_plan_feed_is_refreshed_by_polling():
             e["fetched"] = 0
             m.save(pid, e)
             await m.tick()
-            assert m.status(pid) == "DRAFT" and m.entry(pid)["fetched"] > 0
+            assert m.status(pid) == "DRAFT" and m._retry_at[pid] > time.time()
         finally:
             fake.stop()
 
@@ -17437,6 +17437,7 @@ async def test_web_ui_plan_endpoints_are_guarded_and_decide_only_the_revision_sh
             assert (await whttp(p.port, "POST", "/api/web/plan-start", body=start, origin="http://evil.test"))[0] == 403
             assert (await whttp(p.port, "POST", "/api/web/plan-start", body={**start, "confirm": False}, **ok))[0] == 400
             assert (await whttp(p.port, "POST", "/api/web/plan-start", body={**start, "task": "T-404"}, **ok))[0] == 404
+            assert (await whttp(p.port, "POST", "/api/web/plan-start", body={**start, "repo": "web-app"}, **ok))[0] == 400
             assert not fake.plans
             code, _, body = await whttp(p.port, "POST", "/api/web/plan-start", body=start, **ok)
             r = json.loads(body)
@@ -17472,11 +17473,278 @@ async def test_web_ui_plan_endpoints_are_guarded_and_decide_only_the_revision_sh
             child = b.orchid.plans.entry(pid)["children"]["api"]
             t = json.loads((await whttp(p.port, "GET", f"/api/web/task?id={child}"))[2])
             assert t["plan"]["id"] == pid and t["plan"]["node"] == "api"
+            code, _, body = await whttp(p.port, "POST", "/api/web/plan-start", body={**start, "task": child}, **ok)
+            assert code == 400 and "node api" in json.loads(body)["error"] and len(fake.plans) == 1
+            with fake._lock:
+                fake.plans.clear()
+            r = json.loads((await whttp(p.port, "GET", f"/api/web/plan?id={pid}"))[2])
+            assert r["gone"] is True and r["unverified"] is None
             b.orchid = None
             assert (await whttp(p.port, "POST", "/api/web/plan-start", body=start, **ok))[0] == 409
             assert json.loads((await whttp(p.port, "GET", "/api/web/me"))[2])["orchid_plans"]["enabled"] is False
         finally:
             await p.stop()
+            fake.stop()
+
+
+async def plan_approved(b, fake, obj=PLAN_OBJ):
+    m = b.orchid.plans
+    code, _, pid = await m.start("acme-api", obj, task=OTID)
+    assert code == 200, code
+    fake.draft_plan(pid)
+    await m.refresh(pid)
+    r = await m.decide(pid, "approve", 1)
+    assert r["ok"], r
+    return pid, dict(m.entry(pid)["children"])
+
+
+@orchid_test
+async def test_orchid_plan_children_survive_a_restart_a_crash_and_routing():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = plan_setup(d, routing=RULE_ORCHID)
+        m = b.orchid.plans
+        try:
+            pid, children = await plan_approved(b, fake)
+            api_t, ui_t = children["api"], children["ui"]
+            assert {b.store.get(t)["status"] for t in children.values()} == {"triaged"}
+            # a restart: held plan tasks are not turned into local work turns, nor shown as back in line
+            b.restore_queue()
+            assert not [t for t in b.turns if t.task_id in children.values()]
+            b.store.set_status(ui_t, "queued")                    # queued anyway (an old build, a message): still not a local turn
+            b.restore_queue()
+            assert not [t for t in b.turns if t.task_id == ui_t] and b.store.get(ui_t)["status"] == "triaged"
+            # with [orchid.routing] on, a plan task gets no confirmation card and is never submitted: the node notice instead
+            n_sent = len(texts(b))
+            assert await b.orchid.route(b.make_session(ui_t), botmod.Turn(ui_t, "work", None, 0, 1, 0.0), b.store.get(ui_t)) is True
+            new_texts = texts(b)[n_sent:]
+            assert len(new_texts) == 1 and "node ui of Orchid plan" in new_texts[0], new_texts
+            assert not posts(fake) and not b.store.kv_get(f"orchid:card:{ui_t}")
+            # a crash lost the plan entry's children: the tasks bound to the nodes' Orchid tasks are adopted, no new T-n
+            seq = b.store.kv_get("adhoc_seq")
+            e = m.entry(pid)
+            e["children"] = {}
+            m.save(pid, e)
+            await m.sync_children(pid)
+            assert m.entry(pid)["children"] == children and b.store.kv_get("adhoc_seq") == seq
+            # a crash after the id was saved but before the task was written: the same id is used, the task written once
+            b.store.db.execute("DELETE FROM tasks WHERE id=?", (ui_t,))
+            b.store.kv_set(f"orchid:task:{ui_t}", None)
+            await m.sync_children(pid)
+            assert b.store.get(ui_t)["status"] == "triaged" and orchidmod.load_binding(b.store, ui_t)["task_id"] == f"{pid}-ui"
+            assert b.store.kv_get("adhoc_seq") == seq and m.entry(pid)["children"] == children
+            await m.sync_children(pid)
+            assert len([x for x in b.store.recent_events(api_t, 50) if "node api of Orchid plan" in x["text"]]) == 1
+            # a plan task cannot itself ask for a plan
+            code, msg, _ = await m.start("acme-api", "more", task=api_t)
+            assert code == 400 and "node api" in msg and len(fake.plans) == 1
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_plan_follower_keeps_concurrent_writes_and_backs_off():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = plan_setup(d)
+        m = b.orchid.plans
+        try:
+            code, _, pid = await m.start("acme-api", PLAN_OBJ)
+            fake.draft_plan(pid)
+            real = m.client.plan
+
+            async def slow_then_fail(plan_id):
+                e = m.entry(plan_id)                              # the owner approves while the re-read is in flight
+                e["children"] = {"api": "T-77"}
+                m.save(plan_id, e)
+                raise orchidmod.OrchidUnreachable("Orchid did not answer (ReadTimeout)")
+            m.client.plan = slow_then_fail
+            m._dirty.add(pid)
+            await m.tick()
+            assert m.entry(pid)["children"] == {"api": "T-77"}, "a failed re-read must not write back the copy it read before"
+            assert m._retry_at[pid] > time.time() and pid in m._dirty
+            calls = []
+
+            async def counting(plan_id):
+                calls.append(plan_id)
+                return await real(plan_id)
+            m.client.plan = counting
+            await m.tick()
+            assert calls == []                                    # dirty, but backing off after the failure
+            m._retry_at[pid] = 0
+            b.orchid.down = "Orchid did not answer"               # the follower found Orchid down: no plan re-reads at all
+            await m.tick()
+            assert calls == []
+            b.orchid.down = ""
+            await m.tick()
+            assert calls == [pid] and pid not in m._dirty and m.status(pid) == "DRAFT"
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_plan_event_for_an_unread_revision_hides_approve_until_a_real_read():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = plan_setup(d)
+        m = b.orchid.plans
+        try:
+            code, _, pid = await m.start("acme-api", PLAN_OBJ)
+            fake.draft_plan(pid)
+            await m.refresh(pid)
+            with fake._lock:
+                fake.plan_action(pid, {"schema_version": "orchid.execution-api/v1", "kind": "plan_action_request", "idempotency_key": "chat",
+                                       "action": "revise", "revision": 1, "notes": "one node"})
+            fake.draft_plan(pid, nodes=PLAN_NODES[:1])
+            real = m.client.plan
+
+            async def down(plan_id):
+                raise orchidmod.OrchidUnreachable("Orchid did not answer (ConnectError)")
+            m.client.plan = down
+            ev = {"sequence": 99, "type": "plan_status_changed", "plan_id": pid,
+                  "payload": {"plan_id": pid, "revision": 2, "from": "GENERATING", "to": "DRAFT", "reason": None}}
+            await m.on_event(oplans.validate_plan_event(ev))
+            e = m.entry(pid)
+            assert e["doc"]["revision"] == 1 and len(e["doc"]["nodes"]) == 2 and e["unverified"] == {"status": "DRAFT", "revision": 2}
+            assert m.rows()[0]["unverified"] == {"status": "DRAFT", "revision": 2} and pid in m._dirty
+            assert not any("revision 2" in t for t in texts(b))
+            r = await m.decide(pid, "approve", 1)
+            assert not r["ok"] and r["status"] == 409 and "couldn't read yet" in r["message"], r
+            assert fake.plans[pid]["doc"]["approved_revision"] is None
+            assert not [x for x in fake.requests if x[0] == "POST" and x[1].endswith("/actions") and x[2]["action"] == "approve"]
+            # an event for the revision we have: its status and counts are patched in
+            ev2 = {"sequence": 100, "type": "plan_status_changed", "plan_id": pid,
+                   "payload": {"plan_id": pid, "revision": 1, "from": "DRAFT", "to": "DRAFT", "reason": "still here"}}
+            await m.on_event(oplans.validate_plan_event(ev2))
+            assert m.entry(pid)["doc"]["status_reason"] == "still here" and m.entry(pid)["doc"]["revision"] == 1
+            m.client.plan = real
+            m._retry_at.pop(pid, None)
+            await m.tick()
+            e = m.entry(pid)
+            assert e["doc"]["revision"] == 2 and len(e["doc"]["nodes"]) == 1 and not oplans.unverified(e) and m.rows()[0]["unverified"] is None
+            assert len([t for t in texts(b) if "Plan ready" in t and "revision 2" in t]) == 1
+            assert (await m.decide(pid, "approve", 2))["ok"]
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_plan_that_orchid_lost_is_marked_gone_once():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = plan_setup(d)
+        m = b.orchid.plans
+        try:
+            code, _, pid = await m.start("acme-api", PLAN_OBJ)
+            fake.draft_plan(pid)
+            await m.refresh(pid)
+            with fake._lock:
+                fake.plans.clear()                                # Orchid's database was rebuilt
+            assert (await m.refresh(pid))["plan_id"] == pid
+            await m.refresh(pid)
+            gone = [t for t in texts(b) if "no longer has plan" in t]
+            assert len(gone) == 1 and pid in gone[0], gone
+            assert m.entry(pid)["gone"] and m.live() == [] and m.rows()[0]["gone"] is True
+            r = await m.decide(pid, "approve", 1)
+            assert r["status"] == 410 and not r["ok"]
+            n = len(fake.requests)
+            m._dirty.add(pid)
+            await m.tick()
+            await b.orchid.poll_once()
+            assert fake.include_seen[-1] is None and not [x for x in fake.requests[n:] if x[1].startswith("/v1/plans")]
+            assert "no longer has this plan" in await plan_team_tools(b)["plan_status"][2]({"plan_id": pid})
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_plan_decisions_the_fake_and_orchid_agree_on():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = plan_setup(d)
+        m = b.orchid.plans
+        try:
+            code, _, pid = await m.start("acme-api", PLAN_OBJ)
+            fake.draft_plan(pid)
+            await m.refresh(pid)
+            # the same key with a different body (a key reused by mistake): Orchid's 409 idempotency_conflict is said, nothing decided
+            fake.plan_ledger[(pid, oplans.action_key(pid, "approve", 1))] = ("{}", {})
+            r = await m.decide(pid, "approve", 1)
+            assert not r["ok"] and r["status"] == 409 and "idempotency_conflict" in r["message"], r
+            assert fake.plans[pid]["doc"]["status"] == "DRAFT"
+            del fake.plan_ledger[(pid, oplans.action_key(pid, "approve", 1))]
+            # no answer: maybe decided, maybe not; the same key is sent again, so retrying is safe
+            fake.fail_status = 503
+            r = await m.decide(pid, "approve", 1)
+            assert r["status"] == 503 and "don't know if it was decided" in r["message"] and "Retrying is safe" in r["message"], r
+            fake.fail_status = None
+            before = fake.plans[pid]["doc"]["updated_at"]
+            # approved meanwhile from elsewhere (another key): Orchid accepts the second approval as a no-op
+            with fake._lock:
+                fake.plan_action(pid, {"schema_version": "orchid.execution-api/v1", "kind": "plan_action_request", "idempotency_key": "elsewhere",
+                                       "action": "approve", "revision": 1})
+            assert fake.plans[pid]["doc"]["updated_at"] > before
+            r = await m.decide(pid, "approve", 1)
+            assert r["ok"] and "already approved" in r["message"] and "nothing changed" in r["message"], r
+            assert sorted(m.entry(pid)["children"]) == ["api", "ui"]
+            # asking again for a plan that was rejected or is done says so and how to get a new one
+            code, _, p2 = await m.start("acme-api", PLAN_OBJ + " (second)")
+            fake.draft_plan(p2)
+            await m.refresh(p2)
+            assert (await m.decide(p2, "reject", 1, "not now"))["ok"]
+            code, msg, again = await m.start("acme-api", PLAN_OBJ + " (second)")
+            assert code == 200 and again == p2 and "already asked for this exact plan" in msg and "rejected" in msg and "revise" in msg, msg
+            code, _, p3 = await m.start("acme-api", PLAN_OBJ + " (second)", "now with a cache")
+            assert code == 200 and p3 != p2
+            fake.roll(pid, {"api": "DONE", "ui": "DONE"}, status="DONE")
+            await m.refresh(pid)
+            code, msg, again = await m.start("acme-api", PLAN_OBJ)
+            assert again == pid and "it is done" in msg and "a new plan" in msg, msg
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_plan_feed_fallback_is_narrow_and_retried_and_old_plans_are_tidied():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = plan_setup(d, web=True)
+        m = b.orchid.plans
+        try:
+            code, _, pid = await m.start("acme-api", PLAN_OBJ)
+            real = b.orchid.ex.client.events
+
+            async def bad_cursor(since, limit=None, *, include_plans=False):
+                raise orchidmod.OrchidAPIError(400, "invalid_cursor", "cursor is not valid")
+            b.orchid.ex.client.events = bad_cursor
+            await b.orchid.poll_once()
+            assert m.feed_ok and b.orchid.down and "invalid_cursor" in b.orchid.down     # another 400: an outage, the plan feed kept
+            b.orchid.ex.client.events = real
+            fake.no_plan_feed = True
+            await b.orchid.poll_once()
+            assert not m.feed_ok and fake.include_seen[-2:] == ["plans", None]
+            fake.no_plan_feed = False
+            await b.orchid.poll_once()
+            assert fake.include_seen[-1] is None
+            m.feed_off_until = 0                                  # an hour later: the plan feed is asked for again
+            await b.orchid.poll_once()
+            assert fake.include_seen[-1] == "plans"
+            # refusal counters and locks go with the plan; a settled plan leaves the sidebar after SETTLED_DAYS like a task
+            fake.draft_plan(pid)
+            await m.refresh(pid)
+            fake.pull_request_mode = True
+            assert not (await m.decide(pid, "approve", 1))["ok"]
+            fake.pull_request_mode = False
+            assert b.store.db.execute("SELECT COUNT(*) FROM kv WHERE k LIKE 'orchid:plan_try:%'").fetchone()[0] == 1 and pid in m._locks
+            assert (await m.decide(pid, "reject", 1))["ok"]
+            await m.tick()
+            assert pid not in m._locks
+            from friday.web import webui
+            assert [r["id"] for r in webui.web_state(b)["plans"]] == [pid]
+            e = m.entry(pid)
+            e["doc"]["updated_at"] = "2020-01-01T00:00:00Z"
+            m.save(pid, e)
+            assert webui.web_state(b)["plans"] == []
+            m.forget(pid)
+            assert b.store.db.execute("SELECT COUNT(*) FROM kv WHERE k LIKE 'orchid:plan_try:%'").fetchone()[0] == 0
+            for i in range(oplans.MAX_TRACKED + 1):
+                m.save(f"plan-x{i}", {"doc": {**e["doc"], "plan_id": f"plan-x{i}"}})
+            assert pid not in m.ids() and m.entry(pid) is None
+        finally:
             fake.stop()
 
 

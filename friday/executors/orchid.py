@@ -692,6 +692,8 @@ class OrchidBridge:
             return False
         if bound is not None and (child := self.plans.child_of(tid)) is not None and not (revisable(bound) and turn.kind in ("chat", "fix")) \
                 and turn.kind != "ship":
+            if (row := store.get(tid)) is not None and row["status"] == "queued":
+                store.set_status(tid, "triaged", priority=0)
             await self.bot.say(tid, f"This task is node {child.get('node')} of Orchid plan {child['plan']}: Orchid starts and runs it, so I "
                                     "don't submit it from here. Retry or revise it in Orchid, or send feedback here once it is done.", kind="status")
             return True
@@ -1075,9 +1077,10 @@ class OrchidBridge:
                 await self.outage(str(e))
                 return handled
             except OrchidAPIError as e:
-                if include and e.status == 400:              # an Orchid without the planner: follow the plain feed, refresh plans by polling
-                    self.plans.feed_ok = False
-                    self.note_once("no-plan-feed", "Orchid refused ?include=plans; plans are refreshed by polling instead")
+                if include and e.status == 400 and e.code == "invalid_query" and "include" in e.message:
+                    self.plans.feed_refused()                # an Orchid without the planner: the plain feed, plans re-read by polling
+                    self.note_once("no-plan-feed", "Orchid refused ?include=plans; plans are refreshed by polling and the plan feed "
+                                                   "is asked for again in an hour")
                     continue
                 await self.outage(f"Orchid rejected the event request ({e.code})")
                 return handled
