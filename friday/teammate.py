@@ -32,6 +32,7 @@ from friday import attach as attach_mod
 from friday import audit, compaction, config, layers
 from friday import prs
 from friday.db import ticket_key_of
+from friday.executors.orchid_plan_tools import held_label, node_notice, plan_child, team_tools as plan_tools
 from friday.chat import archive
 from friday.config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
 from friday.prompts import team_rules
@@ -65,6 +66,7 @@ TEAM_TOOLS = (
     "list_tasks", "task_detail", "start_task", "create_task", "message_task", "answer_question", "decide_card",
     "ship", "mark_tested", "mark_done", "skip", "stop", "pause", "resume", "set_overnight", "triage_now", "digest",
     "attach", "release_lock", "focus", "resume_task", "fix_pr", "send_anyway", "handoff_task", "remember_rule", "pending_rules",
+    "plan_objective", "plan_status", "plan_decide",
 )
 
 # ───────────────────────────── guard: what the teammate may run ─────────────────────────────
@@ -296,11 +298,14 @@ def render_snapshot(bot: Any, now: dt.datetime | None = None) -> str:
         L.append("Cards waiting for his tap (decide_card id):")
         for cid, (tid, kind, text) in cards:
             L.append(f"  id={cid} from {tid} [{kind}]: {short(text, 220)}")
-    openish = [t for t in st.open_tasks()][:15]
+    tri = st.by_status("triaged")
+    held = [t for t in tri if plan_child(st, t["id"])]
+    tri = [t for t in tri if not plan_child(st, t["id"])]
+    openish = (list(st.open_tasks()) + held)[:15]
     L.append(f"Open tasks ({len(openish)}):" + ("" if openish else " none"))
     for t in openish:
-        L.append("  " + task_line(bot, t))
-    tri = st.by_status("triaged")
+        c = plan_child(st, t["id"]) if t["status"] == "triaged" else None
+        L.append("  " + task_line(bot, t) + (f" - {held_label(c)}" if c else ""))
     if tri:
         L.append(f"Triaged tickets not started ({len(tri)}):")
         for t in tri[:8]:
@@ -418,6 +423,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
             return f"error: {key or 'that'} is not a task or a Jira key. For new work use create_task."
         if row and row["status"] in ("queued", "working", "shipping"):
             return f"{key} is already {row['status']}."
+        if row and (c := plan_child(st, key)):
+            return node_notice(key, c)
         why = await bot.enqueue(key, (a.get("notes") or "").strip())
         if why:
             return f"not started: {why}"
@@ -460,6 +467,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                     f"answers. If he is MOVING or COMBINING the work into {tid}: call stop with id={dup} first, then message_task again "
                     f"with force=true, and word the text as 'build on {dup}'s result' instead of repeating the question. If he really "
                     f"wants both to run, call again with force=true.")
+        if row["status"] == "triaged" and (c := plan_child(st, tid)):
+            return node_notice(tid, c)
         if row["status"] == "triaged" and not (row["session_id"] or row["started_at"]):
             if why := await bot.enqueue(tid, text):
                 return f"not started: {why}"
@@ -714,6 +723,7 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "pending_rules": ("Rules task agents suggested that wait for his OK (each task posts them with Accept/Dismiss buttons). action=list "
                           "shows them with ids; accept (only when he clearly said so) makes one his rule; dismiss drops one.",
                           _obj({"action": {"type": "string", "enum": ["list", "accept", "dismiss"]}, "id": S}, ("action",)), pending_rules),
+        **plan_tools(bot),
     }
 
 

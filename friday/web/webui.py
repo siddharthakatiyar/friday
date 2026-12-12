@@ -19,6 +19,10 @@
   GET  /api/web/lessons?refresh=1   the lessons F.R.I.D.A.Y. proposed to ContextOS that wait for review: {available, message, error, lessons}
                                 (friday/contextos.py list_lessons; cached briefly; ContextOS missing or failing is a calm `message` / `error`, never a 5xx)
   POST /api/web/lesson {id, verdict: accept | reject, confirm: true}   accept or reject one of them (`contextos review accept|reject <id>`), audited
+  GET  /api/web/plan?id=plan-…   one Orchid plan F.R.I.D.A.Y. follows (re-read from Orchid; the stored copy with `stale` when Orchid is away)
+  POST /api/web/plan-start {task?, repo?, objective?, notes?, confirm: true}   ask Orchid for a plan (friday/executors/orchid_plans.py)
+  POST /api/web/plan-action {plan, action: approve | reject | revise, revision, notes?, confirm: true}   decide on the revision shown;
+                                409 with `stale` and the current plan when it moved on, or with Orchid's reason when it refused
   GET  /api/web/audit?n=&kind=&since=   the audit log (friday/audit.py): newest n (default 100, max 1000), one kind (message | file |
                                         file_refused | action), records at or after an ISO time; 400 on a bad n, kind or since
   POST /api/web/upload?name=&mime=&caption=&reply_to=   raw body = the file;  /api/web/audio?mime=&reply_to=   raw body = a voice note for
@@ -206,12 +210,39 @@ def web_state(bot: Any) -> dict:
         "SELECT * FROM tasks WHERE status IN ('done','skipped','discontinued') AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?", (cutoff, SETTLED_MAX)).fetchall()
     day_tok = st.day_tokens()
     stuck = {n["task"] for n in needs if n["kind"] == "conflict"}
-    return {"tasks": [light_task(bot, r, nset, stuck) for r in rows], "needs": needs,
+    return {"tasks": [light_task(bot, r, nset, stuck) for r in rows], "needs": needs, "plans": plan_rows(bot),
             "bot": {"state": portal.bot_state_label(bot), "paused": bool(bot.paused), "spend_today": round(bot.cost_today, 2),
                     "tokens_today": day_tok["total"],
                     "cache_hit_today": round(day_tok["cache_hit"], 4) if day_tok["cache_hit"] is not None else None,
                     "cache_by_provider": _api_cache_today(st),
                     "slots_used": len(bot.slots), "slots_total": bot.parallel if bot.parallel < 1000 else None, "teammate": "thinking" if bot.team.turn_active else "idle"}}
+
+
+def _plans(bot: Any) -> Any | None:
+    """The PlanManager (friday/executors/orchid_plans.py), or None when Orchid is off."""
+    return getattr(getattr(bot, "orchid", None), "plans", None)
+
+
+def plan_rows(bot: Any) -> list[dict]:
+    """The sidebar's plans: every live one, and a settled (or gone) one for SETTLED_DAYS after its last change, like settled tasks."""
+    m = _plans(bot)
+    if m is None:
+        return []
+    cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=SETTLED_DAYS)).strftime("%Y-%m-%dT%H:%M:%S")
+    return [r for r in m.rows() if (m.is_live(r["id"])) or str(r.get("updated") or "")[:19] >= cutoff]
+
+
+def plan_links(bot: Any, tid: str) -> dict:
+    """The plan a task belongs to (a node's task) and the plans asked for from it, for the task header."""
+    m = _plans(bot)
+    if m is None:
+        return {}
+    out: dict = {}
+    if (c := m.child_of(tid)) and (e := m.entry(c["plan"])):
+        out["plan"] = {"id": c["plan"], "node": c.get("node") or "", "title": short(e["doc"].get("objective") or "", 120), "status": e["doc"]["status"]}
+    if started := m.started_from(tid):
+        out["plans"] = started
+    return out
 
 
 def actions_for(row: Any, running: bool, has_pr: bool, handed_off: bool = False) -> list[str]:
@@ -250,7 +281,7 @@ def task_detail(bot: Any, row: Any) -> dict:
             "percent": view["percent"], "note": view["note"], "why_waiting": view["why_waiting"], "spent": view["spent"], "cost": view["cost"],
             "summary": trace.redact(view["summary"]), "steps": view["steps"], "handed_off": view["handed_off"],
             "actions": actions_for(row, view["running"], bool(urls), view["handed_off"]), "events": clean_events(ev), "messages": msgs,
-            "session": bool(row["session_id"]), "tokens": task_tokens(bot, tid)}
+            "session": bool(row["session_id"]), "tokens": task_tokens(bot, tid), **plan_links(bot, tid)}
 
 
 def task_tokens(bot: Any, tid: str) -> dict:
@@ -504,7 +535,8 @@ class WebUI:
             ready, hint = voice.status(config.VOICE)
             return self._json(200, {"user": sess["user"], "chat": chat is not None, "max_upload": config.MAX_DOC_BYTES,
                                     "owner": config.OWNER_NAME, "adapter": config.CHAT, "jira_site": config.JIRA_SITE or "",
-                                    "voice": {"ready": ready, "hint": hint, "max_seconds": config.VOICE.max_seconds}})
+                                    "voice": {"ready": ready, "hint": hint, "max_seconds": config.VOICE.max_seconds},
+                                    "orchid_plans": {"enabled": _plans(bot) is not None, "repos": _plans(bot).plannable() if _plans(bot) else []}})
         if path == "/api/web/state":
             return self._json(200, web_state(bot))
         if path == "/api/web/task":
@@ -518,6 +550,8 @@ class WebUI:
             return self._audit_read(q)
         if path == "/api/web/lessons":
             return self._json(200, await self.lessons(force=arg("refresh") == "1"))
+        if path == "/api/web/plan":
+            return await self._plan(arg("id"))
         if path == "/api/web/backlog":
             await self.backlog.refresh(force=arg("refresh") == "1")
             return self._json(200, self.backlog.view(bot.store))
@@ -586,6 +620,10 @@ class WebUI:
             return await self._link_ticket(data)
         if path == "/api/web/lesson":
             return await self._review_lesson(data)
+        if path == "/api/web/plan-start":
+            return await self._plan_start(data)
+        if path == "/api/web/plan-action":
+            return await self._plan_action(data)
         chat = self.chat
         if chat is None:
             return self._json(409, {"error": "the chat is not served here: set chat.adapter = \"web\" in friday.toml"})
@@ -620,6 +658,60 @@ class WebUI:
             if not ok and msg == jira.UNREACHABLE:
                 return self._json(503, {"ok": False, "message": msg, "error": msg, "task": tid, "ticket": self.bot.store.ticket_key(tid)})
         return self._json(200 if ok else 409, {"ok": ok, "message": msg, "task": tid, "ticket": self.bot.store.ticket_key(tid), **({} if ok else {"error": msg})})
+
+    # ── Orchid plans: ask for one, show one, decide on its revision ──
+    async def _plan(self, pid: str) -> bytes:
+        m = _plans(self.bot)
+        if m is None:
+            return self._json(404, {"error": "Orchid is off: set [orchid] enabled = true (docs/ORCHID.md)"})
+        e = m.entry(pid.strip())
+        if e is None:
+            return self._json(404, {"error": "I don't know that plan"})
+        view = None if self.bot.orchid.down else await m.refresh(pid.strip())
+        e = m.entry(pid.strip()) or e
+        from friday.executors.orchid_plans import unverified as unverified_of
+        u = unverified_of(e)
+        return self._json(200, {"plan": e["doc"], "stale": view is None, "repo": e.get("repo") or "", "task": e.get("task") or "",
+                                "children": e.get("children") or {}, "gone": bool(e.get("gone")), "unverified": u})
+
+    async def _plan_start(self, data: dict) -> bytes:
+        """POST /api/web/plan-start: the owner asks Orchid to plan a task's work (its title and description are the objective) or a
+        typed objective. Nothing runs until a revision is approved; a repeat of the same request is the same plan."""
+        if data.get("confirm") is not True:
+            return self._json(400, {"error": "confirm required"})
+        m = _plans(self.bot)
+        if m is None:
+            return self._json(409, {"error": "Orchid is off, so it can't plan: set [orchid] enabled = true (docs/ORCHID.md)"})
+        tid, objective = "", str(data.get("objective") or "").strip()
+        if data.get("task"):
+            tid = self.portal.resolve(str(data.get("task") or "")) or ""
+            if not tid:
+                return self._json(404, {"error": "no task matches"})
+            row = self.bot.store.get(tid)
+            if not objective:
+                desc = str(self.bot.store.details(tid).get("description") or "").strip()
+                title = str(row["title"] or tid)
+                objective = desc if desc.startswith(title) else f"{title}\n\n{desc}".strip()
+        repo = str(data.get("repo") or "").strip()
+        if not repo and tid:
+            repo = Path(str(self.bot.store.get(tid)["repo"] or "")).name
+        if not repo and len(m.plannable()) == 1:
+            repo = m.plannable()[0]
+        code, msg, pid = await m.start(repo, objective, str(data.get("notes") or ""), task=tid, via="web-ui")
+        ok = code == 200
+        return self._json(code, {"ok": ok, "message": msg, "plan": pid, **({} if ok else {"error": msg})})
+
+    async def _plan_action(self, data: dict) -> bytes:
+        """POST /api/web/plan-action: approve, reject or revise the revision the page showed (never "whatever is current")."""
+        if data.get("confirm") is not True:
+            return self._json(400, {"error": "confirm required"})
+        m = _plans(self.bot)
+        if m is None:
+            return self._json(409, {"error": "Orchid is off"})
+        r = await m.decide(str(data.get("plan") or "").strip(), str(data.get("action") or ""), data.get("revision"),
+                           str(data.get("notes") or ""), via="web-ui")
+        body = {"ok": r["ok"], "message": r["message"], "stale": r["stale"], "plan": r["plan"], **({} if r["ok"] else {"error": r["message"]})}
+        return self._json(r["status"], body)
 
     # ── ContextOS lessons: list the proposed ones, accept or reject one ──
     async def lessons(self, force: bool = False) -> dict:

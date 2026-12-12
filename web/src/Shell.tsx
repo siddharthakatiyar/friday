@@ -14,6 +14,7 @@ import { Ring, useDrivePresence } from "./Presence";
 import { derivePresence } from "./presenceState";
 import { ShellCtx, type ShellApi } from "./shellctx";
 import { Sidebar } from "./Sidebar";
+import { planGroupOf } from "./plans";
 import { groupOf } from "./tasks";
 import { TicketDrawer } from "./TicketDrawer";
 import { TicketCtx, type DraftFrom, type TicketApi } from "./TicketCtx";
@@ -51,7 +52,12 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
   useEffect(() => { try { localStorage.setItem("friday.desk", desk ? "1" : "0"); } catch { /* private mode */ } }, [desk]);
 
   const tasks = state?.tasks ?? [];
-  const counts = useMemo(() => countsOf(tasks, groupOf), [tasks]);
+  const plans = state?.plans ?? [];
+  const counts = useMemo(() => {
+    const c = countsOf(tasks, groupOf);
+    for (const p of plans) { const g = planGroupOf(p); if (g === "needs") c.needs++; else if (g === "progress") c.working++; }
+    return c;
+  }, [tasks, plans]);
   const task = route.kind === "task" ? tasks.find((t) => t.id === route.id) ?? null : null;
   const listening = useListening();
   const presence = derivePresence({ offline: everLive.current && !live, thinking, listening, task, paused: !!state?.bot.paused, needs: counts.needs, working: counts.working });
@@ -64,7 +70,7 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
     draft: (from) => { setDrawer(null); setModal(from); },
   }), [me.jira_site, projects]);
 
-  const shell: ShellApi = useMemo(() => ({ owner: me.owner, state, route, go, paused: !!state?.bot.paused, live, palette: () => setPal(true), voice: me.voice }), [me.owner, me.voice, state, route, go, live]);
+  const shell: ShellApi = useMemo(() => ({ owner: me.owner, state, route, go, paused: !!state?.bot.paused, live, palette: () => setPal(true), voice: me.voice, plans: me.orchid_plans }), [me.owner, me.voice, me.orchid_plans, state, route, go, live]);
 
   const layers = !!drawer || !!modal || pal;
   useEffect(() => {
@@ -122,7 +128,9 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
     ...(route.kind === "task" ? [{ group: "This task", label: `View ${route.id}`, icon: "ticket" as const, run: () => setDrawer(route.id) }] : []),
   ];
 
-  const crumb = route.kind === "lessons"
+  const crumb = route.kind === "plan"
+    ? <><button type="button" className="crumb-a" onClick={() => go({ kind: "chat" })}>Conversation</button><span>/</span><span>Plans</span><span>/</span><span className="cur">{route.id}</span></>
+    : route.kind === "lessons"
     ? <><button type="button" className="crumb-a" onClick={() => go({ kind: "chat" })}>Conversation</button><span>/</span><span className="cur">Lessons</span></>
     : route.kind === "task"
     ? <><button type="button" className="crumb-a" onClick={() => go({ kind: "chat" })}>Conversation</button><span>/</span><span>Tasks</span><span>/</span><span className="cur">{route.id}</span></>
@@ -133,7 +141,7 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
       <LessonsCtx.Provider value={lessons}>
       <TicketCtx.Provider value={tickets}>
         <div className={`app ${desk ? "with-desk" : ""}`}>
-          <Sidebar tasks={tasks} route={route} go={go} unread={unread} bot={state?.bot ?? null} live={live} theme={theme} toggleTheme={toggleTheme}
+          <Sidebar tasks={tasks} plans={plans} route={route} go={go} unread={unread} bot={state?.bot ?? null} live={live} theme={theme} toggleTheme={toggleTheme}
             onPause={onPause} onNewTicket={() => setModal({})} presence={presence} needs={counts.needs} working={counts.working}
             backlog={backlog} onStart={(k) => void startTicket(k)} lessons={lessonCount} />
           <main className="main" id="main">

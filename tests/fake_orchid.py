@@ -9,6 +9,12 @@ and ESCALATED, refused with a 409 `action_result` elsewhere or while one is pend
 request digest) and every other action `501`.
 
 Tests script the log with `push(type, task_id, payload)` / `push_raw(...)` (the latter skips validation, to inject malformed events).
+
+Plans (Orchid docs/PLANNER.md, `plan.v1.json` from ee040e4): `POST /v1/plans` (the plan id derived from `correlation_id` as Orchid does,
+201 then 200 for an identical replay, 409 `idempotency_conflict` for a different document), `GET /v1/plans[/{id}]`, `POST
+/v1/plans/{id}/actions` (approve / reject / revise of the CURRENT revision only, refusals as a 409 `plan_action_result`, a ledger keyed by
+`(plan, idempotency_key)`, approve of a plan with edges refused while `pull_request_mode` is set), and `plan_status_changed` events
+served only with `?include=plans` (a `plan_event_page`). Tests drive the planner with `draft_plan(...)` and the roll-up with `roll(...)`.
 """
 from __future__ import annotations
 
@@ -23,6 +29,8 @@ import jsonschema
 
 FIX = Path(__file__).resolve().parent / "fixtures" / "orchid"
 SCHEMA = json.loads((FIX / "execution-api.v1.json").read_text())
+PLAN_SCHEMA = json.loads((FIX / "plan.v1.json").read_text())
+PLAN_KINDS = {"plan_submission", "plan", "plan_list", "plan_action_request", "plan_action_result", "plan_event_page", "plan_event", "plan_draft"}
 
 
 def load(name: str) -> dict:
@@ -30,7 +38,28 @@ def load(name: str) -> dict:
 
 
 def validator(defname: str) -> jsonschema.Draft202012Validator:
-    return jsonschema.Draft202012Validator({"$schema": SCHEMA.get("$schema"), "$defs": SCHEMA["$defs"], "$ref": f"#/$defs/{defname}"})
+    sch = PLAN_SCHEMA if defname in PLAN_KINDS else SCHEMA
+    return jsonschema.Draft202012Validator({"$schema": sch.get("$schema"), "$defs": sch["$defs"], "$ref": f"#/$defs/{defname}"})
+
+
+def derive_plan_id(correlation_id: str) -> str:
+    """Orchid's src/planner/model.py derive_plan_id."""
+    import hashlib
+    import re
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", correlation_id).strip("-._")
+    if slug != correlation_id or not slug or len(slug) > 80 or ".." in slug:
+        digest = hashlib.sha256(correlation_id.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+        prefix = slug[:60].strip("-._").replace("..", ".")
+        slug = f"{prefix}-{digest}" if prefix else digest
+    return "plan-" + slug
+
+
+NODES = [
+    {"id": "api", "title": "Add the endpoint", "description": "Serve GET /x.", "acceptance": ["GET /x returns 200"],
+     "scope": ["src/api/x.py", "tests/api/test_x.py"], "depends_on": [], "size": "s"},
+    {"id": "ui", "title": "Show it", "description": "Render x in the page.", "acceptance": ["The page shows x"],
+     "scope": ["web/x/**"], "depends_on": ["api"], "size": "m"},
+]
 
 
 def errors(defname: str, doc: dict) -> list[str]:
@@ -46,13 +75,19 @@ class FakeOrchid:
         self.auth_failures = 0
         self.log: list[dict] = []                   # the event log (dicts, validated unless pushed raw)
         self.since_seen: list[str | None] = []      # the `since` of every events request
+        self.include_seen: list[str | None] = []    # the `include` of every events request
+        self.no_plan_feed = False                   # an Orchid without the planner: `include` is an unknown query parameter
         self.fail_status: int | None = None         # answer every request with this status (a 5xx outage)
         self.bad_page: bytes | None = None          # answer the next events request with these raw bytes
         self.page_size = 500
         self.revisions: dict[str, list[dict]] = {}  # task_id -> accepted revise requests {key, feedback, applied}
         self.ledger: dict[tuple[str, str], tuple[str, dict]] = {}   # (task, key) -> (body digest, stored action_result)
         self.raw = False                            # set once a malformed event was pushed: the event page is then not validated
+        self.plans: dict[str, dict] = {}            # plan_id -> {"submission", "doc", "drafts": {revision: nodes}}
+        self.plan_ledger: dict[tuple[str, str], tuple[str, dict]] = {}
+        self.pull_request_mode = False              # the project integrates through PRs: approving a plan with edges is refused
         self._seq = 9040
+        self._clock = 0                             # plan updated_at moves forward on every change, as in Orchid
         self._lock = threading.Lock()
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
@@ -100,7 +135,7 @@ class FakeOrchid:
                     if fake.fail_status:
                         return self._error(fake.fail_status, "internal_error", "scripted outage")
                     status, doc = fake.route(method, u.path, parse_qs(u.query), body)
-                if isinstance(doc, dict) and doc.get("kind") != "error" and not (fake.raw and doc.get("kind") == "event_page"):
+                if isinstance(doc, dict) and doc.get("kind") != "error" and not (fake.raw and doc.get("kind") in ("event_page", "plan_event_page")):
                     bad = errors(doc["kind"], doc)
                     assert not bad, (doc["kind"], bad)      # the fake itself must speak the contract
                 self._send(status, doc)
@@ -161,6 +196,17 @@ class FakeOrchid:
             return (200, t) if t else (404, self.err(404, "not_found", "no such task"))
         if method == "POST" and path.startswith("/v1/tasks/") and path.endswith("/actions"):
             return self.action(path.split("/")[3], body)
+        if method == "POST" and path == "/v1/plans":
+            return self.create_plan(body)
+        if method == "GET" and path == "/v1/plans":
+            st = (query.get("status") or [None])[0]
+            return 200, {"schema_version": "orchid.execution-api/v1", "kind": "plan_list",
+                         "plans": [p["doc"] for p in self.plans.values() if st is None or p["doc"]["status"] == st]}
+        if method == "GET" and path.startswith("/v1/plans/") and path.count("/") == 3:
+            p = self.plans.get(path.rsplit("/", 1)[1])
+            return (200, p["doc"]) if p else (404, self.err(404, "not_found", "plan not found"))
+        if method == "POST" and path.startswith("/v1/plans/") and path.endswith("/actions"):
+            return self.plan_action(path.split("/")[3], body)
         return 404, self.err(404, "not_found", f"no route {method} {path}")
 
     @staticmethod
@@ -187,16 +233,23 @@ class FakeOrchid:
     def events(self, query: dict):
         since = (query.get("since") or [None])[0]
         self.since_seen.append(since)
+        self.include_seen.append((query.get("include") or [None])[0])
         if self.bad_page is not None:
             raw, self.bad_page = self.bad_page, None
             return 200, raw
+        plans = (query.get("include") or [None])[0] == "plans"
+        if (query.get("include") or [None])[0] not in (None, "plans") or (plans and self.no_plan_feed):
+            return 400, self.err(400, "invalid_query", "unknown query parameter(s): include" if self.no_plan_feed else "include must be 'plans'")
         after = int(since) if since else 0
         evs = [e for e in self.log if not (isinstance(e, dict) and isinstance(e.get("sequence"), int) and e["sequence"] <= after)]
         page = evs[: self.page_size]
         seqs = [e["sequence"] for e in page if isinstance(e, dict) and isinstance(e.get("sequence"), int)]
         last = max(seqs) if seqs else after
         nxt = str(last) if (page or since) else None
-        return 200, {"schema_version": "orchid.execution-api/v1", "kind": "event_page", "next_cursor": nxt, "events": page}
+        if not plans:                               # the plain v1 feed never carries a plan event (it still advances the cursor)
+            page = [e for e in page if not (isinstance(e, dict) and "plan_id" in e and "task_id" not in e)]
+        return 200, {"schema_version": "orchid.execution-api/v1", "kind": "plan_event_page" if plans else "event_page", "next_cursor": nxt,
+                     "events": page}
 
     def action(self, task_id: str, body: dict | None):
         problems = errors("action_request", body or {})
@@ -262,3 +315,144 @@ class FakeOrchid:
                     t["state"] = "READY"
                     n += 1
         return n
+
+    # ── plans ──
+    def push_plan(self, plan_id: str, revision: int, frm, to: str, reason=None, counts=None) -> dict:
+        payload = {"plan_id": plan_id, "revision": revision, "from": frm, "to": to, "reason": reason}
+        if counts is not None:
+            payload["counts"] = counts
+        ev = {"sequence": self._next(), "id": f"evt_{self._seq}", "type": "plan_status_changed", "plan_id": plan_id,
+              "timestamp": "2026-12-12T09:05:03Z", "actor": "supervisor", "payload": payload}
+        bad = errors("plan_event", ev)
+        assert not bad, bad
+        self.log.append(ev)
+        return ev
+
+    def _plan_doc(self, pid: str, sub: dict) -> dict:
+        return {"schema_version": "orchid.execution-api/v1", "kind": "plan", "plan_id": pid, "project_id": "acme-api",
+                "correlation_id": sub["correlation_id"], "objective": sub["objective"], "status": "GENERATING", "status_reason": None,
+                "revision": 1, "approved_revision": None, "base_sha": "a" * 40, "summary": None, "nodes": [], "warnings": [],
+                "revisions": [{"revision": 1, "status": "generating", "source": "model", "created_at": "2026-12-12T09:00:00Z",
+                               "decided_at": None, "reason": None, "generation_attempts": 0, "has_owner_notes": "owner_notes" in sub}],
+                "created_at": "2026-12-12T09:00:00Z", "updated_at": "2026-12-12T09:00:00Z"}
+
+    def create_plan(self, body):
+        problems = errors("plan_submission", body or {})
+        if problems:
+            return 400, self.err(400, "invalid_plan_submission", "the submission does not match plan.v1", problems[:20])
+        pid = derive_plan_id(body["correlation_id"])
+        have = self.plans.get(pid)
+        if have is not None:
+            return (200, have["doc"]) if have["submission"] == body else (409, self.err(409, "idempotency_conflict", f"plan {pid} already exists"))
+        self.plans[pid] = {"submission": copy.deepcopy(body), "doc": self._plan_doc(pid, body)}
+        self.push_plan(pid, 1, None, "GENERATING")
+        return 201, self.plans[pid]["doc"]
+
+    def _touch(self, d: dict) -> None:
+        self._clock += 1
+        d["updated_at"] = f"2026-12-12T{10 + self._clock // 3600:02d}:{self._clock // 60 % 60:02d}:{self._clock % 60:02d}Z"
+
+    def _set(self, pid: str, status: str, reason=None, rev_status: str | None = None) -> None:
+        d = self.plans[pid]["doc"]
+        self._touch(d)
+        frm = d["status"]
+        d["status"], d["status_reason"] = status, reason
+        if rev_status:
+            d["revisions"][-1]["status"] = rev_status
+        self.push_plan(pid, d["revision"], frm, status, reason, d.get("counts"))
+
+    def draft_plan(self, pid: str, nodes=None, warnings=(), summary="Two small steps.") -> None:
+        """The plan role answered: the current revision becomes a DRAFT with these nodes."""
+        with self._lock:
+            d = self.plans[pid]["doc"]
+            d["nodes"], d["warnings"], d["summary"] = copy.deepcopy(nodes if nodes is not None else NODES), list(warnings), summary
+            self._set(pid, "DRAFT", rev_status="draft")
+
+    def fail_plan(self, pid: str, reason: str) -> None:
+        with self._lock:
+            self._set(pid, "FAILED", reason, "failed")
+
+    def roll(self, pid: str, states: dict, held: dict | None = None, status: str | None = None, reason=None) -> None:
+        """Move the approved plan's tasks (node -> state) and roll the plan up, with one event per change like Orchid's executor."""
+        held = held or {}
+        with self._lock:
+            d = self.plans[pid]["doc"]
+            for n in d["nodes"]:
+                if n["id"] in states:
+                    old, n["state"] = n["state"], states[n["id"]]
+                    if old != n["state"] and n["task_id"] in self.tasks:
+                        self.tasks[n["task_id"]]["state"] = n["state"]
+                        self.push("state_changed", n["task_id"], {"from": old, "to": n["state"], "reason": None})
+                n["held"] = n["state"] == "DRAFT" and n.get("held", True)
+                if n["id"] in held:
+                    n["hold_reason"] = held[n["id"]]
+                else:
+                    n.pop("hold_reason", None)
+                n["waiting_on"] = [x for x in n["depends_on"] if next(m for m in d["nodes"] if m["id"] == x)["state"] != "DONE"]
+            self._touch(d)
+            ss = [n["state"] for n in d["nodes"]]
+            d["counts"] = {"total": len(ss), "done": ss.count("DONE"), "active": sum(s in ("READY", "RUNNING", "REVIEW") for s in ss),
+                           "waiting": ss.count("DRAFT"), "blocked": sum(s in ("BLOCKED", "ESCALATED", "CANCELLED") for s in ss)}
+            if status and status != d["status"]:
+                self._set(pid, status, reason)
+
+    def plan_action(self, pid: str, body):
+        problems = errors("plan_action_request", body or {})
+        if problems:
+            return 400, self.err(400, "invalid_action", "plan action request does not satisfy plan.v1", problems[:10])
+        p = self.plans.get(pid)
+        if p is None:
+            return 404, self.err(404, "not_found", f"plan {pid} not found")
+        key = body["idempotency_key"]
+        digest = json.dumps({k: v for k, v in body.items() if k != "idempotency_key"}, sort_keys=True)
+        seen = self.plan_ledger.get((pid, key))
+        if seen is not None:
+            if seen[0] != digest:
+                return 409, self.err(409, "idempotency_conflict", "this idempotency key was used with a different request")
+            return (200 if seen[1]["accepted"] else 409), seen[1]
+        d, action = p["doc"], body["action"]
+        res = {"schema_version": "orchid.execution-api/v1", "kind": "plan_action_result", "action": action, "plan_id": pid}
+
+        def done(accepted: bool, reason: str | None = None):
+            res.update(accepted=accepted, status=d["status"], revision=d["revision"])
+            if reason:
+                res["reason"] = reason
+            self.plan_ledger[(pid, key)] = (digest, copy.deepcopy(res))
+            return (200 if accepted else 409), res
+        if body["revision"] != d["revision"]:
+            return done(False, f"revision {body['revision']} is not the current revision {d['revision']}")
+        if action == "approve":
+            if d["status"] in ("APPROVED", "RUNNING", "BLOCKED", "DONE") and d["approved_revision"] == body["revision"]:
+                return done(True, "already approved")
+            if d["status"] != "DRAFT":
+                return done(False, f"plan is {d['status']}; only a DRAFT can be approved")
+            if self.pull_request_mode and any(n["depends_on"] for n in d["nodes"]):
+                return done(False, "project acme-api integrates through pull requests, so a dependent task would start without its "
+                                   "dependencies' work; plans with depends_on need local integration")
+            d["approved_revision"] = d["revision"]
+            for n in d["nodes"]:
+                tid = f"{pid}-{n['id']}"
+                n.update(task_id=tid, state="DRAFT", state_reason=None, held=True, waiting_on=list(n["depends_on"]))
+                task = copy.deepcopy(load("task-running"))
+                task.update(task_id=tid, correlation_id=f"{pid}/{n['id']}", revision=1, state="DRAFT", state_reason=None, pull_request=None, candidate=None)
+                self.tasks[tid] = task
+            d["counts"] = {"total": len(d["nodes"]), "done": 0, "active": 0, "waiting": len(d["nodes"]), "blocked": 0}
+            self._set(pid, "APPROVED", rev_status="approved")
+            return done(True)
+        if action == "reject":
+            if d["status"] == "REJECTED":
+                return done(True, "already rejected")
+            if d["status"] not in ("GENERATING", "DRAFT"):
+                return done(False, f"plan is {d['status']}; it cannot be rejected")
+            self._set(pid, "REJECTED", body.get("notes"), "rejected")
+            return done(True)
+        if d["status"] not in ("DRAFT", "REJECTED", "FAILED"):
+            return done(False, f"plan is {d['status']}; it cannot be revised")
+        d["revisions"][-1]["status"] = "superseded" if d["status"] == "DRAFT" else d["revisions"][-1]["status"]
+        d["revision"] += 1
+        d["nodes"], d["warnings"], d["summary"] = [], [], None
+        d["revisions"].append({"revision": d["revision"], "status": "generating", "source": "model", "created_at": "2026-12-12T09:10:00Z",
+                               "decided_at": None, "reason": None, "generation_attempts": 0, "has_owner_notes": True})
+        self._set(pid, "GENERATING")
+        return done(True)
+

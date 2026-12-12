@@ -176,7 +176,7 @@ class OrchidClient:
             doc = None
         if not isinstance(doc, dict):
             doc = None
-        if r.status_code in ok:
+        if r.status_code in ok and not (r.status_code >= 400 and (doc or {}).get("kind") == "error"):
             if doc is None or doc.get("schema_version") != SCHEMA_VERSION or doc.get("kind") != expect:
                 raise OrchidProtocolError(f"Orchid answered {r.status_code} with something that is not a {expect} document")
             return doc, r.status_code
@@ -205,13 +205,40 @@ class OrchidClient:
         doc, _ = await self._request("POST", f"/v1/tasks/{task_id}/actions", body=body, expect="action_result", ok=(200, 409))
         return doc
 
-    async def events(self, since: str | None, limit: int | None = None) -> dict:
+    async def events(self, since: str | None, limit: int | None = None, *, include_plans: bool = False) -> dict:
+        """The global feed. With `include_plans` (`?include=plans`) the same feed plus every plan's own events, as a `plan_event_page`."""
         params: dict[str, Any] = {}
         if since:
             params["since"] = since
         if limit:
             params["limit"] = limit
-        return (await self._request("GET", "/v1/events", params=params, expect="event_page"))[0]
+        if include_plans:
+            params["include"] = "plans"
+        return (await self._request("GET", "/v1/events", params=params, expect="plan_event_page" if include_plans else "event_page"))[0]
+
+    # ── plans (Orchid docs/PLANNER.md, contracts/plan.v1.json; friday/executors/orchid_plans.py builds and checks the documents) ──
+    @staticmethod
+    def _plan_path(plan_id: str) -> str:
+        from friday.executors.orchid_plans import PLAN_ID_RE
+        if not PLAN_ID_RE.match(plan_id or ""):
+            raise OrchidAPIError(400, "invalid_plan_id", f"{str(plan_id)[:100]!r} is not an Orchid plan id")
+        return f"/v1/plans/{plan_id}"
+
+    async def create_plan(self, submission: dict) -> tuple[dict, bool]:
+        """POST /v1/plans. Returns (plan document, created): False for the replay of an identical submission (200)."""
+        doc, status = await self._request("POST", "/v1/plans", body=submission, expect="plan", ok=(200, 201))
+        return doc, status == 201
+
+    async def plan(self, plan_id: str) -> dict:
+        return (await self._request("GET", self._plan_path(plan_id), expect="plan"))[0]
+
+    async def plans(self, status: str | None = None) -> dict:
+        return (await self._request("GET", "/v1/plans", params={"status": status} if status else None, expect="plan_list"))[0]
+
+    async def plan_action(self, plan_id: str, body: dict) -> dict:
+        """POST /v1/plans/{id}/actions. A refusal (409 with a plan_action_result) comes back as a result; 409 idempotency_conflict raises."""
+        doc, _ = await self._request("POST", self._plan_path(plan_id) + "/actions", body=body, expect="plan_action_result", ok=(200, 409))
+        return doc
 
     async def capacity(self) -> dict:
         return (await self._request("GET", "/v1/capacity", expect="capacity"))[0]
@@ -485,6 +512,8 @@ class OrchidExecutor:
         repo = self.cfg.repo(conf["repo"] if conf else repo_name(task)) if task is not None else None
         if task is None or repo is None:
             raise OrchidAPIError(400, "not_routed", f"{tid} is not in the Orchid allowlist")
+        if bot.store.kv_json(f"orchid:plan_child:{tid}", None):
+            raise OrchidRefused(f"{tid} is a task of an Orchid plan: Orchid runs it, it is never submitted from here")
         if self.cfg.routing is not None and conf is None:
             raise OrchidRefused(f"{tid} was not confirmed by the owner (tap Start on its Orchid card)")     # defence in depth: route() gates first
         bound = load_binding(bot.store, tid)
@@ -616,6 +645,8 @@ class OrchidBridge:
         self._unknown_noted: set[str] = set()
         self._idle_polled = 0.0                               # monotonic time of the last poll made with no active task
         self.br = None                                       # the event bridge (orchid_bridge.py), only with [orchid.bridge] enabled = true
+        from friday.executors.orchid_plans import PlanManager
+        self.plans = PlanManager(self)                       # plans the owner asked Orchid for (orchid_plans.py)
         if self.cfg.bridge.enabled:
             from friday.executors.orchid_bridge import EventBridge
             self.br = EventBridge(self, self.cfg.bridge)
@@ -648,6 +679,13 @@ class OrchidBridge:
         `extra` is owner text folded into the hand-off / card / revise (queued messages a takeover must not drop)."""
         tid, store = turn.task_id, self.bot.store
         bound = load_binding(store, tid)
+        child = self.plans.child_of(tid)
+        if child is not None and turn.kind != "ship" and not (bound is not None and revisable(bound) and turn.kind in ("chat", "fix")):
+            if (row := store.get(tid)) is not None and row["status"] == "queued":
+                store.set_status(tid, "triaged", priority=0)
+            await self.bot.say(tid, f"This task is node {child.get('node')} of Orchid plan {child['plan']}: Orchid starts and runs it, so I "
+                                    "don't submit it from here. Retry or revise it in Orchid, or send feedback here once it is done.", kind="status")
+            return True
         routed = self.repo_for(task) is not None
         if turn.kind in ("fix", "ship") and bound is None:
             return False                                     # only a task Orchid owns is kept out of the local fix/ship path
@@ -1007,11 +1045,12 @@ class OrchidBridge:
         itself comes back). State is in kv, so a restart resumes from the stored cursor."""
         while not self.bot.stop_event.is_set():
             try:
-                if self.active():
+                if self.active() or self.plans.live():
                     await self.poll_once()
                 elif time.monotonic() - self._idle_polled >= IDLE_POLL_SECONDS:
                     self._idle_polled = time.monotonic()
                     await self.poll_once()                   # nothing active: a slow look, so a task retried in Orchid itself is noticed
+                await self.plans.tick()
                 if self.bot.store.kv_json("orchid:revise_pending", []):
                     await self.flush_pending()
                 if self.br is not None and self.br.pending():
@@ -1027,15 +1066,22 @@ class OrchidBridge:
 
     async def poll_once(self) -> int:
         """Fetch and handle new events (up to a few pages). Returns how many were handled. A failure keeps the cursor where it was."""
+        from friday.executors.orchid_plans import is_plan_event, validate_plan_event
         store, handled = self.bot.store, 0
         for _ in range(MAX_PAGES_PER_POLL):
             cursor = store.kv_get("orchid:cursor")
+            include = self.plans.feed_ok and bool(self.plans.live())
             try:
-                page = await self.ex.client.events(cursor)
+                page = await self.ex.client.events(cursor, include_plans=include)
             except (OrchidUnreachable, OrchidAuthError, OrchidProtocolError) as e:
                 await self.outage(str(e))
                 return handled
             except OrchidAPIError as e:
+                if include and e.status == 400 and e.code == "invalid_query" and "include" in e.message:
+                    self.plans.feed_refused()                # an Orchid without the planner: the plain feed, plans re-read by polling
+                    self.note_once("no-plan-feed", "Orchid refused ?include=plans; plans are refreshed by polling and the plan feed "
+                                                   "is asked for again in an hour")
+                    continue
                 await self.outage(f"Orchid rejected the event request ({e.code})")
                 return handled
             events = page.get("events")
@@ -1045,6 +1091,16 @@ class OrchidBridge:
             await self.recovered()
             last = int(store.kv_get("orchid:seq", "0") or 0)
             for raw in events:
+                if is_plan_event(raw):
+                    pev = validate_plan_event(raw)
+                    if pev is None:
+                        self.note_once("malformed-plan", "Orchid sent a plan event that does not match the contract; it was skipped.")
+                    elif pev["sequence"] > last:
+                        await self.plans.on_event(pev)
+                        last = pev["sequence"]
+                        store.kv_set("orchid:seq", str(last))
+                        handled += 1
+                    continue
                 ev = validate_event(raw)
                 if ev is None:
                     log.warning("orchid: skipped a malformed event")
@@ -1103,6 +1159,7 @@ class OrchidBridge:
         b = load_binding(store, tid)
         if row is None or b is None:
             return
+        self.plans.on_child_event(tid)
         if self.br is not None and not self.br.begin(tid, ev):
             return                                           # this task already handled the event (restart, re-poll, lost global cursor)
         if ev["type"] not in EVENT_TYPES:

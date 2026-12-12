@@ -71,9 +71,13 @@ export function ConfirmDialog({ spec, onDone }: { spec: ConfirmSpec; onDone: (ok
   );
 }
 
-/** What an in-app prompt asks: a question, one single-line field, and the button that submits it. `check` returns why the value can't be
- * used ("" when it can); the dialog stays open and shows it. */
-export interface PromptSpec { title: string; body?: string; label: string; placeholder?: string; initial?: string; ok?: string; check?: (value: string) => string }
+/** What an in-app prompt asks: a question, one field, and the button that submits it. `check` returns why the value can't be used ("" when
+ * it can); the dialog stays open and shows it. `multiline`: a text area (⌘/Ctrl+Enter submits). `optional`: an empty answer is "" (null is
+ * still Cancel). */
+export interface PromptSpec {
+  title: string; body?: string; label: string; placeholder?: string; initial?: string; ok?: string; check?: (value: string) => string;
+  multiline?: boolean; optional?: boolean;
+}
 export type Prompt = (spec: PromptSpec) => Promise<string | null>;
 export const PromptCtx = createContext<Prompt>(async () => null);
 export const usePrompt = (): Prompt => useContext(PromptCtx);
@@ -83,7 +87,7 @@ export const usePrompt = (): Prompt => useContext(PromptCtx);
 export function PromptDialog({ spec, onDone }: { spec: PromptSpec; onDone: (value: string | null) => void }) {
   const [value, setValue] = useState(spec.initial ?? "");
   const [err, setErr] = useState("");
-  const input = useRef<HTMLInputElement>(null);
+  const input = useRef<HTMLInputElement & HTMLTextAreaElement>(null);
   const boxRef = useRef<HTMLFormElement>(null);
   const opened = useRef(Date.now());
   const armed = () => Date.now() - opened.current >= ARM_MS;
@@ -95,8 +99,9 @@ export function PromptDialog({ spec, onDone }: { spec: PromptSpec; onDone: (valu
       e.stopPropagation();
       if (e.key === "Escape") { e.preventDefault(); onDone(null); return; }
       if (e.key === "Enter" && (e.repeat || !armed())) { e.preventDefault(); return; }
+      if (e.key === "Enter" && spec.multiline && (e.metaKey || e.ctrlKey)) { e.preventDefault(); boxRef.current?.requestSubmit(); return; }
       if (e.key === "Tab") {
-        const items = [...(boxRef.current?.querySelectorAll<HTMLElement>("input, button") ?? [])];
+        const items = [...(boxRef.current?.querySelectorAll<HTMLElement>("input, textarea, button") ?? [])];
         if (!items.length) return;
         const i = items.indexOf(document.activeElement as HTMLElement);
         e.preventDefault();
@@ -108,7 +113,7 @@ export function PromptDialog({ spec, onDone }: { spec: PromptSpec; onDone: (valu
   }, [onDone, spec]);
   const submit = () => {
     const v = value.trim();
-    const why = v ? (spec.check?.(v) ?? "") : "Enter a value first.";
+    const why = v ? (spec.check?.(v) ?? "") : spec.optional ? "" : "Enter a value first.";
     if (why) { setErr(why); input.current?.focus(); return; }
     onDone(v);
   };
@@ -120,8 +125,11 @@ export function PromptDialog({ spec, onDone }: { spec: PromptSpec; onDone: (valu
         {spec.body && <p id="prompt-b">{spec.body}</p>}
         <label className="cfield">
           <span>{spec.label}</span>
-          <input ref={input} className="in mono" value={value} placeholder={spec.placeholder} spellCheck={false} autoComplete="off"
-            aria-invalid={err ? true : undefined} onChange={(e) => { setValue(e.target.value); setErr(""); }} />
+          {spec.multiline
+            ? <textarea ref={input} className="in" rows={4} value={value} placeholder={spec.placeholder} autoComplete="off"
+                aria-invalid={err ? true : undefined} onChange={(e) => { setValue(e.target.value); setErr(""); }} />
+            : <input ref={input} className="in mono" value={value} placeholder={spec.placeholder} spellCheck={false} autoComplete="off"
+                aria-invalid={err ? true : undefined} onChange={(e) => { setValue(e.target.value); setErr(""); }} />}
         </label>
         {err && <p className="cerr" role="alert">{err}</p>}
         <div className="cacts">

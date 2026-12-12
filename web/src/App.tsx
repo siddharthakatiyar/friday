@@ -4,6 +4,7 @@ import { ChatLog } from "./chatlog";
 import { ChatView } from "./ChatView";
 import { HistorySync } from "./historysync";
 import { LessonsView } from "./LessonsView";
+import { PlanView } from "./PlanView";
 import { startStream } from "./sse";
 import { Shell } from "./Shell";
 import { TaskView } from "./TaskView";
@@ -12,10 +13,13 @@ import { ConfirmHost, errText, NotifyCtx, Toasts } from "./ui";
 
 const parseRoute = (): Route => {
   if (location.hash === "#/lessons") return { kind: "lessons" };
+  const plan = /^#\/plan\/([\w.-]+)$/.exec(location.hash);
+  if (plan) return { kind: "plan", id: decodeURIComponent(plan[1]) };
   const m = /^#\/task\/([\w.-]+)$/.exec(location.hash);
   return m ? { kind: "task", id: decodeURIComponent(m[1]) } : { kind: "chat" };
 };
-const hashOf = (r: Route): string => (r.kind === "chat" ? "#/chat" : r.kind === "lessons" ? "#/lessons" : `#/task/${encodeURIComponent(r.id)}`);
+const hashOf = (r: Route): string =>
+  r.kind === "chat" ? "#/chat" : r.kind === "lessons" ? "#/lessons" : r.kind === "plan" ? `#/plan/${encodeURIComponent(r.id)}` : `#/task/${encodeURIComponent(r.id)}`;
 
 const THINK_MS = 7000;
 
@@ -122,6 +126,8 @@ export function App() {
 
   const task = useMemo(() => (route.kind === "task" ? state?.tasks.find((t) => t.id === route.id) ?? null : null), [route, state]);
   const rowKey = useMemo(() => (task ? JSON.stringify({ ...task, rev: 0 }) : ""), [task]);
+  const planRow = useMemo(() => (route.kind === "plan" ? state?.plans?.find((p) => p.id === route.id) ?? null : null), [route, state]);
+  const planKey = planRow ? JSON.stringify(planRow) : "";
 
   async function pause() {
     try { const r = await api.act(state?.bot.paused ? "unpause" : "pause"); notify(r.message); } catch (e) { notify(errText(e), "error"); }
@@ -146,6 +152,8 @@ export function App() {
       <Shell me={me} state={state} route={route} go={go} unread={unread} live={live} thinking={thinking} theme={effTheme} toggleTheme={toggleTheme} notify={notify} onPause={() => void pause()}>
         {route.kind === "lessons" ? (
           <LessonsView />
+        ) : route.kind === "plan" ? (
+          <PlanView key={route.id} id={route.id} rowKey={planKey} go={go} />
         ) : route.kind === "chat" || (!task && !state) ? (
           <ChatView messages={messages} hasMore={more && !catchingUp} catchingUp={catchingUp} loadOlder={loadOlder} thinking={thinking} enabled={me.chat} maxUpload={me.max_upload} />
         ) : task ? (

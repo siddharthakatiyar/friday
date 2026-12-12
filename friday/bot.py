@@ -2435,6 +2435,9 @@ class Bot:
         self.turns = [t for t in self.turns if t.kind == "chat"]
         for r in self.store.queue():
             p = self.store.kv_json(f"pending:{r['id']}", {}) or {}
+            if p.get("kind", "work") == "work" and self.store.kv_get(f"orchid:plan_child:{r['id']}"):
+                self.store.set_status(r["id"], "triaged", priority=0)      # a plan's task: Orchid starts it, never a local work turn
+                continue
             nb = float(self.store.kv_get(f"not_before:{r['id']}", "0") or 0)
             self.turns.append(self._restored_by(Turn(r["id"], p.get("kind", "work"), p.get("prompt"), r["priority"], next(self.seq), nb), p))
         have = {t.task_id for t in self.turns}
@@ -2445,6 +2448,9 @@ class Bot:
             except ValueError:
                 p = {}
             if tid in have or not p.get("kind") or not self.store.get(tid):
+                continue
+            if p["kind"] == "work" and self.store.kv_get(f"orchid:plan_child:{tid}"):
+                self.store.kv_set(k, None)                  # a plan's task: Orchid starts it, never a parked local work turn
                 continue
             self.turns.append(self._restored_by(Turn(tid, p["kind"], p.get("prompt"), int(p.get("priority") or 0), next(self.seq),
                                                      float(p.get("not_before") or 0)), p))
