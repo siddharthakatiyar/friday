@@ -1,6 +1,6 @@
 import type { CreateBody, DraftResponse } from "./draft";
 import type { TicketDetail } from "./ticket";
-import type { BacklogState, ChatMessage, Me, State, TaskDetail, Trace } from "./types";
+import type { BacklogState, ChatMessage, LessonsState, Me, State, TaskDetail, Trace } from "./types";
 
 /** There is no sign-in on this single-user build. What the server checks instead is that a request comes from this origin and carries this header,
  *  which a page on another origin cannot add without a CORS preflight the server never grants (friday/web/webui.py, `guard`). */
@@ -55,6 +55,8 @@ export const api = {
   backlogStart: (key: string, summary = "") => call<{ ok: boolean; message: string; task: string }>("POST", "/api/web/backlog-start", { key, summary, confirm: true }),
   linkTicket: (task: string, key: string) => call<{ ok: boolean; message: string; task: string; ticket: string }>("POST", "/api/web/link-ticket", { task, key }),
   unlinkTicket: (task: string) => call<{ ok: boolean; message: string; task: string; ticket: string }>("POST", "/api/web/link-ticket", { task, unlink: true }),
+  lessons: (refresh = false) => call<LessonsState>("GET", `/api/web/lessons${refresh ? "?refresh=1" : ""}`),
+  reviewLesson: (id: string, verdict: "accept" | "reject") => call<{ ok: boolean; message: string; id: string; task: string }>("POST", "/api/web/lesson", { id, verdict, confirm: true }),
   ticket: (key: string) => call<TicketDetail>("GET", `/api/web/ticket?key=${encodeURIComponent(key)}`),
   draftTicket: (ctx: { task?: string; message_id?: number; hint?: string }) => call<DraftResponse>("POST", "/api/web/draft-ticket", ctx),
   createTicket: (body: CreateBody) => call<{ ok: boolean; key: string; url: string; notes?: string[] }>("POST", "/api/web/create-ticket", body),

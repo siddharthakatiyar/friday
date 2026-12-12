@@ -633,3 +633,29 @@ body { font-size: 13px; }
 .key .ksub { margin-left: 6px; opacity: .7; }
 .btn.danger.solid { border-color: color-mix(in srgb, var(--err) 55%, transparent); color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); }
 .btn.danger.solid:hover:not(:disabled) { border-color: var(--err); background: color-mix(in srgb, var(--err) 18%, transparent); }
+
+/* lessons proposed to ContextOS: the rail entry, the screen, and the strip under a task's header */
+.navbtn { margin: 2px 12px 2px; height: 27px; display: flex; align-items: center; gap: 9px; padding: 0 10px; width: calc(100% - 24px); flex: none; border: 1px solid transparent; border-radius: 7px; color: var(--text-3); font-size: 11px; transition: color .15s, background .15s, border-color .15s; }
+.navbtn span { flex: 1; text-align: left; }
+.navbtn:hover { color: var(--text); background: color-mix(in srgb, var(--text) 5%, transparent); }
+.navbtn.sel { color: var(--text); border-color: var(--line-2); }
+.navbtn .nbadge { min-width: 18px; height: 16px; padding: 0 5px; border-radius: 8px; background: color-mix(in srgb, var(--attn) 18%, transparent); color: var(--attn); font: 500 9px/16px var(--mono); text-align: center; }
+.lhead { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; padding: 18px 0 10px; border-bottom: 1px solid var(--line); }
+.lhead h1 { font: 500 18px/1.25 var(--sans); letter-spacing: -.005em; }
+.lhead .quiet { margin-top: 4px; font-size: 12px; }
+.lhead .btn.busy svg { animation: spin 1.3s linear infinite; }
+.lessons { list-style: none; margin: 0; padding: 0; }
+.lesson { padding: 12px 0; border-bottom: 1px solid var(--line); transition: opacity .15s; }
+.lesson.busy { opacity: .55; }
+.lesson .ltext { margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.lesson .lfoot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 7px; }
+.lesson .lmeta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; font: 9.5px var(--mono); color: var(--text-3); }
+.lesson .lact { display: flex; gap: 6px; flex: none; }
+.tlessons { margin-top: 12px; border: 1px solid var(--line); border-radius: 9px; padding: 0 12px; background: color-mix(in srgb, var(--bg-2) 62%, transparent); }
+.tlessons summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 8px; padding: 8px 0; font: 500 9px var(--mono); letter-spacing: .16em; text-transform: uppercase; color: var(--text-3); }
+.tlessons summary::-webkit-details-marker { display: none; }
+.tlessons summary b { font-weight: 500; color: var(--attn); }
+.tlessons summary svg { transition: transform .15s; }
+.tlessons[open] summary svg { transform: rotate(90deg); }
+.tlessons .lessons { max-height: 220px; overflow: auto; }
+.tlessons .lesson:last-child { border-bottom: 0; }

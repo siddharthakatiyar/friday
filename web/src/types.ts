@@ -36,7 +36,12 @@ export interface TaskDetail {
 export interface TraceEvent { n: number; ts: string; kind: "say" | "think" | "tool" | "result" | "you"; text: string; tool?: string; ok?: boolean }
 export interface Trace { id: string; status: string; running: boolean; session: boolean; events: TraceEvent[]; next: number; total: number; error?: string }
 export interface Me { user: string; chat: boolean; max_upload: number; owner: string; adapter: string; jira_site?: string }
-export type Route = { kind: "chat" } | { kind: "task"; id: string };
+export type Route = { kind: "chat" } | { kind: "task"; id: string } | { kind: "lessons" };
+/** A lesson F.R.I.D.A.Y. proposed to ContextOS that waits for the owner's review (friday/contextos.py list_lessons). `created` is epoch seconds
+ * (0: unknown); `task_known` is false when the task is not in this bot's database. */
+export interface Lesson { id: string; text: string; task: string; task_title: string; task_known: boolean; repo: string; created: number }
+/** GET /api/web/lessons. `available` false: lesson proposals are off (`message` says how to turn them on); `error`: ContextOS failed. */
+export interface LessonsState { available: boolean; message: string; error: string; lessons: Lesson[] }
 /** One row of the sidebar's Backlog: an open Jira ticket assigned to the owner that has no active task here. `friday` is the status of
  * a closed task for it ("skipped" | "discontinued"), or "" when there is none. */
 export interface BacklogTicket { key: string; summary: string; status: string; category: string; priority: string; type: string; updated: string; friday: string }

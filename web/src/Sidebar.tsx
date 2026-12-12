@@ -25,6 +25,8 @@ interface Props {
   working: number;
   backlog: BacklogApi;
   onStart: (key: string) => void;
+  /** Lessons waiting for review in ContextOS (0: none, or unknown). */
+  lessons?: number;
 }
 
 const DEFAULT_OPEN: Record<Group, boolean> = { needs: true, progress: true, queued: true, backlog: false, settled: false };
@@ -68,7 +70,7 @@ function BacklogRow({ b, onStart }: { b: BacklogTicket; onStart: (key: string) =
   );
 }
 
-export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleTheme, onPause, onNewTicket, presence, needs, working, backlog, onStart }: Props) {
+export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleTheme, onPause, onNewTicket, presence, needs, working, backlog, onStart, lessons = 0 }: Props) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(load);
   const nav = useRef<HTMLElement>(null);
@@ -118,6 +120,10 @@ export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleThem
           </label>
         </div>
         <button type="button" className="newbtn" onClick={onNewTicket}><Icon name="plus" size={15} /><span>New ticket</span><kbd>N</kbd></button>
+        <button type="button" className={`navbtn ${route.kind === "lessons" ? "sel" : ""}`} onClick={() => go({ kind: "lessons" })} aria-current={route.kind === "lessons" ? "page" : undefined}
+          title={lessons ? `${lessons} lesson${lessons === 1 ? "" : "s"} for ContextOS wait for your review` : "Lessons I proposed to ContextOS"}>
+          <Icon name="book" size={14} /><span>Lessons</span>{lessons > 0 && <b className="nbadge" aria-label={`${lessons} waiting`}>{lessons}</b>}
+        </button>
         <div className="tasks groups">
           {GROUPS.map((g) => {
             if (g.id === "backlog") {

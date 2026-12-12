@@ -3,6 +3,7 @@ import { api } from "./api";
 import { ChatLog } from "./chatlog";
 import { ChatView } from "./ChatView";
 import { HistorySync } from "./historysync";
+import { LessonsView } from "./LessonsView";
 import { startStream } from "./sse";
 import { Shell } from "./Shell";
 import { TaskView } from "./TaskView";
@@ -10,10 +11,11 @@ import type { ChatMessage, Me, Route, State } from "./types";
 import { ConfirmHost, errText, NotifyCtx, Toasts } from "./ui";
 
 const parseRoute = (): Route => {
+  if (location.hash === "#/lessons") return { kind: "lessons" };
   const m = /^#\/task\/([\w.-]+)$/.exec(location.hash);
   return m ? { kind: "task", id: decodeURIComponent(m[1]) } : { kind: "chat" };
 };
-const hashOf = (r: Route): string => (r.kind === "chat" ? "#/chat" : `#/task/${encodeURIComponent(r.id)}`);
+const hashOf = (r: Route): string => (r.kind === "chat" ? "#/chat" : r.kind === "lessons" ? "#/lessons" : `#/task/${encodeURIComponent(r.id)}`);
 
 const THINK_MS = 7000;
 
@@ -142,7 +144,9 @@ export function App() {
     <NotifyCtx.Provider value={notify}>
       <ConfirmHost>
       <Shell me={me} state={state} route={route} go={go} unread={unread} live={live} thinking={thinking} theme={effTheme} toggleTheme={toggleTheme} notify={notify} onPause={() => void pause()}>
-        {route.kind === "chat" || (!task && !state) ? (
+        {route.kind === "lessons" ? (
+          <LessonsView />
+        ) : route.kind === "chat" || (!task && !state) ? (
           <ChatView messages={messages} hasMore={more && !catchingUp} catchingUp={catchingUp} loadOlder={loadOlder} thinking={thinking} enabled={me.chat} maxUpload={me.max_upload} />
         ) : task ? (
           <TaskView key={task.id} task={task} rowKey={rowKey} lastMessageId={lastMsg} paused={!!state?.bot.paused} />
