@@ -473,7 +473,41 @@ class Bot:
         finally:
             self._capture.reset(tok)
 
-    def task_buttons(self, tid: str, status: str) -> list[list[tuple[str, str]]] | None:
+    # Buttons the agent may ask for at the end of a turn (`actions=` in its WORKBOT trailer): name -> (label, callback action).
+    AGENT_ACTIONS: dict[str, tuple[str, str]] = {
+        "ship": ("🚀 Ship", "ship"), "tested": ("🧪 Tested", "tested"), "followup": ("💬 Follow-up", "hint"), "reply": ("💬 Reply", "hint"),
+        "done": ("✅ Done", "done"), "handoff": ("📣 Hand off for review", "handoff"), "checkjob": ("🔍 Check now", "jobcheck"),
+        "skip": ("⏭ Skip", "skip"),
+    }
+
+    def agent_buttons(self, tid: str, status: str, actions: str) -> list[list[tuple[str, str]]] | None:
+        """The buttons the agent chose for this report, in its order, two per row. Only ones that can work in this state: hand-off needs a PR,
+        Check now a job wait, Skip a deploy wait; Ship only once there is something to ship
+        (review, pr_open, waiting: never mid job or deploy wait, where it would skip testing). None when nothing usable is left (the caller falls back to the defaults)."""
+        ok: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for name in re.split(r"[,\s]+", (actions or "").lower()):
+            name = {"follow-up": "followup", "follow_up": "followup", "hand_off": "handoff", "hand-off": "handoff", "check": "checkjob",
+                    "jobcheck": "checkjob"}.get(name, name)
+            if name not in self.AGENT_ACTIONS:
+                continue
+            if (name == "handoff" and not self.store.pr_urls(tid)) or (name == "checkjob" and status != "job_wait") \
+                    or (name == "skip" and status != "deploy_wait") or (name == "ship" and status not in ("review", "pr_open", "waiting")):
+                continue
+            label, act = self.AGENT_ACTIONS[name]
+            if act in seen:
+                continue
+            seen.add(act)
+            ok.append((label, f"k:{tid}:{act}"))
+        if not ok:
+            return None
+        return [ok[i:i + 2] for i in range(0, len(ok), 2)]
+
+    def task_buttons(self, tid: str, status: str, actions: str | None = None) -> list[list[tuple[str, str]]] | None:
+        if actions and status not in ("error", "interrupted", "working", "shipping", "queued", *CLOSED):   # a closed task gets no reopening buttons
+            rows = self.agent_buttons(tid, status, actions)
+            if rows:
+                return rows
         rows = self._status_buttons(tid, status)
         if rows is not None and status in ("pr_open", "review") and self.store.pr_urls(tid):
             rows.append([("📣 Hand off for review", f"k:{tid}:handoff")])
@@ -2201,6 +2235,7 @@ class Bot:
             self.store.add_event(tid, "pr", pr)
         self.add_prs(tid, ([pr] if pr else []) + PR_URL_RE.findall(cleaned))
         state = fields.get("state")
+        self.store.kv_set(f"actions:{tid}", fields.get("actions") if ok else None)   # the buttons it chose for this report (report() uses them)
         have_pr = pr or row["pr_url"]
         settled = self.closed_status(tid)
         if settled:
@@ -2329,7 +2364,10 @@ class Bot:
             lead = REPORT_LEAD.get(status or "", "✅ Update")
             head = f"{lead} ({result.num_turns} steps{cost})"
         stopped = sess is not None and sess.stop_requested
-        btns = self.task_buttons(tid, status) if status and tid != "chat" and not stopped else None
+        actions = self.store.kv_get(f"actions:{tid}") if kind == "report" and status else None   # a side job's report (no status) leaves it
+        if actions:
+            self.store.kv_set(f"actions:{tid}", None)                   # one report only; later cards use the defaults
+        btns = self.task_buttons(tid, status, actions) if status and tid != "chat" and not stopped else None
         if stopped and (not text.strip() or text.strip() == "(no summary)"):
             text = "(cut off before it said anything)"
         await self.say(tid, f"{head}\n\n{text[:3500]}{self.pr_footer(tid, text[:3500])}", btns, kind=kind)

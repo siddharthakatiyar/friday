@@ -15829,6 +15829,44 @@ async def test_token_totals_today_and_per_task_reach_the_web_ui():
 
 
 @test
+async def test_the_agent_chooses_the_report_buttons():
+    """F.R.I.D.A.Y. picks the buttons under its summary (`actions=` in the trailer), e.g. Ship when it offers a new PR on a task that
+    already has one. Unusable picks are dropped; nothing usable (or no actions) means the defaults for the state; one report only."""
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-25", "adhoc", "slim the PR", status="working")
+        b.store.update("T-25", pr_url="https://github.com/o/r/pull/82")
+        b.add_prs("T-25", ["https://github.com/o/r/pull/82"])
+
+        def labels():
+            return [lbl for row in (b.tg.sent[-1][2] or []) for lbl, _ in row]
+        tr = "WORKBOT: repo=r branch=b state=review pr=https://github.com/o/r/pull/82 actions=ship,followup,handoff,done"
+        await fin(b, botmod.Turn("T-25", "chat", "update the body", 0), b.store.get("T-25"), "working", botmod.Outcome(result("s"), "New body ready. Tap Ship.\n" + tr, True))
+        assert labels() == ["🚀 Ship", "💬 Follow-up", "📣 Hand off for review", "✅ Done"], b.tg.sent[-1]
+        assert [r for r in b.tg.sent[-1][2]] and all(len(r) <= 2 for r in b.tg.sent[-1][2])
+        assert b.store.kv_get("actions:T-25") is None                                       # used once
+        # unusable picks dropped (no job wait, no deploy wait, not an error), unknown names ignored, duplicates once
+        assert [l for r in b.task_buttons("T-25", "pr_open", "checkjob, skip,resume,bogus,reply,followup") for l, _ in r] == ["💬 Reply"]
+        assert b.task_buttons("T-25", "pr_open", "bogus") == b.task_buttons("T-25", "pr_open")   # nothing usable: the defaults
+        b.store.create_task("N-1", "adhoc", "no pr", status="review")
+        assert [l for r in b.task_buttons("N-1", "review", "handoff,done") for l, _ in r] == ["✅ Done"]   # hand-off needs a PR
+        assert b.task_buttons("T-25", "error", "ship") == b.task_buttons("T-25", "error")                # an error keeps Resume
+        for closed in ("done", "skipped", "discontinued"):                                                # a closed task is never reopened
+            assert b.task_buttons("T-25", closed, "ship,followup") == b.task_buttons("T-25", closed)
+        for wait in ("job_wait", "deploy_wait"):                                                           # Ship never skips testing
+            assert "🚀 Ship" not in [l for r in (b.task_buttons("T-25", wait, "ship,done") or []) for l, _ in r]
+        assert parse_trailer("x\nWORKBOT: state=review actions=ship, tested,  done pr=https://github.com/o/r/pull/1")[0]["actions"] == "ship,tested,done"
+        assert parse_trailer('x\nWORKBOT: state=review actions="ship, done"')[0]["actions"] in ("ship,done", "ship, done")
+        b.store.kv_set("actions:T-25", "ship")
+        await b.report(None, "T-25", result("s"), "side job", None, "report")                             # a side job's report leaves it
+        assert b.store.kv_get("actions:T-25") == "ship"
+        b.store.kv_set("actions:T-25", None)
+        # no actions: the defaults for the state, as before
+        await fin(b, botmod.Turn("T-25", "chat", "and now?", 0), b.store.get("T-25"), "pr_open", botmod.Outcome(result("s"), "Nothing else.\nWORKBOT: state=review", True))
+        assert b.tg.sent[-1][2] == b.task_buttons("T-25", b.store.get("T-25")["status"]), b.tg.sent[-1]
+
+
+@test
 async def test_every_pr_link_is_shown_in_reports_and_the_task_view():
     from friday.web import webui
     with tempfile.TemporaryDirectory() as d:
