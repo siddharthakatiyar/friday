@@ -315,11 +315,18 @@ class Update:
     note: str | None = None                # an unhandled or odd event: goes to the task's event log, not Slack
     needs_human: bool = False
     important: bool = False                # always shown in the thread, never folded into the progress rate limit
+    hold: str | None = None                # a `blocked` the owner releases with Orchid's `retry`: HIGH_RISK or REPO_CHECK (reason_code)
 
 
 MAX_FEEDBACK = 12000                                                # the contract allows 20000; leave room for the framing line
 _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 REVISABLE_STATES = ("DONE", "BLOCKED", "ESCALATED")                  # what Orchid accepts `revise` in (docs/EXECUTION_API.md)
+# Orchid's accept step (docs/EXECUTION_API.md "Accept"): a submitted task is DRAFT until the supervisor checks it, then READY, or BLOCKED
+# with one of these `reason_code`s. Both are released by the owner's `retry`; a high-risk one refuses `revise` until then. An older Orchid
+# never sends a reason_code, so its `blocked` events take the generic path below exactly as before.
+HIGH_RISK = "high_risk_requires_human"
+REPO_CHECK = "repository_check_failed"
+HOLDS = (HIGH_RISK, REPO_CHECK)
 
 
 def feedback_text(text: str, source: str = "") -> str:
@@ -390,15 +397,27 @@ def map_event(ev: Mapping[str, Any]) -> Update:
     typ, p = ev["type"], ev["payload"]
     try:
         if typ == "accepted":
-            return Update(status="working", text=f"📨 Orchid accepted {ev['task_id']} (revision {int(p['revision'])}).", state="READY")
+            # `accepted` is the task's creation, not READY: since Orchid's accept step the task is DRAFT until it is checked (then a
+            # DRAFT -> READY state_changed, or a `blocked`). An older Orchid created it READY. Either way the state comes from the submit
+            # answer and the next state change, never from this event.
+            return Update(status="working", text=f"📨 Orchid accepted {ev['task_id']} (revision {int(p['revision'])}). "
+                                                 "It checks the repository and the risk before it queues the task.")
         if typ == "state_changed":
             to, why = str(p["to"]), p.get("reason")
             tail = f": {_s(why)}" if why else ""
             if p.get("from") == to and str(why or "").startswith("revision requested"):
                 return Update(status="working", text="🔁 Orchid queued the revision.")      # same state in and out: not the end of the task
+            if p.get("from") == to and str(why or "").startswith("retry requested"):
+                return Update(status="working", text="🔁 Orchid queued the retry.", state=to)    # intake: the task moves at Orchid's next pass
+            if p.get("from") == to and str(why or "").startswith("retry refused"):
+                return Update(status="waiting", needs_human=True, state=to, text=f"⚠️ Orchid did not apply the retry{tail}")
+            if to == "DRAFT":
+                return Update(status="working", text=f"📝 Orchid: waiting for its checks{tail}", state=to)
             if to in ("RUNNING", "SELF_TEST", "INTEGRATION", "RETRYABLE", "READY"):
                 label = {"RUNNING": "a worker is on it", "SELF_TEST": "running its own tests", "INTEGRATION": "integrating",
                          "RETRYABLE": "that attempt failed, retrying", "READY": "queued in Orchid"}[to]
+                if to == "READY" and p.get("from") == "DRAFT":
+                    label = "checks passed, queued in Orchid"
                 return Update(status="working", text=f"⚙️ Orchid: {label}{tail}", state=to)
             if to == "REVIEW" and p.get("from") == "REVIEW":             # Orchid's reviewer chain: who reviews, a fallover, the last resort
                 if "same_family_last_resort" in str(why or ""):
@@ -444,6 +463,16 @@ def map_event(ev: Mapping[str, Any]) -> Update:
             return Update(cost_usd=usd if usd >= 0 else None)
         if typ == "done":
             return Update(status="review", ended=True, state="DONE", text=f"✅ Orchid finished: {_s(p['summary'], 600)}")
+        if typ == "blocked" and p.get("reason_code") == HIGH_RISK:
+            return Update(status="waiting", needs_human=True, state="BLOCKED", hold=HIGH_RISK, text=(
+                f"✋ Orchid needs your approval to run this high-risk task ({ev['task_id']}). Nothing has run yet.\n"
+                "Tap Approve to let Orchid start it, or Skip to cancel it. Orchid takes no changes to the task until it is approved."))
+        if typ == "blocked" and p.get("reason_code") == REPO_CHECK:
+            cause = str(p["reason"])
+            cause = cause[len(REPO_CHECK) + 1:].strip() if cause.startswith(REPO_CHECK + ":") else cause
+            return Update(status="waiting", needs_human=True, state="BLOCKED", hold=REPO_CHECK, text=(
+                f"⛔ Orchid could not check the repository for {ev['task_id']}: {_s(cause or 'no cause given', 600)}\n"
+                "Fix that in the repository, then tap Retry (Orchid runs its checks again first), or reply with changes to the task."))
         if typ == "blocked":
             until = f" (retry at {_s(p['retry_at'], 40)})" if p.get("retry_at") else ""
             return Update(status="waiting", needs_human=True, state="BLOCKED", text=f"⛔ Orchid is blocked: {_s(p['reason'], 600)}{until}")
@@ -701,6 +730,9 @@ class OrchidBridge:
             store.set_status(tid, "review", priority=0)
             await self.bot.say(tid, "Orchid owns this task's branch and draft PR, so I'm not shipping it from here.", kind="status")
             return True
+        if bound is not None and not bound.get("ended") and bound.get("hold") == HIGH_RISK and turn.kind in ("chat", "fix"):
+            await self.approval_first(tid, bound)               # Orchid refuses `revise` here (409); say why instead of sending it
+            return True
         if bound is not None and revisable(bound) and turn.kind in ("chat", "fix"):
             fb = (turn.prompt or "")
             await self.revise(tid, bound, f"{fb}\n\n{extra}".strip() if extra else fb)
@@ -912,6 +944,17 @@ class OrchidBridge:
         else:
             log.info("orchid hand-off for %s still held: %s", tid, why)
 
+    async def approval_first(self, tid: str, bound: dict) -> None:
+        """A message for a task Orchid holds for the owner's high-risk approval: nothing is sent, the owner is told to approve first."""
+        if bound.get("hold_sent"):
+            await self.bot.say(tid, "You approved this task; Orchid has not started it yet. I did not send your message: Orchid takes "
+                                    "changes once it has run the task, so send it again then.", kind="status")
+            return
+        seq = bound.get("hold_seq")
+        await self.bot.say(tid, "Orchid needs your approval before it runs this high-risk task, and it takes no changes until then. "
+                                "I did not send your message. Approve it below (or Skip to cancel), then send changes once it has run.",
+                           self.hold_buttons(tid, HIGH_RISK, seq) if isinstance(seq, int) else None, kind="status")
+
     async def revise(self, tid: str, bound: dict, feedback: str, *, source: str = "follow-up message from the owner",
                      durable: bool = False) -> bool:
         """Send `feedback` to Orchid as a `revise` action (untrusted text, passed as data, one idempotency key per item). True when
@@ -941,6 +984,9 @@ class OrchidBridge:
         why = _s(res.get("reason") or "refused", 200)
         if durable:
             self.queue_pending(tid, key, fb, f"Orchid did not take it yet: {why}")
+        elif HIGH_RISK in why:                                  # its block event has not been polled yet: the Approve card follows it
+            await self.bot.say(tid, "Orchid holds this task for your approval because it is high-risk, so it did not take the feedback. "
+                                    "Approve it on the card Orchid's block brings, then send changes once it has run.", kind="status")
         else:
             await self.bot.say(tid, f"Orchid did not take the feedback: {why}", kind="status")
         return False
@@ -948,7 +994,8 @@ class OrchidBridge:
     def after_revise(self, tid: str, bound: dict) -> None:
         """Orchid accepted a revision: the task is live again (it goes back to READY), so follow its events once more."""
         store = self.bot.store
-        save_binding(store, tid, {**bound, "ended": False, "state": "READY"})
+        keep = {k: v for k, v in bound.items() if k not in ("hold", "hold_seq", "hold_sent")}     # the revision supersedes the block
+        save_binding(store, tid, {**keep, "ended": False, "state": "READY"})
         if (row := store.get(tid)) is not None and row["status"] not in ACTIVE_CLOSE:
             store.set_status(tid, "working", priority=0)
 
@@ -1188,6 +1235,12 @@ class OrchidBridge:
             nb = {k: v for k, v in b.items() if k != "failed_end"}
             if over and up.state not in TERMINAL_STATES and (up.state == "FAILED" or failed_end):
                 nb["failed_end"] = True
+            if up.hold:                                      # the block an Approve/Retry button answers: its sequence is the action's key
+                nb.update(hold=up.hold, hold_seq=ev["sequence"])
+                nb.pop("hold_sent", None)
+            elif ev["type"] == "blocked" or (up.state and up.state != "BLOCKED"):
+                for k in ("hold", "hold_seq", "hold_sent"):  # another block, or the task moved on: the old button is stale
+                    nb.pop(k, None)
             save_binding(store, tid, {**nb, "state": up.state or b.get("state"), "ended": over})
         if self.br is not None:
             if not closed and up.status:
@@ -1199,5 +1252,60 @@ class OrchidBridge:
         if up.status:
             store.set_status(tid, up.status, priority=0)
         if up.text:
-            buttons = self.bot.task_buttons(tid, up.status) if up.status and (up.needs_human or up.ended or up.status in ("pr_open", "error")) else None
-            await self.bot.say(tid, up.text, buttons, kind="status")
+            await self.bot.say(tid, up.text, self.buttons(tid, up, ev), kind="status")
+
+    def buttons(self, tid: str, up: Update, ev: dict) -> list[list[tuple[str, str]]] | None:
+        """The buttons under an event's message: Approve/Retry for a block Orchid's `retry` releases, else the task's usual ones."""
+        if up.hold:
+            return self.hold_buttons(tid, up.hold, int(ev["sequence"]))
+        return self.bot.task_buttons(tid, up.status) if up.status and (up.needs_human or up.ended or up.status in ("pr_open", "error")) else None
+
+    @staticmethod
+    def hold_buttons(tid: str, hold: str, seq: int) -> list[list[tuple[str, str]]]:
+        if hold == HIGH_RISK:                                # no Reply: Orchid refuses `revise` until the owner approves
+            return [[("👍 Approve", f"or:{tid}:approve:{seq}"), ("⏭ Skip", f"k:{tid}:skip")]]
+        return [[("🔁 Retry", f"or:{tid}:retry:{seq}"), ("💬 Reply", f"k:{tid}:hint")], [("✅ Done", f"k:{tid}:done")]]
+
+    async def on_hold_tap(self, data: str) -> tuple[str, bool]:
+        """`or:<task>:<approve|retry>:<seq>`: send Orchid's `retry` for the block announced by event `seq` (the high-risk approval, or a
+        retry after a failed repository check). The idempotency key is the task and that sequence, so a double tap, a tap again after a
+        lost answer, or a restart is the same request and Orchid applies it once. A card for a block that is over sends nothing."""
+        parts = data.split(":")
+        if len(parts) != 4 or parts[0] != "or" or parts[2] not in ("approve", "retry") or not parts[3].isdigit():
+            return "unknown action", False
+        tid, action, seq = parts[1], parts[2], int(parts[3])
+        store = self.bot.store
+        b, row = load_binding(store, tid), store.get(tid)
+        if b is None or row is None:
+            return "unknown task", False
+        if row["status"] in ACTIVE_CLOSE or b.get("ended") or b.get("hold_seq") != seq or b.get("hold") not in HOLDS:
+            return "that card is out of date", False
+        if b.get("hold_sent"):
+            return "already sent to Orchid", False
+        key = f"friday-retry-{b['task_id']}-{seq}"
+        word = "approval" if action == "approve" else "retry"
+        try:
+            res = await self.ex.client.action(b["task_id"], "retry", key)
+        except OrchidNotImplemented:
+            await self.bot.say(tid, f"This Orchid cannot take a retry from here (it answers 501). Run `orchidctl retry {b['task_id']}` "
+                                    "in Orchid instead.", kind="status")
+            return "Orchid cannot retry from here", False
+        except OrchidAPIError as e:
+            await self.bot.say(tid, f"Orchid refused the {word} ({e.code}): {_s(e.message, 200)}", kind="status")
+            return f"Orchid refused the {word}", False
+        except OrchidError as e:
+            await self.bot.say(tid, f"Could not reach Orchid with the {word} ({_s(e, 160)}). Nothing changed; tap again "
+                                    "(it is the same request, so Orchid applies it once).", kind="status")
+            return "Orchid did not answer", False
+        audit.action("orchid_retry", tid, accepted=bool(res.get("accepted")), hold=b.get("hold"), via=action)
+        if not res.get("accepted"):
+            await self.bot.say(tid, f"Orchid did not take the {word}: {_s(res.get('reason') or 'refused', 200)}", kind="status")
+            return f"Orchid did not take the {word}", False
+        save_binding(store, tid, {**(load_binding(store, tid) or b), "hold_sent": True})
+        store.set_status(tid, "working", priority=0)
+        store.add_event(tid, "note", f"owner sent orchid retry ({b.get('hold')}) for {b['task_id']}")
+        if action == "approve":
+            await self.bot.say(tid, f"👍 Approved. Orchid will start {b['task_id']} at its next pass; I'll post its progress here.", kind="status")
+            return "👍 approved", True
+        await self.bot.say(tid, f"🔁 Retry sent. Orchid checks the repository again before it runs {b['task_id']}.", kind="status")
+        return "🔁 retry sent", True

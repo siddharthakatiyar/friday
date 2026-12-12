@@ -141,8 +141,7 @@ class EventBridge:
         if queued:
             self.kick()
         if text:
-            buttons = self.o.bot.task_buttons(tid, up.status) if up.status and (up.needs_human or up.ended or up.status in ("pr_open", "error")) else None
-            await self.o.bot.say(tid, text, buttons, kind="status")
+            await self.o.bot.say(tid, text, self.o.buttons(tid, up, ev), kind="status")
 
     def thread_text(self, tid: str, v: dict, ev: dict, up: Any) -> str | None:
         """The message for the thread, or None: nothing to say, a repeat, or progress inside the rate-limit window (counted instead)."""

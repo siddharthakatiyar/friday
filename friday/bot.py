@@ -3766,6 +3766,13 @@ class Bot:
             label, edit = await self.orchid.on_tap(data)
             await mark(label, edit=edit)
             return
+        if data.startswith("or:"):                       # Approve (high-risk) / Retry (repository check) on an Orchid block: Orchid's `retry`
+            if self.orchid is None:
+                await mark("Orchid is off", edit=False)
+                return
+            label, edit = await self.orchid.on_hold_tap(data)
+            await mark(label, edit=edit)
+            return
         if data.startswith("a:"):
             _, key, sid = data.split(":", 2)
             await mark(f"🔗 attaching {sid[:8]}…")
