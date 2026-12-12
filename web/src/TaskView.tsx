@@ -5,6 +5,7 @@ import { EMPTY, taskVoice } from "./copy";
 import { hm, when } from "./format";
 import { Icon } from "./icons";
 import { TaskLessons } from "./LessonsView";
+import { useTaskVoice } from "./taskVoice";
 import { Markdown } from "./markdown";
 import { Spark } from "./Spark";
 import { bucketize } from "./sparkMath";
@@ -75,6 +76,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   const stick = useRef(true);
   const box = useRef<HTMLDivElement>(null);
   const [show, setShow] = useState({ steps: true, output: false, thinking: false, prompts: false });
+
   const id = task.id;
 
   const loadDetail = useCallback(async () => {
@@ -164,6 +166,14 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
     void loadDetail();
   }
 
+  /** A voice note: "transcribing…" (with Cancel) in the timeline while the bot's Mac turns it into text, then the text as his reply. */
+  const heard = useCallback((text: string) => {
+    setD((cur) => (cur ? { ...cur, events: [...cur.events, { t: Date.now(), kind: "answer", text: `(chat) ${text}` }] } : cur));
+    stick.current = true;
+    void loadDetail();
+  }, [loadDetail]);
+  const hear = useTaskVoice(id, heard);
+
   const running = d?.running ?? task.running;
   const tone = paused && running ? "paused" : running ? "work" : task.needs ? "need" : task.status === "queued" || task.status === "triaged" ? "queued" : task.status === "discontinued" ? "off" : task.status === "done" || task.status === "skipped" ? "done" : "work";
   const title = d?.title || task.title || "(untitled)";
@@ -241,11 +251,12 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
               if (it.kind === "note") return <Row key={it.key} time={it.t} node="dot" kind="note"><div className="note"><Markdown text={it.text} /></div></Row>;
               return <Row key={it.key} time={it.t} node="sq" kind="step"><div className="step"><span className="vb">{it.kind}</span><span className="tg">{it.text}</span></div></Row>;
             })}
+            {hear.since > 0 && <Row time={hear.since} node="you" kind="you"><div className="youm"><div className="who">YOU</div><div className="stt-row"><div className="stt" role="status"><Icon name="mic" size={12} />Transcribing your voice note…</div><button type="button" className="mini ghost" onClick={() => { hear.cancel(); window.setTimeout(() => void loadDetail(), 1500); }}>Cancel</button></div></div></Row>}
           </div>
         </div>
       </div>
 
-      <div className="colw dock-wrap"><Composer placeholder={`Tell me what to change on ${id}…`} onSend={async (t) => reply(t)} focusKey={id} scope={id} /></div>
+      <div className="colw dock-wrap"><Composer placeholder={`Tell me what to change on ${id}…`} onSend={async (t) => reply(t)} onVoice={async (b) => { stick.current = true; await hear.send(b); }} focusKey={id} scope={id} /></div>
     </section>
   );
 }

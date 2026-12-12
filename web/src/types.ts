@@ -1,5 +1,6 @@
 export interface Button { 0: string; 1: string }          // [label, callback data]
-export interface Attach { kind: "image" | "file" | "audio"; name: string; file: string; size: number; mime: string; expired?: boolean }
+/** `stt`: a voice note's transcription (on the bot's Mac): pending, then done (the message text is what was heard) or failed. */
+export interface Attach { kind: "image" | "file" | "audio"; name: string; file: string; size: number; mime: string; expired?: boolean; stt?: "pending" | "done" | "failed" }
 export interface ChatMessage {
   /** `seq` = the message id: durable and strictly increasing, the history's page key. `rev` = the change counter of its latest change. */
   id: number; seq: number; rev: number; ts: string; role: "bot" | "user"; text: string;
@@ -35,7 +36,9 @@ export interface TaskDetail {
 }
 export interface TraceEvent { n: number; ts: string; kind: "say" | "think" | "tool" | "result" | "you"; text: string; tool?: string; ok?: boolean }
 export interface Trace { id: string; status: string; running: boolean; session: boolean; events: TraceEvent[]; next: number; total: number; error?: string }
-export interface Me { user: string; chat: boolean; max_upload: number; owner: string; adapter: string; jira_site?: string }
+/** Voice notes (friday/voice.py): ready to transcribe locally, and if not, what to run. */
+export interface VoiceInfo { ready: boolean; hint: string; max_seconds: number }
+export interface Me { user: string; chat: boolean; max_upload: number; owner: string; adapter: string; jira_site?: string; voice?: VoiceInfo }
 export type Route = { kind: "chat" } | { kind: "task"; id: string } | { kind: "lessons" };
 /** A lesson F.R.I.D.A.Y. proposed to ContextOS that waits for the owner's review (friday/contextos.py list_lessons). `created` is epoch seconds
  * (0: unknown); `task_known` is false when the task is not in this bot's database. */

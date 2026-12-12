@@ -29,6 +29,7 @@ from friday.executors import KNOWN_EXECUTORS
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 HANDOFF_TARGETS = ("channel", "dm")
+VOICE_BACKENDS = ("faster-whisper",)
 DEFAULT_FILENAME = "friday.toml"
 
 
@@ -249,6 +250,18 @@ class ContextOS:
 
 
 @dataclass(frozen=True)
+class Voice:
+    """`[voice]`: voice notes from the web UI, transcribed on this machine (friday/voice.py). The audio never leaves the Mac: the model runs
+    locally and is only ever loaded from the local cache. Needs the optional `voice` extra and a one-time model download (README, "Voice notes")."""
+    enabled: bool = True                                  # false = the mic button says voice notes are off
+    backend: str = "faster-whisper"                       # the local speech-to-text engine (only faster-whisper today)
+    model: str = "small"                                  # a Whisper size (tiny, base, small, medium, ...), a Hugging Face repo id, or a local model dir
+    language: str = ""                                    # ISO code such as "en"; "" = detect it from the audio
+    max_seconds: int = 300                                # longer voice notes are refused, not cut
+    timeout_seconds: int = 120                            # a transcription that takes longer is stopped
+
+
+@dataclass(frozen=True)
 class Settings:
     owner: Owner = field(default_factory=Owner)
     workspace: Workspace = field(default_factory=Workspace)
@@ -262,6 +275,7 @@ class Settings:
     orchid: Orchid = field(default_factory=Orchid)
     contextos: ContextOS = field(default_factory=ContextOS)
     sessions: Sessions = field(default_factory=Sessions)
+    voice: Voice = field(default_factory=Voice)
     source: str = "environment"                           # "friday.toml: <path>" or "environment"
     config_dir: Path | None = None                        # directory of friday.toml, for relative paths
     notes: tuple[str, ...] = ()                           # deprecation notes, one per legacy variable in use
@@ -380,6 +394,12 @@ _FIELDS: tuple[_F, ...] = (
     _F(("contextos", "timeout_seconds"), "int", lo=5, hi=3600),
     _F(("sessions", "chat_compact_tokens"), "int", lo=0, hi=10_000_000),
     _F(("sessions", "task_compact_tokens"), "int", lo=0, hi=10_000_000),
+    _F(("voice", "enabled"), "bool"),
+    _F(("voice", "backend"), "str", lower=True, choices=VOICE_BACKENDS),
+    _F(("voice", "model"), "str"),
+    _F(("voice", "language"), "str", lower=True),
+    _F(("voice", "max_seconds"), "int", lo=1, hi=1800),
+    _F(("voice", "timeout_seconds"), "int", lo=5, hi=1800),
 )
 
 # `dev.policy` is the one key that is not a scalar: an inline table with the dev policy's own schema (config.validate_dev_policy).
@@ -618,7 +638,7 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
     s = Settings(owner=build(Owner, ("owner",)), workspace=build(Workspace, ("workspace",)), dev=build(Dev, ("dev",)),
                  runtime=build(Runtime, ("runtime",)), security=build(Security, ("security",)), providers=build(Providers, ("providers",)), chat=chat,
                  jira=build(Jira, ("jira",)), github=build(Github, ("github",)), orchid=build(Orchid, ("orchid",)), contextos=build(ContextOS, ("contextos",)),
-                 sessions=build(Sessions, ("sessions",)),
+                 sessions=build(Sessions, ("sessions",)), voice=build(Voice, ("voice",)),
                  source=f"friday.toml: {path}" if path else "environment",
                  config_dir=path.parent if path else None, notes=tuple(notes))
     if path is not None:
@@ -765,6 +785,10 @@ def _cross_check(s: Settings, path: str) -> None:
     for key, v in (("chat_compact_tokens", s.sessions.chat_compact_tokens), ("task_compact_tokens", s.sessions.task_compact_tokens)):
         if 0 < v < MIN_COMPACT_TOKENS:
             raise SettingsError(f"{path}: sessions.{key} must be 0 (off) or at least {MIN_COMPACT_TOKENS}, got {v}")
+    if not s.voice.model:
+        raise SettingsError(f"{path}: voice.model must not be empty (default \"small\")")
+    if s.voice.language and not re.fullmatch(r"[a-z]{2,3}", s.voice.language):
+        raise SettingsError(f"{path}: voice.language must be an ISO language code such as \"en\", or \"\" to detect it, got {s.voice.language!r}")
     if s.chat.archive_dir:
         p = Path(s.chat.archive_dir).expanduser()
         if not p.is_absolute():

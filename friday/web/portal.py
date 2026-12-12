@@ -7,6 +7,8 @@ Plain asyncio streams with a tiny HTTP/1.1 handler: no dependencies, loopback on
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import datetime as dt
 import json
 import logging
@@ -19,13 +21,14 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from friday import attach
 from friday import claudetrace as trace
-from friday import config
+from friday import config, voice
 from friday.config import PORTAL_PORT, short
 from friday.db import CLOSED
 
 log = logging.getLogger("workbot")
 
 MAX_BODY = 64 * 1024
+REQUEST_START: contextvars.ContextVar[float] = contextvars.ContextVar("portal_request_start")   # monotonic time the current request began
 REQ_TIMEOUT = 10.0
 UPLOAD_TIMEOUT = 120.0          # a whole file upload (loopback, so this is generous)
 STOP_IDLE = 0.5                 # on stop, after the event streams are gone: how long other connections get before they are cut
@@ -215,6 +218,7 @@ class Portal:
             writer.close()
 
     async def _serve(self, reader: asyncio.StreamReader) -> bytes:
+        REQUEST_START.set(time.monotonic())             # the same clock UPLOAD_TIMEOUT runs on (handlers with their own deadline read it)
         try:
             line = await asyncio.wait_for(reader.readline(), REQ_TIMEOUT)
             parts = line.decode("latin-1").split()
@@ -238,15 +242,40 @@ class Portal:
                 early = self.webui.precheck(method, urlsplit(target).path, headers)
                 if early:
                     return early
-            limit = config.MAX_DOC_BYTES if big else MAX_BODY
+            audio = big and urlsplit(target).path.endswith("/audio")
+            limit = (voice.max_bytes(config.VOICE, config.MAX_DOC_BYTES) if audio else config.MAX_DOC_BYTES) if big else MAX_BODY
             if n > limit or n < 0:
                 if big and 0 < n <= 8 * limit:
                     await self._drain(reader, n)      # let the browser finish sending, so it reads our 413 instead of a reset
+                if audio:
+                    return self._json(413, {"error": f"that voice note is too big (limit {limit / 1048576:.1f} MB, about {config.VOICE.max_seconds} s)"})
                 return self._json(413, {"error": "body too large"})
             body = await self._read_body(reader, n)
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError, UnicodeDecodeError):
             return self._json(400, {"error": "bad request"})
+        if big:
+            return await self._unless_gone(reader, self.route(method, target, headers, body))
         return await self.route(method, target, headers, body)
+
+    @staticmethod
+    async def _unless_gone(reader: asyncio.StreamReader, work: Any) -> Any:
+        """Run an upload's handler, but stop it if the client hangs up first (the UI's cancel aborts the fetch): a voice note being
+        transcribed for a task is then cancelled, which kills its worker and deletes its audio. The browser sends nothing after the body,
+        so the only thing the read can see is the end of the stream."""
+        job = asyncio.ensure_future(work)
+        gone = asyncio.ensure_future(reader.read(1))
+        try:
+            await asyncio.wait({job, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if not job.done() and gone.done() and not gone.cancelled() and gone.exception() is None and gone.result() == b"":
+                job.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await job
+                return b""                                # nobody is listening any more
+            return await job
+        finally:
+            gone.cancel()
+            if not job.done():
+                job.cancel()
 
     @property
     def webui_uploads(self) -> tuple[str, ...]:

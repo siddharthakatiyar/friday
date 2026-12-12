@@ -64,7 +64,7 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
     draft: (from) => { setDrawer(null); setModal(from); },
   }), [me.jira_site, projects]);
 
-  const shell: ShellApi = useMemo(() => ({ owner: me.owner, state, route, go, paused: !!state?.bot.paused, live, palette: () => setPal(true) }), [me.owner, state, route, go, live]);
+  const shell: ShellApi = useMemo(() => ({ owner: me.owner, state, route, go, paused: !!state?.bot.paused, live, palette: () => setPal(true), voice: me.voice }), [me.owner, me.voice, state, route, go, live]);
 
   const layers = !!drawer || !!modal || pal;
   useEffect(() => {
