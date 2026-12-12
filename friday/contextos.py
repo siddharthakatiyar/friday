@@ -7,13 +7,19 @@ the bot runs it in the background, a missing binary or a failing command is logg
 result is a short digest (promoted and dropped counts). Nothing is written by F.R.I.D.A.Y. itself; ContextOS does the verifying.
 
 Second hook (`[contextos] propose_lessons`): when `learn.py` records a lesson for a task with a known repo checkout, also propose it to ContextOS
-(`contextos remember --category lesson --proposed ...`, text on stdin). Additive and best effort; the local notes are unchanged."""
+(`contextos remember --category lesson --proposed ...`, text on stdin). Additive and best effort; the local notes are unchanged.
+
+Lesson review (web UI): the owner lists the lessons F.R.I.D.A.Y. proposed that are still waiting (`contextos review list --status proposed
+--scope all --json`, filtered to author friday) and accepts or rejects one
+(`contextos review accept|reject <id> --scope all --json`). Only ids that are in that list can be acted on, and an id must be a ContextOS
+fact id (a UUID) before it reaches the command line."""
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -237,6 +243,8 @@ async def _propose(bot: Any, tid: str, repo: str, text: str) -> None:
         d = parse_remember(out)
         if d is None:
             raise RuntimeError("its output was not a remember result")
+        if d.get("author") in (None, "friday"):                    # an existing fact someone else wrote first stays theirs: never listed as ours
+            remember_id(bot, str(d["id"]), tid)
         if d.get("existing"):
             log.info("contextos lesson %s: already known (%s)", tid, d.get("disposition") or "existing")
         else:
@@ -254,3 +262,156 @@ async def _propose(bot: Any, tid: str, repo: str, text: str) -> None:
                 await bot.say(tid, f"ℹ️ I couldn't propose a lesson to ContextOS ({short(why, 160)}). The local notes are unaffected.", kind="status")
         except Exception as e2:  # noqa: BLE001
             log.warning("contextos lesson %s: notice failed: %s", tid, type(e2).__name__)
+
+
+# ───────────────────────── lesson review: list / accept / reject (the web UI) ─────────────────────────
+
+FACT_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+LESSON_KV = "contextos:lesson:"                                     # contextos:lesson:<fact id> = the F.R.I.D.A.Y. task that proposed it
+REVIEW_TIMEOUT = 60                                                 # the owner is waiting on these: never the full timeout_seconds
+MAX_LESSONS = 500
+_REPO_TAG = re.compile(r"^\[([\w.-]{1,100})\] ")
+
+
+class ReviewError(Exception):
+    """A lesson-review command failed. `status` is the HTTP status the web UI answers with; the message is short and safe to show."""
+    def __init__(self, message: str, status: int = 502) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def valid_fact_id(raw: Any) -> str:
+    """The id, lower-cased, when it has the shape of a ContextOS fact id (a UUID), else "". Nothing else ever reaches the command line."""
+    s = raw.strip().lower() if isinstance(raw, str) else ""
+    return s if FACT_ID.fullmatch(s) else ""
+
+
+def remember_id(bot: Any, fid: str, tid: str) -> None:
+    """Record which task proposed one of F.R.I.D.A.Y.'s facts (review falls back to it when ContextOS has no task id for it). Only for a fact
+    F.R.I.D.A.Y. wrote: `_propose` skips an existing fact another author wrote first. Best effort."""
+    fid = valid_fact_id(fid)
+    if not fid:
+        return
+    try:
+        bot.store.kv_set(LESSON_KV + fid, tid)
+    except Exception as e:  # noqa: BLE001
+        log.warning("contextos lesson %s: id not recorded: %s", tid, type(e).__name__)
+
+
+def review_unavailable(bot: Any = None) -> str:
+    """Why lesson review can't run, or "" when it can. The `[contextos]` hooks are off by default, so review runs only when
+    `propose_lessons` is on, or when lessons proposed before it was turned off are still recorded as waiting (their keys are dropped once
+    ContextOS no longer lists them). It also needs the ContextOS command."""
+    if not propose_enabled():
+        try:
+            pending = bool(bot is not None and bot.store.kv_keys(LESSON_KV))
+        except Exception:  # noqa: BLE001
+            pending = False
+        if not pending:
+            return "Lesson proposals are off ([contextos] propose_lessons = false in friday.toml), so there are no lessons to review."
+    binary = config.CONTEXTOS.binary
+    if not binary or shutil.which(binary) is None:
+        return f"ContextOS isn't installed here (the {Path(binary).name or 'contextos'} command was not found), so there are no lessons to review."
+    return ""
+
+
+async def _review_cli(args: list[str]) -> str:
+    """Run one review command; its stdout. Raises ReviewError with a short, redacted message."""
+    cfg = config.CONTEXTOS
+    try:
+        rc, out, err = await run_cli(cfg.binary, args, cwd=None, timeout=min(cfg.timeout_seconds, REVIEW_TIMEOUT))
+    except FileNotFoundError:
+        raise ReviewError("ContextOS isn't installed here (the contextos command was not found).", 503) from None
+    except asyncio.TimeoutError:
+        raise ReviewError("ContextOS didn't answer in time. Try again in a moment.", 504) from None
+    except OSError as e:
+        raise ReviewError(f"ContextOS couldn't be started ({type(e).__name__}).", 503) from None
+    if rc != 0:
+        from friday import claudetrace
+        msg = (err or out).strip()
+        last = msg.splitlines()[-1] if msg else "no output"
+        raise ReviewError(f"ContextOS said: {claudetrace.redact(short(last, 200))}")
+    return out
+
+
+def _lesson(bot: Any, r: dict, recorded: dict[str, str]) -> dict | None:
+    fid = valid_fact_id(r.get("id"))
+    if not fid or r.get("status") != "proposed" or r.get("kind") not in (None, "fact"):
+        return None
+    payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+    author = str(r.get("author") or "")
+    if author != "friday" or payload.get("category", "lesson") != "lesson":          # F.R.I.D.A.Y.'s own lessons only, never anyone else's
+        return None
+    text = str(r.get("content") or "")
+    tid = str(r.get("taskId") or recorded.get(fid) or "")
+    title = repo = ""
+    try:
+        row = bot.store.get(tid) if tid else None
+    except Exception:  # noqa: BLE001
+        row = None
+    if row is not None:
+        title = str(row["title"] or "")
+        repo = Path(str(row["repo"] or "")).name
+    # a lesson stored in a workspace-wide project starts with its repo's name (`_propose`): strip it only when it IS that repo (the task's,
+    # or a checkout in the workspace), never an arbitrary bracketed word the lesson happens to start with
+    if (m := _REPO_TAG.match(text)) and (m.group(1) == repo or repo_dir(bot, m.group(1))):
+        repo, text = m.group(1), text[m.end():]
+    created = r.get("createdAt")
+    return {"id": fid, "text": text, "task": tid, "task_title": title, "task_known": row is not None, "repo": repo, "author": author,
+            "created": int(created) // 1000 if isinstance(created, (int, float)) and not isinstance(created, bool) else 0}
+
+
+async def list_lessons(bot: Any) -> list[dict]:
+    """The proposed lessons F.R.I.D.A.Y. wrote, newest first: {id, text, task, task_title, task_known, repo, created (epoch seconds)}."""
+    # every proposed fact, filtered here: a duplicate keeps its first writer's author, and the ids F.R.I.D.A.Y. recorded still count as its own
+    recorded = {k[len(LESSON_KV):]: bot.store.kv_get(k) or "" for k in bot.store.kv_keys(LESSON_KV)}   # read first: one recorded while
+    out = await _review_cli(["review", "list", "--status", "proposed", "--scope", "all", "--json"])     # the list runs is not dropped below
+    try:
+        rows = json.loads(out)
+    except ValueError:
+        raise ReviewError("ContextOS's answer was not a list of facts.") from None
+    if not isinstance(rows, list):
+        raise ReviewError("ContextOS's answer was not a list of facts.")
+    rows = [r for r in rows if isinstance(r, dict)]
+    waiting = {valid_fact_id(r.get("id")) for r in rows}
+    for fid in recorded.keys() - waiting:                           # accepted, rejected or expired elsewhere: forget the task it came from
+        try:
+            bot.store.kv_set(LESSON_KV + fid, None)
+        except Exception as e:  # noqa: BLE001
+            log.warning("contextos review: stale lesson id not dropped: %s", type(e).__name__)
+    items = [x for r in rows if (x := _lesson(bot, r, recorded)) is not None]
+    items.sort(key=lambda x: (-x["created"], x["id"]))
+    return items[:MAX_LESSONS]
+
+
+async def review_lesson(bot: Any, fid: str, verdict: str) -> dict:
+    """Accept or reject one proposed lesson. It must still be in `list_lessons` (so this can never touch other knowledge). Returns the lesson."""
+    if verdict not in ("accept", "reject"):                       # never anything else on the command line (promote, --all-proposed, ...)
+        raise ReviewError("The verdict must be accept or reject.", 400)
+    fid = valid_fact_id(fid)
+    if not fid:
+        raise ReviewError("That isn't a ContextOS fact id.", 400)
+    lesson = next((x for x in await list_lessons(bot) if x["id"] == fid), None)
+    if lesson is None:
+        raise ReviewError("That lesson isn't waiting for review any more.", 404)
+    lesson = {**lesson, "after_timeout": False}
+    try:
+        await _review_cli(["review", verdict, fid, "--scope", "all", "--json"])
+    except ReviewError as e:
+        if e.status != 504:
+            raise
+        # it timed out: the command may still have done it. Ask again; gone from the waiting list means it was applied.
+        try:
+            still = any(x["id"] == fid for x in await list_lessons(bot))
+        except ReviewError:
+            raise e from None
+        if still:
+            raise
+        lesson["after_timeout"] = True
+    try:
+        bot.store.kv_set(LESSON_KV + fid, None)
+        if lesson["task_known"]:
+            bot.store.add_event(lesson["task"], "note", f"ContextOS lesson {fid[:8]} {'accepted' if verdict == 'accept' else 'rejected'} by the owner")
+    except Exception as e:  # noqa: BLE001
+        log.warning("contextos review %s: bookkeeping failed: %s", fid[:8], type(e).__name__)
+    return lesson

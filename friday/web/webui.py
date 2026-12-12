@@ -16,6 +16,9 @@
   GET  /api/web/ticket?key=ABC-1   one Jira ticket (read-only): fields, description, comments, its Jira url, and the local task's PR/branch links
   POST /api/web/draft-ticket {task?, message_id?, hint?}   a draft of ALL ticket fields from a task or the recent chat (model when available, else the context); sends nothing
   POST /api/web/create-ticket {confirm: true, fields, task?}   create the reviewed ticket in Jira (explicit confirm, audited, serialized, no double-clicks)
+  GET  /api/web/lessons?refresh=1   the lessons F.R.I.D.A.Y. proposed to ContextOS that wait for review: {available, message, error, lessons}
+                                (friday/contextos.py list_lessons; cached briefly; ContextOS missing or failing is a calm `message` / `error`, never a 5xx)
+  POST /api/web/lesson {id, verdict: accept | reject, confirm: true}   accept or reject one of them (`contextos review accept|reject <id>`), audited
   GET  /api/web/audit?n=&kind=&since=   the audit log (friday/audit.py): newest n (default 100, max 1000), one kind (message | file |
                                         file_refused | action), records at or after an ISO time; 400 on a bad n, kind or since
   POST /api/web/upload?name=&mime=&caption=&reply_to=   raw body = the file;  /api/web/audio?mime=   raw body = a voice note
@@ -60,6 +63,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 from friday import audit
 from friday import claudetrace as trace
 from friday import config
+from friday import contextos
 from friday import jira
 from friday.config import short
 from friday.db import CLOSED, LINK_RELEASED, ticket_key_of
@@ -85,6 +89,7 @@ SETTLED_DAYS = 30
 SETTLED_MAX = 80
 DUP_WINDOW = 10.0                   # an identical (project, summary) create within this many seconds is a double-click: refused with 409
 DRAFT_TIMEOUT = 75.0
+LESSONS_TTL = 30.0                  # seconds a /lessons answer is reused (each one runs the ContextOS CLI); refresh=1 and every review skip it
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; "
        "media-src 'self' blob:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 UI_HEADER = "x-friday"               # the custom request header every POST and the event stream must carry (value "1")
@@ -377,6 +382,8 @@ class WebUI:
         self._create_lock = asyncio.Lock()
         self._recent_creates: dict[tuple[str, str], float] = {}
         self.backlog = Backlog()
+        self._lessons_lock = asyncio.Lock()               # one ContextOS review command at a time
+        self._lessons: tuple[float, dict] | None = None    # (monotonic time, the last /lessons answer)
 
     # ── who the caller is, and whether this request may be served at all ──
     def authenticate(self, headers: dict[str, str]) -> dict | None:
@@ -502,6 +509,8 @@ class WebUI:
             return self._json(200, self.portal.trace_api(q))
         if path == "/api/web/audit":
             return self._audit_read(q)
+        if path == "/api/web/lessons":
+            return self._json(200, await self.lessons(force=arg("refresh") == "1"))
         if path == "/api/web/backlog":
             await self.backlog.refresh(force=arg("refresh") == "1")
             return self._json(200, self.backlog.view(bot.store))
@@ -568,6 +577,8 @@ class WebUI:
             return self._json(200 if not why else 409, {"ok": not why, "message": why or f"{key} started", "task": key})
         if path == "/api/web/link-ticket":
             return await self._link_ticket(data)
+        if path == "/api/web/lesson":
+            return await self._review_lesson(data)
         chat = self.chat
         if chat is None:
             return self._json(409, {"error": "the chat is not served here: set chat.adapter = \"web\" in friday.toml"})
@@ -602,6 +613,60 @@ class WebUI:
             if not ok and msg == jira.UNREACHABLE:
                 return self._json(503, {"ok": False, "message": msg, "error": msg, "task": tid, "ticket": self.bot.store.ticket_key(tid)})
         return self._json(200 if ok else 409, {"ok": ok, "message": msg, "task": tid, "ticket": self.bot.store.ticket_key(tid), **({} if ok else {"error": msg})})
+
+    # ── ContextOS lessons: list the proposed ones, accept or reject one ──
+    async def lessons(self, force: bool = False) -> dict:
+        """GET /api/web/lessons. Never raises: ContextOS missing or failing is a `message` / `error` the UI shows quietly."""
+        why = contextos.review_unavailable(self.bot)
+        if why:
+            return {"available": False, "message": why, "error": "", "lessons": []}
+        async with self._lessons_lock:
+            hit = self._lessons
+            if hit and not force and time.monotonic() - hit[0] < LESSONS_TTL:
+                return hit[1]
+            try:
+                res = {"available": True, "message": "", "error": "", "lessons": await contextos.list_lessons(self.bot)}
+            except contextos.ReviewError as e:
+                return {"available": True, "message": "", "error": str(e), "lessons": []}
+            except Exception as e:  # noqa: BLE001
+                log.warning("web lessons: %s", type(e).__name__)
+                return {"available": True, "message": "", "error": f"Lessons couldn't be read ({type(e).__name__}).", "lessons": []}
+            self._lessons = (time.monotonic(), res)
+            return res
+
+    async def _review_lesson(self, data: dict) -> bytes:
+        """POST /api/web/lesson {id, verdict, confirm: true}: the owner accepts or rejects one proposed lesson. Only an id that is a ContextOS fact
+        id AND is in the current list of F.R.I.D.A.Y.'s proposed lessons is acted on. Audited either way (the fact id, never its text)."""
+        if data.get("confirm") is not True:
+            return self._json(400, {"error": "confirm required"})
+        verdict = data.get("verdict")
+        if verdict not in ("accept", "reject"):
+            return self._json(400, {"error": "verdict must be accept or reject"})
+        fid = contextos.valid_fact_id(data.get("id"))
+        if not fid:
+            return self._json(400, {"error": "bad lesson id"})
+        if (why := contextos.review_unavailable(self.bot)):
+            return self._json(503, {"error": why})
+        what = f"contextos_lesson_{verdict}"
+        async with self._lessons_lock:
+            self._lessons = None                          # whatever happens, the next list is fresh
+            try:
+                lesson = await contextos.review_lesson(self.bot, fid, verdict)
+            except contextos.ReviewError as e:
+                if e.status != 404:                       # "not waiting any more" is not an action that was tried
+                    audit.action(what, task=None, actor="owner", source="web-ui", fact=fid, ok=False, error=short(str(e), 200))
+                return self._json(e.status, {"ok": False, "error": str(e)})
+            except Exception as e:  # noqa: BLE001
+                log.warning("web lesson %s %s: %s", verdict, fid[:8], type(e).__name__)
+                audit.action(what, task=None, actor="owner", source="web-ui", fact=fid, ok=False, error=type(e).__name__)
+                return self._json(502, {"ok": False, "error": f"ContextOS couldn't {verdict} it ({type(e).__name__})."})
+        late = bool(lesson.get("after_timeout"))
+        audit.action(what, task=lesson["task"] or None, actor="owner", source="web-ui", fact=fid, repo=lesson["repo"], ok=True,
+                     **({"confirmed": "after_timeout"} if late else {}))
+        msg = "Accepted. ContextOS will use it from now on." if verdict == "accept" else "Rejected. ContextOS dropped it."
+        if late:
+            msg = f"Applied: ContextOS was slow to answer, but the lesson is no longer waiting. {msg.split('. ', 1)[1]}"
+        return self._json(200, {"ok": True, "message": msg, "id": fid, "task": lesson["task"]})
 
     # ── Jira tickets: read one, draft one, create one (the only write, confirmed by the owner) ──
     @staticmethod

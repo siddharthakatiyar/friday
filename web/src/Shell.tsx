@@ -6,6 +6,7 @@ import { startConfirm, useBacklog } from "./backlog";
 import { countsOf } from "./copy";
 import { CreateTicket } from "./CreateTicket";
 import { Desk } from "./Desk";
+import { LessonsCtx, pendingCount, useLessons } from "./lessons";
 import { Icon } from "./icons";
 import { useListening } from "./listening";
 import { Palette, type PaletteItem } from "./Palette";
@@ -88,6 +89,8 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
   useEffect(() => { setDrawer(null); setModal(null); }, [route]);
 
   const backlog = useBacklog();
+  const lessons = useLessons();
+  const lessonCount = pendingCount(lessons.data);
   const confirm = useConfirm();
   /** Backlog "Start": confirmed here, then the server's triage path (the Orchid card comes first when the rules route it there). */
   async function startTicket(key: string) {
@@ -112,23 +115,27 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
   const actions: PaletteItem[] = [
     { group: "Actions", label: "New ticket", icon: "ticket", hint: "N", run: () => setModal(route.kind === "task" ? { task: route.id } : {}) },
     { group: "Actions", label: "Open the conversation", icon: "chat", run: () => go({ kind: "chat" }) },
+    { group: "Actions", label: lessonCount ? `Review lessons (${lessonCount})` : "Review lessons", icon: "book", run: () => go({ kind: "lessons" }) },
     { group: "Actions", label: desk ? "Hide the desk" : "Show the desk", icon: "desk", run: () => setDesk((d) => !d) },
     { group: "Actions", label: "Toggle light or dark theme", icon: "sun", hint: "T", run: toggleTheme },
     { group: "Actions", label: state?.bot.paused ? "Resume me" : "Pause me", icon: state?.bot.paused ? "play" : "pause", run: onPause },
     ...(route.kind === "task" ? [{ group: "This task", label: `View ${route.id}`, icon: "ticket" as const, run: () => setDrawer(route.id) }] : []),
   ];
 
-  const crumb = route.kind === "task"
+  const crumb = route.kind === "lessons"
+    ? <><button type="button" className="crumb-a" onClick={() => go({ kind: "chat" })}>Conversation</button><span>/</span><span className="cur">Lessons</span></>
+    : route.kind === "task"
     ? <><button type="button" className="crumb-a" onClick={() => go({ kind: "chat" })}>Conversation</button><span>/</span><span>Tasks</span><span>/</span><span className="cur">{route.id}</span></>
     : <><span className="cur">Conversation</span><span>/</span><span>Today</span></>;
 
   return (
     <ShellCtx.Provider value={shell}>
+      <LessonsCtx.Provider value={lessons}>
       <TicketCtx.Provider value={tickets}>
         <div className={`app ${desk ? "with-desk" : ""}`}>
           <Sidebar tasks={tasks} route={route} go={go} unread={unread} bot={state?.bot ?? null} live={live} theme={theme} toggleTheme={toggleTheme}
             onPause={onPause} onNewTicket={() => setModal({})} presence={presence} needs={counts.needs} working={counts.working}
-            backlog={backlog} onStart={(k) => void startTicket(k)} />
+            backlog={backlog} onStart={(k) => void startTicket(k)} lessons={lessonCount} />
           <main className="main" id="main">
             <div className="ambient" aria-hidden><Ring size={720} display={1100} ticks={170} alpha={0.2} lw={0.95} ambient /></div>
             <header className="top">
@@ -153,6 +160,7 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
         )}
         {pal && <Palette actions={actions} tasks={tasks} go={(id) => go({ kind: "task", id })} onClose={() => setPal(false)} />}
       </TicketCtx.Provider>
+      </LessonsCtx.Provider>
     </ShellCtx.Provider>
   );
 }

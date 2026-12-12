@@ -4,6 +4,7 @@ import { Composer } from "./Composer";
 import { EMPTY, taskVoice } from "./copy";
 import { hm, when } from "./format";
 import { Icon } from "./icons";
+import { TaskLessons } from "./LessonsView";
 import { Markdown } from "./markdown";
 import { Spark } from "./Spark";
 import { bucketize } from "./sparkMath";
@@ -203,6 +204,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
           <div className="cell"><TokensCell t={d?.tokens} /></div>
           <div className="cell w2"><label>{prCellLabel(d?.prs ?? [])}</label>{d?.pr ? <PrCell pr={d.pr} prs={d.prs} /> : <div className="v none">No PR yet. Not before it’s ready.</div>}</div>
         </div>
+        <TaskLessons task={id} />
       </div>
 
       <div className="timeline scroll" ref={box} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }} role="log" aria-label="Task timeline">

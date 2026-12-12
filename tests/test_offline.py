@@ -9195,11 +9195,13 @@ if mode == "fail":
     print(json.dumps({"error": "no project matches"})); sys.exit(1)
 if mode == "slow":
     time.sleep(30)
+fid = os.environ.get("FAKE_CTX_ID", "k1")
 if mode == "dup":
-    print(json.dumps({"id": "k1", "status": "proposed", "existing": True, "disposition": "duplicate"})); sys.exit(0)
+    by = {"author": os.environ["FAKE_CTX_AUTHOR"]} if os.environ.get("FAKE_CTX_AUTHOR") else {}
+    print(json.dumps({"id": fid, "status": "proposed", "existing": True, "disposition": "duplicate", **by})); sys.exit(0)
 if mode == "ws" and sys.argv[sys.argv.index("--project") + 1] != os.environ["FAKE_CTX_WS"]:
     print("Error: Selected repository/project is outside the workspace/group.", file=sys.stderr); sys.exit(1)
-print(json.dumps({"id": "k1", "status": "proposed", "existing": False, "disposition": "created"}))
+print(json.dumps({"id": fid, "status": "proposed", "existing": False, "disposition": "created"}))
 """
 
 
@@ -15942,6 +15944,294 @@ async def test_ticket_drawer_shows_the_pr_of_a_done_linked_task():
             await p.stop()
         assert {"kind": "pr", "label": "o/r#7", "url": "https://github.com/o/r/pull/7"} in r["links"]
         assert any(x["kind"] == "branch" and x["label"] == "jsv-1666-export" for x in r["links"])
+
+
+# ───────────────────────── reviewing proposed lessons from the web UI ─────────────────────────
+
+FAKE_REVIEW = """#!/usr/bin/env python3
+import json, os, sys, time
+db = os.environ["FAKE_REVIEW_DB"]
+open(os.environ["FAKE_CTX_LOG"], "a").write(json.dumps({"argv": sys.argv[1:]}) + "\\n")
+mode = os.environ.get("FAKE_CTX_MODE", "ok")
+if mode == "fail":
+    print("Error: database is locked token=sk-abcdefghijklmnopqrstuvwxyz0123", file=sys.stderr); sys.exit(1)
+if mode == "junk":
+    print("not json"); sys.exit(0)
+rows = json.load(open(db))
+a = sys.argv[1:]
+if a[:2] == ["review", "list"]:
+    st = a[a.index("--status") + 1] if "--status" in a else None
+    print(json.dumps([r for r in rows if st is None or r["status"] == st])); sys.exit(0)
+if a[:2] in (["review", "accept"], ["review", "reject"]):
+    fid = a[2]
+    if not any(r["id"] == fid for r in rows):
+        print("Knowledge not found in selected scope: " + fid, file=sys.stderr); sys.exit(1)
+    if mode == "actfail":
+        print("Knowledge changed during review; refresh and retry.", file=sys.stderr); sys.exit(1)
+    if mode == "slowstuck":
+        time.sleep(30)
+    if a[1] == "accept":
+        for r in rows:
+            if r["id"] == fid: r["status"] = "verified"
+    else:
+        rows = [r for r in rows if r["id"] != fid]
+    json.dump(rows, open(db, "w"))
+    if mode == "slowdone":
+        time.sleep(30)                                  # done, but the answer never comes back in time
+    print("[]"); sys.exit(0)
+sys.exit(2)
+"""
+
+L1, L2, L3, L4, L5 = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333",
+                      "44444444-4444-4444-8444-444444444444", "55555555-5555-4555-8555-555555555555")
+
+
+def review_setup(d, mode="ok", on=True, binary=None, timeout=30):
+    script = Path(d) / "fake-contextos-review"
+    script.write_text(FAKE_REVIEW.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+    script.chmod(0o755)
+    log, db = Path(d) / "ctx.log", Path(d) / "facts.json"
+    fact = lambda fid, text, author="friday", task="T-25", status="proposed", cat="lesson", at=1765500000000: {
+        "id": fid, "kind": "fact", "status": status, "author": author, "taskId": task, "content": text, "createdAt": at,
+        "scope": "project", "payload": {"category": cat}}
+    db.write_text(json.dumps([
+        fact(L1, "Build with pnpm; npm install breaks the lockfile.", at=1765500000000),
+        fact(L2, "[urlextractor-service] Keep the fix when slimming a PR.", task="T-26", at=1765600000000),
+        fact(L3, "A human's own proposal.", author="siddhartha"),
+        fact(L4, "An accepted one.", status="verified"),
+        fact(L5, "Same text an agent wrote first.", author="claude", task="X-1"),
+        {"id": "not-a-uuid", "kind": "fact", "status": "proposed", "author": "friday", "content": "legacy"},
+    ]))
+    os.environ.update(FAKE_CTX_LOG=str(log), FAKE_CTX_MODE=mode, FAKE_REVIEW_DB=str(db))
+    saved = config.CONTEXTOS
+    config.CONTEXTOS = ContextOS(promote_on_merge=False, binary=binary or str(script), timeout_seconds=timeout, propose_lessons=on)
+    b = web_bot(Path(d))
+    (Path(b.work_dir) / "urlextractor-service").mkdir(parents=True, exist_ok=True)       # a checkout in the workspace
+    b.store.create_task("T-25", "adhoc", "export fix", status="working")
+    b.store.update("T-25", repo="web-app")
+    return b, log, db, saved
+
+
+@test
+async def test_contextos_lesson_review_lists_only_fridays_proposed_lessons():
+    with tempfile.TemporaryDirectory() as d:
+        b, log, db, saved = review_setup(d)
+        try:
+            assert ctxmod.valid_fact_id(L1.upper()) == L1 and ctxmod.valid_fact_id(f" {L1}\n") == L1
+            for bad in ("", "k1", L1 + "; rm -rf /", "--all-proposed", "../" + L1, 5, None, ["x"], L1.replace("-", ""), L1 + "\nx", "g" + L1[1:]):
+                assert ctxmod.valid_fact_id(bad) == "", bad
+            items = await ctxmod.list_lessons(b)
+            assert [x["id"] for x in items] == [L2, L1], items                    # newest first; friday's proposed lessons only
+            assert items[1] == {"id": L1, "text": "Build with pnpm; npm install breaks the lockfile.", "task": "T-25", "task_title": "export fix",
+                                "task_known": True, "repo": "web-app", "author": "friday", "created": 1765500000}
+            assert items[0]["repo"] == "urlextractor-service" and items[0]["text"] == "Keep the fix when slimming a PR." and not items[0]["task_known"]
+            (c,) = ctx_calls(log)
+            assert c["argv"] == ["review", "list", "--status", "proposed", "--scope", "all", "--json"]
+            # another author's fact is never listed as F.R.I.D.A.Y.'s, even with its id recorded (a duplicate keeps its first writer)
+            ctxmod.remember_id(b, L5, "T-25")
+            ctxmod.remember_id(b, L4, "T-25")                                     # verified already: no longer waiting
+            ctxmod.remember_id(b, "k1", "T-25")                                   # not a fact id: never recorded
+            assert sorted(b.store.kv_keys(ctxmod.LESSON_KV)) == sorted([ctxmod.LESSON_KV + L5, ctxmod.LESSON_KV + L4])
+            items = await ctxmod.list_lessons(b)
+            assert {x["id"] for x in items} == {L1, L2}
+            assert b.store.kv_keys(ctxmod.LESSON_KV) == [ctxmod.LESSON_KV + L5]   # the key of a fact no longer waiting is dropped
+            # the recorded task fills in when ContextOS has no task id for the fact
+            rows = json.loads(db.read_text()); rows[0]["taskId"] = None; db.write_text(json.dumps(rows))
+            ctxmod.remember_id(b, L1, "T-25")
+            assert next(x for x in await ctxmod.list_lessons(b) if x["id"] == L1)["task"] == "T-25"
+            # a leading [tag] is the repo only when it names one: the task's repo or a checkout in the workspace
+            rows = json.loads(db.read_text())
+            rows[0]["content"] = "[web-app] Run pnpm."                            # T-25's repo
+            rows[1]["content"] = "[note] Not a repo name."                         # T-26 is unknown here; no such checkout
+            db.write_text(json.dumps(rows))
+            got = {x["id"]: x for x in await ctxmod.list_lessons(b)}
+            assert (got[L1]["text"], got[L1]["repo"]) == ("Run pnpm.", "web-app")
+            assert (got[L2]["text"], got[L2]["repo"]) == ("[note] Not a repo name.", "")
+        finally:
+            config.CONTEXTOS = saved
+    # proposing records the returned id
+    with tempfile.TemporaryDirectory() as d:
+        b, repo, log, saved = lesson_setup(d)
+        os.environ["FAKE_CTX_ID"] = L3
+        try:
+            ctxmod.propose_lesson(b, "ABC-5", "Run pnpm, not npm.")
+            await asyncio.gather(*b.bg)
+            assert b.store.kv_get(ctxmod.LESSON_KV + L3) == "ABC-5"
+        finally:
+            config.CONTEXTOS = saved
+            os.environ.pop("FAKE_CTX_ID", None)
+    # an existing fact another author wrote first: its id is NOT recorded as F.R.I.D.A.Y.'s; one F.R.I.D.A.Y. wrote itself is
+    for author, kept in (("claude", False), ("friday", True)):
+        with tempfile.TemporaryDirectory() as d:
+            b, repo, log, saved = lesson_setup(d, mode="dup")
+            os.environ.update(FAKE_CTX_ID=L5, FAKE_CTX_AUTHOR=author)
+            try:
+                ctxmod.propose_lesson(b, "ABC-5", "Same text an agent wrote first.")
+                await asyncio.gather(*b.bg)
+                assert (b.store.kv_get(ctxmod.LESSON_KV + L5) == "ABC-5") is kept, author
+            finally:
+                config.CONTEXTOS = saved
+                os.environ.pop("FAKE_CTX_ID", None); os.environ.pop("FAKE_CTX_AUTHOR", None)
+
+
+@test
+async def test_web_ui_lesson_review_accepts_rejects_and_is_guarded():
+    with tempfile.TemporaryDirectory() as d:
+        b, log, db, saved = review_setup(d)
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            ok = {"origin": f"http://127.0.0.1:{p.port}"}
+            code, _, body = await whttp(p.port, "GET", "/api/web/lessons", **ok)
+            r = json.loads(body)
+            assert code == 200 and r["available"] and not r["error"] and [x["id"] for x in r["lessons"]] == [L2, L1], r
+            await whttp(p.port, "GET", "/api/web/lessons", **ok)
+            assert len(ctx_calls(log)) == 1                                       # cached briefly
+            await whttp(p.port, "GET", "/api/web/lessons?refresh=1", **ok)
+            assert len(ctx_calls(log)) == 2
+            assert (await whttp(p.port, "GET", "/api/web/lessons", origin="http://evil.test"))[0] == 403
+            path = "/api/web/lesson"
+            good = {"id": L1, "verdict": "accept", "confirm": True}
+            # the guard: no X-Friday header, another origin, not JSON: refused, nothing run
+            n = len(ctx_calls(log))
+            assert (await whttp(p.port, "POST", path, body=good, ui=False))[0] == 403
+            assert (await whttp(p.port, "POST", path, body=good, origin="http://evil.test"))[0] == 403
+            assert (await whttp(p.port, "POST", path, raw=json.dumps(good).encode(), ctype="text/plain"))[0] in (403, 415)
+            for bad in ({**good, "confirm": None}, {**good, "verdict": "promote"}, {**good, "id": "--all-proposed"}, {**good, "id": L1 + " x"},
+                        {**good, "id": ["x"]}, {**good, "id": None}):
+                assert (await whttp(p.port, "POST", path, body=bad, **ok))[0] == 400, bad
+            assert len(ctx_calls(log)) == n
+            # only friday's own proposed lessons: a human's proposal or an accepted fact is never touched
+            for other in (L3, L4):
+                code, _, body = await whttp(p.port, "POST", path, body={**good, "id": other}, **ok)
+                assert code == 404 and "isn't waiting" in json.loads(body)["error"], body
+            assert not any(c["argv"][1] in ("accept", "reject") for c in ctx_calls(log))
+            code, _, body = await whttp(p.port, "POST", path, body={**good, "id": L1.upper()}, **ok)
+            r = json.loads(body)
+            assert code == 200 and r["ok"] and r["id"] == L1 and r["task"] == "T-25", r
+            assert ctx_calls(log)[-1]["argv"] == ["review", "accept", L1, "--scope", "all", "--json"]
+            assert next(x for x in json.loads(db.read_text()) if x["id"] == L1)["status"] == "verified"
+            rec = [x for x in _audit_actions("contextos_lesson_accept") if x.get("fact") == L1]
+            assert rec[-1]["actor"] == "owner" and rec[-1]["source"] == "web-ui" and rec[-1]["ok"] is True and rec[-1]["task"] == "T-25"
+            assert "pnpm" not in json.dumps(rec[-1])                              # the id, never the text
+            assert any("accepted by the owner" in e["text"] for e in b.store.recent_events("T-25", 5))
+            r = json.loads((await whttp(p.port, "GET", "/api/web/lessons", **ok))[2])
+            assert [x["id"] for x in r["lessons"]] == [L2]                       # the review dropped the cache
+            assert (await whttp(p.port, "POST", path, body=good, **ok))[0] == 404  # accepted already: not waiting any more
+            code, _, body = await whttp(p.port, "POST", path, body={"id": L2, "verdict": "reject", "confirm": True}, **ok)
+            assert code == 200 and json.loads(body)["ok"] and ctx_calls(log)[-1]["argv"] == ["review", "reject", L2, "--scope", "all", "--json"]
+            assert not any(x["id"] == L2 for x in json.loads(db.read_text()))
+            assert _audit_actions("contextos_lesson_reject")[-1]["fact"] == L2
+            # ContextOS fails on the action itself: a short error, audited as not ok
+            os.environ["FAKE_CTX_MODE"] = "actfail"
+            db.write_text(json.dumps([{"id": L1, "kind": "fact", "status": "proposed", "author": "friday", "taskId": "T-25", "content": "x"}]))
+            code, _, body = await whttp(p.port, "POST", path, body=good, **ok)
+            assert code == 502 and "refresh and retry" in json.loads(body)["error"]
+            assert _audit_actions("contextos_lesson_accept")[-1]["ok"] is False
+        finally:
+            await p.stop()
+            config.CONTEXTOS = saved
+
+
+@test
+async def test_web_ui_lesson_review_is_calm_when_contextos_is_missing_or_failing():
+    cases = (("ok", "/nonexistent/contextos", False, "isn't installed", 503), ("fail", None, True, "database is locked", 502),
+             ("junk", None, True, "not a list", 502))
+    for mode, binary, available, needle, post_code in cases:
+        with tempfile.TemporaryDirectory() as d:
+            b, log, db, saved = review_setup(d, mode=mode, binary=binary)
+            p = portal.Portal(b, port=0)
+            await p.start()
+            try:
+                ok = {"origin": f"http://127.0.0.1:{p.port}"}
+                code, _, body = await whttp(p.port, "GET", "/api/web/lessons", **ok)
+                r = json.loads(body)
+                assert code == 200 and r["lessons"] == [] and needle in (r["message"] + r["error"]) and r["available"] is available, (mode, r)
+                assert "sk-abcdefghij" not in body.decode()                            # ContextOS's message is redacted
+                code, _, body = await whttp(p.port, "POST", "/api/web/lesson", body={"id": L1, "verdict": "accept", "confirm": True}, **ok)
+                assert code == post_code and needle in json.loads(body)["error"], (mode, code, body)
+                if not available:
+                    assert ctx_calls(log) == []                                        # no binary: nothing runs at all
+            finally:
+                await p.stop()
+                config.CONTEXTOS = saved
+
+
+@test
+async def test_web_ui_lesson_review_works_with_proposals_turned_off():
+    """With `propose_lessons` off and nothing recorded, review stays off (the hooks are off by default and never touch ContextOS). Lessons
+    proposed before it was turned off (still recorded as waiting) can still be accepted or rejected."""
+    with tempfile.TemporaryDirectory() as d:
+        b, log, db, saved = review_setup(d, on=False)
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            ok = {"origin": f"http://127.0.0.1:{p.port}"}
+            r = json.loads((await whttp(p.port, "GET", "/api/web/lessons", **ok))[2])
+            assert not r["available"] and "propose_lessons" in r["message"] and r["lessons"] == [], r
+            assert not log.exists() or "review" not in log.read_text(), "ContextOS must not run while the hooks are off"
+            code, _, _ = await whttp(p.port, "POST", "/api/web/lesson", body={"id": L1, "verdict": "accept", "confirm": True}, **ok)
+            assert code == 503
+            ctxmod.remember_id(b, L2, "T-25")                                   # proposed before the flag was turned off
+            r = json.loads((await whttp(p.port, "GET", "/api/web/lessons", **ok))[2])
+            assert r["available"] and [x["id"] for x in r["lessons"]] == [L2, L1], r
+            code, _, body = await whttp(p.port, "POST", "/api/web/lesson", body={"id": L1, "verdict": "accept", "confirm": True}, **ok)
+            assert code == 200 and json.loads(body)["ok"]
+        finally:
+            await p.stop()
+            config.CONTEXTOS = saved
+
+
+@test
+async def test_web_ui_lesson_review_after_a_timeout_relists():
+    """A timed-out accept or reject may still have happened: the list is read again. Gone: applied (audited as such). Still waiting: the error."""
+    for mode, verdict in (("slowdone", "accept"), ("slowdone", "reject"), ("slowstuck", "accept")):
+        with tempfile.TemporaryDirectory() as d:
+            b, log, db, saved = review_setup(d, mode=mode, timeout=1)
+            p = portal.Portal(b, port=0)
+            await p.start()
+            try:
+                ok = {"origin": f"http://127.0.0.1:{p.port}"}
+                code, _, body = await whttp(p.port, "POST", "/api/web/lesson", body={"id": L1, "verdict": verdict, "confirm": True}, **ok)
+                r = json.loads(body)
+                rec = [x for x in _audit_actions(f"contextos_lesson_{verdict}") if x.get("fact") == L1][-1]
+                argv = [c["argv"][:2] for c in ctx_calls(log)]
+                assert argv == [["review", "list"], ["review", verdict], ["review", "list"]], argv
+                if mode == "slowdone":
+                    assert code == 200 and r["ok"] and r["message"].startswith("Applied:"), r
+                    assert rec["ok"] is True and rec["confirmed"] == "after_timeout" and rec["task"] == "T-25"
+                else:
+                    assert code == 504 and "didn't answer in time" in r["error"], r
+                    assert rec["ok"] is False and "confirmed" not in rec
+                    assert next(x for x in json.loads(db.read_text()) if x["id"] == L1)["status"] == "proposed"
+            finally:
+                await p.stop()
+                config.CONTEXTOS = saved
+    # the re-list fails too: the timeout is the answer
+    with tempfile.TemporaryDirectory() as d:
+        b, log, db, saved = review_setup(d, timeout=1)
+        try:
+            calls = []
+            real = ctxmod._review_cli
+
+            async def flaky(args):
+                calls.append(args[1])
+                if len(calls) == 1:
+                    return await real(args)
+                raise ctxmod.ReviewError("ContextOS didn't answer in time. Try again in a moment.", 504)
+            with patched((ctxmod, "_review_cli", flaky)):
+                try:
+                    await ctxmod.review_lesson(b, L1, "accept")
+                    raise AssertionError("must raise")
+                except ctxmod.ReviewError as e:
+                    assert e.status == 504 and calls == ["list", "accept", "list"]
+            try:
+                await ctxmod.review_lesson(b, L1, "promote")
+                raise AssertionError("must raise")
+            except ctxmod.ReviewError as e:
+                assert e.status == 400
+        finally:
+            config.CONTEXTOS = saved
 
 
 if __name__ == "__main__":
