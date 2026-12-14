@@ -11,6 +11,8 @@ export interface Task {
   percent: number | null; repo: string; branch: string; updated: string; prs: number; rev: number; handed_off: boolean;
   /** The Jira ticket the task is for: its own id for a Jira task, the ticket linked to an ad-hoc task (T-25 -> JSV-1666), else "". */
   ticket?: string;
+  /** false when the owner turned testing off for this task: it implements only (no dev deploy or smoke test) until 🧪 Test. */
+  testing?: boolean;
 }
 export interface Need { task: string; kind: string; text: string }
 /** Today's direct API call cache-hit row, per provider/model (friday/web/webui.py _api_cache_today). */
@@ -54,6 +56,10 @@ export interface TaskDetail {
   id: string; title: string; status: string; running: boolean; source: string; repo: string; branch: string; pr: PrHeader | null; prs: string[];
   percent: number | null; note: string; why_waiting: string | null; spent: string; cost: number; summary: string; steps: Step[];
   handed_off: boolean; actions: string[]; events: TaskEvent[]; messages: TaskMessage[]; session: boolean; tokens?: TaskTokens; ticket?: string;
+  /** false: testing is off for this task (see Task.testing). */
+  testing?: boolean;
+  /** Orchid runs (or would run) this task: the testing choice does not apply to it. */
+  orchid?: boolean;
   /** The Orchid plan this task is a node of, and the plans asked for from it. */
   plan?: { id: string; node: string; title: string; status: PlanStatus }; plans?: { id: string; status: PlanStatus; title: string }[];
 }

@@ -101,9 +101,10 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
   /** Backlog "Start": confirmed here, then the server's triage path (the Orchid card comes first when the rules route it there). */
   async function startTicket(key: string) {
     const t = backlog.data?.tickets.find((b) => b.key === key);
-    if (!(await confirm(startConfirm({ key, summary: t?.summary ?? "" })))) return;
+    let skipTesting = false;
+    if (!(await confirm(startConfirm({ key, summary: t?.summary ?? "" }, (v) => { skipTesting = v; })))) return;
     try {
-      const r = await api.backlogStart(key, t?.summary ?? "");
+      const r = await api.backlogStart(key, t?.summary ?? "", skipTesting);
       notify(r.message, r.ok ? "info" : "error");
       setDrawer(null);
       void backlog.refresh();

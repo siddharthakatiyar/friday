@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     done_at TEXT,
     provider TEXT,
     model TEXT,
-    context TEXT NOT NULL DEFAULT 'work'
+    context TEXT NOT NULL DEFAULT 'work',
+    skip_testing INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
 CREATE TABLE IF NOT EXISTS sessions (
@@ -142,7 +143,7 @@ CONTEXTS = ("work", "personal")         # which knowledge a task sees and writes
 _FIELDS = {
     "source", "title", "details_json", "status", "priority", "session_id", "repo", "branch",
     "worktree", "pr_url", "pr_state_json", "summary", "cost_usd", "started_at", "done_at",
-    "provider", "model", "context",
+    "provider", "model", "context", "skip_testing",
 }
 # Migration default when an older DB has no model column. The bot passes config.MODEL explicitly;
 # this matches that constant so a Store opened elsewhere (the deploy guard) stamps the same value.
@@ -203,6 +204,8 @@ class Store:
             added = True
         if "context" not in cols:
             self.db.execute("ALTER TABLE tasks ADD COLUMN context TEXT NOT NULL DEFAULT 'work'")
+        if "skip_testing" not in cols:          # the owner's per-task "no dev deploy / smoke test" choice (0 = test as usual)
+            self.db.execute("ALTER TABLE tasks ADD COLUMN skip_testing INTEGER NOT NULL DEFAULT 0")
         if added:
             # Only tasks that already started. A triaged ticket keeps NULL until its first turn.
             self.db.execute(
@@ -285,6 +288,11 @@ class Store:
 
     def get(self, id: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM tasks WHERE id=?", (id,)).fetchone()
+
+    def testing_off(self, id: str) -> bool:
+        """The owner turned testing off for this task: implement only, no dev deploy or smoke test until 🧪 Test turns it back on."""
+        r = self.get(id)
+        return bool(r is not None and r["skip_testing"])
 
     def session_owner(self, sid: str) -> str | None:
         r = self.db.execute("SELECT id FROM tasks WHERE session_id = ? LIMIT 1", (sid,)).fetchone()

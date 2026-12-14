@@ -3476,6 +3476,12 @@ async def test_live_progress_send_edit_unchanged_final():
         await b.on_command("/task live task")
         assert b.store.get("T-1")["session_id"] is None
 
+        async def settle(done, turns=2000):
+            for _ in range(turns):
+                if done():
+                    return
+                await asyncio.sleep(0)
+
         async def body(sess):
             pass
 
@@ -3486,17 +3492,16 @@ async def test_live_progress_send_edit_unchanged_final():
             assert b.store.db.execute("SELECT task_id FROM msg_map WHERE message_id=?", (mid,)).fetchone()[0] == "T-1"
             b.store.update("T-1", session_id="sid-1")
             ticks.put_nowait(1)
-            for _ in range(10):
-                await asyncio.sleep(0)
+            await settle(lambda: len(b.tg.edits) >= 1)
             assert len(b.tg.edits) == 1 and "14:00 Bash: ls" in b.tg.edits[0][1] and b.tg.edits[0][0] == mid
             ticks.put_nowait(1)                                  # nothing new: no second edit
+            await settle(ticks.empty)
             for _ in range(10):
                 await asyncio.sleep(0)
             assert len(b.tg.edits) == 1
             steps.append("14:01 Edit: foo.py")
             ticks.put_nowait(1)
-            for _ in range(10):
-                await asyncio.sleep(0)
+            await settle(lambda: len(b.tg.edits) >= 2)
             assert len(b.tg.edits) == 2 and "14:01 Edit: foo.py" in b.tg.edits[1][1]
         await live_run(b, ticks, body, between)
         assert len([m for m in b.tg.sent if "live steps" in m[1]]) == 1
@@ -15812,12 +15817,18 @@ async def test_web_ui_backlog_and_close_endpoints():
             assert (await whttp(p.port, "POST", "/api/web/backlog-start", body={"key": "rm -rf", "confirm": True}, **ok))[0] == 400
             started = []
 
-            async def sbt(key, summary=""):
+            skips = []
+
+            async def sbt(key, summary="", skip_testing=False):
                 started.append((key, summary))
+                skips.append(skip_testing)
                 return ""
             b.start_backlog_ticket = sbt
             code, _, body = await whttp(p.port, "POST", "/api/web/backlog-start", body={"key": "abc-32", "summary": "Backlog one", "confirm": True}, **ok)
-            assert code == 200 and json.loads(body)["ok"] and started == [("ABC-32", "Backlog one")]
+            assert code == 200 and json.loads(body)["ok"] and started == [("ABC-32", "Backlog one")] and skips == [False]
+            code, _, body = await whttp(p.port, "POST", "/api/web/backlog-start", body={"key": "abc-33", "confirm": True, "skip_testing": True}, **ok)
+            assert code == 200 and skips == [False, True]                                                  # the "Skip testing" box
+            started.clear()
             # Mark done / Discontinue: no Jira write, audited; the running one does not need a Stop first
             jira_calls = []
 
@@ -16195,6 +16206,246 @@ async def test_the_agent_chooses_the_report_buttons():
         # no actions: the defaults for the state, as before
         await fin(b, botmod.Turn("T-25", "chat", "and now?", 0), b.store.get("T-25"), "pr_open", botmod.Outcome(result("s"), "Nothing else.\nWORKBOT: state=review", True))
         assert b.tg.sent[-1][2] == b.task_buttons("T-25", b.store.get("T-25")["status"]), b.tg.sent[-1]
+
+
+@test
+async def test_skip_testing_per_task_then_test_button():
+    """The owner can start a task with testing off (web UI box, chat tools, /task --no-test): its prompt says implement only, dev deploys are
+    refused (claim_deploy and the Stop hook's guard), its reports say "not tested" and offer 🧪 Test, which turns testing on and queues a deploy +
+    smoke-test turn. Ship stays allowed, with a "not tested" note."""
+    import subprocess
+    from friday import prompts as P, teammate
+    from friday.web import portal, webui
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d)
+        b = new_bot(dd)
+        st = b.store
+        # the column: default on (0), migrated onto an older database
+        assert "skip_testing" in {r["name"] for r in st.db.execute("PRAGMA table_info(tasks)")}
+        st.create_task("M-1", "adhoc", "on by default", status="triaged")
+        assert st.testing_off("M-1") is False and st.testing_off("NOPE") is False
+        st.db.execute("ALTER TABLE tasks DROP COLUMN skip_testing")
+        st2 = Store(dd / "t.db")
+        assert "skip_testing" in {r["name"] for r in st2.db.execute("PRAGMA table_info(tasks)")} and st2.testing_off("M-1") is False
+        b.store = st = st2
+
+        # /task --no-test and create_task(skip_testing=true): created with testing off; the first prompt carries the rule (L2)
+        assert botmod.split_no_test("--no-test fix the CSV export\nsecond line") == ("fix the CSV export\nsecond line", True)
+        assert botmod.split_no_test("--skip-testing fix it") == ("fix it", True)
+        assert botmod.split_no_test("fix node-testing flake") == ("fix node-testing flake", False)
+        await b.on_command("/task --no-test add a CSV export")
+        tid = [t.task_id for t in b.turns][-1]
+        row = st.get(tid)
+        assert row["title"] == "add a CSV export" and st.testing_off(tid)
+        first = b.default_prompt(row, b.turns[-1], fresh=True)
+        assert P.SKIP_TESTING_HEAD in first and "Do NOT deploy to dev" in first and "unit tests" in first
+        assert P.SKIP_TESTING_HEAD not in b.default_prompt(st.get("M-1"), botmod.Turn("M-1", "work", None, 0), fresh=True)
+        tools = teammate.build_tools(b)
+        out = await tools["create_task"][2]({"description": "build the thing", "skip_testing": True})
+        t2 = out.split()[3].rstrip(".")
+        assert "Testing is off" in out and st.testing_off(t2), out
+        out = await tools["create_task"][2]({"description": "tested as usual"})
+        assert "Testing is off" not in out and not st.testing_off(out.split()[3].rstrip("."))
+        out = await tools["start_task"][2]({"id": "ABC-40", "skip_testing": True})                 # "start ABC-40 without testing"
+        assert st.testing_off("ABC-40") and "Testing is off" in out, out
+        await b.on_command("/work ABC-41 --no-test keep it small")
+        assert st.testing_off("ABC-41") and st.details("ABC-41").get("extra_context") == "keep it small"
+        assert set(tools) == set(teammate.TEAM_TOOLS) and "test_task" in P.team_rules() and "set_testing" in P.team_rules()
+
+        # dev deploys are refused while testing is off: claim_deploy, and the Stop hook's guard (exit 1, no lock taken)
+        st.create_task("M-9", "adhoc", "built untested", status="review")
+        st.update("M-9", skip_testing=1, started_at="2026-12-14 10:00:00", branch="feat/x", worktree="/w/x")
+        tgt = botmod.targets.example_targets()[0]                                                  # the test dev policy (top of file)
+        assert b.claim_deploy(tgt, "M-9").startswith("refused: testing is off") and not st.locks()
+        assert b.claim_deploy(tgt, "M-1").startswith("ok") and st.release_task_locks("M-1")             # testing on: as before
+        env = dict(os.environ, WORKBOT_DB=str(st.path), WORKBOT_TASK="M-9")
+        guard = str(Path(botmod.HOME) / "scripts" / "deploy_guard.sh")
+        r = subprocess.run([guard, "dev1", "alice"], env=env, capture_output=True, text=True)
+        assert r.returncode == 1 and "testing is off" in r.stderr and not st.locks(), r.stderr
+
+        # later turns get a short reminder; a ship turn does not
+        b.turns.clear()
+        sent = []
+
+        async def fake_run(sess, prompt):
+            sent.append(prompt)
+            return botmod.Outcome(result("s9"), "done\nWORKBOT: state=review", True)
+        async def fake_session(sess, task):
+            return "resumed"
+        async def no_finish(*a, **k):
+            return None
+        with patched((b, "run_prompt", fake_run), (b, "ensure_session", fake_session), (b, "finish_turn", no_finish)):
+            await b._execute(b.make_session("M-9"), botmod.Turn("M-9", "chat", "rename the flag", 0))
+        assert sent and sent[-1].startswith("rename the flag") and "Testing is OFF for this task" in sent[-1], sent
+
+        # buttons: 🧪 Test instead of 🧪 Tested by default; the agent's `test` only on a testing-off task that is done developing
+        def labels(rows):
+            return [l for r in (rows or []) for l, _ in r]
+        assert labels(b.task_buttons("M-9", "review")) == ["🚀 Ship", "🧪 Test", "💬 Follow-up", "✅ Done"]
+        assert labels(b.task_buttons("M-9", "pr_open")) == ["🧪 Test", "💬 Follow-up", "✅ Done"]
+        assert labels(b.task_buttons("M-9", "review", "test,ship,tested,done")) == ["🧪 Test", "🚀 Ship", "✅ Done"]
+        assert labels(b.task_buttons("M-9", "review", "ship,done")) == ["🚀 Ship", "✅ Done"]               # the agent may leave it out
+        assert "🧪 Test" not in labels(b.task_buttons("M-9", "deploy_wait", "test,done"))
+        assert labels(b.task_buttons("M-1", "review", "test,ship")) == ["🚀 Ship"]                       # testing on: no Test
+        assert "🧪 Test" not in labels(b.task_buttons("M-1", "review")) and "🧪 Tested" in labels(b.task_buttons("M-1", "review"))
+        # the report says "not tested" and points at the button
+        st.kv_set("actions:M-9", "test,ship")
+        await b.report(None, "M-9", result("s"), "Implemented it.", "review", "report")
+        msg, btns = b.tg.sent[-1][1], b.tg.sent[-1][2]
+        assert "Not tested" in msg and "Tap 🧪 Test" in msg and ("🧪 Test", "k:M-9:test") in [x for r in btns for x in r], b.tg.sent[-1]
+        await b.report(None, "M-1", result("s"), "Implemented it.", "review", "report")
+        assert "Not tested" not in b.tg.last()
+
+        # web: the state in the task view, the toggle and Test as actions
+        det = webui.task_detail(b, st.get("M-9"))
+        assert det["testing"] is False and det["actions"][0] == "test"
+        assert webui.task_detail(b, st.get("M-1"))["testing"] is True and "test" not in webui.task_detail(b, st.get("M-1"))["actions"]
+        assert next(t for t in webui.web_state(b)["tasks"] if t["id"] == "M-9")["testing"] is False
+        p = portal.Portal(b, port=0)
+        assert (await p.act({"action": "testing_off", "task": "M-1"}))["ok"] and st.testing_off("M-1")
+        assert (await p.act({"action": "testing_on", "task": "M-1"}))["ok"] and not st.testing_off("M-1")
+        assert not (await p.act({"action": "test", "task": "M-1"}))["ok"]                                 # never started: nothing to test
+
+        # Ship on an untested task: allowed, with a note in the confirmation and the ship prompt
+        assert await b.start_ship("M-9") == "shipping"
+        assert "not tested" in b.tg.last().lower()
+        ship = [t for t in b.turns if t.task_id == "M-9" and t.kind == "ship"][-1]
+        assert "Not tested on dev" in ship.prompt
+        assert "Not tested on dev" not in P.ship_prompt(st.get("M-1")) and "Not tested on dev" not in P.ship_prompt({"id": "X", "worktree": "", "branch": ""})
+        b.turns.clear()
+        st.set_status("M-9", "review")
+
+        # 🧪 Test (the chat button, same data in Slack and the web UI): testing on, a work turn that deploys + smoke-tests
+        await b.on_callback({"id": "cb", "data": "k:M-9:test", "message": {"message_id": 1, "text": "x"}})
+        assert not st.testing_off("M-9")
+        t = [t for t in b.turns if t.task_id == "M-9"][-1]
+        assert t.kind == "work" and "tapped 🧪 Test" in t.prompt and "feat/x" in t.prompt and "Do NOT open a pull request" in t.prompt
+        assert "Testing is on" in b.tg.last()
+        assert "testing turned on" in " ".join(e["text"] for e in st.recent_events("M-9", 10))
+        assert "it is queued" in await b.start_test("M-9")                                             # once only
+        assert labels(b.task_buttons("M-9", "review")) == labels(b.task_buttons("M-1", "review"))      # back to the usual buttons
+        b.turns.clear()
+        st.set_status("M-9", "review")
+        st.update("M-9", skip_testing=1)
+        assert "testing is on" in await tools["test_task"][2]({"id": "M-9"}) and not st.testing_off("M-9")
+        assert "testing is off" in await tools["set_testing"][2]({"id": "M-1", "on": False}) and st.testing_off("M-1")
+        st.set_status("M-1", "done")
+        assert (await tools["set_testing"][2]({"id": "M-1", "on": True})).startswith("error")
+
+
+@test
+async def test_skip_testing_review_fixes():
+    """PR #67 review: the flag survives restarting a closed task; Orchid tasks never get it or 🧪 Test; dev deploy/test commands are denied (not
+    auto-allowed) while it is off, side jobs included; Test only from review / pr_open / waiting; turning it off frees slots and deploy waits;
+    no change while queued or running; only a LEADING --no-test counts; the PR-fix prompt does not say redeploy."""
+    from friday import prompts as P, teammate
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        st = b.store
+        tools = teammate.build_tools(b)
+        # 1) a closed task restarted with the flag keeps it
+        st.create_task("ABC-50", "jira", "old", status="done")
+        st.update("ABC-50", started_at="2026-12-01 10:00:00", done_at="2026-12-01 11:00:00")
+        await b.on_command("/work ABC-50 --no-test follow up")
+        assert st.testing_off("ABC-50") and any(t.task_id == "ABC-50" for t in b.turns)
+        assert st.details("ABC-50").get("extra_context") == "follow up"
+        st.create_task("ABC-51", "jira", "skipped one", status="skipped")
+        out = await tools["start_task"][2]({"id": "ABC-51", "skip_testing": True})
+        assert st.testing_off("ABC-51") and "Testing is off" in out, out
+        # 7) only a leading option counts
+        assert botmod.split_no_test("fix --no-test handling in the parser") == ("fix --no-test handling in the parser", False)
+        assert botmod.split_no_test("  --skip-testing  fix it") == ("fix it", True)
+        await b.on_command("/task explain why --no-test is ignored")
+        tid = b.turns[-1].task_id
+        assert st.get(tid)["title"] == "explain why --no-test is ignored" and not st.testing_off(tid)
+        await b.on_command("/work --no-test ABC-52 later")
+        assert st.testing_off("ABC-52")
+        await b.on_command("/work ABC-53 ship it --no-test")
+        assert not st.testing_off("ABC-53") and st.details("ABC-53").get("extra_context") == "ship it --no-test"
+
+        # 4) Test only from review / pr_open / waiting
+        st.create_task("M-2", "adhoc", "x", status="review")
+        st.update("M-2", skip_testing=1, started_at="2026-12-14 10:00:00")
+        for bad in ("error", "interrupted", "job_wait", "deploy_wait", "triaged"):
+            st.set_status("M-2", bad)
+            assert "test it once development is done" in await b.start_test("M-2"), bad
+            assert not any(t.task_id == "M-2" for t in b.turns) and st.testing_off("M-2")
+
+        # 6) no change while queued or running (chat tool and web endpoint alike)
+        st.set_status("M-2", "review")
+        b.enqueue_turn("M-2", "work", "go on", botmod.PRIO_NORMAL)
+        assert (await tools["set_testing"][2]({"id": "M-2", "on": True})).startswith("error") and st.testing_off("M-2")
+        from friday.web import portal
+        assert not (await portal.Portal(b, port=0).act({"action": "testing_on", "task": "M-2"}))["ok"] and st.testing_off("M-2")
+        b.turns.clear()
+        st.set_status("M-2", "review")
+
+        # 5) turning it off frees the task's slot and its deploy wait
+        tgt = botmod.targets.normalize_target(botmod.targets.example_targets()[0])[0]
+        st.create_task("M-3", "adhoc", "y", status="review")
+        assert b.claim_deploy(tgt, "M-3").startswith("ok") and st.lock_holder(tgt) == "M-3"
+        assert await b.set_testing("M-3", False) == ""
+        assert st.lock_holder(tgt) != "M-3" and st.testing_off("M-3")   # freed (a restore may take it)
+        st.create_task("M-4", "adhoc", "z", status="deploy_wait")
+        st.kv_set("waiting_target:M-4", tgt)
+        assert await b.set_testing("M-4", False) == ""
+        assert st.kv_get("waiting_target:M-4") is None and st.get("M-4")["status"] == "review"
+
+        # 3) dev deploy / dev test commands are denied while testing is off (bypass mode would run them), allowed again once on
+        sess = b.make_session("M-3")
+        sess.kind = "work"
+        hook = lambda cmd: sess.gate_hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": DS}, "id", None)  # noqa: E731
+        for cmd in (f"{DS}/deploy.sh dev1 alice feature/x build", "curl -s https://api-alice.dev.example.com/api/v2/x", "npx next dev -p 3000"):
+            r = await hook(cmd)
+            assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and "Testing is off" in r["hookSpecificOutput"]["permissionDecisionReason"], cmd
+        assert await hook("npm run build") == {} and await hook("npm test") == {}                  # local checks are untouched
+        await b.set_testing("M-3", True)
+        assert (await hook(f"{DS}/deploy.sh dev1 alice feature/x build"))["hookSpecificOutput"]["permissionDecision"] == "allow"
+        # side jobs get the reminder (and the same session-bound gate / claim_deploy)
+        prompts_seen = []
+
+        async def fake_connect(sess, **kw):
+            return None
+        async def fake_run(sess, prompt):
+            prompts_seen.append(prompt)
+            return botmod.Outcome(result("s"), "checked", True)
+        async def noop(*a, **k):
+            return None
+        st.update("M-2", session_id="sess-m2")
+        b.sides["M-2"] = 1
+        with patched((b, "_connect", fake_connect), (b, "run_prompt", fake_run), (b, "close_session", noop)):
+            await b.run_side("M-2", ["check the logs"])
+        assert prompts_seen and "Testing is OFF for this task" in prompts_seen[-1]
+
+        # the PR-fix prompt of a skipped-testing task does not say redeploy
+        st.update("M-2", pr_url="https://github.com/o/r/pull/9")
+        fx = P.fix_prompt(st.get("M-2"), "CI red")
+        assert "redeploy" not in fx and "do not deploy to dev" in fx
+        assert "redeploy to dev" in P.fix_prompt(st.get("M-3"), "CI red")
+
+        # 2) Orchid-run tasks: no skip testing, no 🧪 Test (button, action, chat tool), no "not tested" note
+        async def no_gate(tid, context=""):
+            return False
+        bound = {"O-1"}
+        b.orchid = types.SimpleNamespace(plans=types.SimpleNamespace(child_of=lambda t: None, started_from=lambda t: []), gate=no_gate, held_reason=lambda t: None,
+                                         repo_for=lambda task: object() if task is not None and task["id"] in bound else None)
+        st.create_task("O-1", "jira", "orchid one", status="triaged")
+        out = await tools["start_task"][2]({"id": "O-1", "skip_testing": True})
+        assert not st.testing_off("O-1") and "Orchid" in out, out
+        assert "doesn't apply" in await b.set_testing("O-1", False)
+        st.update("O-1", skip_testing=1, started_at="2026-12-14 10:00:00")                  # e.g. it was routed there after the fact
+        st.set_status("O-1", "review")
+        b.turns.clear()
+        assert "Orchid" in await b.start_test("O-1") and not b.turns
+        assert "🧪 Test" not in [l for r in (b.task_buttons("O-1", "review") or []) for l, _ in r]
+        assert "🧪 Test" not in [l for r in (b.task_buttons("O-1", "review", "test,ship") or []) for l, _ in r]
+        assert b.testing_footer("O-1", "review", None) == ""
+        det = webui.task_detail(b, st.get("O-1"))
+        assert "test" not in det["actions"] and det["orchid"] is True
+        assert (await tools["test_task"][2]({"id": "O-1"})).startswith("error")
+        b.orchid = None
+        assert b.orchid_bound("O-1") is False and "test" in webui.task_detail(b, st.get("O-1"))["actions"]
 
 
 @test

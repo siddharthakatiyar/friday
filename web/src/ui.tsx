@@ -21,7 +21,9 @@ export function Pill({ children, tone = "" }: { children: ReactNode; tone?: stri
 export const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /** What a confirm step asks: a question, what will happen, and the button that does it. A danger step focuses Cancel. */
-export interface ConfirmSpec { title: string; body?: string; ok?: string; danger?: boolean }
+/** `option`: one checkbox in the dialog (e.g. "Skip testing"); `onChange` hears every change, so the caller reads it once the step says yes. */
+export interface ConfirmOption { label: string; hint?: string; initial?: boolean; onChange: (checked: boolean) => void }
+export interface ConfirmSpec { title: string; body?: string; ok?: string; danger?: boolean; option?: ConfirmOption }
 export type Confirm = (spec: ConfirmSpec) => Promise<boolean>;
 export const ConfirmCtx = createContext<Confirm>(async () => false);
 export const useConfirm = (): Confirm => useContext(ConfirmCtx);
@@ -46,9 +48,9 @@ export function ConfirmDialog({ spec, onDone }: { spec: ConfirmSpec; onDone: (ok
       if (e.key === "Escape") { e.preventDefault(); onDone(false); return; }
       if ((e.key === "Enter" || e.key === " ") && (e.repeat || !armed())) { e.preventDefault(); return; }
       if (e.key === "Tab") {
-        const buttons = [...(boxRef.current?.querySelectorAll<HTMLButtonElement>("button") ?? [])];
+        const buttons = [...(boxRef.current?.querySelectorAll<HTMLElement>("button, input") ?? [])];
         if (!buttons.length) return;
-        const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        const i = buttons.indexOf(document.activeElement as HTMLElement);
         e.preventDefault();
         buttons[(i + (e.shiftKey ? -1 : 1) + buttons.length) % buttons.length].focus();
       }
@@ -61,6 +63,12 @@ export function ConfirmDialog({ spec, onDone }: { spec: ConfirmSpec; onDone: (ok
       <div className="cdialog" ref={boxRef} role="alertdialog" aria-modal="true" aria-labelledby="confirm-t" aria-describedby={spec.body ? "confirm-b" : undefined}>
         <h2 id="confirm-t">{spec.title}</h2>
         {spec.body && <p id="confirm-b">{spec.body}</p>}
+        {spec.option && (
+          <label className="copt">
+            <input type="checkbox" defaultChecked={!!spec.option.initial} onChange={(e) => spec.option!.onChange(e.currentTarget.checked)} />
+            <span><b>{spec.option.label}</b>{spec.option.hint && <small>{spec.option.hint}</small>}</span>
+          </label>
+        )}
         <div className="cacts">
           <button type="button" ref={cancelRef} className="btn" onClick={() => onDone(false)}>Cancel</button>
           <button type="button" ref={okRef} className={`btn ${spec.danger ? "danger solid" : "pri"}`}

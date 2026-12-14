@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { GROUPS, groupOf, groupTasks, matches, statusLabel } from "./tasks";
+import { canToggleTesting, GROUPS, groupOf, groupTasks, matches, statusLabel } from "./tasks";
 import type { Task } from "./types";
 
 const t = (o: Partial<Task>): Task => ({
@@ -56,5 +56,17 @@ describe("task grouping", () => {
     expect(statusLabel(t({ status: "pr_open", handed_off: true }))).toBe("handed off");
     expect(statusLabel(t({ status: "odd" }))).toBe("odd");
     expect(GROUPS.find((g) => g.id === "settled")?.label).toBe("Done");
+  });
+});
+
+describe("the Skip testing toggle", () => {
+  it("shows only while nothing is queued or running, never settled or Orchid-run", () => {
+    expect(canToggleTesting("triaged", false)).toBe(true);
+    expect(canToggleTesting("review", false)).toBe(true);
+    expect(canToggleTesting("queued", false)).toBe(false);
+    expect(canToggleTesting("working", false)).toBe(false);
+    expect(canToggleTesting("review", true)).toBe(false);
+    expect(canToggleTesting("done", false)).toBe(false);
+    expect(canToggleTesting("review", false, true)).toBe(false);
   });
 });

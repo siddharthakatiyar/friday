@@ -11,7 +11,7 @@
   POST /api/web/send {text, reply_to?} | /reply {task, text} | /click {message_id, data} | /act {task, action}
                                 (action done | discontinue closes the task, stopping a local session, leaving an Orchid run alone; no Jira write)
   GET  /api/web/backlog?refresh=1   the sidebar's Backlog: open Jira tickets assigned to the owner with no active task here (backlog.py)
-  POST /api/web/backlog-start {key, confirm: true}   start one of them through the triage's path (Bot.start_backlog_ticket)
+  POST /api/web/backlog-start {key, confirm: true, skip_testing?}   start one of them through the triage's path (Bot.start_backlog_ticket)
   POST /api/web/link-ticket {task, key} | {task, unlink: true}   link a Jira ticket to a task, or remove the link (Bot.link_ticket / unlink_ticket)
   GET  /api/web/ticket?key=ABC-1   one Jira ticket (read-only): fields, description, comments, its Jira url, and the local task's PR/branch links
   POST /api/web/draft-ticket {task?, message_id?, hint?}   a draft of ALL ticket fields from a task or the recent chat (model when available, else the context); sends nothing
@@ -71,7 +71,7 @@ from friday import audit
 from friday import claudetrace as trace
 from friday import config, harden
 from friday import contextos
-from friday import jira, learn
+from friday import jira, learn, prompts
 from friday import voice
 from friday.config import short
 from friday.db import CLOSED, LINK_RELEASED, ticket_key_of
@@ -185,7 +185,7 @@ def light_task(bot: Any, row: Any, needs: set[str], stuck: set[str] | None = Non
             "context": learn.context_of(row), "ticket": ticket_key_of(row), "running": sess is not None, "conflict": tid in (stuck or ()), "needs": tid in needs or (row["status"] == "triaged" and bool(d.get("question")) and not d.get("ready")),
             "ready": bool(d.get("ready")) if row["status"] == "triaged" else None,
             "percent": prog.get("percent") if isinstance(prog.get("percent"), int) else None, "repo": row["repo"] or "", "branch": row["branch"] or "",
-            "updated": row["updated_at"] or "", "prs": len(st.pr_urls(tid)), "rev": rev,
+            "updated": row["updated_at"] or "", "prs": len(st.pr_urls(tid)), "rev": rev, "testing": not row["skip_testing"],
             "handed_off": ((st.kv_json(f"handoff:{tid}", None) or {}).get("steps", {}).get("slack", {}).get("status") in ("done", "already done"))}
 
 
@@ -245,10 +245,12 @@ def plan_links(bot: Any, tid: str) -> dict:
     return out
 
 
-def actions_for(row: Any, running: bool, has_pr: bool, handed_off: bool = False) -> list[str]:
+def actions_for(row: Any, running: bool, has_pr: bool, handed_off: bool = False, orchid: bool = False) -> list[str]:
     if row["status"] in CLOSED:
         return ["reopen"]
     out = ["stop", "done", "discontinue"] if running else ["start", "done", "skip", "discontinue"]
+    if prompts.testing_off(row) and not orchid and not running and row["status"] in ("review", "pr_open", "waiting") and (row["session_id"] or row["started_at"]):
+        out.insert(0, "test")                               # built with testing off: the 🧪 Test button (bot.start_test)
     if has_pr and not running:
         out.append("handoff")
     # "Back to in progress" is for a task that is actually out for review: a PR open (pr_open) or handed off. A work turn
@@ -280,8 +282,9 @@ def task_detail(bot: Any, row: Any) -> dict:
             "context": learn.context_of(row), "ticket": ticket_key_of(row), "repo": row["repo"] or "", "branch": row["branch"] or "", "pr": pr_header(row, urls), "prs": urls,
             "percent": view["percent"], "note": view["note"], "why_waiting": view["why_waiting"], "spent": view["spent"], "cost": view["cost"],
             "summary": trace.redact(view["summary"]), "steps": view["steps"], "handed_off": view["handed_off"],
-            "actions": actions_for(row, view["running"], bool(urls), view["handed_off"]), "events": clean_events(ev), "messages": msgs,
-            "session": bool(row["session_id"]), "tokens": task_tokens(bot, tid), **plan_links(bot, tid)}
+            "actions": actions_for(row, view["running"], bool(urls), view["handed_off"], bot.orchid_bound(tid)), "events": clean_events(ev), "messages": msgs,
+            "session": bool(row["session_id"]), "tokens": task_tokens(bot, tid), "testing": not row["skip_testing"],
+            "orchid": bot.orchid_bound(tid), **plan_links(bot, tid)}
 
 
 def task_tokens(bot: Any, tid: str) -> dict:
@@ -614,7 +617,7 @@ class WebUI:
             key = str(data.get("key") or "").strip().upper()
             if not jira.valid_key(key):
                 return self._json(400, {"error": "bad ticket key (expected like ABC-101)"})
-            why = await bot.start_backlog_ticket(key, ticketdraft.norm_line(data.get("summary"), 255))
+            why = await bot.start_backlog_ticket(key, ticketdraft.norm_line(data.get("summary"), 255), skip_testing=data.get("skip_testing") is True)
             return self._json(200 if not why else 409, {"ok": not why, "message": why or f"{key} started", "task": key})
         if path == "/api/web/link-ticket":
             return await self._link_ticket(data)

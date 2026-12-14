@@ -693,3 +693,12 @@ body { font-size: 13px; }
 .pscope code { font: 9.5px var(--mono); color: var(--text-2); background: var(--code-bg); border-radius: 4px; padding: 1px 6px; }
 .tplans { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 10px 0 0; }
 .cdialog .cfield textarea.in { resize: vertical; min-height: 84px; font: 400 12.5px/1.5 var(--sans); letter-spacing: 0; }
+
+/* "Skip testing" (a task's testing choice): the confirm-step checkbox, the toolbar toggle and the header badge */
+.cdialog .copt { display: flex; gap: 9px; align-items: flex-start; margin-top: 14px; font-size: 12px; color: var(--text-2); cursor: pointer; }
+.cdialog .copt input { margin: 2px 0 0; }
+.cdialog .copt b { display: block; font-weight: 600; color: var(--text); }
+.cdialog .copt small { display: block; margin-top: 2px; line-height: 1.45; color: var(--text-3); }
+.tact .tskip { gap: 6px; cursor: pointer; }
+.tact .tskip input { margin: 0; }
+.tkey .st.notest { margin-left: 6px; }
