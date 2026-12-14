@@ -52,7 +52,9 @@ export const api = {
   upload: (file: Blob, name: string, caption = "", reply_to?: number) =>
     call<{ ok: boolean; id: number }>("POST", `/api/web/upload?name=${encodeURIComponent(name)}&mime=${encodeURIComponent(file.type || "application/octet-stream")}&caption=${encodeURIComponent(caption)}${reply_to ? `&reply_to=${reply_to}` : ""}`, file),
   backlog: (refresh = false) => call<BacklogState>("GET", `/api/web/backlog${refresh ? "?refresh=1" : ""}`),
-  backlogStart: (key: string, summary = "") => call<{ ok: boolean; message: string; task: string }>("POST", "/api/web/backlog-start", { key, summary, confirm: true }),
+  /** skipTesting: start it with testing off (implement only; 🧪 Test later deploys to dev and smoke-tests it). */
+  backlogStart: (key: string, summary = "", skipTesting = false) =>
+    call<{ ok: boolean; message: string; task: string }>("POST", "/api/web/backlog-start", { key, summary, confirm: true, ...(skipTesting ? { skip_testing: true } : {}) }),
   linkTicket: (task: string, key: string) => call<{ ok: boolean; message: string; task: string; ticket: string }>("POST", "/api/web/link-ticket", { task, key }),
   unlinkTicket: (task: string) => call<{ ok: boolean; message: string; task: string; ticket: string }>("POST", "/api/web/link-ticket", { task, unlink: true }),
   lessons: (refresh = false) => call<LessonsState>("GET", `/api/web/lessons${refresh ? "?refresh=1" : ""}`),

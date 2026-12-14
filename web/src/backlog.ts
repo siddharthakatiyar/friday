@@ -61,8 +61,16 @@ export function backlogNote(data: BacklogState | null, failed: string, rows: num
   return empty;
 }
 
-export const startConfirm = (t: Pick<BacklogTicket, "key" | "summary">): ConfirmSpec => ({
+/** The "Skip testing" box of a start step: implement only; the task's 🧪 Test button deploys to dev and smoke-tests it later. */
+export const skipTestingOption = (onChange: (checked: boolean) => void) => ({
+  label: "Skip testing",
+  hint: "Implement only: no dev deploy or smoke test. Tap 🧪 Test when development is done.",
+  onChange,
+});
+
+export const startConfirm = (t: Pick<BacklogTicket, "key" | "summary">, onSkipTesting?: (checked: boolean) => void): ConfirmSpec => ({
   title: `Start ${t.key}${t.summary ? ` (${t.summary})` : ""}?`,
   body: "I’ll queue it like a triaged ticket. If it routes to Orchid you’ll get the confirmation card first; nothing is sent there before you tap Start on it.",
   ok: "Start",
+  ...(onSkipTesting ? { option: skipTestingOption(onSkipTesting) } : {}),
 });

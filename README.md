@@ -32,6 +32,12 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
   sends you a notice (say stop to hold it).
 - **Build, deploy to dev, verify.** Backend: calls the changed endpoints on the dev host. Frontend: starts `next dev` on the
   frontend's fixed port and sends you a screenshot. What counts as "dev" comes from your [dev policy file](#dev-policy-file).
+- **Skip testing, test later.** Start a task with testing off ("start ABC-2 without testing", `/task --no-test <desc>`,
+  `/work KEY --no-test`, or the **Skip testing** box in the web UI's Backlog Start step and task view) and it implements only: it still
+  builds, lints/typechecks and runs the repo's unit tests locally, commits and pushes, but never deploys to dev or runs smoke/e2e tests
+  (`claim_deploy` and the Stop hook's deploy guard refuse while testing is off). Its reports say **Not tested** and offer 🧪 Test once
+  development is done: that turns testing on and queues a turn that deploys the branch to dev and smoke-tests it, then reports as usual.
+  🚀 Ship stays allowed on an untested task; the confirmation and the PR body say it was not tested. The web UI shows a *testing off* badge.
 - **Ship.** 🚀 Ship (or "ship" / "raise PRs" to the teammate) pushes and opens DRAFT PRs, one per changed repo. A PR watcher then
   reports CI failures, review comments, green checks, conflicts and merges, with 🔧 Fix / 🙈 Ignore.
 - **Hand-off.** On your tap: the PR links go on the Jira ticket as one comment and draft PRs are marked ready. Optional: a
@@ -266,9 +272,9 @@ deploy guard refuse every deploy; it is never read as a looser policy. Without `
 
 ## Commands
 
-You do not need them: just talk to the bot. `/task <desc>` new ad-hoc task · `/tasks` · `/focus ID` · `/resume ID [extra]` ·
+You do not need them: just talk to the bot. `/task [--no-test] <desc>` new ad-hoc task (`--no-test`: testing off, see Skip testing above) · `/tasks` · `/focus ID` · `/resume ID [extra]` ·
 `/done ID` · `/log ID` · `/trace ID [n]` (the last steps, plus a link to the task in the web UI) · `/progress [ID]` · `/live on|off` · `/attach ID <session-uuid>` (bind an existing
-Claude Code session) · `/status` · `/digest` · `/overnight` · `/triage` · `/work KEY [context]` · `/skip KEY` · `/queue` ·
+Claude Code session) · `/status` · `/digest` · `/overnight` · `/triage` · `/work KEY [--no-test] [context]` · `/skip KEY` · `/queue` ·
 `/release TARGET` (free a deploy slot) · `/stop [ID]` · `/pause`, `/resume` · `/notes`, `/learn ID` · `/mentions` · `/new` (start
 the teammate chat over) · `/quit`.
 

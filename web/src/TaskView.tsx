@@ -32,6 +32,7 @@ const ACTION: Record<string, { label: string; tone?: string; confirm?: ConfirmSp
   discontinue: { label: "Discontinue", confirm: { title: "Discontinue this task?", body: `It closes without being finished (shown as discontinued, not done). ${CLOSE_NOTE}`, ok: "Discontinue", danger: true }, icon: "close" },
   skip: { label: "Skip", confirm: { title: "Skip this task?", ok: "Skip" } }, reopen: { label: "Reopen", icon: "refresh" }, handoff: { label: "Hand off for review", tone: "pri" },
   unreview: { label: "Back to in progress", icon: "back" },
+  test: { label: "🧪 Test", tone: "pri", confirm: { title: "Test this task now?", body: "Testing turns on for it, and I deploy the branch to dev and smoke-test it, then report as usual.", ok: "Test" } },
 };
 
 /** One row of the timeline: a node on the rule, and what happened. */
@@ -199,6 +200,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   const hear = useTaskVoice(id, heard);
 
   const running = d?.running ?? task.running;
+  const testingOff = (d?.testing ?? task.testing) === false;
   const tone = paused && running ? "paused" : running ? "work" : task.needs ? "need" : task.status === "queued" || task.status === "triaged" ? "queued" : task.status === "discontinued" ? "off" : task.status === "done" || task.status === "skipped" ? "done" : "work";
   const title = d?.title || task.title || "(untitled)";
   const named = { id, ticket: d?.ticket ?? task.ticket };
@@ -216,7 +218,8 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
         <div className="trow1">
           <div className="thead-l">
             <div className="tkey"><b>{label.key}</b>{label.sub && <span className="tsub" title={`linked to task ${label.sub}`}>{label.sub}</span>}
-              {linked && <button type="button" className="tlink" onClick={() => void unlinkTicket(linked)} title={`Remove the link to ${linked}`}>unlink</button>}<span className={`st ${tone}`}><i />{paused && running ? "Paused" : running ? "Working" : statusLabel(task)}</span></div>
+              {linked && <button type="button" className="tlink" onClick={() => void unlinkTicket(linked)} title={`Remove the link to ${linked}`}>unlink</button>}<span className={`st ${tone}`}><i />{paused && running ? "Paused" : running ? "Working" : statusLabel(task)}</span>
+              {testingOff && <span className="st off notest" title="Testing is off: it implements only (no dev deploy or smoke test) until you tap Test">testing off</span>}</div>
             <h1>{title}</h1>
             <p className="tvoice"><Linkify text={taskVoice(task, d, paused)} /></p>
           </div>
@@ -226,6 +229,12 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
             {url && <a className="btn sm" href={url} target="_blank" rel="noopener noreferrer" title="Open in Jira" aria-label="Open in Jira"><Icon name="ext" size={14} /><span className="l">Jira</span></a>}
             <button type="button" className="btn sm" onClick={() => draft({ task: id })} title="Draft a new ticket from this task"><Icon name="plus" size={14} /><span className="l">New ticket</span></button>
             {planInfo?.enabled && !d?.plan && !isSettled(task.status) && <button type="button" className="btn sm" onClick={() => void planIt()} title="Ask Orchid to break this into small tasks; nothing runs until you approve"><Icon name="branch" size={14} /><span className="l">Plan with Orchid</span></button>}
+            {!running && !isSettled(task.status) && (
+              <label className="btn sm tskip" title="Implement only: no dev deploy or smoke test until you tap Test">
+                <input type="checkbox" checked={testingOff} onChange={(e) => void act(e.currentTarget.checked ? "testing_off" : "testing_on")} />
+                <span className="l">Skip testing</span>
+              </label>
+            )}
             {(d?.actions ?? []).map((a) => <button type="button" key={a} className={`btn sm ${ACTION[a]?.tone ?? ""}`} onClick={() => void act(a)}>{ACTION[a]?.icon && <Icon name={ACTION[a].icon!} size={13} />}<span className="l">{ACTION[a]?.label ?? a}</span></button>)}
             <button type="button" className="btn sm icon-only" onClick={() => void act(paused ? "unpause" : "pause")} title={paused ? "Resume everything" : "Pause everything (nothing new starts)"} aria-label={paused ? "Resume the whole bot" : "Pause the whole bot"}><Icon name={paused ? "play" : "pause"} size={13} /></button>
           </div>

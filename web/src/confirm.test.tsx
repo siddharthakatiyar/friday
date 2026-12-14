@@ -37,6 +37,19 @@ describe("in-app confirm", () => {
     await expect(p).resolves.toBe(false);
   });
 
+  it("shows an option checkbox and reports its value", async () => {
+    render(<ConfirmHost><Grab /></ConfirmHost>);
+    const seen: boolean[] = [];
+    const p = open({ title: "Start ABC-9?", ok: "Start", option: { label: "Skip testing", hint: "Implement only.", onChange: (v) => seen.push(v) } });
+    const box = screen.getByRole("checkbox", { name: /Skip testing/ }) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    fireEvent.click(box);
+    expect(seen).toEqual([true]);
+    later();
+    fireEvent.click(screen.getByRole("button", { name: "Start" }), { detail: 1 });
+    await expect(p).resolves.toBe(true);
+  });
+
   it("ignores the tail of the click that opened it, and double-clicks", async () => {
     render(<ConfirmHost><Grab /></ConfirmHost>);
     const p = open({ title: "Start ABC-1?", ok: "Start" });

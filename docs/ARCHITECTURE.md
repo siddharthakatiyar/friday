@@ -261,7 +261,7 @@ One Markdown file per day of the main chat (`[chat] archive_dir`, default `~/.fr
 
 ### 2.28 `friday/safety/deploy_guard.py` (34 lines) and `scripts/deploy_guard.sh`
 
-Entry point for the project Stop hook (`stop-build-deploy.sh`, **outside this repo, unverified**) via env `WORKBOT_DEPLOY_GUARD` (set for every agent session to `<repo>/scripts/deploy_guard.sh`; a root `deploy_guard.sh` shim also forwards to it). `python -m friday.safety.deploy_guard <env> <component>`: reads `WORKBOT_TASK` and `WORKBOT_DB`, maps to the canonical target, and `claim_lock`s it for that task; exit 0 = hook may deploy, exit 1 = held by another task; fails closed on errors; exit 0 for a non-configured target. `scripts/deploy_guard.sh` execs `.venv/bin/python -m friday.safety.deploy_guard`.
+Entry point for the project Stop hook (`stop-build-deploy.sh`, **outside this repo, unverified**) via env `WORKBOT_DEPLOY_GUARD` (set for every agent session to `<repo>/scripts/deploy_guard.sh`; a root `deploy_guard.sh` shim also forwards to it). `python -m friday.safety.deploy_guard <env> <component>`: reads `WORKBOT_TASK` and `WORKBOT_DB`, maps to the canonical target, and `claim_lock`s it for that task; exit 0 = hook may deploy, exit 1 = held by another task or testing is off for the task (`skip_testing`, nothing claimed); fails closed on errors; exit 0 for a non-configured target. `scripts/deploy_guard.sh` execs `.venv/bin/python -m friday.safety.deploy_guard`.
 
 ### 2.29 `friday/selftest.py` (462 lines)
 
@@ -777,13 +777,15 @@ Built by `build_tools`; every tool only calls an existing `Bot` method, with bot
 |---|---|---|
 | `list_tasks` | `include_closed` | Open tasks (id, status, title, repo@branch, PR and CI state, last summary line); `include_closed` shows recent finished ones (25 max). |
 | `task_detail` | `id` | Full view: cost, worktree, running state, last transcript steps, queue/lock/question/card info, approved repos, description, last summary, last 12 events. |
-| `start_task` | `id`, `notes` | `Bot.enqueue(key, notes)`; accepts an existing task or a Jira-key-shaped id. Refuses if already queued/working/shipping. |
-| `create_task` | `description` (required), `repo_hint` | `new_adhoc_task`: creates `T-n` and queues a work turn. |
+| `start_task` | `id`, `notes`, `skip_testing` | `Bot.enqueue(key, notes, skip_testing=...)`; accepts an existing task or a Jira-key-shaped id. Refuses if already queued/working/shipping. `skip_testing` (bool) sets the task's testing choice; omitted keeps it. |
+| `create_task` | `description` (required), `repo_hint`, `skip_testing` | `new_adhoc_task`: creates `T-n` (testing off when `skip_testing`) and queues a work turn. |
 | `message_task` | `id`, `text` (required), `parallel`, `force` | Sends an instruction to a task: untouched triaged task -> `enqueue` with the note; otherwise `queue_chat` (steer / queue / parallel side job). Refuses a text that quotes a question another running task already received (`duplicate_elsewhere`) unless `force`. |
 | `answer_question` | `question_id`, `answer` (both required) | `resolve_ask`. |
 | `decide_card` | `card_id`, `allow` (both required) | `resolve_card` (approval or legacy plan card). |
 | `ship` | `id`, `note` | `start_ship`. |
 | `handoff_task` | `id` | `start_handoff` (Jira comment, PRs ready, Slack if enabled). |
+| `test_task` | `id` | `start_test`: the 🧪 Test button. Turns testing on and queues a `work` turn with `test_prompt` (deploy the branch to dev, smoke-test, no PR). Only from review / pr_open / waiting on a task that has started. |
+| `set_testing` | `id`, `on` (both required) | `Bot.set_testing`: the task's testing choice (column `skip_testing`), nothing queued. |
 | `mark_tested` | `id` | `release_task(tid, "tested")` (may start a restore-to-main). |
 | `mark_done` | `id` | `done_task`. |
 | `skip` | `id` | `skip_task`. |

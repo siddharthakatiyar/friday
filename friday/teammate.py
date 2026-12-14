@@ -64,7 +64,7 @@ SNAPSHOT_MAX = 7000
 RULE_WAIT = 30                       # seconds remember_rule waits for ContextOS before answering (it keeps going in the background)
 TEAM_TOOLS = (
     "list_tasks", "task_detail", "start_task", "create_task", "message_task", "answer_question", "decide_card",
-    "ship", "mark_tested", "mark_done", "skip", "stop", "pause", "resume", "set_overnight", "triage_now", "digest",
+    "ship", "test_task", "set_testing", "mark_tested", "mark_done", "skip", "stop", "pause", "resume", "set_overnight", "triage_now", "digest",
     "attach", "release_lock", "focus", "resume_task", "fix_pr", "send_anyway", "handoff_task", "remember_rule", "pending_rules",
     "plan_objective", "plan_status", "plan_decide",
 )
@@ -425,17 +425,19 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
             return f"{key} is already {row['status']}."
         if row and (c := plan_child(st, key)):
             return node_notice(key, c)
-        why = await bot.enqueue(key, (a.get("notes") or "").strip())
+        skip = a.get("skip_testing")
+        why = await bot.enqueue(key, (a.get("notes") or "").strip(), skip_testing=bool(skip) if isinstance(skip, bool) else None)
         if why:
             return f"not started: {why}"
-        return f"queued {key}." + wait_note(key)
+        return f"queued {key}." + (" Testing is off: it implements only (no dev deploy or smoke test) until he taps 🧪 Test."
+                                   if st.testing_off(key) else "") + wait_note(key)
 
     async def create_task(a: dict) -> str:
         desc = (a.get("description") or "").strip()
         if not desc:
             return "error: give me a description of the work"
-        tid = await bot.new_adhoc_task(desc, (a.get("repo_hint") or "").strip())
-        return f"created and queued {tid}." + wait_note(tid)
+        tid = await bot.new_adhoc_task(desc, (a.get("repo_hint") or "").strip(), skip_testing=a.get("skip_testing") is True)
+        return f"created and queued {tid}." + (" Testing is off: it implements only until he taps 🧪 Test." if st.testing_off(tid) else "") + wait_note(tid)
 
     def _norm(t: str) -> str:
         return " ".join(re.sub(r"^\(chat\)\s*", "", t or "", flags=re.I).lower().split())
@@ -517,6 +519,26 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         r = bot.start_handoff(tid)
         return ("hand-off started (Jira comment, PRs ready, Slack ping); the summary arrives as its own message." if r == "started"
                 else f"error: {r}")
+
+    async def test_task(a: dict) -> str:
+        tid = _tid(a)
+        _, err = need(tid)
+        if err:
+            return err
+        r = await bot.start_test(tid)
+        return "testing is on; queued a turn that deploys the branch to dev and smoke-tests it." if r == "queued" else f"error: {r}"
+
+    async def set_testing(a: dict) -> str:
+        tid = _tid(a)
+        _, err = need(tid)
+        if err:
+            return err
+        on = a.get("on") is not False
+        why = bot.set_testing(tid, on, via="chat")
+        if why:
+            return f"error: {why}"
+        return (f"testing is on for {tid} (from its next step; nothing is queued: use test_task to deploy and test now)." if on
+                else f"testing is off for {tid}: from its next step it implements only, no dev deploy or smoke test.")
 
     async def mark_tested(a: dict) -> str:
         tid = _tid(a)
@@ -665,11 +687,14 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "task_detail": ("Everything about one task: status, repo/branch, PR state, what it is doing now, locks, pending "
                         "question, description, last summary, recent events, and its last steps from its transcript (use these to say "
                         "what it is actually doing; notes alone undercount progress).", _obj(idp, ("id",)), task_detail),
-        "start_task": ("Start (queue) a Jira ticket or an existing task. notes = extra context from him (e.g. 'keep it small').",
-                       _obj({**idp, "notes": S}, ("id",)), start_task),
+        "start_task": ("Start (queue) a Jira ticket or an existing task. notes = extra context from him (e.g. 'keep it small'). "
+                       "skip_testing=true when he says without testing / no testing / don't test: the task implements only (no dev deploy, "
+                       "no smoke test) until he taps 🧪 Test; omit it otherwise.",
+                       _obj({**idp, "notes": S, "skip_testing": Bo}, ("id",)), start_task),
         "create_task": ("Create a new ad-hoc task for code work and queue it. description must be self-contained (what he "
-                        "wants in his words, what done looks like); repo_hint = the repo directory if known.",
-                        _obj({"description": S, "repo_hint": S}, ("description",)), create_task),
+                        "wants in his words, what done looks like); repo_hint = the repo directory if known. skip_testing=true when he "
+                        "says without testing (as for start_task).",
+                        _obj({"description": S, "repo_hint": S, "skip_testing": Bo}, ("description",)), create_task),
         "message_task": ("Send an instruction or answer to one task's agent (queued as its next step; resumes it if idle). "
                          "Same as him replying to that task's message. NOT for answering a pending question (use answer_question). "
                          "force=true skips the check that refuses a question another running task already got. parallel=true while the task is busy runs it NOW in a fork of the task's session, alongside the running "
@@ -687,6 +712,11 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "handoff_task": ("Hand the task's PRs over for review: comments the PR links on the Jira ticket, marks draft PRs ready, pings "
                          "the reviewer on Slack (each step skips what is already done). External writes: ONLY when he clearly "
                          "asked for a hand-off / to send it for review.", _obj(idp, ("id",)), handoff_task),
+        "test_task": ("He wants a task that was built with testing off tested now (the 🧪 Test button): turns testing on and queues a turn "
+                      "that deploys its branch to dev and smoke-tests it. Only once development is done (review / pr_open / waiting).",
+                      _obj(idp, ("id",)), test_task),
+        "set_testing": ("Turn testing on or off for a task without running anything (on=false: implement only, no dev deploy or smoke test, "
+                        "from its next step). To test now, use test_task instead.", _obj({**idp, "on": Bo}, ("id", "on")), set_testing),
         "mark_tested": ("He tested it on dev: release the task's deploy slot(s) so a waiting task can deploy.",
                         _obj(idp, ("id",)), mark_tested),
         "mark_done": ("Close a task as done (also releases its deploy slots).", _obj(idp, ("id",)), mark_done),

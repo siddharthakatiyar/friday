@@ -71,6 +71,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Skip testing per task, then 🧪 Test.** A task can start with testing off (tasks column `skip_testing`, default 0 = test as before): the web UI's
+  Backlog Start step and task view have a **Skip testing** box, the teammate's `start_task` / `create_task` take `skip_testing`, and `/task --no-test`
+  / `/work KEY --no-test` set it. Its first prompt (L2) says implement only (local builds, lint/typecheck and unit tests are fine; no dev deploy, no
+  smoke/e2e tests) and later turns get a one-line reminder; `claim_deploy` and the Stop hook's deploy guard refuse while it is off. Reports on it say
+  **Not tested**, and the default buttons offer 🧪 Test instead of 🧪 Tested; the agent can also choose `test` in its trailer's `actions=` (kept only
+  on a testing-off task in review / pr_open / waiting). 🧪 Test (chat button, web UI action, teammate `test_task`) turns testing on and queues a work
+  turn that deploys the branch to dev and smoke-tests it. Ship is still allowed on an untested task, with a "not tested" note in the confirmation and the
+  PR body. New teammate tool `set_testing` toggles it without running anything; the web UI task view shows a *testing off* badge.
 - Voice notes work. A note recorded in the web UI (the central chat or a task's reply box) is transcribed on this Mac by faster-whisper
   (`friday/voice.py`; optional extra `uv sync --extra voice`, then `python -m friday.voice --setup` downloads the model once) and handled
   exactly like the same words typed. The chat shows *Transcribing…* on the note, then the transcript. Runs in a worker process (off the event

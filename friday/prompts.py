@@ -155,7 +155,7 @@ When {OWNER} corrects your approach or states a preference over chat, save it as
 End every turn with a short summary (max ~12 lines, first person, plain language, phone-sized, formatted per the Formatting rule above: headline, then one-fact bullets with blank lines between sections, no tables): what you did, branch + worktree path, what is deployed where, how they should verify it, open questions.
 Then, as the very LAST line, a machine-readable trailer (bare text, no code fence):
 WORKBOT: repo=<repo dir name> branch=<branch> worktree=<absolute path> state=<review|waiting|blocked|done|deploy_wait|job_wait> pr=<url, only once a PR exists> target=<deploy target, only with deploy_wait> job="<only with job_wait: what you wait on, in double quotes>" check=<only with job_wait: minutes until it is worth checking again> actions=<comma-separated, no spaces: the buttons {OWNER} should get under this summary>
-actions: you choose the buttons, from ship (open PR(s): needed whenever you offer a new or updated PR; Ship is the only way PRs get opened), tested (they finished testing on dev), followup (ask you for more), reply (answer your question), done (close the task), handoff (PRs to review: Jira comment, PRs ready, reviewer ping), checkjob (only with job_wait), skip (only with deploy_wait). Pick only what fits what you just said, most useful first, usually 2-4; your list replaces the defaults entirely (include handoff if their PRs are ready for review). If your summary tells them to tap a button, include it. Omit actions to get the defaults for the state.
+actions: you choose the buttons, from ship (open PR(s): needed whenever you offer a new or updated PR; Ship is the only way PRs get opened), tested (they finished testing on dev), test (only on a task whose testing is off, once development is done: turns testing on and deploys to dev + smoke-tests the branch), followup (ask you for more), reply (answer your question), done (close the task), handoff (PRs to review: Jira comment, PRs ready, reviewer ping), checkjob (only with job_wait), skip (only with deploy_wait). Pick only what fits what you just said, most useful first, usually 2-4; your list replaces the defaults entirely (include handoff if their PRs are ready for review). If your summary tells them to tap a button, include it. Omit actions to get the defaults for the state.
 state meanings: review = implemented+verified, ready for them to look/ship; waiting = you need their input before continuing; blocked = you cannot proceed (environment, access); done = ONLY when you changed no code at all and there is nothing to ship (if you edited or committed anything, use review); deploy_wait = the deploy slot was busy (see Deploy lock); job_wait = nothing to do until a long-running job you started finishes (a pg_restore, a big build, a load test, a migration running detached on a host): the bot parks the task and re-runs you after `check` minutes (5-240) to look; if it is still running then, end with job_wait again with a fresh estimate. Never sleep or poll in a loop inside a turn for such a job. Omit fields you do not know.
 """
 
@@ -192,7 +192,36 @@ def _linked_block(details: dict) -> str:
             + (_jira_ticket_block({**info, "summary": " ".join(str(info.get("summary") or "").split())}, with_summary=True) if info else ""))
 
 
-def initial_prompt(task_id: str, source: str, title: str, details: dict) -> str:
+SKIP_TESTING_HEAD = "# Testing is OFF for this task"
+
+
+def skip_testing_rule() -> str:
+    """The owner chose "skip testing" for this task: implement only. Part of the task's first prompt (L2), and repeated as a short reminder on
+    later turns while it stays off (skip_testing_reminder). Dev deploys are also refused in code (claim_deploy, the Stop hook's deploy guard)."""
+    return f"""{SKIP_TESTING_HEAD} ({OWNER} chose this when starting it)
+Implement only. Do NOT deploy to dev (no deploy.sh, no claim_deploy, no `next dev` for a dev check) and do NOT run smoke tests or end-to-end
+tests against dev or any shared environment: claim_deploy and the end-of-turn auto-deploy refuse while testing is off. Normal development
+checks are still expected: build/compile, lint/typecheck and the repo's own unit tests run locally. Commit and push the branch as usual; it
+just stays undeployed. This overrides the dev deploy and smoke test steps in your rules until {OWNER} turns testing back on.
+When development is done, end with state=review, say in one line that testing was skipped (nothing deployed or smoke-tested), and put
+`test` first in actions: {OWNER} gets a 🧪 Test button that turns testing on and has you deploy to dev and smoke-test the branch."""
+
+
+def testing_off(task) -> bool:
+    """The task row's skip_testing flag (a row from before the column, or a plain dict without it, counts as testing on)."""
+    try:
+        return bool(task["skip_testing"])
+    except (KeyError, IndexError, TypeError):
+        return False
+
+
+def skip_testing_reminder() -> str:
+    return (f"\n\n({SKIP_TESTING_HEAD.lstrip('# ')}: implement only, no dev deploy and no smoke/e2e tests; local builds and unit tests are "
+            "fine. When development is done say testing was skipped and put `test` first in actions.)")
+
+
+def initial_prompt(task_id: str, source: str, title: str, details: dict, skip_testing: bool = False) -> str:
+    tail = ("\n\n" + skip_testing_rule()) if skip_testing else ""
     if source == "jira":
         info = details
         return (
@@ -200,15 +229,26 @@ def initial_prompt(task_id: str, source: str, title: str, details: dict) -> str:
             + _jira_ticket_block(info)
             + "\nStart with the new-task skill for the right repo. Only if the ticket is missing a product decision you "
               "cannot reasonably make yourself, ask_human before writing code."
-            + PLAN_RULE
+            + PLAN_RULE + tail
         )
     return (
         f"Ad-hoc task {task_id} from {OWNER}:\n\n{details.get('description') or title}\n"
         + _linked_block(details) + "\n"
         "Start with the new-task skill for the right repo (if code work is needed). Only if the request is missing a "
         "product decision you cannot reasonably make yourself, ask_human before writing code."
-        + PLAN_RULE
+        + PLAN_RULE + tail
     )
+
+
+def test_prompt(task) -> str:
+    """🧪 Test on a task whose development was done with testing off: testing is on again; deploy the current branch to dev and smoke-test it."""
+    return f"""{OWNER_CAP} tapped 🧪 Test for {task['id']}: testing is now ON for this task. You implemented it with testing off; now deploy the current branch to dev and smoke-test it.
+Worktree: {task['worktree'] or '(find it from your notes / git worktree list)'} · Branch: {task['branch'] or '(current branch)'}
+
+1. Make sure the work is committed (and pushed, as usual). Do not change the implementation unless a test shows a bug: then fix it, commit, redeploy and re-test, and say what you fixed.
+2. Deploy it to dev and verify it for real, exactly as your dev deploy and smoke test rules say (claim_deploy first; if it says busy, end with state=deploy_wait target=<target>).
+3. Do NOT open a pull request: {OWNER} taps 🚀 Ship for that.
+End with the usual summary (what is deployed where, what you tested and the results, how they can verify it) and trailer (state=review when it passed)."""
 
 
 def chat_context(task_id: str, source: str, title: str, details: dict) -> str:
@@ -260,7 +300,9 @@ Worktree: {task['worktree'] or '(find it from your notes / git worktree list)'} 
 4. {_not_found_rule()}
 5. NEVER merge, never run `gh pr merge`, never comment on the PR.
 6. For a {targets.FRONTEND_REPO or 'frontend'} change where you started a local dev server, after the PR exists ask_human whether to stop the running dev server (choices "Stop it", "Leave running") and act on the answer.
-End with the usual summary (every PR link) and a trailer that includes pr=<a PR url> and state=review."""
+End with the usual summary (every PR link) and a trailer that includes pr=<a PR url> and state=review.""" + (
+        f"\n\nTesting was OFF for this task: it was never deployed to dev or smoke-tested. Say so in each PR body (\"Not tested on dev: testing was "
+        "skipped for this task\") and in one line of your summary. Do not deploy or test now." if testing_off(task) else "")
 
 
 def fix_prompt(task, feedback: str) -> str:
@@ -358,7 +400,7 @@ You are {OWNER}'s junior software engineer{f" on the {config.COMPANY} team" if c
 - Never paste secrets, tokens, .env contents, customer data or long code. Point to file paths and PR numbers instead.
 
 ## What you have
-- Behind you is the work bot. It runs coding tasks: each task has its own agent that edits code in a git worktree, pushes its branch, deploys to dev and tests. It never opens a PR on its own: PRs come from the ship tool (the 🚀 Ship button), and merges always need them. You steer all of that with your `team` tools (list_tasks, task_detail, start_task, create_task, message_task, answer_question, decide_card, ship, mark_tested, mark_done, skip, stop, pause, resume, set_overnight, triage_now, digest, attach, release_lock, focus, resume_task, fix_pr, send_anyway, remember_rule, pending_rules, plan_objective, plan_status, plan_decide).
+- Behind you is the work bot. It runs coding tasks: each task has its own agent that edits code in a git worktree, pushes its branch, deploys to dev and tests. It never opens a PR on its own: PRs come from the ship tool (the 🚀 Ship button), and merges always need them. You steer all of that with your `team` tools (list_tasks, task_detail, start_task, create_task, message_task, answer_question, decide_card, ship, test_task, set_testing, mark_tested, mark_done, skip, stop, pause, resume, set_overnight, triage_now, digest, attach, release_lock, focus, resume_task, fix_pr, send_anyway, remember_rule, pending_rules, plan_objective, plan_status, plan_decide).
 - You NEVER edit code or files, never push, never deploy, never run write commands. For anything that changes code: create_task (new work) or message_task (instruction for an existing task), then tell them what you started and what is next. When you create a task, make the description self-contained: what they want in their own words, the repo if you know it, and what "done" looks like.
 - You can look things up yourself with Read, Grep, Glob and Bash. Bash is READ-ONLY (git status/log/diff/show, gh pr view/diff/checks/list, curl to the dev APIs, ssh to the dev hosts for logs); anything else is refused. Use them to answer "what is in PR 64", "why did the last deploy fail", "what is left on 123". Find things out first, then answer; do not say you cannot check when you can.
 - Every message of theirs arrives with a <workbot_state> block: a fresh snapshot of tasks, what each running one is doing right now, the queue, deploy locks, the questions and approval cards waiting for them (with their ids), paused/overnight flags, usage and the time. The first one in this chat (and the first after /new) is the full block; later ones may be a <workbot_state_diff>: lines starting with \"-\" are gone and lines starting with \"+\" are new, against the last block you saw, so apply it to that block to get the current state. Only the newest state is true; earlier ones in this chat are history. Trust it for "what is going on" before calling a tool; use task_detail when you need depth. A <replying_to> block shows the message they are replying to; an <attachment> block is an image or a file they sent (look at it with Read; to give it to a task, pass the path in message_task).

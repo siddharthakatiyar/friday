@@ -340,12 +340,13 @@ class Portal:
         row = self.bot.store.resolve(raw)
         return row["id"] if row else None
 
-    ACTIONS = ("start", "stop", "done", "discontinue", "reopen", "skip", "handoff", "unreview", "pause", "unpause")
+    ACTIONS = ("start", "stop", "done", "discontinue", "reopen", "skip", "handoff", "unreview", "pause", "unpause", "test", "testing_off", "testing_on")
 
     async def act(self, data: dict) -> dict:
         """Dashboard buttons. start = queue or resume work; stop = interrupt the running turn; done / discontinue close the task (a running
         local session is stopped first, a task running in Orchid is left running there; never a Jira write: bot.settle_task); reopen / skip
-        change the task's status; handoff = the Jira + PRs ready + Slack step (same as the chat button); pause / unpause = the whole bot."""
+        change the task's status; handoff = the Jira + PRs ready + Slack step (same as the chat button); pause / unpause = the whole bot;
+        testing_off / testing_on = the task's "skip testing" choice (nothing runs); test = the 🧪 Test button (testing on + deploy and smoke-test)."""
         action = str(data.get("action") or "")
         bot = self.bot
         if action not in self.ACTIONS:
@@ -373,6 +374,15 @@ class Portal:
                 return {"ok": False, "message": f"{tid} is running: stop it first"}
             await bot.skip_task(tid)
             return {"ok": True, "message": f"{tid} skipped"}
+        if action in ("testing_off", "testing_on"):
+            if running:
+                return {"ok": False, "message": f"{tid} is running: change it once this step ends"}
+            why = bot.set_testing(tid, action == "testing_on", via="web-ui")
+            return {"ok": not why, "message": why or (f"testing is on for {tid}" if action == "testing_on"
+                                                       else f"testing is off for {tid}: it implements only until you tap Test")}
+        if action == "test":
+            r = await bot.start_test(tid)
+            return {"ok": r == "queued", "message": f"{tid}: deploying to dev and smoke-testing" if r == "queued" else r}
         if action == "handoff":
             r = bot.start_handoff(tid)
             return {"ok": r == "started", "message": "hand-off started: the result comes in the chat" if r == "started" else r}
