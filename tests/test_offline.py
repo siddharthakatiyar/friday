@@ -3476,6 +3476,12 @@ async def test_live_progress_send_edit_unchanged_final():
         await b.on_command("/task live task")
         assert b.store.get("T-1")["session_id"] is None
 
+        async def settle(done, turns=2000):
+            for _ in range(turns):
+                if done():
+                    return
+                await asyncio.sleep(0)
+
         async def body(sess):
             pass
 
@@ -3486,17 +3492,16 @@ async def test_live_progress_send_edit_unchanged_final():
             assert b.store.db.execute("SELECT task_id FROM msg_map WHERE message_id=?", (mid,)).fetchone()[0] == "T-1"
             b.store.update("T-1", session_id="sid-1")
             ticks.put_nowait(1)
-            for _ in range(10):
-                await asyncio.sleep(0)
+            await settle(lambda: len(b.tg.edits) >= 1)
             assert len(b.tg.edits) == 1 and "14:00 Bash: ls" in b.tg.edits[0][1] and b.tg.edits[0][0] == mid
             ticks.put_nowait(1)                                  # nothing new: no second edit
+            await settle(ticks.empty)
             for _ in range(10):
                 await asyncio.sleep(0)
             assert len(b.tg.edits) == 1
             steps.append("14:01 Edit: foo.py")
             ticks.put_nowait(1)
-            for _ in range(10):
-                await asyncio.sleep(0)
+            await settle(lambda: len(b.tg.edits) >= 2)
             assert len(b.tg.edits) == 2 and "14:01 Edit: foo.py" in b.tg.edits[1][1]
         await live_run(b, ticks, body, between)
         assert len([m for m in b.tg.sent if "live steps" in m[1]]) == 1
