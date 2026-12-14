@@ -505,7 +505,7 @@ class Bot:
             if (name == "handoff" and not self.store.pr_urls(tid)) or (name == "checkjob" and status != "job_wait") \
                     or (name == "skip" and status != "deploy_wait") or (name == "ship" and status not in ("review", "pr_open", "waiting")) \
                     or (name == "test" and (status not in self.TESTABLE or not self.testable(tid))) \
-                    or (name == "tested" and self.store.testing_off(tid)):        # nothing was deployed to test
+                    or (name == "tested" and self.testable(tid)):        # nothing was deployed to test
                 continue
             label, act = self.AGENT_ACTIONS[name]
             if act in seen:
