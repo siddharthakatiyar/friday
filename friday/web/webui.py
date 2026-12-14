@@ -245,11 +245,11 @@ def plan_links(bot: Any, tid: str) -> dict:
     return out
 
 
-def actions_for(row: Any, running: bool, has_pr: bool, handed_off: bool = False) -> list[str]:
+def actions_for(row: Any, running: bool, has_pr: bool, handed_off: bool = False, orchid: bool = False) -> list[str]:
     if row["status"] in CLOSED:
         return ["reopen"]
     out = ["stop", "done", "discontinue"] if running else ["start", "done", "skip", "discontinue"]
-    if prompts.testing_off(row) and not running and row["status"] in ("review", "pr_open", "waiting") and (row["session_id"] or row["started_at"]):
+    if prompts.testing_off(row) and not orchid and not running and row["status"] in ("review", "pr_open", "waiting") and (row["session_id"] or row["started_at"]):
         out.insert(0, "test")                               # built with testing off: the 🧪 Test button (bot.start_test)
     if has_pr and not running:
         out.append("handoff")
@@ -282,8 +282,9 @@ def task_detail(bot: Any, row: Any) -> dict:
             "context": learn.context_of(row), "ticket": ticket_key_of(row), "repo": row["repo"] or "", "branch": row["branch"] or "", "pr": pr_header(row, urls), "prs": urls,
             "percent": view["percent"], "note": view["note"], "why_waiting": view["why_waiting"], "spent": view["spent"], "cost": view["cost"],
             "summary": trace.redact(view["summary"]), "steps": view["steps"], "handed_off": view["handed_off"],
-            "actions": actions_for(row, view["running"], bool(urls), view["handed_off"]), "events": clean_events(ev), "messages": msgs,
-            "session": bool(row["session_id"]), "tokens": task_tokens(bot, tid), "testing": not row["skip_testing"], **plan_links(bot, tid)}
+            "actions": actions_for(row, view["running"], bool(urls), view["handed_off"], bot.orchid_bound(tid)), "events": clean_events(ev), "messages": msgs,
+            "session": bool(row["session_id"]), "tokens": task_tokens(bot, tid), "testing": not row["skip_testing"],
+            "orchid": bot.orchid_bound(tid), **plan_links(bot, tid)}
 
 
 def task_tokens(bot: Any, tid: str) -> dict:

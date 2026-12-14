@@ -132,13 +132,14 @@ def clean_label(s: Any, n: int = 80) -> str:
     return t[:n] + "…" if len(t) > n else t
 
 
-_NO_TEST = re.compile(r"(?<!\S)--?(?:no-?test(?:ing)?|skip-?test(?:ing)?)(?!\S)", re.I)
+_NO_TEST = re.compile(r"\A\s*--?(?:no-?test(?:ing)?|skip-?test(?:ing)?)(?:\s+|\Z)", re.I)
 
 
 def split_no_test(arg: str) -> tuple[str, bool]:
-    """'/task --no-test fix the CSV export' -> ('fix the CSV export', True): the owner starts a task with testing off."""
-    out, n = _NO_TEST.subn(" ", arg or "")
-    return re.sub(r"[ \t]{2,}", " ", out).strip() if n else (arg or "").strip(), bool(n)
+    """'/task --no-test fix the CSV export' -> ('fix the CSV export', True): the owner starts a task with testing off. Only a LEADING option
+    counts; the same words later in the text are left alone."""
+    out, n = _NO_TEST.subn("", arg or "", count=1)
+    return out.strip(), bool(n)
 
 
 def safe_ext(name: Any) -> str:
@@ -503,7 +504,7 @@ class Bot:
                 continue
             if (name == "handoff" and not self.store.pr_urls(tid)) or (name == "checkjob" and status != "job_wait") \
                     or (name == "skip" and status != "deploy_wait") or (name == "ship" and status not in ("review", "pr_open", "waiting")) \
-                    or (name == "test" and (status not in self.TESTABLE or not self.store.testing_off(tid))) \
+                    or (name == "test" and (status not in self.TESTABLE or not self.testable(tid))) \
                     or (name == "tested" and self.store.testing_off(tid)):        # nothing was deployed to test
                 continue
             label, act = self.AGENT_ACTIONS[name]
@@ -526,7 +527,7 @@ class Bot:
         return rows
 
     def _status_buttons(self, tid: str, status: str) -> list[list[tuple[str, str]]] | None:
-        if status in ("review", "pr_open") and self.store.testing_off(tid):   # built with testing off: 🧪 Test instead of 🧪 Tested
+        if status in ("review", "pr_open") and self.testable(tid):   # built with testing off: 🧪 Test instead of 🧪 Tested
             if status == "review":
                 return [[("🚀 Ship", f"k:{tid}:ship"), ("🧪 Test", f"k:{tid}:test")],
                         [("💬 Follow-up", f"k:{tid}:hint"), ("✅ Done", f"k:{tid}:done")]]
@@ -1147,6 +1148,13 @@ class Bot:
                 }
             }
         if devpolicy.dev_allowed(name, tin, inp.get("cwd")):
+            if row is not None and row["skip_testing"]:
+                # the owner turned testing off: a dev deploy / dev smoke test is denied, not auto-allowed (bypass mode would run it)
+                self.store.add_event(tid, "note", f"denied while testing is off: {short(describe_tool(name, tin), 160)}")
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                               "permissionDecisionReason": f"Testing is off for {tid} ({OWNER} chose to skip testing): no dev deploys, "
+                                               "dev API calls or smoke tests. Local builds and unit tests are fine. Say testing was skipped and "
+                                               "put `test` first in actions."}}
             # explicit allow-list: dev deploys + dev smoke tests never page (GATED_* was checked first)
             return self._allow("Dev deploy/test command on the workbot auto-allow list.")
         return {}
@@ -2425,7 +2433,7 @@ class Bot:
 
     def testing_footer(self, tid: str, status: str | None, btns: list | None) -> str:
         """A report on a task whose testing is off says so (nothing was deployed or smoke-tested), and points at 🧪 Test when it is offered."""
-        if tid in NO_TAG or not status or status in CLOSED or not self.store.testing_off(tid):
+        if tid in NO_TAG or not status or status in CLOSED or not self.testable(tid):
             return ""
         has_test = any(cb.endswith(":test") for row in (btns or []) for _, cb in row)
         return "\n\n🧪 **Not tested**: testing is off for this task, so nothing was deployed to dev or smoke-tested." + (
@@ -3099,7 +3107,8 @@ class Bot:
         elif context:
             self.store.merge_details(key, extra_context=context)
         if skip_testing is not None:                       # the owner's choice when starting it ("start X without testing"); None keeps it
-            self.set_testing(key, not skip_testing, via="start")
+            if why := await self.set_testing(key, not skip_testing, via="start", starting=True):
+                await self.say(key, f"🧪 {why}", kind="status")
         if self.orchid is not None and await self.orchid.gate(key, context):      # routed to Orchid by the rules: the card comes first, nothing is queued
             return ""
         prompt = continue_prompt(key, context) if (row["session_id"] or row["started_at"]) else None
@@ -3276,35 +3285,72 @@ class Bot:
                        kind="status")
         return "shipping"
 
-    def set_testing(self, tid: str, on: bool, *, via: str = "chat") -> str:
-        """Turn the owner's per-task testing choice on or off (tasks start with it on). Returns '' or why not. A running turn keeps the prompt it
-        has; the change reaches the agent at its next turn (and claim_deploy / the deploy guard follow it at once)."""
+    def orchid_bound(self, tid: str) -> bool:
+        """Orchid runs (or would run) this task: bound to an Orchid run, a node of an Orchid plan, or routed there by the rules / its repo. Its
+        prompts and dev testing are Orchid's, so the testing choice and 🧪 Test do not apply to it."""
+        if self.orchid is None:
+            return False
+        from friday.executors.orchid import load_binding
+        try:
+            if load_binding(self.store, tid) is not None or self.orchid.plans.child_of(tid) is not None:
+                return True
+            return self.orchid.repo_for(self.store.get(tid)) is not None
+        except Exception:  # noqa: BLE001  (a routing read must never break a button or a report)
+            log.exception("orchid routing check failed for %s", tid)
+            return False
+
+    def testable(self, tid: str) -> bool:
+        """A task built here with testing off: it gets the 🧪 Test button and the "not tested" note."""
+        return self.store.testing_off(tid) and not self.orchid_bound(tid)
+
+    def busy_task(self, tid: str) -> bool:
+        """Queued or running (a non-chat turn waiting or a live slot): its next prompt is already decided."""
+        return tid in self.slots or any(t.task_id == tid and t.kind != "chat" for t in self.turns)
+
+    async def set_testing(self, tid: str, on: bool, *, via: str = "chat", starting: bool = False) -> str:
+        """Turn the owner's per-task testing choice on or off (tasks start with it on). Returns '' or why not. Refused on a queued, running or
+        closed task (its next turn already has its instructions), unless `starting` (enqueue / new task: called just before the turn is
+        queued, also for a closed task being restarted). Off is refused for a task Orchid runs. Turning it off frees the task's deploy slots
+        and its place in a deploy queue; a task parked waiting for a slot (deploy_wait) goes to review: nothing will be deployed."""
         row = self.store.get(tid)
         if row is None:
             return "unknown task"
-        if row["status"] in CLOSED:
-            return f"it is {row['status']}"
+        if not on and self.orchid_bound(tid):
+            return f"skipping testing doesn't apply to {tid}: Orchid runs it, with its own checks"
+        if not starting:
+            if row["status"] in CLOSED:
+                return f"it is {row['status']}"
+            if row["status"] in ("queued", "working", "shipping") or self.busy_task(tid):
+                return f"it is {row['status']}: change it once this step ends"
         if bool(row["skip_testing"]) == (not on):
             return ""
         self.store.update(tid, skip_testing=0 if on else 1)
         audit.action("testing_on" if on else "testing_off", tid, via=via)
         self.store.add_event(tid, "note", "🧪 testing turned on" if on else "🧪 testing turned off: implement only, no dev deploy or smoke test")
+        if not on:
+            rel = await self.release_task(tid, "testing off")           # no stranded slot or deploy-queue place
+            if rel:
+                self.store.add_event(tid, "note", f"testing off: released {', '.join(rel)}")
+            if row["status"] == "deploy_wait":
+                self.store.set_status(tid, "review")
         return ""
 
     async def start_test(self, tid: str) -> str:
         """🧪 Test: a task built with testing off gets testing turned on and a turn that deploys its branch to dev and smoke-tests it, then reports
-        as usual (Ship, Tested ...). Returns "queued" or why not."""
+        as usual (Ship, Tested ...). Only from TESTABLE states, never for a task Orchid runs. Returns "queued" or why not."""
         row = self.store.get(tid)
         if row is None:
             return "unknown task"
         if row["status"] in CLOSED:
             return f"it is {row['status']}"
-        if row["status"] in ("triaged", "queued", "working", "shipping") or tid in self.slots \
-                or any(t.task_id == tid and t.kind != "chat" for t in self.turns):
-            return f"it is {row['status'] if row['status'] != 'triaged' else 'not started yet'}: test it once development is done"
+        if self.orchid_bound(tid):
+            return "Orchid runs this task and tests it itself: there is nothing to test from here"
+        if self.busy_task(tid) or row["status"] not in self.TESTABLE:
+            st_ = {"triaged": "not started yet"}.get(row["status"], row["status"])
+            return f"it is {'queued' if self.busy_task(tid) and tid not in self.slots else st_}: test it once development is done"
         if not (row["session_id"] or row["started_at"]):
             return "nothing has been built yet"
-        self.set_testing(tid, True, via="test")
+        await self.set_testing(tid, True, via="test")
         audit.action("test", tid)
         t = self.enqueue_turn(tid, "work", test_prompt(self.store.get(tid)), PRIO_NORMAL)
         await self.say(tid, f"🧪 Testing is on: I'll deploy this branch to dev and smoke-test it (number {self.position(t)} in line).", kind="status")
@@ -3785,7 +3831,7 @@ class Bot:
         text, out = "", None
         try:
             await self._connect(sess, resume=self.store.get(tid)["session_id"], fork=True)
-            out = await self.run_prompt(sess, side_prompt(asks))
+            out = await self.run_prompt(sess, side_prompt(asks) + (skip_testing_reminder() if self.store.testing_off(tid) else ""))
             text = parse_trailer(out.text)[1]
             self.add_prs(tid, PR_URL_RE.findall(text))
             self.store.add_event(tid, "turn", f"side job -> {short(text, 400)}")
@@ -4103,9 +4149,10 @@ class Bot:
         elif cmd == "/triage":
             asyncio.create_task(self.triage())
         elif cmd == "/work" and arg:
-            arg, no_test = split_no_test(arg)
+            arg, no_test = split_no_test(arg)                  # /work --no-test KEY ctx  or  /work KEY --no-test ctx
             key, _, ctx = arg.partition(" ")
-            await self.enqueue(key, ctx.strip(), followup=True, skip_testing=True if no_test else None)     # the owner's explicit ask may start a follow-up of a finished linked task
+            ctx, no_test2 = split_no_test(ctx)
+            await self.enqueue(key, ctx.strip(), followup=True, skip_testing=True if (no_test or no_test2) else None)     # the owner's explicit ask may start a follow-up of a finished linked task
         elif cmd == "/route" and arg:
             key, _, val = arg.partition(" ")
             await self.reply(self.orchid.set_override(key.upper(), val) if self.orchid is not None else "Orchid is off (see docs/ORCHID.md).")
@@ -4159,8 +4206,8 @@ class Bot:
         tid = self.store.next_adhoc_id()
         full = desc + (f"\n\nRepo hint from {OWNER}: {repo_hint}" if repo_hint else "")
         self.store.create_task(tid, "adhoc", short(desc.splitlines()[0], 80), {"description": full}, status="triaged")
-        if skip_testing:
-            self.set_testing(tid, False, via="start")
+        if skip_testing and (why := await self.set_testing(tid, False, via="start", starting=True)):
+            await self.say(tid, f"🧪 {why}", kind="status")
         # A repo named up front is set on the task immediately, so the first work turn already routes (to Orchid when the
         # repo is under [orchid.repos]); a hint that isn't a known repo is left to the plan step to resolve.
         hint = Path(str(repo_hint).strip().rstrip("/")).name if str(repo_hint).strip() else ""

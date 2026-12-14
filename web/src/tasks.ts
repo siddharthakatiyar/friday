@@ -68,3 +68,8 @@ const LABEL: Record<string, string> = {
 };
 export const statusLabel = (t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "ready">): string =>
   t.handed_off && !SETTLED_STATUS.has(t.status) ? "handed off" : t.needs && t.status === "triaged" ? "needs input" : (LABEL[t.status] ?? t.status);
+
+/** The "Skip testing" toggle: only while nothing is queued or running for the task (its next prompt is not decided yet), never on a settled task
+ *  or one Orchid runs (the server refuses those too). */
+export const canToggleTesting = (status: string, running: boolean, orchid?: boolean): boolean =>
+  !running && !orchid && !isSettled(status) && !["queued", "working", "shipping"].includes(status);

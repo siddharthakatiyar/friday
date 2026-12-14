@@ -12,7 +12,7 @@ import { useShell } from "./shellctx";
 import { Spark } from "./Spark";
 import { bucketize } from "./sparkMath";
 import { PrCell, prCellLabel, TokensCell } from "./TaskMeta";
-import { isSettled, linkedTicket, statusLabel, taskLabel, ticketKeyProblem } from "./tasks";
+import { canToggleTesting, isSettled, linkedTicket, statusLabel, taskLabel, ticketKeyProblem } from "./tasks";
 import { jiraUrl } from "./ticket";
 import { Linkify, useTickets } from "./TicketCtx";
 import type { Task, TaskDetail, TraceEvent } from "./types";
@@ -229,7 +229,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
             {url && <a className="btn sm" href={url} target="_blank" rel="noopener noreferrer" title="Open in Jira" aria-label="Open in Jira"><Icon name="ext" size={14} /><span className="l">Jira</span></a>}
             <button type="button" className="btn sm" onClick={() => draft({ task: id })} title="Draft a new ticket from this task"><Icon name="plus" size={14} /><span className="l">New ticket</span></button>
             {planInfo?.enabled && !d?.plan && !isSettled(task.status) && <button type="button" className="btn sm" onClick={() => void planIt()} title="Ask Orchid to break this into small tasks; nothing runs until you approve"><Icon name="branch" size={14} /><span className="l">Plan with Orchid</span></button>}
-            {!running && !isSettled(task.status) && (
+            {canToggleTesting(task.status, running, d?.orchid) && (
               <label className="btn sm tskip" title="Implement only: no dev deploy or smoke test until you tap Test">
                 <input type="checkbox" checked={testingOff} onChange={(e) => void act(e.currentTarget.checked ? "testing_off" : "testing_on")} />
                 <span className="l">Skip testing</span>

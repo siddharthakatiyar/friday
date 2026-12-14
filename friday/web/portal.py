@@ -375,9 +375,9 @@ class Portal:
             await bot.skip_task(tid)
             return {"ok": True, "message": f"{tid} skipped"}
         if action in ("testing_off", "testing_on"):
-            if running:
-                return {"ok": False, "message": f"{tid} is running: change it once this step ends"}
-            why = bot.set_testing(tid, action == "testing_on", via="web-ui")
+            if running or row["status"] == "queued":
+                return {"ok": False, "message": f"{tid} is {'running' if running else 'queued'}: change it once this step ends"}
+            why = await bot.set_testing(tid, action == "testing_on", via="web-ui")
             return {"ok": not why, "message": why or (f"testing is on for {tid}" if action == "testing_on"
                                                        else f"testing is off for {tid}: it implements only until you tap Test")}
         if action == "test":

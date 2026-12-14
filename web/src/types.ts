@@ -58,6 +58,8 @@ export interface TaskDetail {
   handed_off: boolean; actions: string[]; events: TaskEvent[]; messages: TaskMessage[]; session: boolean; tokens?: TaskTokens; ticket?: string;
   /** false: testing is off for this task (see Task.testing). */
   testing?: boolean;
+  /** Orchid runs (or would run) this task: the testing choice does not apply to it. */
+  orchid?: boolean;
   /** The Orchid plan this task is a node of, and the plans asked for from it. */
   plan?: { id: string; node: string; title: string; status: PlanStatus }; plans?: { id: string; status: PlanStatus; title: string }[];
 }

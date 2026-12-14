@@ -16226,7 +16226,7 @@ async def test_skip_testing_per_task_then_test_button():
 
         # /task --no-test and create_task(skip_testing=true): created with testing off; the first prompt carries the rule (L2)
         assert botmod.split_no_test("--no-test fix the CSV export\nsecond line") == ("fix the CSV export\nsecond line", True)
-        assert botmod.split_no_test("fix --skip-testing it") == ("fix it", True)
+        assert botmod.split_no_test("--skip-testing fix it") == ("fix it", True)
         assert botmod.split_no_test("fix node-testing flake") == ("fix node-testing flake", False)
         await b.on_command("/task --no-test add a CSV export")
         tid = [t.task_id for t in b.turns][-1]
@@ -16326,6 +16326,121 @@ async def test_skip_testing_per_task_then_test_button():
         assert "testing is off" in await tools["set_testing"][2]({"id": "M-1", "on": False}) and st.testing_off("M-1")
         st.set_status("M-1", "done")
         assert (await tools["set_testing"][2]({"id": "M-1", "on": True})).startswith("error")
+
+
+@test
+async def test_skip_testing_review_fixes():
+    """PR #67 review: the flag survives restarting a closed task; Orchid tasks never get it or 🧪 Test; dev deploy/test commands are denied (not
+    auto-allowed) while it is off, side jobs included; Test only from review / pr_open / waiting; turning it off frees slots and deploy waits;
+    no change while queued or running; only a LEADING --no-test counts; the PR-fix prompt does not say redeploy."""
+    from friday import prompts as P, teammate
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        st = b.store
+        tools = teammate.build_tools(b)
+        # 1) a closed task restarted with the flag keeps it
+        st.create_task("ABC-50", "jira", "old", status="done")
+        st.update("ABC-50", started_at="2026-12-01 10:00:00", done_at="2026-12-01 11:00:00")
+        await b.on_command("/work ABC-50 --no-test follow up")
+        assert st.testing_off("ABC-50") and any(t.task_id == "ABC-50" for t in b.turns)
+        assert st.details("ABC-50").get("extra_context") == "follow up"
+        st.create_task("ABC-51", "jira", "skipped one", status="skipped")
+        out = await tools["start_task"][2]({"id": "ABC-51", "skip_testing": True})
+        assert st.testing_off("ABC-51") and "Testing is off" in out, out
+        # 7) only a leading option counts
+        assert botmod.split_no_test("fix --no-test handling in the parser") == ("fix --no-test handling in the parser", False)
+        assert botmod.split_no_test("  --skip-testing  fix it") == ("fix it", True)
+        await b.on_command("/task explain why --no-test is ignored")
+        tid = b.turns[-1].task_id
+        assert st.get(tid)["title"] == "explain why --no-test is ignored" and not st.testing_off(tid)
+        await b.on_command("/work --no-test ABC-52 later")
+        assert st.testing_off("ABC-52")
+        await b.on_command("/work ABC-53 ship it --no-test")
+        assert not st.testing_off("ABC-53") and st.details("ABC-53").get("extra_context") == "ship it --no-test"
+
+        # 4) Test only from review / pr_open / waiting
+        st.create_task("M-2", "adhoc", "x", status="review")
+        st.update("M-2", skip_testing=1, started_at="2026-12-14 10:00:00")
+        for bad in ("error", "interrupted", "job_wait", "deploy_wait", "triaged"):
+            st.set_status("M-2", bad)
+            assert "test it once development is done" in await b.start_test("M-2"), bad
+            assert not any(t.task_id == "M-2" for t in b.turns) and st.testing_off("M-2")
+
+        # 6) no change while queued or running (chat tool and web endpoint alike)
+        st.set_status("M-2", "review")
+        b.enqueue_turn("M-2", "work", "go on", botmod.PRIO_NORMAL)
+        assert (await tools["set_testing"][2]({"id": "M-2", "on": True})).startswith("error") and st.testing_off("M-2")
+        from friday.web import portal
+        assert not (await portal.Portal(b, port=0).act({"action": "testing_on", "task": "M-2"}))["ok"] and st.testing_off("M-2")
+        b.turns.clear()
+        st.set_status("M-2", "review")
+
+        # 5) turning it off frees the task's slot and its deploy wait
+        tgt = botmod.targets.normalize_target(botmod.targets.example_targets()[0])[0]
+        st.create_task("M-3", "adhoc", "y", status="review")
+        assert b.claim_deploy(tgt, "M-3").startswith("ok") and st.lock_holder(tgt) == "M-3"
+        assert await b.set_testing("M-3", False) == ""
+        assert st.lock_holder(tgt) != "M-3" and st.testing_off("M-3")   # freed (a restore may take it)
+        st.create_task("M-4", "adhoc", "z", status="deploy_wait")
+        st.kv_set("waiting_target:M-4", tgt)
+        assert await b.set_testing("M-4", False) == ""
+        assert st.kv_get("waiting_target:M-4") is None and st.get("M-4")["status"] == "review"
+
+        # 3) dev deploy / dev test commands are denied while testing is off (bypass mode would run them), allowed again once on
+        sess = b.make_session("M-3")
+        sess.kind = "work"
+        hook = lambda cmd: sess.gate_hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": DS}, "id", None)  # noqa: E731
+        for cmd in (f"{DS}/deploy.sh dev1 alice feature/x build", "curl -s https://api-alice.dev.example.com/api/v2/x", "npx next dev -p 3000"):
+            r = await hook(cmd)
+            assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and "Testing is off" in r["hookSpecificOutput"]["permissionDecisionReason"], cmd
+        assert await hook("npm run build") == {} and await hook("npm test") == {}                  # local checks are untouched
+        await b.set_testing("M-3", True)
+        assert (await hook(f"{DS}/deploy.sh dev1 alice feature/x build"))["hookSpecificOutput"]["permissionDecision"] == "allow"
+        # side jobs get the reminder (and the same session-bound gate / claim_deploy)
+        prompts_seen = []
+
+        async def fake_connect(sess, **kw):
+            return None
+        async def fake_run(sess, prompt):
+            prompts_seen.append(prompt)
+            return botmod.Outcome(result("s"), "checked", True)
+        async def noop(*a, **k):
+            return None
+        st.update("M-2", session_id="sess-m2")
+        b.sides["M-2"] = 1
+        with patched((b, "_connect", fake_connect), (b, "run_prompt", fake_run), (b, "close_session", noop)):
+            await b.run_side("M-2", ["check the logs"])
+        assert prompts_seen and "Testing is OFF for this task" in prompts_seen[-1]
+
+        # the PR-fix prompt of a skipped-testing task does not say redeploy
+        st.update("M-2", pr_url="https://github.com/o/r/pull/9")
+        fx = P.fix_prompt(st.get("M-2"), "CI red")
+        assert "redeploy" not in fx and "do not deploy to dev" in fx
+        assert "redeploy to dev" in P.fix_prompt(st.get("M-3"), "CI red")
+
+        # 2) Orchid-run tasks: no skip testing, no 🧪 Test (button, action, chat tool), no "not tested" note
+        async def no_gate(tid, context=""):
+            return False
+        bound = {"O-1"}
+        b.orchid = types.SimpleNamespace(plans=types.SimpleNamespace(child_of=lambda t: None, started_from=lambda t: []), gate=no_gate, held_reason=lambda t: None,
+                                         repo_for=lambda task: object() if task is not None and task["id"] in bound else None)
+        st.create_task("O-1", "jira", "orchid one", status="triaged")
+        out = await tools["start_task"][2]({"id": "O-1", "skip_testing": True})
+        assert not st.testing_off("O-1") and "Orchid" in out, out
+        assert "doesn't apply" in await b.set_testing("O-1", False)
+        st.update("O-1", skip_testing=1, started_at="2026-12-14 10:00:00")                  # e.g. it was routed there after the fact
+        st.set_status("O-1", "review")
+        b.turns.clear()
+        assert "Orchid" in await b.start_test("O-1") and not b.turns
+        assert "🧪 Test" not in [l for r in (b.task_buttons("O-1", "review") or []) for l, _ in r]
+        assert "🧪 Test" not in [l for r in (b.task_buttons("O-1", "review", "test,ship") or []) for l, _ in r]
+        assert b.testing_footer("O-1", "review", None) == ""
+        det = webui.task_detail(b, st.get("O-1"))
+        assert "test" not in det["actions"] and det["orchid"] is True
+        assert (await tools["test_task"][2]({"id": "O-1"})).startswith("error")
+        b.orchid = None
+        assert b.orchid_bound("O-1") is False and "test" in webui.task_detail(b, st.get("O-1"))["actions"]
 
 
 @test

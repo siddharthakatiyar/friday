@@ -429,15 +429,22 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         why = await bot.enqueue(key, (a.get("notes") or "").strip(), skip_testing=bool(skip) if isinstance(skip, bool) else None)
         if why:
             return f"not started: {why}"
-        return f"queued {key}." + (" Testing is off: it implements only (no dev deploy or smoke test) until he taps 🧪 Test."
-                                   if st.testing_off(key) else "") + wait_note(key)
+        return f"queued {key}." + testing_note(key, skip is True) + wait_note(key)
 
     async def create_task(a: dict) -> str:
         desc = (a.get("description") or "").strip()
         if not desc:
             return "error: give me a description of the work"
         tid = await bot.new_adhoc_task(desc, (a.get("repo_hint") or "").strip(), skip_testing=a.get("skip_testing") is True)
-        return f"created and queued {tid}." + (" Testing is off: it implements only until he taps 🧪 Test." if st.testing_off(tid) else "") + wait_note(tid)
+        return f"created and queued {tid}." + testing_note(tid, a.get("skip_testing") is True) + wait_note(tid)
+
+    def testing_note(tid: str, asked: bool) -> str:
+        if st.testing_off(tid):
+            return " Testing is off: it implements only (no dev deploy or smoke test) until he taps 🧪 Test."
+        if asked:
+            return (" Testing could NOT be turned off: Orchid runs this task with its own checks, so skipping testing doesn't apply."
+                    if bot.orchid_bound(tid) else " Testing could not be turned off (see the task's messages).")
+        return ""
 
     def _norm(t: str) -> str:
         return " ".join(re.sub(r"^\(chat\)\s*", "", t or "", flags=re.I).lower().split())
@@ -534,7 +541,7 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         if err:
             return err
         on = a.get("on") is not False
-        why = bot.set_testing(tid, on, via="chat")
+        why = await bot.set_testing(tid, on, via="chat")
         if why:
             return f"error: {why}"
         return (f"testing is on for {tid} (from its next step; nothing is queued: use test_task to deploy and test now)." if on

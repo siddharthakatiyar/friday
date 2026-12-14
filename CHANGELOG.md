@@ -74,7 +74,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Skip testing per task, then 🧪 Test.** A task can start with testing off (tasks column `skip_testing`, default 0 = test as before): the web UI's
   Backlog Start step and task view have a **Skip testing** box, the teammate's `start_task` / `create_task` take `skip_testing`, and `/task --no-test`
   / `/work KEY --no-test` set it. Its first prompt (L2) says implement only (local builds, lint/typecheck and unit tests are fine; no dev deploy, no
-  smoke/e2e tests) and later turns get a one-line reminder; `claim_deploy` and the Stop hook's deploy guard refuse while it is off. Reports on it say
+  smoke/e2e tests), later turns and parallel side jobs get a one-line reminder, the PR-fix prompt asks for local checks instead of a redeploy,
+  and `claim_deploy`, the Stop hook's deploy guard and the PreToolUse gate (which no longer auto-allows dev deploy/test commands for it) refuse.
+  Turning it off releases the task's deploy slots and deploy wait (a `deploy_wait` task goes to review); it can't change while the task is
+  queued or running, and a closed task restarted with the flag keeps it. Tasks Orchid runs (bound, plan nodes, or routed) never get it or 🧪 Test.
+  `--no-test` counts only as a leading option. Reports on it say
   **Not tested**, and the default buttons offer 🧪 Test instead of 🧪 Tested; the agent can also choose `test` in its trailer's `actions=` (kept only
   on a testing-off task in review / pr_open / waiting). 🧪 Test (chat button, web UI action, teammate `test_task`) turns testing on and queues a work
   turn that deploys the branch to dev and smoke-tests it. Ship is still allowed on an untested task, with a "not tested" note in the confirmation and the

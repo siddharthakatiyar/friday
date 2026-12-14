@@ -35,7 +35,9 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
 - **Skip testing, test later.** Start a task with testing off ("start ABC-2 without testing", `/task --no-test <desc>`,
   `/work KEY --no-test`, or the **Skip testing** box in the web UI's Backlog Start step and task view) and it implements only: it still
   builds, lints/typechecks and runs the repo's unit tests locally, commits and pushes, but never deploys to dev or runs smoke/e2e tests
-  (`claim_deploy` and the Stop hook's deploy guard refuse while testing is off). Its reports say **Not tested** and offer 🧪 Test once
+  (`claim_deploy`, the Stop hook's deploy guard and the tool gate refuse dev deploys, dev API calls and smoke tests while testing is off;
+  turning it off frees the task's deploy slot). `--no-test` counts only as a leading option. It doesn't apply to tasks Orchid runs (they test
+  themselves), and it can't change while the task is queued or running. Its reports say **Not tested** and offer 🧪 Test once
   development is done: that turns testing on and queues a turn that deploys the branch to dev and smoke-tests it, then reports as usual.
   🚀 Ship stays allowed on an untested task; the confirmation and the PR body say it was not tested. The web UI shows a *testing off* badge.
 - **Ship.** 🚀 Ship (or "ship" / "raise PRs" to the teammate) pushes and opens DRAFT PRs, one per changed repo. A PR watcher then
