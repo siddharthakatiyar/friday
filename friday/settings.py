@@ -145,6 +145,7 @@ class Sessions:
     model call (uncached + cache-write + cache-read input tokens). 0 turns compaction off for that kind of session."""
     chat_compact_tokens: int = 128_000                    # the main chat (the teammate) and the scratch chat
     task_compact_tokens: int = 256_000                    # every task session
+    chat_idle_compact_minutes: int = 55                   # the main chat: compact this long after its last model call, while its 1h prompt cache is warm
 
 
 @dataclass(frozen=True)
@@ -399,6 +400,7 @@ _FIELDS: tuple[_F, ...] = (
     _F(("contextos", "personal_project"), "str"),
     _F(("sessions", "chat_compact_tokens"), "int", lo=0, hi=10_000_000),
     _F(("sessions", "task_compact_tokens"), "int", lo=0, hi=10_000_000),
+    _F(("sessions", "chat_idle_compact_minutes"), "int", lo=0, hi=24 * 60),
     _F(("voice", "enabled"), "bool"),
     _F(("voice", "backend"), "str", lower=True, choices=VOICE_BACKENDS),
     _F(("voice", "model"), "str"),

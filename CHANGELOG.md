@@ -71,6 +71,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The idle main chat compacts while its prompt cache is warm.** `[sessions] chat_idle_compact_minutes` (default 55, 0 = off): the teammate's
+  session runs on the 1-hour prompt cache, so the first message after a longer break re-read the whole history uncached (150-240k tokens, ~$1),
+  crossed the 128k limit, compacted and wrote a fresh cache on the next reply. Now, that long after the last model call, a session over half of
+  `chat_compact_tokens` with a turn since its last compaction is compacted on the warm cache (~$0.1); a client the 30-minute idle drop closed is
+  resumed for it and closed again. Never with a message waiting, during a usage-limit pause, after another Claude login, once the cache is cold by the wall clock (a sleeping Mac), or twice with no new turn; a failed one never holds back the over-limit compaction. Booked in `turn_usage`
+  (kind `compact`) like every compaction. Compaction log and timeline wording now reads "(over the 256k limit, after a turn)" / "(under the 128k
+  limit, while idle)".
+
 - **Skip testing per task, then 🧪 Test.** A task can start with testing off (tasks column `skip_testing`, default 0 = test as before): the web UI's
   Backlog Start step and task view have a **Skip testing** box, the teammate's `start_task` / `create_task` take `skip_testing`, and `/task --no-test`
   / `/work KEY --no-test` set it. Its first prompt (L2) says implement only (local builds, lint/typecheck and unit tests are fine; no dev deploy, no

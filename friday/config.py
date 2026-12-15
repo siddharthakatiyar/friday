@@ -139,6 +139,7 @@ CHAT_ARCHIVE = _S.chat.archive                                  # daily Markdown
 CHAT_ARCHIVE_DIR = Path(_S.chat.archive_dir).expanduser() if _S.chat.archive_dir else Path("~/.friday/chat-archive").expanduser()
 CHAT_COMPACT_TOKENS = _S.sessions.chat_compact_tokens         # compact the main / scratch chat session above this context size (0 = off)
 TASK_COMPACT_TOKENS = _S.sessions.task_compact_tokens         # compact a task session above this context size (0 = off)
+CHAT_IDLE_COMPACT_MINUTES = _S.sessions.chat_idle_compact_minutes   # compact the idle main chat this long after its last model call (0 = off)
 MENTION_POLL_SECONDS = _S.chat.slack.mention_poll_seconds     # Slack mentions of the owner, every 5 min (0 = off)
 SLACK_ENGAGE_MINUTES = _S.chat.slack.engage_minutes             # followed channel threads go quiet after this long (0 = off: tags only)
 MENTION_BACKFILL_HOURS = _S.chat.slack.mention_backfill_hours   # first look at a channel goes this far back
