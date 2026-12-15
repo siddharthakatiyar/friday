@@ -3236,6 +3236,7 @@ class Bot:
         await self.reply(await self.release_lock(arg))
 
     def handed_off(self, tid: str) -> bool:
+        """The task's hand-off finished (the one rule; the portal and the web UI show this too)."""
         steps = (self.store.kv_json(f"handoff:{tid}", None) or {}).get("steps", {})
         if config.SLACK_ENABLED and config.SLACK_PR_POST:
             return steps.get("slack", {}).get("status") in ("done", "already done")

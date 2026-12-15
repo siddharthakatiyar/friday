@@ -186,7 +186,7 @@ def light_task(bot: Any, row: Any, needs: set[str], stuck: set[str] | None = Non
             "ready": bool(d.get("ready")) if row["status"] == "triaged" else None,
             "percent": prog.get("percent") if isinstance(prog.get("percent"), int) else None, "repo": row["repo"] or "", "branch": row["branch"] or "",
             "updated": row["updated_at"] or "", "prs": len(st.pr_urls(tid)), "rev": rev, "testing": not row["skip_testing"],
-            "handed_off": ((st.kv_json(f"handoff:{tid}", None) or {}).get("steps", {}).get("slack", {}).get("status") in ("done", "already done"))}
+            "handed_off": bot.handed_off(tid)}
 
 
 def _api_cache_today(st: Any) -> list[dict]:

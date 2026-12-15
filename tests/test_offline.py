@@ -5416,6 +5416,41 @@ async def test_unreview_moves_a_handed_off_task_back_to_in_progress():
 
 
 @test
+def test_web_handed_off_is_the_bots_rule_with_slack_off_and_on():
+    from friday.web import portal, webui
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        st = b.store
+        st.create_task("T-9", "adhoc", "handed off", status="pr_open")
+        st.update("T-9", pr_url="https://github.com/o/r/pull/7")
+
+        def flags():
+            row = st.get("T-9")
+            got = {portal.task_view(b, row, dt.datetime.now())["handed_off"], webui.light_task(b, row, set())["handed_off"],
+                   webui.task_detail(b, row)["handed_off"], next(t for t in webui.web_state(b)["tasks"] if t["id"] == "T-9")["handed_off"]}
+            assert got == {b.handed_off("T-9")}, got                     # every payload says what the bot says
+            return got.pop()
+
+        ok = {"jira": {"status": "done"}, "ready": {"status": "already done"}, "slack": {"status": "skipped"}}     # a live hand-off with Slack off
+        st.kv_set_json("handoff:T-9", {"steps": ok})
+        with patched((config, "SLACK_ENABLED", False), (config, "SLACK_PR_POST", True)):
+            assert flags() is True
+            st.kv_set_json("handoff:T-9", {"steps": {**ok, "ready": {"status": "failed"}}})
+            assert flags() is False
+        st.kv_set_json("handoff:T-9", {"steps": ok})
+        with patched((config, "SLACK_ENABLED", True), (config, "SLACK_PR_POST", True)):
+            assert flags() is False                                        # the Slack post is the hand-off: skipped is not done
+            st.kv_set_json("handoff:T-9", {"steps": {**ok, "slack": {"status": "done"}}})
+            assert flags() is True
+        st.kv_set_json("handoff:T-9", {"steps": ok})
+        with patched((config, "SLACK_ENABLED", True), (config, "SLACK_PR_POST", False)):
+            assert flags() is True                                         # Slack on, but PRs are not posted there
+        st.kv_set("handoff:T-9", None)
+        with patched((config, "SLACK_ENABLED", False), (config, "SLACK_PR_POST", False)):
+            assert flags() is False
+
+
+@test
 async def test_unreview_refuses_a_running_or_settled_task():
     from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
