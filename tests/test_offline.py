@@ -17506,10 +17506,16 @@ a = sys.argv[1:]
 if a[:2] == ["review", "list"]:
     st = a[a.index("--status") + 1] if "--status" in a else None
     print(json.dumps([r for r in rows if st is None or r["status"] == st])); sys.exit(0)
-if a[:2] in (["review", "accept"], ["review", "reject"]):
+if a[:2] in (["review", "accept"], ["review", "reject"], ["review", "promote"]):
     fid = a[2]
     if not any(r["id"] == fid for r in rows):
         print("Knowledge not found in selected scope: " + fid, file=sys.stderr); sys.exit(1)
+    if a[1] == "promote" and mode == "promotefail":
+        print("Code knowledge promotion requires evidence.", file=sys.stderr); sys.exit(1)
+    if a[1] == "promote":
+        for r in rows:
+            if r["id"] == fid: r["status"], r["scope"] = "verified", "group"
+        json.dump(rows, open(db, "w")); print("[]"); sys.exit(0)
     if mode == "actfail":
         print("Knowledge changed during review; refresh and retry.", file=sys.stderr); sys.exit(1)
     if mode == "slowstuck":
@@ -17778,6 +17784,70 @@ async def test_web_ui_lesson_review_after_a_timeout_relists():
             config.CONTEXTOS = saved
 
 
+@test
+async def test_web_ui_accepting_a_waiting_work_rule_promotes_it_to_the_work_group():
+    from friday import learn
+    L6, L7 = "66666666-6666-4666-8666-666666666666", "77777777-7777-4777-8777-777777777777"
+    with tempfile.TemporaryDirectory() as d:
+        b, log, db, saved = review_setup(d)
+        config.CONTEXTOS = _dc.replace(config.CONTEXTOS, work_project="code", personal_project="home", work_group="acme")
+        rows = json.loads(db.read_text())
+        rows += [{"id": f, "kind": "fact", "status": "proposed", "author": "friday", "taskId": None, "content": t, "createdAt": 1765700000000,
+                  "scope": "project", "payload": {"category": "owner-rule"}} for f, t in ((L6, "Keep PRs slim."), (L7, "Water the plants."))]
+        db.write_text(json.dumps(rows))
+        b.store.kv_set(learn.rule_fact_kv("work", "Keep PRs slim."), L6)          # saved by F.R.I.D.A.Y. as a work rule; its accept had failed
+        b.store.kv_set(learn.rule_fact_kv("personal", "Water the plants."), L7)
+        assert (ctxmod.rule_context(b, L6), ctxmod.rule_context(b, L7), ctxmod.rule_context(b, L1)) == ("work", "personal", "")
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            ok = {"origin": f"http://127.0.0.1:{p.port}"}
+            code, _, body = await whttp(p.port, "POST", "/api/web/lesson", body={"id": L6, "verdict": "accept", "confirm": True}, **ok)
+            r = json.loads(body)
+            assert code == 200 and r["ok"] and r["message"] == "Accepted, promoted to group acme. ContextOS will use it from now on.", r
+            assert ctx_calls(log)[-1]["argv"] == ["review", "promote", L6, "--to", "group", "--scope", "group:acme", "--accept", "--json"]
+            assert next(x for x in json.loads(db.read_text()) if x["id"] == L6)["scope"] == "group"
+            rec = _audit_actions("contextos_lesson_accept")[-1]
+            assert (rec["fact"], rec["group"], rec["promoted"], rec["ok"]) == (L6, "acme", True, True)
+            # a lesson and a personal rule: the plain accept
+            for fid in (L1, L7):
+                code, _, body = await whttp(p.port, "POST", "/api/web/lesson", body={"id": fid, "verdict": "accept", "confirm": True}, **ok)
+                assert code == 200 and json.loads(body)["message"] == "Accepted. ContextOS will use it from now on."
+                assert ctx_calls(log)[-1]["argv"] == ["review", "accept", fid, "--scope", "all", "--json"]
+                assert "promoted" not in _audit_actions("contextos_lesson_accept")[-1]
+        finally:
+            await p.stop()
+            config.CONTEXTOS = saved
+    # the promote is refused: accepted anyway, and the answer says it stayed in its project
+    with tempfile.TemporaryDirectory() as d:
+        b, log, db, saved = review_setup(d, mode="promotefail")
+        config.CONTEXTOS = _dc.replace(config.CONTEXTOS, work_project="code", work_group="acme")
+        rows = json.loads(db.read_text()) + [{"id": L6, "kind": "fact", "status": "proposed", "author": "friday", "content": "Keep PRs slim.",
+                                              "createdAt": 1765700000000, "payload": {"category": "owner-rule"}}]
+        db.write_text(json.dumps(rows))
+        b.store.kv_set(learn.rule_fact_kv("work", "Keep PRs slim."), L6)
+        try:
+            got = await ctxmod.review_lesson(b, L6, "accept")
+            assert got["promoted"] is False and "promotion requires evidence" in got["why"]
+            assert [c["argv"][:2] for c in ctx_calls(log)] == [["review", "list"], ["review", "promote"], ["review", "accept"]]
+            assert next(x for x in json.loads(db.read_text()) if x["id"] == L6)["status"] == "verified"
+            assert ctxmod.group_note(False, got["why"]).startswith(" (not promoted to group acme: ContextOS said: Code knowledge promotion")
+        finally:
+            config.CONTEXTOS = saved
+    # with no work_group the same rule is a plain accept
+    with tempfile.TemporaryDirectory() as d:
+        b, log, db, saved = review_setup(d)
+        rows = json.loads(db.read_text()) + [{"id": L6, "kind": "fact", "status": "proposed", "author": "friday", "content": "Keep PRs slim.",
+                                              "createdAt": 1765700000000, "payload": {"category": "owner-rule"}}]
+        db.write_text(json.dumps(rows))
+        b.store.kv_set(learn.rule_fact_kv("work", "Keep PRs slim."), L6)
+        try:
+            got = await ctxmod.review_lesson(b, L6, "accept")
+            assert got["promoted"] is None and ctx_calls(log)[-1]["argv"] == ["review", "accept", L6, "--scope", "all", "--json"]
+        finally:
+            config.CONTEXTOS = saved
+
+
 # ───────────────────────── knowledge contexts (work / personal) and owner rules ─────────────────────────
 
 from friday import prompts  # noqa: E402
@@ -17798,22 +17868,28 @@ if sys.argv[1] == "remember":
     print(json.dumps({"id": fid, "status": "proposed", "existing": False}))
 elif sys.argv[1] == "review":
     if sys.argv[2] == "show":
-        print(json.dumps({"id": sys.argv[3], "author": os.environ.get("FAKE_SHOW_AUTHOR", "friday"), "payload": {"category": "owner-rule"}}))
+        print(json.dumps({"id": sys.argv[3], "author": os.environ.get("FAKE_SHOW_AUTHOR", "friday"), "payload": {"category": "owner-rule"},
+                          "scope": os.environ.get("FAKE_SHOW_SCOPE", "project")}))
         sys.exit(0)
+    promote = os.environ.get("FAKE_CTX_PROMOTE", "ok")
+    if sys.argv[2] == "promote" and promote == "fail":
+        print("Code knowledge promotion requires evidence.", file=sys.stderr); sys.exit(1)
+    if sys.argv[2] == "promote" and promote == "slow":
+        import time; time.sleep(5)
     if mode == "noaccept":
         print("Error: review is locked", file=sys.stderr); sys.exit(1)
     print(json.dumps({sys.argv[2]: [sys.argv[3]]}))
 """
 
 
-def rules_setup(d, mode="ok", work="code", personal=""):
+def rules_setup(d, mode="ok", work="code", personal="", group=""):
     script = Path(d) / "fake-contextos"
     script.write_text(FAKE_RULES.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
     script.chmod(0o755)
     log = Path(d) / "ctx.log"
     os.environ["FAKE_CTX_LOG"], os.environ["FAKE_CTX_MODE"] = str(log), mode
     saved = (config.CONTEXTOS, config.AUDIT_PATH)
-    config.CONTEXTOS = ContextOS(binary=str(script), timeout_seconds=30, work_project=work, personal_project=personal)
+    config.CONTEXTOS = ContextOS(binary=str(script), timeout_seconds=30, work_project=work, personal_project=personal, work_group=group)
     config.AUDIT_PATH = Path(d) / "audit.jsonl"
     b = new_bot(Path(d))
     b.learner.root = Path(d) / "notes"
@@ -17993,6 +18069,80 @@ async def test_teammate_remember_rule_saves_locally_and_accepts_it_in_the_work_p
                     assert again.startswith("already saved") and "accepted in ContextOS" in again, again
             finally:
                 rules_restore(saved)
+
+
+@test
+async def test_work_rules_are_promoted_to_the_work_group_and_fall_back_to_a_plain_accept():
+    from friday import audit, learn
+    promote = lambda n: ["review", "promote", fid_n(n), "--to", "group", "--scope", "group:acme", "--accept", "--json"]  # noqa: E731
+    with tempfile.TemporaryDirectory() as d:
+        b, log, saved = rules_setup(d, personal="home", group="acme")
+        os.environ["FAKE_SHOW_SCOPE"] = "group"
+        try:
+            fn = teammate.build_tools(b)["remember_rule"][2]
+            out = await fn({"text": "Do not add any comments to newly written code.", "context": "work"})
+            assert out.startswith("saved as a new work rule") and "accepted in ContextOS project code, promoted to group acme." in out, out
+            assert [c["argv"] for c in ctx_calls(log)][1:] == [promote(0)]           # one step: accepted and widened, no separate accept
+            # reworded: the new wording is promoted too, and the old one (group-scoped now) is still found and rejected with --scope all
+            out = await fn({"text": "Do not add any comments to newly written code, please.", "context": "work"})
+            assert "promoted to group acme" in out and "old wording's fact was dropped" in out, out
+            assert [c["argv"] for c in ctx_calls(log)[3:]] == [promote(2), ["review", "show", fid_n(0), "--scope", "all", "--json"],
+                                                               ["review", "reject", fid_n(0), "--scope", "all", "--json"]]
+            assert b.store.kv_get(learn.rule_fact_kv("work", "Do not add any comments to newly written code.")) is None
+            # a personal rule is never promoted: the plain accept, as before
+            n = len(ctx_calls(log))
+            out = await fn({"text": "Keep my laptop volume at thirty percent.", "context": "personal"})
+            assert "accepted in ContextOS project home." in out and "group" not in out, out
+            assert [c["argv"][:2] for c in ctx_calls(log)[n:]] == [["remember", "--project"], ["review", "accept"]]
+            recs = [r for r in audit.read(50, "action") if r["what"] == "owner_rule_contextos"]
+            assert [(r.get("group"), r.get("promoted")) for r in recs] == [("acme", True), ("acme", True), (None, None)], recs
+        finally:
+            os.environ.pop("FAKE_SHOW_SCOPE", None)
+            rules_restore(saved)
+    # ContextOS refuses the promote (an agent-written fact has no evidence; or the project is not in the group): the accept still happens
+    with tempfile.TemporaryDirectory() as d:
+        b, log, saved = rules_setup(d, group="acme")
+        os.environ["FAKE_CTX_PROMOTE"] = "fail"
+        try:
+            out = await teammate.build_tools(b)["remember_rule"][2]({"text": "Always rebase on main before pushing.", "context": "work"})
+            assert ("accepted in ContextOS project code (not promoted to group acme: ContextOS said: Code knowledge promotion requires "
+                    "evidence.).") in out, out
+            assert [c["argv"] for c in ctx_calls(log)][1:] == [promote(0), ["review", "accept", fid_n(0), "--scope", "all", "--json"]]
+            rec = [r for r in audit.read(50, "action") if r["what"] == "owner_rule_contextos"][-1]
+            assert (rec["state"], rec["group"], rec["promoted"]) == ("accepted", "acme", False)
+            assert b.store.kv_keys(ctxmod.LESSON_KV) == []                           # accepted: nothing left waiting for review
+        finally:
+            os.environ.pop("FAKE_CTX_PROMOTE", None)
+            rules_restore(saved)
+    # a promote that times out may have been applied: no accept after it; the rule waits in the Lessons review
+    with tempfile.TemporaryDirectory() as d:
+        b, log, saved = rules_setup(d, group="acme")
+        config.CONTEXTOS = _dc.replace(config.CONTEXTOS, timeout_seconds=2)
+        os.environ["FAKE_CTX_PROMOTE"] = "slow"
+        try:
+            out = await teammate.build_tools(b)["remember_rule"][2]({"text": "Always rebase on main before pushing.", "context": "work"})
+            assert "accept failed" in out and "didn't answer in time" in out, out
+            assert [c["argv"][:2] for c in ctx_calls(log)] == [["remember", "--project"], ["review", "promote"]]
+            assert b.store.kv_keys(ctxmod.LESSON_KV) == [ctxmod.LESSON_KV + fid_n(0)]
+        finally:
+            os.environ.pop("FAKE_CTX_PROMOTE", None)
+            rules_restore(saved)
+    # no work_group: the plain accept, exactly as before
+    with tempfile.TemporaryDirectory() as d:
+        b, log, saved = rules_setup(d)
+        try:
+            await teammate.build_tools(b)["remember_rule"][2]({"text": "Always rebase on main before pushing.", "context": "work"})
+            assert [c["argv"] for c in ctx_calls(log)][1:] == [["review", "accept", fid_n(0), "--scope", "all", "--json"]]
+        finally:
+            rules_restore(saved)
+    assert _load('[contextos]\nwork_project = "code"\nwork_group = "acme"\n').contextos.work_group == "acme"
+    assert _load('[contextos]\nwork_project = "code"\n').contextos.work_group == ""
+    for bad in ('work_group = "acme"\n', 'work_project = "code"\nwork_group = "--all"\n', 'work_project = "code"\nwork_group = "a b"\n',
+                'work_project = "code"\nwork_group = "a/b"\n'):
+        try:
+            _load("[contextos]\n" + bad); raise AssertionError(bad)
+        except fsettings.SettingsError:
+            pass
 
 
 @test

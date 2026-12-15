@@ -763,9 +763,13 @@ class WebUI:
                 audit.action(what, task=None, actor="owner", source="web-ui", fact=fid, ok=False, error=type(e).__name__)
                 return self._json(502, {"ok": False, "error": f"ContextOS couldn't {verdict} it ({type(e).__name__})."})
         late = bool(lesson.get("after_timeout"))
+        promoted = lesson.get("promoted")
         audit.action(what, task=lesson["task"] or None, actor="owner", source="web-ui", fact=fid, repo=lesson["repo"], ok=True,
-                     **({"confirmed": "after_timeout"} if late else {}))
+                     **({"confirmed": "after_timeout"} if late else {}),
+                     **({} if promoted is None else {"group": contextos.work_group(), "promoted": promoted}))
         msg = "Accepted. ContextOS will use it from now on." if verdict == "accept" else "Rejected. ContextOS dropped it."
+        if promoted is not None:
+            msg = f"Accepted{contextos.group_note(promoted, lesson.get('why') or '')}. ContextOS will use it from now on."
         if late:
             msg = f"Applied: ContextOS was slow to answer, but the lesson is no longer waiting. {msg.split('. ', 1)[1]}"
         return self._json(200, {"ok": True, "message": msg, "id": fid, "task": lesson["task"]})

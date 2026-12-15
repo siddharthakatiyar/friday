@@ -13,7 +13,9 @@ Owner rules (`[contextos] work_project` / `personal_project`): a rule the owner 
 (friday/learn.py) and, when that context names a ContextOS project, remembered there at PROJECT level (never group level, which would
 reach the other context's projects): `contextos remember --project <p> --level project --category owner-rule --proposed ...`, then, because
 these are the owner's own words, `contextos review accept <id> --scope all --json` (only for a new fact F.R.I.D.A.Y. just proposed). The CLI
-can only propose, so the accept is the step that makes it verified. A reworded rule rejects its old wording's fact. A rule a task agent
+can only propose, so the accept is the step that makes it verified. With `[contextos] work_group` set, a WORK rule is accepted with
+`contextos review promote <id> --to group --scope group:<work_group> --accept --json` instead (accepted and widened to every repo of that group
+in one step; a refused promote falls back to the plain accept). A reworded rule rejects its old wording's fact. A rule a task agent
 suggested never reaches ContextOS until the owner accepts it. Lessons follow their task's context the same way:
 work lessons go to the repo's project or else `work_project` (or the workspace), personal lessons only to `personal_project`.
 
@@ -335,6 +337,54 @@ def rule_args(project: str) -> list[str]:
     return ["remember", "--project", project, "--level", "project", "--category", RULE_CATEGORY, "--proposed", "--author", "friday", "--json"]
 
 
+def work_group() -> str:
+    """`[contextos] work_group`: the ContextOS group an accepted WORK owner rule is promoted to ("" = off)."""
+    g = (config.CONTEXTOS.work_group or "").strip()
+    return g if g and not g.startswith("-") else ""
+
+
+def promote_args(fid: str, group: str) -> list[str]:
+    """Accept a proposed fact and widen it to `group` in one step (the group is also the selector ContextOS finds the fact in)."""
+    return ["review", "promote", fid, "--to", "group", "--scope", f"group:{group}", "--accept", "--json"]
+
+
+def rule_context(bot: Any, fid: str) -> str:
+    """The knowledge context of an owner rule F.R.I.D.A.Y. saved itself (its fact id is kept under `learn.rule_fact_kv`), else ""."""
+    from friday.db import CONTEXTS
+    for ctx in CONTEXTS:
+        prefix = f"contextos:rule:{ctx}:"
+        if any(bot.store.kv_get(k) == fid for k in bot.store.kv_keys(prefix)):
+            return ctx
+    return ""
+
+
+async def accept_fact(fid: str, *, work_rule: bool) -> tuple[bool | None, str]:
+    """Accept one proposed fact. A work owner rule with `work_group` set is accepted and promoted to that group in one step, so every repo
+    of the group sees it; if ContextOS refuses the promote, a plain accept follows (the accept is never lost). Lessons and personal rules:
+    a plain accept, as always. Returns (promoted: None when not tried, and why ContextOS refused it). Raises ReviewError when nothing could
+    be accepted (a promote that timed out is not retried as an accept: it may have been applied, and the caller checks)."""
+    group = work_group() if work_rule else ""
+    if not group:
+        await _review_cli(["review", "accept", fid, "--scope", "all", "--json"])
+        return None, ""
+    try:
+        await _review_cli(promote_args(fid, group))
+        return True, ""
+    except ReviewError as e:
+        if e.status == 504:
+            raise
+        log.warning("contextos: promote of %s to group %s refused; accepting it in its project", fid[:8], group)
+        await _review_cli(["review", "accept", fid, "--scope", "all", "--json"])
+        return False, str(e)
+
+
+def group_note(promoted: bool | None, why: str) -> str:
+    """The promote's outcome for an owner's message ("" when it was not tried)."""
+    if promoted is None:
+        return ""
+    return f", promoted to group {work_group()}" if promoted else f" (not promoted to group {work_group()}: {why})"
+
+
 def save_rule(bot: Any, text: str, ctx: str, *, replaces: str = ""):
     """The ContextOS half of saving an owner rule, as a coroutine to run (it returns a one-line outcome and never raises), or None when
     this context has no ContextOS project configured (the rule then stays in the local notes only). `replaces` = the rule's previous
@@ -363,21 +413,23 @@ async def _save_rule(bot: Any, text: str, ctx: str, proj: str, replaces: str) ->
             raise RuntimeError("its output was not a remember result")
         fid = valid_fact_id(d["id"])
         status = str(d.get("status") or "")
+        more, promoted = "", None
         if d.get("existing") or d.get("author") not in (None, "friday") or status != "proposed":
             state = f"already known ({status or d.get('disposition') or 'existing'}); left as it is"
         else:
             bot.store.kv_set(learn.rule_fact_kv(ctx, text), fid)          # a new fact of F.R.I.D.A.Y.'s own: the only kind ever acted on later
             try:
-                await _review_cli(["review", "accept", fid, "--scope", "all", "--json"])
-                state = "accepted"
+                promoted, refused = await accept_fact(fid, work_rule=ctx == "work")
+                more, state = group_note(promoted, refused), "accepted"
             except ReviewError as e:
                 remember_id(bot, fid, "")
                 state = f"proposed (accept failed: {e}; accept it in Lessons review)"
         if replaces and state == "accepted":
-            state += _forget_note(await _forget_old(bot, ctx, replaces, fid))
-        audit.action("owner_rule_contextos", None, context=ctx, project=proj, fact=fid[:8], state=state)
-        log.info("contextos rule (%s) %s in %s: %s", ctx, fid[:8], proj, state)
-        return f"{state} in ContextOS project {proj}"
+            more += _forget_note(await _forget_old(bot, ctx, replaces, fid))
+        audit.action("owner_rule_contextos", None, context=ctx, project=proj, fact=fid[:8], state=state,
+                     **({} if promoted is None else {"group": work_group(), "promoted": promoted}))
+        log.info("contextos rule (%s) %s in %s: %s%s", ctx, fid[:8], proj, state, more)
+        return f"{state} in ContextOS project {proj}{more}"
     except asyncio.CancelledError:
         raise
     except Exception as e:  # noqa: BLE001
@@ -540,7 +592,7 @@ async def list_lessons(bot: Any) -> list[dict]:
 
 async def review_lesson(bot: Any, fid: str, verdict: str) -> dict:
     """Accept or reject one proposed lesson. It must still be in `list_lessons` (so this can never touch other knowledge). Returns the lesson."""
-    if verdict not in ("accept", "reject"):                       # never anything else on the command line (promote, --all-proposed, ...)
+    if verdict not in ("accept", "reject"):                       # nothing else from the caller (promote, --all-proposed, ...); see accept_fact
         raise ReviewError("The verdict must be accept or reject.", 400)
     fid = valid_fact_id(fid)
     if not fid:
@@ -548,9 +600,12 @@ async def review_lesson(bot: Any, fid: str, verdict: str) -> dict:
     lesson = next((x for x in await list_lessons(bot) if x["id"] == fid), None)
     if lesson is None:
         raise ReviewError("That lesson isn't waiting for review any more.", 404)
-    lesson = {**lesson, "after_timeout": False}
+    lesson = {**lesson, "after_timeout": False, "promoted": None, "why": ""}
     try:
-        await _review_cli(["review", verdict, fid, "--scope", "all", "--json"])
+        if verdict == "accept":                                   # a waiting work owner rule is promoted to `work_group` with it
+            lesson["promoted"], lesson["why"] = await accept_fact(fid, work_rule=rule_context(bot, fid) == "work")
+        else:
+            await _review_cli(["review", "reject", fid, "--scope", "all", "--json"])
     except ReviewError as e:
         if e.status != 504:
             raise
