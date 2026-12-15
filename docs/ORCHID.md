@@ -81,6 +81,13 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
   repo's configured `owned_files` and outside `prohibited_files` (plus the configured test paths); otherwise the configured default is used and the card
   says **"Scope not determined"**. Paths outside the owned set are ignored and listed. No acceptance criteria in the ticket is flagged too, and the base
   commit is left for Orchid to pick (`base_sha` is not guessed).
+* **Your rules and notes.** Orchid's workers have no ContextOS and never see F.R.I.D.A.Y.'s prompts, so the submission carries what a local task of
+  the same knowledge context gets (`Bot.task_notes`, frozen per task): each owner rule as a `requirements` item `Owner rule: …`, then each lesson for
+  `general` and the repo as `Owner note [<scope>] (background …): …`, cleaned and capped like ticket text and used for nothing else (never scope).
+  At most 50 items and 12,000 characters (a full rules file always fits); beyond that the first items in that order are kept and one
+  `…(N more owner rules and notes omitted …)` item says so. The card counts them. The block is frozen at the first card (or the first submission
+  without routing), and a binding remembers the notes its revision was sent with, so a resubmit is the same document (idempotent) and a new
+  revision carries the same notes. No rules or lessons: the submission is exactly as before.
 * **Card.** Start (the triage Start button, `/work`, or any work turn for a rule-routed task) posts the compiled summary instead of queueing it, in Slack
   (through `to_mrkdwn`) and the web UI, with **Start on Orchid**, **Edit scope** and **Keep local**:
   * *Start on Orchid* stores the confirmed contract and queues the task; the work turn then submits exactly that document (a new `revision` on a

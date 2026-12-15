@@ -255,9 +255,10 @@ GLOB_CHARS = re.compile(r"[*?\[]")
 
 
 def build_submission(tid: str, title: str, description: str, repo: OrchidRepo, cfg: OrchidConfig, revision: int = 1,
-                     extra: str = "", frozen_required: bool = True) -> dict:
+                     extra: str = "", frozen_required: bool = True, notes: str = "") -> dict:
     """The `task_submission` document for one F.R.I.D.A.Y. task. Everything about the repository comes from `[orchid.repos.<name>]`;
-    nothing is guessed. Orchid validates it (JSON Schema, then server-side checks) and a refusal is reported with its details."""
+    nothing is guessed. `notes` (the task's frozen Bot.task_notes block) adds the owner's rules and notes to `requirements`
+    (orchid_compile.owner_items). Orchid validates it (JSON Schema, then server-side checks) and a refusal is reported with its details."""
     if not TASK_ID_RE.match(tid):
         raise OrchidAPIError(400, "invalid_task_id", f"task id {tid!r} cannot be an Orchid correlation id")
     title = " ".join((title or tid).split())
@@ -285,7 +286,7 @@ def build_submission(tid: str, title: str, description: str, repo: OrchidRepo, c
             "contract_version": "1",
             "risk": repo.risk,
             "objective": objective,
-            "requirements": [title[:500] or tid],
+            "requirements": [title[:500] or tid, *oc.owner_items(notes).items],
             "owned_files": list(repo.owned_files),
             "prohibited_files": list(repo.prohibited_files),
             "frozen_interfaces": frozen,
@@ -562,16 +563,21 @@ class OrchidExecutor:
         bound = load_binding(bot.store, tid)
         revision = bound["revision"] + 1 if bound and bound.get("ended") else (bound["revision"] if bound else 1)
         details = bot.store.details(tid)
-        if conf:                                          # exactly what the owner saw on the card, with this revision
+        notes = ""
+        if conf:                                          # exactly what the owner saw on the card (its notes included), with this revision
             sub = oc.with_revision(conf["submission"], revision, extra)
         else:
-            sub = build_submission(tid, task["title"], str(details.get("description") or ""), repo, self.cfg, revision, extra)
+            # The same revision again (a restart, a Resume) must be the same document, so it takes the notes that revision was sent with
+            # (none for a binding from before notes were attached); otherwise the task's frozen block, the one a local run gets.
+            notes = str(bound.get("notes") or "") if bound and not bound.get("ended") else bot.task_notes(task, also=(repo.name,))
+            sub = build_submission(tid, task["title"], str(details.get("description") or ""), repo, self.cfg, revision, extra, notes=notes)
         doc, created = await self.client.submit(sub)
         audit.action("orchid_submit", tid, revision=revision, created=created)
         got = str(doc.get("task_id") or orchid_task_id(tid, revision))
         if not TASK_ID_RE.match(got):
             raise OrchidProtocolError("Orchid returned an invalid task id")
-        save_binding(bot.store, tid, {"task_id": got, "revision": revision, "ended": False, "state": doc.get("state")})
+        save_binding(bot.store, tid, {"task_id": got, "revision": revision, "ended": False, "state": doc.get("state"),
+                                      **({"notes": notes} if notes else {})})
         bot.store.kv_set(f"orchid:tid:{got}", tid)
         run = OrchidRun(self, None, tid, revision)
         run.task_id = got
@@ -784,7 +790,9 @@ class OrchidBridge:
         if d.get("extra_context"):
             d["description"] = f"{d.get('description') or ''}\n\nContext from the owner:\n{d['extra_context']}"
         amend = oc.Amend.from_json(store.kv_json(f"orchid:amend:{tid}", None))
-        return oc.compile_ticket(tid, task["title"], d, repo, self.cfg, amend=amend, require_narrow=self.cfg.routing.require_narrow_scope), dec
+        notes = self.bot.task_notes(task, also=(repo.name,))      # frozen at the first card, so Start sends what the card counted
+        return oc.compile_ticket(tid, task["title"], d, repo, self.cfg, amend=amend, require_narrow=self.cfg.routing.require_narrow_scope,
+                                 notes=notes), dec
 
     async def offer(self, tid: str, *, note: str = "", notice: str = "") -> bool:
         """Post the compiled submission as a card (Start / Edit scope / Keep local). Submits nothing. False: it does not route to Orchid."""

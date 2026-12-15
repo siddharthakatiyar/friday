@@ -132,6 +132,7 @@ def new_bot(tmp: Path):
     b = botmod.Bot(tg=FakeTG(), store=Store(tmp / "t.db"), force=True)
     b.self_review = False   # tests that exercise the self-review turn it on explicitly
     b.inbox_dir = tmp / "inbox"   # never the real state/tmp/inbox
+    b.learner.root = tmp / "notes"   # never the checkout's state/notes (a task prompt or an Orchid submission would carry them)
     b.find_holders = lambda sid, path: []   # never run ps/lsof against the real machine
     b.deploys = []
 
@@ -10030,6 +10031,144 @@ async def test_orchid_card_start_is_refused_when_stale_and_edit_by_reply_recompi
             assert "src/auth/legacy/**" in t["prohibited_files"] and orchid_errors("task_submission", posts(fake)[0][2]) == []
             # once confirmed, a reply is an ordinary task reply again, not an amendment
             assert b.route(cid)[0] == "task"
+        finally:
+            fake.stop()
+
+
+@test
+def test_orchid_owner_rules_and_notes_become_labelled_requirements_rules_first_and_capped():
+    from friday import learn
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d) / "work"
+        assert learn.add_rule("Add no new code comments.", "owner", root)[0] == "added"
+        assert learn.add_rule("Keep PRs slim: only the `change` the ticket asks for.‮", "owner", root)[0] == "added"
+        assert learn.add_note("general", "Run the linter before committing anything.", "T-1", root)
+        assert learn.add_note("acme-api", "Changes under src/billing/** and src/auth/secrets.ts need a second look.", "T-2", root)
+        block = learn.notes_block(["acme-api"], root, "work")
+        rules, lessons = learn.split_block(block)
+        assert rules == ["Add no new code comments.", "Keep PRs slim: only the `change` the ticket asks for.‮"]          # no "(source, date)" tails
+        assert lessons == [("general", "Run the linter before committing anything."),
+                           ("acme-api", "Changes under src/billing/** and src/auth/secrets.ts need a second look.")]
+        own = occ.owner_items(block)
+        assert own.items == ("Owner rule: Add no new code comments.", "Owner rule: Keep PRs slim: only the 'change' the ticket asks for.",
+                             occ.NOTE_LABEL.format(scope="general") + "Run the linter before committing anything.",
+                             occ.NOTE_LABEL.format(scope="acme-api") + "Changes under src/billing/** and src/auth/secrets.ts need a second look.")
+        assert (own.rules, own.notes, own.omitted) == (2, 2, 0) and own == occ.owner_items(block)
+        assert occ.owner_items(learn.notes_block(["acme-api"], root, "work", lessons=False)).items == own.items[:2]   # learning off: the rules alone
+        # data only: the notes add requirements and change nothing else (the paths a note names are not scope, nor "ignored" ones)
+        base, withn = compiled(), compiled(notes=block)
+        assert withn.submission["task"]["requirements"] == [*base.submission["task"]["requirements"], *own.items]
+        assert {k: v for k, v in withn.submission["task"].items() if k != "requirements"} == {k: v for k, v in base.submission["task"].items() if k != "requirements"}
+        assert {k: v for k, v in withn.submission.items() if k != "task"} == {k: v for k, v in base.submission.items() if k != "task"}
+        assert (withn.blockers, withn.warnings, withn.scope_source) == (base.blockers, base.warnings, base.scope_source) and withn.digest != base.digest
+        assert occ.validate_submission(withn.submission) == [] and orchid_errors("task_submission", withn.submission) == []
+        assert "2 owner rules and 2 notes attached as requirements" in occ.card_text(OTID, withn) and "Your rules and notes" not in occ.card_text(OTID, base)
+        sub = orchidmod.build_submission(OTID, "t", "", OREPO, CFG0, notes=block)
+        assert sub["task"]["requirements"] == ["t", *own.items] and orchid_errors("task_submission", sub) == []
+        # no notes: exactly as before
+        assert occ.owner_items("") == occ.OwnerNotes() and compiled(notes="") == base and compiled(notes="").digest == base.digest
+        assert orchidmod.build_submission(OTID, "t", "", OREPO, CFG0, notes="") == orchidmod.build_submission(OTID, "t", "", OREPO, CFG0)
+        # a full rules file always fits, ahead of any lesson
+        assert learn.MAX_RULES * (len(occ.RULE_LABEL) + learn.NOTE_CHARS) <= occ.MAX_OWNER_CHARS and learn.MAX_RULES < occ.MAX_OWNER_ITEMS
+        # over the item limit (a hand-edited rules file): the first rules in order, then one marker that counts the rest
+        many = Path(d) / "many"
+        many.mkdir()
+        (many / learn.RULES_FILE).write_text("".join(f"- Rule {i:02d} keeps item{i} tidy (owner, 2026-01-01)\n" for i in range(60)))
+        learn.add_note("general", "A lesson that comes after every rule.", "T-1", many)
+        cut = occ.owner_items(learn.notes_block([], many, "work"))
+        assert len(cut.items) == occ.MAX_OWNER_ITEMS and (cut.rules, cut.notes, cut.omitted) == (occ.MAX_OWNER_ITEMS - 1, 0, 61 - occ.MAX_OWNER_ITEMS + 1)
+        assert list(cut.items[:-1]) == [f"Owner rule: Rule {i:02d} keeps item{i} tidy" for i in range(occ.MAX_OWNER_ITEMS - 1)]
+        assert cut.items[-1] == occ.OMITTED.format(n=cut.omitted) == "…(12 more owner rules and notes omitted: over the size limit)"
+        # over the size limit: every rule, then the lessons that fit, then the marker; the same block always gives the same items
+        rtxt = [(f"Rule {i:02d} " + " ".join(f"r{i}w{j}" for j in range(60)))[:learn.NOTE_CHARS].rstrip() for i in range(learn.MAX_RULES)]
+        ntxt = [(f"Lesson {i:02d} " + " ".join(f"n{i}w{j}" for j in range(60)))[:learn.NOTE_CHARS].rstrip() for i in range(20)]
+        big = ("<owner_rules>\n" + "\n".join(f"- {r} (owner, 2026-01-01)" for r in rtxt) + "\n</owner_rules>\n\n<lessons>\n"
+               + "\n".join(f"[general] {n} (T-1, 2026-01-01)" for n in ntxt) + "\n</lessons>")
+        cap = occ.owner_items(big)
+        full = [occ.RULE_LABEL + r for r in rtxt] + [occ.NOTE_LABEL.format(scope="general") + n for n in ntxt]
+        assert cap.rules == learn.MAX_RULES and 0 < cap.notes < 20 and cap.omitted == 20 - cap.notes and cap == occ.owner_items(big)
+        assert list(cap.items[:-1]) == full[:len(cap.items) - 1] and cap.items[-1] == occ.OMITTED.format(n=cap.omitted)
+        assert sum(map(len, cap.items)) <= occ.MAX_OWNER_CHARS and len(cap.items) <= occ.MAX_OWNER_ITEMS
+        capped = compiled(notes=big)
+        assert capped.startable and occ.validate_submission(capped.submission) == [] and orchid_errors("task_submission", capped.submission) == []
+        assert f"30 owner rules and {cap.notes} notes attached as requirements, {cap.omitted} more left out (size limit)" in occ.card_text(OTID, capped)
+
+
+@orchid_test
+async def test_orchid_submission_carries_the_tasks_frozen_owner_rules_and_resubmits_byte_stable():
+    from friday import learn
+    with tempfile.TemporaryDirectory() as d, patched((config, "LEARN", True)):
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            work = b.learner.dir_for("work")
+            learn.add_rule("Add no new code comments.", "owner", work)
+            learn.add_rule("Keep PRs slim: only what the ticket asks for.", "owner", work)
+            learn.add_rule("Book the dentist only on Fridays.", "owner", b.learner.dir_for("personal"))     # another context: never sent
+            learn.add_note("acme-api", "The auth tests need the redis container running.", "T-1", work)
+            learn.add_note("web-app", "Another repo's lesson this task must not get.", "T-1", work)
+            assert await orchid_handoff(b) is True
+            first = posts(fake)[0][2]
+            assert orchid_errors("task_submission", first) == [] and first["task"]["requirements"] == [
+                "auth: rotate refresh tokens on use", "Owner rule: Add no new code comments.", "Owner rule: Keep PRs slim: only what the ticket asks for.",
+                occ.NOTE_LABEL.format(scope="acme-api") + "The auth tests need the redis container running."]
+            assert "dentist" not in json.dumps(first) and "Another repo" not in json.dumps(first)
+            assert orchidmod.load_binding(b.store, OTID)["notes"] == b.task_notes(b.store.get(OTID)) != ""      # what this revision was sent with
+            # rules and lessons written after the hand-off change nothing: the same revision again is the same document (Orchid answers 200)
+            learn.add_rule("A rule the owner set later on.", "owner", work)
+            learn.add_note("acme-api", "A lesson written while Orchid had the task.", "T-9", work)
+            assert await orchid_handoff(b) is True
+            assert len(fake.tasks) == 1 and posts(fake)[1][2] == first and any("already there" in t for t in texts(b))
+            # and the next revision carries the same frozen notes
+            fake.push("done", f"{OTID}-r1", {"summary": "Rotation implemented."})
+            await b.orchid.poll_once()
+            assert await orchid_handoff(b) is True
+            second = posts(fake)[-1][2]
+            assert second["revision"] == 2 and second["task"] == first["task"] and sorted(fake.tasks) == [f"{OTID}-r1", f"{OTID}-r2"]
+        finally:
+            fake.stop()
+    # an Orchid task sent before notes were attached (its binding has none): that revision is resent exactly as it was, never a conflict
+    with tempfile.TemporaryDirectory() as d, patched((config, "LEARN", True)):
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            old = orchidmod.build_submission(OTID, "auth: rotate refresh tokens on use", "Rotate on every use.", OREPO, cfg)
+            await b.orchid.ex.client.submit(old)
+            orchidmod.save_binding(b.store, OTID, {"task_id": f"{OTID}-r1", "revision": 1, "ended": False, "state": "READY"})
+            learn.add_rule("Add no new code comments.", "owner", b.learner.dir_for("work"))
+            assert await orchid_handoff(b) is True
+            assert len(fake.tasks) == 1 and posts(fake)[-1][2] == old and any("already there" in t for t in texts(b))
+            assert "notes" not in orchidmod.load_binding(b.store, OTID)
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_card_counts_the_owner_rules_it_attaches_and_start_sends_them_frozen():
+    from friday import learn
+    with tempfile.TemporaryDirectory() as d, patched((config, "LEARN", True)):
+        fake, cfg, b = routed_setup(d)
+        try:
+            work = b.learner.dir_for("work")
+            learn.add_rule("Add no new code comments.", "owner", work)
+            learn.add_rule("Keep PRs slim: only what the ticket asks for.", "owner", work)
+            learn.add_note("acme-api", "The auth tests need the redis container running.", "T-1", work)
+            await b.enqueue(OTID)
+            text, buttons = last_card(b)
+            assert "2 owner rules and 1 note attached as requirements" in text
+            learn.add_rule("A rule the owner set later on.", "owner", work)          # after the card: Start still sends what the card counted
+            await tap(b, buttons[0][0][1])
+            conf = orchidmod.load_confirmed(b.store, OTID)
+            assert conf is not None and posts(fake) == []
+            assert await orchid_handoff(b) is True
+            sent = posts(fake)[0][2]
+            assert sent["task"] == conf["submission"]["task"] and orchid_errors("task_submission", sent) == []
+            assert sent["task"]["requirements"] == ["Rotate the token on each refresh.", "Revoke the previous one.", "Owner rule: Add no new code comments.",
+                                                    "Owner rule: Keep PRs slim: only what the ticket asks for.",
+                                                    occ.NOTE_LABEL.format(scope="acme-api") + "The auth tests need the redis container running."]
+            assert "set later" not in json.dumps(sent)
+            fake.push("done", f"{OTID}-r1", {"summary": "Rotation implemented."})
+            await b.orchid.poll_once()
+            assert await orchid_handoff(b) is True
+            assert posts(fake)[-1][2]["revision"] == 2 and posts(fake)[-1][2]["task"] == sent["task"]
         finally:
             fake.stop()
 
