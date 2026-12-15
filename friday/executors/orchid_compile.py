@@ -8,8 +8,9 @@ ticket names concrete paths that fall INSIDE that configured set and outside the
 reported). What the compiler cannot determine is listed for the owner (`blockers` stop Start, `warnings` do not); it never widens a guess.
 
 The owner's standing rules and the lessons of the task's knowledge context (the block a local task gets, frozen per task by Bot.task_notes)
-are trusted text, but they get the same treatment: cleaned and capped like ticket text, appended to `requirements` as labelled items, and
-never used for anything structural."""
+get the same treatment: cleaned and capped like ticket text, appended to `requirements` as labelled items, and never used for anything
+structural. A rule is the owner's ("Owner rule: ..."); a lesson is F.R.I.D.A.Y.'s own reflection on earlier transcripts, so it is labelled
+as such and as background, never as the owner's word or as a requirement."""
 from __future__ import annotations
 
 import hashlib
@@ -56,16 +57,18 @@ def clean_block(text: Any, n: int = 20000) -> str:
     return _CTRL.sub(" ", str(text or "").replace("\r\n", "\n").replace("\r", "\n")).strip()[:n]
 
 
-# ───────────────────────────── the owner's standing rules and notes ─────────────────────────────
+# ───────────────────────────── the owner's standing rules and F.R.I.D.A.Y.'s lessons ─────────────────────────────
 
 # The contract puts no bound on `requirements` (non-empty strings, at least one), so these are F.R.I.D.A.Y.'s own: an item is capped like a
 # ticket's requirement, and the totals leave room for a full rules file (learn.MAX_RULES rules of learn.NOTE_CHARS) ahead of any lesson.
+# A sent submission keeps its items verbatim (the binding's `owner`, the confirmed card's submission): changing these labels or limits
+# never changes the bytes of a revision Orchid already has.
 OWNER_ITEM_CHARS = 500
 MAX_OWNER_ITEMS = 50
 MAX_OWNER_CHARS = 12000
 RULE_LABEL = "Owner rule: "
-NOTE_LABEL = "Owner note [{scope}] (background from earlier tasks; verify before relying on it): "
-OMITTED = "…({n} more owner rules and notes omitted: over the size limit)"
+LESSON_LABEL = "Lesson F.R.I.D.A.Y. recorded in an earlier task [{scope}] (background, not a requirement; verify before relying on it): "
+OMITTED = "…({n} more owner rules and lessons omitted: over the size limit)"
 
 
 @dataclass(frozen=True)
@@ -73,7 +76,7 @@ class OwnerNotes:
     """The `requirements` items made from a task's frozen notes block, and what they hold (for the card)."""
     items: tuple[str, ...] = ()
     rules: int = 0
-    notes: int = 0
+    lessons: int = 0
     omitted: int = 0
 
 
@@ -82,7 +85,7 @@ def owner_items(block: str) -> OwnerNotes:
     prefix that fits is kept and one marker item says how many were left out, so the same block always gives the same items."""
     rules, lessons = learn.split_block(block)
     cand = [("rule", clean(RULE_LABEL + r, OWNER_ITEM_CHARS)) for r in rules]
-    cand += [("note", clean(NOTE_LABEL.format(scope=sc) + n, OWNER_ITEM_CHARS)) for sc, n in lessons]
+    cand += [("lesson", clean(LESSON_LABEL.format(scope=sc) + n, OWNER_ITEM_CHARS)) for sc, n in lessons]
     if len(cand) <= MAX_OWNER_ITEMS and sum(len(t) for _, t in cand) <= MAX_OWNER_CHARS:
         kept = cand
     else:
@@ -94,7 +97,7 @@ def owner_items(block: str) -> OwnerNotes:
             room -= len(text)
     omitted = len(cand) - len(kept)
     items = [t for _, t in kept] + ([OMITTED.format(n=omitted)] if omitted else [])
-    return OwnerNotes(tuple(items), sum(k == "rule" for k, _ in kept), sum(k == "note" for k, _ in kept), omitted)
+    return OwnerNotes(tuple(items), sum(k == "rule" for k, _ in kept), sum(k == "lesson" for k, _ in kept), omitted)
 
 
 # ───────────────────────────── the owner's amendments ─────────────────────────────
@@ -231,7 +234,7 @@ class Compiled:
     size: str = ""
     digest: str = ""                        # of repo + task: what the owner saw is what Start submits
     errors: tuple[str, ...] = field(default=(), compare=False)    # schema problems (never offered; a bug if non-empty)
-    owner: OwnerNotes = OwnerNotes()        # the owner's rules and notes attached to `requirements`
+    owner: OwnerNotes = OwnerNotes()        # the owner's rules and the lessons attached to `requirements`
 
     @property
     def startable(self) -> bool:
@@ -425,8 +428,8 @@ def card_text(tid: str, c: Compiled, *, reason: str = "") -> str:
     lines += [f"- {clean(a, 300)}" for a in t["acceptance_criteria"][:8]]
     if c.owner.items:
         o = c.owner
-        got = [f"{n} {word}{'' if n == 1 else 's'}" for n, word in ((o.rules, "owner rule"), (o.notes, "note")) if n]
-        lines.append("**Your rules and notes:** " + (" and ".join(got) or "none") + " attached as requirements"
+        got = [f"{n} {word}{'' if n == 1 else 's'}" for n, word in ((o.rules, "owner rule"), (o.lessons, "lesson")) if n]
+        lines.append("**Rules and lessons:** " + (" and ".join(got) or "none") + " attached (lessons marked as background, not requirements)"
                      + (f", {o.omitted} more left out (size limit)" if o.omitted else ""))
     b = s["budget"]
     lines.append(f"**Budget:** {b['attempts']} attempts, {b.get('wall_clock_seconds', 0) // 60} min" + (f", ${b['usd']:g}" if b.get("usd") else ""))

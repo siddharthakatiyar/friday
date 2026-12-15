@@ -382,7 +382,8 @@ def group_note(promoted: bool | None, why: str) -> str:
     """The promote's outcome for an owner's message ("" when it was not tried)."""
     if promoted is None:
         return ""
-    return f", promoted to group {work_group()}" if promoted else f" (not promoted to group {work_group()}: {why})"
+    # the sentence the caller ends goes on after the parenthesis: no "evidence.)." from ContextOS's own full stop
+    return f", promoted to group {work_group()}" if promoted else f" (not promoted to group {work_group()}: {why.strip().rstrip('.;:, ')})"
 
 
 def save_rule(bot: Any, text: str, ctx: str, *, replaces: str = ""):
