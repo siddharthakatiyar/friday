@@ -17,6 +17,11 @@ compaction fails above that window is treated as over its window and refused, al
 fresh seeded session and lose the history. CLAUDE_AUTOCOMPACT_PCT_OVERRIDE (a percentage of
 that window) has the same mid-turn and window problems. A failed `/compact` here costs nothing: the next turn runs on the full window as before.
 
+The main chat also compacts while idle (`chat_idle_compact_minutes`, default 55; friday/teammate.py `Teammate._idle_compact`): it runs on the
+1-hour prompt cache, so the first message after a longer break re-read its whole history uncached (150-240k tokens, ~$1), usually crossed the
+limit, compacted, and the reply after that wrote a fresh ~95k cache: paying twice. Just before the cache expires, a session over half its limit
+with a turn since its last compaction is compacted on the warm cache (~$0.1) instead.
+
 A compaction is not a turn the owner sees: no message, no status change, no `turn` event, no active time. It is booked as cost (the summary is a
 real model call), recorded in `turn_usage` (kind `compact`) and, for a task, as a `compact` timeline event ("compacted: 240k → 30k").
 """
@@ -37,6 +42,7 @@ CHAT_IDS = ("TEAM", "chat")          # the teammate (main chat) and the scratch 
 COMPACT_PROMPT = "/compact"
 COMPACT_TIMEOUT = 900.0              # a summary of a ~700k context takes a while; past this the session state is unknown
 PROBE_TIMEOUT = 30.0
+WHEN = {"after": "after a turn", "before": "before a turn", "idle": "while idle"}   # `when` as the log and the timeline say it
 
 
 def context_tokens(usage: dict | None) -> int:
@@ -130,6 +136,16 @@ def due(bot: Any, sess: Any, sid: str | None) -> bool:
     return _over(bot, sess, sid, known_context(bot, sess, sid), limit_for(sess.tid))
 
 
+def idle_due(bot: Any, sess: Any, sid: str | None) -> int:
+    """The known context when an idle compaction is worth it, else 0: over half the session's limit (below that the next message re-reads
+    little enough), the limit on, and not held back after a failed attempt. Works on a dropped client too (the size is kept per session id)."""
+    limit = limit_for(sess.tid)
+    before = known_context(bot, sess, sid)
+    if limit <= 0 or not supported(bot) or before <= limit // 2 or before < _hold_until(bot, sess, sid):
+        return 0
+    return before
+
+
 async def maybe_compact(bot: Any, sess: Any, sid: str | None, *, probe: bool = False, when: str = "after") -> bool:
     """Compact `sess` when its context is over its limit. `probe`: ask the CLI when the size was never recorded (a freshly resumed session).
     Never raises. True when a compaction happened."""
@@ -156,7 +172,9 @@ async def compact(bot: Any, sess: Any, sid: str | None, before: int, limit: int,
     """Run `/compact` as its own turn in the session and read until its result. Never raises; on a crash or timeout the client is closed (the
     next turn resumes the session afresh)."""
     tid = sess.tid
-    log.info("compacting %s: context %s is over the %s limit (%s a turn)", tid, fmt_tokens(before), fmt_tokens(limit), when)
+    # an idle compaction may start under the limit (over half of it): say which
+    why = f"{'over' if before > limit else 'under'} the {fmt_tokens(limit)} limit, {WHEN.get(when, when)}"
+    log.info("compacting %s: context %s (%s)", tid, fmt_tokens(before), why)
     meta: dict = {}
     result = None
     sess.busy, sess.compacting = True, True
@@ -217,8 +235,8 @@ async def compact(bot: Any, sess: Any, sid: str | None, before: int, limit: int,
     bot.store.record_turn_usage(task_id=tid, session_id=sid, kind="compact", context_tokens=after, cost_usd=cost, **usage_parts(result.usage))
     text = f"compacted: {fmt_tokens(pre)} → {fmt_tokens(after) if after else '?'}"
     secs = time.monotonic() - t0
-    log.info("%s %s (over the %s limit, %s a turn, %.0fs, $%.2f)", tid, text, fmt_tokens(limit), when, secs, cost)
-    _event(bot, tid, f"{text} (over the {fmt_tokens(limit)} limit, {when} a turn)", kind="compact")
+    log.info("%s %s (%s, %.0fs, $%.2f)", tid, text, why, secs, cost)
+    _event(bot, tid, f"{text} ({why})", kind="compact")
     bot.store.kv_set_json(f"compact_last:{tid}", {"pre": pre, "post": after, "limit": limit, "when": when, "at": time.time()})
     return True
 

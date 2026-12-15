@@ -121,6 +121,8 @@ api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x
 [sessions]
 chat_compact_tokens = 128000  # the main chat (the teammate) and the scratch chat
 task_compact_tokens = 256000  # every task session
+chat_idle_compact_minutes = 55  # the main chat, idle this long since its last model call and over half of chat_compact_tokens: compact it
+                                # while its 1-hour prompt cache is still warm, not on the next message after the cache expired (0 = off)
 
 [chat]
 adapter = "web"               # web | slack (friday/chat/registry.py). web = the browser UI at http://127.0.0.1:<portal_port>/ui/ (`friday ui --open` opens it; no login, loopback only; `/` redirects to `/ui/`)

@@ -867,6 +867,7 @@ class Teammate:
         self.typing_pings = 0
         self.last_prompt = ""
         self.last_snap: str | None = None       # the snapshot the model last saw in this conversation (None: send the full one)
+        self.idle_compact_at: float | None = None   # monotonic time to compact the idle chat (_idle_compact); None: no turn since the last compaction
         self.cur_snap = ""
         self.origins: list[dict] = []           # triggering Slack messages, including distinct reactions in the same thread
         self.batch: list[dict] = []
@@ -1150,6 +1151,7 @@ class Teammate:
         if await compaction.maybe_compact(bot, sess, bot.store.kv_get(SESSION_KV) if self.private_session else None,
                                           probe=mode == "resumed", when="before"):
             self.last_snap = None                 # the summary does not hold the exact last snapshot: a diff against it would not apply
+            self.idle_compact_at = None
         if sess.client is None:
             mode = await self.ensure_client()
         note = ("(Your earlier conversation could not be restored, so you start fresh: rely on the state block and your memory.)"
@@ -1176,9 +1178,45 @@ class Teammate:
         # the model has seen this snapshot only if the turn really ran; otherwise the next turn sends the full one again
         self.last_snap = (self.cur_snap if out.result is not None and not out.result.is_error and not bot.is_empty(out)
                           and sess.cli_compactions == compactions_before else None)   # a mid-turn CLI compaction summarised it away
+        if out.result is not None:
+            self._arm_idle_compact()
         if out.result is None and not out.saw_output:
             await self._drop()                    # the CLI died: reconnect on the next message
         return out
+
+    def _arm_idle_compact(self) -> None:
+        """A model call just ended: its prompt cache (1 hour for this session) lives until about then + 60 minutes."""
+        mins = config.CHAT_IDLE_COMPACT_MINUTES
+        self.idle_compact_at = time.monotonic() + mins * 60 if mins > 0 and config.CHAT_COMPACT_TOKENS > 0 else None
+
+    async def _idle_compact(self) -> None:
+        """Compact the idle main chat just before its 1-hour prompt cache expires (friday/compaction.py): on the warm cache the summary costs
+        ~$0.1, while the first message after the break would re-read the whole history uncached, cross the limit and compact anyway. Runs in
+        the main loop, so a message arriving meanwhile waits for it as it does for an after-turn compaction; nothing pending is ever delayed by
+        starting one. A client the 30-minute idle drop already closed is resumed for it and closed again."""
+        bot, sess = self.bot, self.sess
+        self.idle_compact_at = None               # one try per idle stretch: only a new turn arms it again
+        sid = bot.store.kv_get(SESSION_KV) if self.private_session else None
+        before = compaction.idle_due(bot, sess, sid)
+        if not before or self.pending or self.reset_requested or bot.stop_event.is_set() or bot.rl_paused():
+            return
+        reopened = sess.client is None or sess.epoch != bot.account_epoch
+        if reopened:
+            if not sid:
+                return                            # a non-private conversation is not kept across a drop: nothing to resume
+            await self._drop()                    # (a switched Claude login: reconnect on the new one)
+            try:
+                await self._connect(resume=sid)
+            except Exception as e:  # noqa: BLE001  (the next message resumes, or starts fresh, as usual)
+                log.info("idle compaction: resume failed (%s)", type(e).__name__)
+                await bot.close_session(sess)
+                return
+            if self.pending:
+                return                            # a message came in while reconnecting: it goes first, on this client
+        if await compaction.compact(bot, sess, sid, before, compaction.limit_for(sess.tid), "idle"):
+            self.last_snap = None                 # the next message carries the full state block again (see attempt)
+        if reopened and not self.pending:
+            await self._drop()                    # stay idle, as before the compaction
 
     async def _query(self, prompt: str):
         try:
@@ -1280,6 +1318,7 @@ class Teammate:
             while not bot.stop_event.is_set():
                 if self.reset_requested:
                     self.reset_requested = False
+                    self.idle_compact_at = None
                     await self._drop()
                     bot.store.kv_set(SESSION_KV, None)
                 if time.monotonic() >= next_delivery:
@@ -1287,13 +1326,21 @@ class Teammate:
                     next_delivery = time.monotonic() + DELIVERY_RETRY
                 if not self.pending:
                     self.wake.clear()
+                    idle_at = self.idle_compact_at
                     try:
                         timeout = max(0, next_delivery - time.monotonic()) if any(
                             "reply" in e for e in self._pend_load()
                         ) else IDLE_SECONDS
+                        if idle_at is not None:
+                            timeout = max(0, min(timeout, idle_at - time.monotonic()))
                         await asyncio.wait_for(self.wake.wait(), timeout)
                     except asyncio.TimeoutError:
-                        if timeout == IDLE_SECONDS and self.sess.client:
+                        if idle_at is not None and time.monotonic() >= idle_at:
+                            try:
+                                await self._idle_compact()   # the prompt cache is about to expire: compact on it while it is warm
+                            except Exception:
+                                log.exception("idle compaction crashed")
+                        elif timeout == IDLE_SECONDS and self.sess.client:
                             await self._drop()       # idle: free the CLI process (resumed on the next message)
                     continue
                 await self.run_turn(self._take_batch())
@@ -1303,5 +1350,6 @@ class Teammate:
                     if await compaction.maybe_compact(bot, self.sess, bot.store.kv_get(SESSION_KV) if self.private_session else None,
                                                       when="after"):
                         self.last_snap = None     # the next message carries the full state block again (see attempt)
+                        self.idle_compact_at = None
         finally:
             await bot.close_session(self.sess)

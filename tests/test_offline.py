@@ -15889,7 +15889,9 @@ def test_compaction_settings_and_token_helpers():
     assert _compaction.context_tokens(None) == 0
     assert [_compaction.fmt_tokens(n) for n in (900, 30_400, 240_000, 1_250_000, 2_000_000)] == ["900", "30k", "240k", "1.25M", "2M"]
     d = _load(None)
-    assert (d.sessions.chat_compact_tokens, d.sessions.task_compact_tokens) == (128_000, 256_000)
+    assert (d.sessions.chat_compact_tokens, d.sessions.task_compact_tokens, d.sessions.chat_idle_compact_minutes) == (128_000, 256_000, 55)
+    assert _load("[sessions]\nchat_idle_compact_minutes = 0\n").sessions.chat_idle_compact_minutes == 0                # 0 = off
+    _bad("[sessions]\nchat_idle_compact_minutes = -1\n", "chat_idle_compact_minutes")
     assert d.chat.archive is True and d.chat.archive_dir == ""
     s = _load("[sessions]\nchat_compact_tokens = 0\ntask_compact_tokens = 300000\n[chat]\narchive = false\narchive_dir = \"~/private/chat\"\n")
     assert (s.sessions.chat_compact_tokens, s.sessions.task_compact_tokens) == (0, 300_000)          # 0 = off
@@ -15898,7 +15900,7 @@ def test_compaction_settings_and_token_helpers():
     _bad("[sessions]\nwhatever = 1\n", "unknown key 'whatever'")
     _bad("[chat]\narchive_dir = \"relative/dir\"\n", "absolute path")
     _bad(f"[chat]\narchive_dir = \"{Path(botmod.HOME) / 'state' / 'chat'}\"\n", "outside the F.R.I.D.A.Y. checkout")
-    assert config.CHAT_COMPACT_TOKENS == 128_000 and config.TASK_COMPACT_TOKENS == 256_000
+    assert config.CHAT_COMPACT_TOKENS == 128_000 and config.TASK_COMPACT_TOKENS == 256_000 and config.CHAT_IDLE_COMPACT_MINUTES == 55
     from friday.executors.local_claude import LocalClaudeExecutor
     assert LocalClaudeExecutor.compacts is True
 
@@ -16117,6 +16119,116 @@ async def test_main_chat_sends_the_full_state_block_after_a_compaction():
         assert len(FakeClient.instances) == 1 and p[1] == "/compact", p                    # after the first turn (140k > 128k), same client
         assert p[2].startswith("<workbot_state") and not p[2].startswith("<workbot_state_diff"), p[2][:80]
         assert "<workbot_state>" not in p[3]                                               # no compaction since: back to diffs
+
+
+def _idle_script(ctx: int):
+    """The main chat: every turn's model call read `ctx` tokens; `/compact` summarises it to 20k."""
+    def script(prompt):
+        if prompt == "/compact":
+            return [_boundary(ctx, 20_000), result("team-sess", cost=0.1, text="")]
+        return [AssistantMessage([TextBlock("ok")], "m", usage=_big_usage(ctx)), result("team-sess", text="ok")]
+    return script
+
+
+async def _until(cond, tries=200):
+    for _ in range(tries):
+        if cond():
+            return True
+        await asyncio.sleep(0.02)
+    return False
+
+
+@contextlib.asynccontextmanager
+async def _idle_team(d: str, ctx: int, idle_seconds: float = 1800):
+    """A running main chat with scripted context sizes and a short 30-minute drop (seconds here, not minutes)."""
+    b = new_bot(Path(d))
+    FakeClient.script = _idle_script(ctx)
+    old, teammate.IDLE_SECONDS = teammate.IDLE_SECONDS, idle_seconds
+    run = asyncio.create_task(b.team.run())
+    try:
+        yield b
+    finally:
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        teammate.IDLE_SECONDS = old
+
+
+def _compact_rows(b) -> int:
+    return b.store.db.execute("SELECT COUNT(*) FROM turn_usage WHERE task_id='TEAM' AND kind='compact'").fetchone()[0]
+
+
+@test
+@with_fake_client
+async def test_idle_main_chat_compacts_once_while_its_prompt_cache_is_warm():
+    """100k (under the 128k limit, over half of it), idle past the deadline after the 30-minute drop: the stored session is resumed, compacted
+    once and closed again; with no new turn it is never compacted again; the next message carries the full state block, and re-arms it."""
+    with tempfile.TemporaryDirectory() as d, _cfg(CHAT_IDLE_COMPACT_MINUTES=0.4 / 60):
+        async with _idle_team(d, 100_000, idle_seconds=0.1) as b:
+            b.team.submit("first")
+            assert await _until(lambda: b.tg.sent and not b.team.turn_active)
+            assert FakeClient.instances[0].prompts[1:] == []                         # under the limit: no compaction after the turn
+            assert await _until(lambda: b.team.sess.client is None)                  # the 30-minute drop still happens first
+            assert await _until(lambda: len(FakeClient.instances) == 2 and b.team.sess.client is None)
+            cl = FakeClient.instances[1]
+            assert cl.options.resume == "team-sess" and cl.prompts == ["/compact"] and not cl.connected
+            last = b.store.kv_json("compact_last:TEAM")
+            assert (last["pre"], last["post"], last["when"]) == (100_000, 20_000, "idle")
+            assert _compact_rows(b) == 1                                              # booked in turn_usage like every compaction
+            await asyncio.sleep(0.8)                                                  # idle on, nothing new: never twice
+            assert len(FakeClient.instances) == 2 and _compact_rows(b) == 1
+            b.team.submit("second")
+            assert await _until(lambda: len(b.tg.sent) == 2 and not b.team.turn_active)
+            p = FakeClient.instances[2].prompts
+            assert p[0].startswith("<workbot_state") and not p[0].startswith("<workbot_state_diff") and "second" in p[0]
+            assert await _until(lambda: _compact_rows(b) == 2)                       # a new turn since: the next idle stretch compacts again
+
+
+@test
+@with_fake_client
+async def test_idle_main_chat_is_not_compacted_under_half_the_limit_or_when_off():
+    with tempfile.TemporaryDirectory() as d, _cfg(CHAT_IDLE_COMPACT_MINUTES=0.2 / 60):
+        async with _idle_team(d, 60_000, idle_seconds=0.1) as b:               # 60k <= 64k: the next message re-reads little enough
+            b.team.submit("hi")
+            assert await _until(lambda: b.tg.sent and not b.team.turn_active)
+            await asyncio.sleep(0.6)
+            assert len(FakeClient.instances) == 1 and "/compact" not in FakeClient.instances[0].prompts and _compact_rows(b) == 0
+    FakeClient.instances = []
+    for cfg in ({"CHAT_IDLE_COMPACT_MINUTES": 0}, {"CHAT_IDLE_COMPACT_MINUTES": 0.2 / 60, "CHAT_COMPACT_TOKENS": 0}):
+        with tempfile.TemporaryDirectory() as d, _cfg(**cfg):                  # the setting at 0, or chat compaction off altogether
+            async with _idle_team(d, 100_000, idle_seconds=0.1) as b:
+                b.team.submit("hi")
+                assert await _until(lambda: b.tg.sent and not b.team.turn_active)
+                assert b.team.idle_compact_at is None
+                await asyncio.sleep(0.6)
+                assert len(FakeClient.instances) == 1 and _compact_rows(b) == 0, cfg
+        FakeClient.instances = []
+
+
+@test
+@with_fake_client
+async def test_a_message_before_the_idle_deadline_runs_first_and_pending_blocks_an_idle_compaction():
+    with tempfile.TemporaryDirectory() as d, _cfg(CHAT_IDLE_COMPACT_MINUTES=1.5 / 60):
+        async with _idle_team(d, 100_000) as b:
+            b.team.submit("first")
+            assert await _until(lambda: b.tg.sent and not b.team.turn_active)
+            await asyncio.sleep(0.1)
+            b.team.submit("second")
+            assert await _until(lambda: len(b.tg.sent) == 2 and not b.team.turn_active)
+            p = FakeClient.instances[0].prompts
+            assert len(p) == 2 and "second" in p[1] and "/compact" not in p             # the turn, no idle compaction before it
+        # at the deadline with a message waiting: the message wins, no compaction is started
+        b.team.pending = [{"text": "waiting"}]
+        b.team.idle_compact_at = 0.0
+        await b.team._idle_compact()
+        assert "/compact" not in FakeClient.instances[0].prompts and _compact_rows(b) == 0
+        # a paused usage limit skips it too; with neither, the same call compacts (the stored session, resumed and closed again)
+        b.team.pending = []
+        b.rl_until = time.time() + 600
+        await b.team._idle_compact()
+        assert _compact_rows(b) == 0 and len(FakeClient.instances) == 1
+        b.rl_until = 0
+        await b.team._idle_compact()
+        assert _compact_rows(b) == 1 and FakeClient.instances[-1].prompts == ["/compact"] and b.team.sess.client is None
 
 
 @test
