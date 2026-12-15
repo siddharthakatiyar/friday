@@ -16125,7 +16125,7 @@ def _idle_script(ctx: int):
     """The main chat: every turn's model call read `ctx` tokens; `/compact` summarises it to 20k."""
     def script(prompt):
         if prompt == "/compact":
-            return [_boundary(ctx, 20_000), result("team-sess", cost=0.1, text="")]
+            return [_boundary(ctx, 20_000), result("team-sess-2", cost=0.1, text="")]     # the id the CLI reports after it
         return [AssistantMessage([TextBlock("ok")], "m", usage=_big_usage(ctx)), result("team-sess", text="ok")]
     return script
 
@@ -16179,6 +16179,7 @@ async def test_idle_main_chat_compacts_once_while_its_prompt_cache_is_warm():
             b.team.submit("second")
             assert await _until(lambda: len(b.tg.sent) == 2 and not b.team.turn_active)
             p = FakeClient.instances[2].prompts
+            assert FakeClient.instances[2].options.resume == "team-sess-2"            # the compaction's reported session id was stored
             assert p[0].startswith("<workbot_state") and not p[0].startswith("<workbot_state_diff") and "second" in p[0]
             assert await _until(lambda: _compact_rows(b) == 2)                       # a new turn since: the next idle stretch compacts again
 
@@ -16229,6 +16230,93 @@ async def test_a_message_before_the_idle_deadline_runs_first_and_pending_blocks_
         b.rl_until = 0
         await b.team._idle_compact()
         assert _compact_rows(b) == 1 and FakeClient.instances[-1].prompts == ["/compact"] and b.team.sess.client is None
+
+
+@test
+@with_fake_client
+async def test_idle_compaction_skips_a_cold_cache_a_new_login_and_a_reset_or_stop_while_reconnecting():
+    with tempfile.TemporaryDirectory() as d, _cfg(CHAT_IDLE_COMPACT_MINUTES=30):
+        async with _idle_team(d, 100_000) as b:
+            b.team.submit("first")
+            assert await _until(lambda: b.tg.sent and not b.team.turn_active)
+        t = b.team
+        assert t.sess.client is None and t.idle_compact_at is not None
+        # the Mac slept past the 1-hour cache: monotonic time stood still, the wall clock did not. Cold cache: nothing to save, and cleared
+        t.idle_armed_wall -= teammate.PROMPT_CACHE_TTL + 60
+        await t._idle_compact()
+        assert t.idle_compact_at is None and len(FakeClient.instances) == 1 and _compact_rows(b) == 0
+        # another Claude login since the last turn
+        t.idle_armed_wall = time.time()
+        b.account_epoch += 1
+        await t._idle_compact()
+        assert len(FakeClient.instances) == 1 and _compact_rows(b) == 0
+        b.account_epoch -= 1
+        # a reset, or a stop, that came in while the client was being resumed: no compaction, the reopened client is closed again
+        real = t._connect
+        for trip in (lambda: setattr(t, "reset_requested", True), b.stop_event.set):
+            async def connect_then(trip=trip, **kw):
+                await real(**kw)
+                trip()
+            t._connect = connect_then
+            n = len(FakeClient.instances)
+            await t._idle_compact()
+            assert len(FakeClient.instances) == n + 1 and FakeClient.instances[-1].prompts == [] and t.sess.client is None
+            assert _compact_rows(b) == 0 and not t.idle_resumed
+            t.reset_requested = False
+            b.stop_event.clear()
+
+
+@test
+@with_fake_client
+async def test_a_message_during_the_idle_reconnect_gets_the_resumed_turn():
+    """The client resumed for an idle compaction is kept for a message that came in meanwhile, and that turn is treated as a resume: an
+    unusable resumed session still falls back to a fresh one."""
+    with tempfile.TemporaryDirectory() as d, _cfg(CHAT_IDLE_COMPACT_MINUTES=30):
+        async with _idle_team(d, 100_000) as b:
+            b.team.submit("first")
+            assert await _until(lambda: b.tg.sent and not b.team.turn_active)
+        t, real = b.team, b.team._connect
+
+        async def connect_then_message(**kw):
+            await real(**kw)
+            t.submit("mid")
+        t._connect = connect_then_message
+        await t._idle_compact()
+        t._connect = real
+        resumed = FakeClient.instances[1]
+        assert resumed.options.resume == "team-sess" and resumed.prompts == [] and t.sess.client is not None and t.idle_resumed
+        tries = []
+
+        def script(prompt):
+            tries.append(prompt)
+            if len(tries) == 1:
+                return [result("team-sess", is_error=True, subtype="error_during_execution", text="No conversation found with session ID")]
+            return [AssistantMessage([TextBlock("ok")], "m"), result("team-new", text="ok")]
+        FakeClient.script = script
+        await t.run_turn(t._take_batch())
+        fresh = FakeClient.instances[-1]
+        assert len(FakeClient.instances) == 3 and fresh.options.session_id and not fresh.options.resume      # retried fresh, as a resume does
+        assert "mid" in fresh.prompts[0] and b.tg.sent[-1][1] == "ok" and not t.idle_resumed
+        await b.close_session(t.sess)
+
+
+@test
+async def test_a_failed_idle_compaction_never_delays_the_over_limit_one():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        s = b.make_session("TEAM")
+        s.client, s.ctx_tokens = _ScriptClient([own_result(sid="team-x", cost=0.1, text="Not enough messages to compact.")]), 110_000
+        assert not await _compaction.compact(b, s, "team-x", 110_000, 128_000, "idle")
+        assert b.store.kv_get("compact_hold:team-x") == "128000"                     # capped at the limit, not 110k + 32k
+        assert _compaction.idle_due(b, s, "team-x") == 0                              # no idle retry until it grows
+        s.ctx_tokens = 130_000                                                        # over the limit: the normal compaction is not held
+        assert _compaction.due(b, s, "team-x")
+        s.client = _ScriptClient([_boundary(130_000, 25_000), own_result(sid="team-x", cost=0.1, text="")])
+        assert await _compaction.maybe_compact(b, s, "team-x", when="before") and s.ctx_tokens == 25_000
+        # an over-limit failure still backs off by a quarter of the limit, as before
+        s.client, s.ctx_tokens = _ScriptClient([own_result(sid="team-x", cost=0.1, text="Not enough messages to compact.")]), 140_000
+        assert not await _compaction.maybe_compact(b, s, "team-x", when="after")
+        assert b.store.kv_get("compact_hold:team-x") == str(140_000 + 32_000)
 
 
 @test

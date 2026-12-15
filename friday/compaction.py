@@ -172,6 +172,8 @@ async def compact(bot: Any, sess: Any, sid: str | None, before: int, limit: int,
     """Run `/compact` as its own turn in the session and read until its result. Never raises; on a crash or timeout the client is closed (the
     next turn resumes the session afresh)."""
     tid = sess.tid
+    # an idle compaction may fail under the limit: its hold must not reach past the limit, or it would delay the over-limit compaction
+    cap = limit if when == "idle" else None
     # an idle compaction may start under the limit (over half of it): say which
     why = f"{'over' if before > limit else 'under'} the {fmt_tokens(limit)} limit, {WHEN.get(when, when)}"
     log.info("compacting %s: context %s (%s)", tid, fmt_tokens(before), why)
@@ -200,11 +202,12 @@ async def compact(bot: Any, sess: Any, sid: str | None, before: int, limit: int,
     except Exception as e:  # noqa: BLE001  (TimeoutError included)
         log.warning("compaction of %s failed: %s", tid, type(e).__name__)
         _event(bot, tid, f"compaction failed ({type(e).__name__}); the session was closed and resumes on the next turn")
-        _hold(bot, sess, sid, before, limit)
+        _hold(bot, sess, sid, before, limit, cap)
         await bot.close_session(sess)
         return False
     finally:
         sess.busy, sess.compacting = False, False
+    sess.compact_sid = getattr(result, "session_id", None) if result is not None else None   # the id the CLI reports (the teammate stores it)
     cost = 0.0
     if result is not None:
         cost = bot.session_cost(sess, result)
@@ -215,7 +218,7 @@ async def compact(bot: Any, sess: Any, sid: str | None, before: int, limit: int,
         why = (result.result or result.subtype) if result is not None else "the Claude process ended"
         log.warning("compaction of %s did not happen: %s", tid, str(why)[:200])
         _event(bot, tid, f"compaction did not happen ({str(why)[:160]})")
-        _hold(bot, sess, sid, before, limit)
+        _hold(bot, sess, sid, before, limit, cap)
         if result is None:
             await bot.close_session(sess)    # the stream ended: the next turn reconnects
         else:
@@ -227,7 +230,7 @@ async def compact(bot: Any, sess: Any, sid: str | None, before: int, limit: int,
     sess.ctx_tokens = after
     remember(bot, sid, after)
     if after and after > limit:
-        _hold(bot, sess, sid, after, limit)          # the floor itself is over the limit (huge system prompt / memory): do not compact every turn
+        _hold(bot, sess, sid, after, limit, cap)     # the floor itself is over the limit (huge system prompt / memory): do not compact every turn
     else:
         sess.compact_hold = 0
         if sid:
@@ -247,8 +250,10 @@ def _event(bot: Any, tid: str, text: str, kind: str = "note") -> None:
         bot.store.add_event(tid, kind, text)
 
 
-def _hold(bot: Any, sess: Any, sid: str | None, tokens: int, limit: int) -> None:
+def _hold(bot: Any, sess: Any, sid: str | None, tokens: int, limit: int, cap: int | None = None) -> None:
     until = int(tokens) + max(1, limit // 4)
+    if cap is not None:
+        until = min(until, cap)
     sess.compact_hold = until
     if sid:
         bot.store.kv_set(f"compact_hold:{sid}", str(until))
