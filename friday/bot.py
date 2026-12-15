@@ -1991,16 +1991,17 @@ class Bot:
                              l2=initial_prompt(task["id"], task["source"], task["title"], self.store.details(task["id"]),
                                                skip_testing=self.store.testing_off(task["id"]))).render().text()
 
-    def task_notes(self, task) -> str:
+    def task_notes(self, task, also: tuple[str, ...] = ()) -> str:
         """The owner rules and lessons of this task's knowledge context (work or personal, never the other one), taken once at task start
         and kept (kv `notes:<id>`), so a lesson another task writes later cannot change the bytes of this task's prompt prefix. "" when
-        learning is off."""
+        learning is off. `also`: repos to take lessons for besides the task's own (Orchid's repo when the task row has none yet); it only
+        matters for the call that freezes the block."""
         # a separate key with learning off: a block frozen with lessons must not be reused when lessons are switched off, nor the reverse
         key = f"notes:{task['id']}" if self.learner.enabled() else f"rules:{task['id']}"
         got = self.store.kv_get(key)
         if got is None:
             ctx = learn.context_of(task)
-            got = learn.notes_block(self.learner.repos_of(task), self.learner.dir_for(ctx), ctx, lessons=self.learner.enabled())
+            got = learn.notes_block([*self.learner.repos_of(task), *also], self.learner.dir_for(ctx), ctx, lessons=self.learner.enabled())
             self.store.kv_set(key, got)
         return got
 
@@ -3235,6 +3236,7 @@ class Bot:
         await self.reply(await self.release_lock(arg))
 
     def handed_off(self, tid: str) -> bool:
+        """The task's hand-off finished (the one rule; the portal and the web UI show this too)."""
         steps = (self.store.kv_json(f"handoff:{tid}", None) or {}).get("steps", {})
         if config.SLACK_ENABLED and config.SLACK_PR_POST:
             return steps.get("slack", {}).get("status") in ("done", "already done")

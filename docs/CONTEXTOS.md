@@ -92,7 +92,9 @@ contextos review reject <id> --scope all --json                    (Reject: Cont
   otherwise the timeout is the error.
 * Audited: `contextos_lesson_accept` / `contextos_lesson_reject`, actor `owner`, `source` web-ui, the task, the fact id, the repo and `ok` (with
   the error when it failed); never the lesson text. The task gets a note event. The local notes in `state/notes` are not changed.
-* A waiting owner rule (category `owner-rule`, see below) is listed here too: only one whose automatic accept failed.
+* A waiting owner rule (category `owner-rule`, see below) is listed here too: only one whose automatic accept failed. Accepting a WORK rule
+  (its fact id is recorded under the work context) with `work_group` set runs the group promote described below instead of the plain accept,
+  with the same fallback; the answer says whether it reached the group. Lessons and personal rules: the plain accept.
 
 ## 2b. Work and personal knowledge, and owner rules (implemented)
 
@@ -104,6 +106,7 @@ personal context only holds rules said in chat; the column keeps the door open. 
 [contextos]
 work_project = "code"           # the ContextOS project that holds ALL the work repos (~/Documents/code); default "" = local notes only
 # personal_project = ""         # default "": personal rules and lessons stay in the local notes only
+# work_group = "acme"           # default "" = off: an accepted WORK rule is also promoted to this ContextOS group (needs work_project)
 ```
 
 **Local notes.** `state/notes/work/` (`general.md`, `<repo>.md`, `_owner_rules.md`, `_pending_rules.json`) and `state/notes/personal/` (the same).
@@ -134,8 +137,23 @@ contextos review show <old id> --scope all --json      (a reworded or replaced r
 contextos review reject <old id> --scope all --json    (only then: the old wording's fact, so ContextOS agrees with the notes)
 ```
 
-* Always **project** level in the context's own project, never group level: the owner's group also holds personal projects. No `--task-id`, so a
-  task's promote-on-merge can never touch an owner rule.
+* Saved at **project** level in the context's own project (the CLI can write no wider). No `--task-id`, so a task's promote-on-merge can never
+  touch an owner rule.
+* **`work_group`** (default `""`, off): the ContextOS group that holds the work repos (e.g. `acme`, whose checkouts run
+  `contextos serve --group acme`). When it is set, a new WORK rule is accepted and widened in one step, so every repo of the group sees it:
+
+  ```
+  contextos review promote <id> --to group --scope group:<work_group> --accept --json     (instead of review accept)
+  ```
+
+  If ContextOS refuses the promote (for example the project is not in that group), the plain `review accept` follows, so the rule is never left
+  unaccepted, and the answer says it was not promoted and why. A promote that times out is not followed by an accept (it may have been
+  applied): the rule then waits in the Lessons review like any failed accept. Personal rules and lessons are never promoted (the group must
+  not hold a personal project). Audited `owner_rule_contextos` with `group` and `promoted`. A reworded rule's old fact is rejected with
+  `--scope all` as before, which also finds a group-scoped fact.
+  **Caveat (ContextOS 1.3.2):** `contextos remember` saves every fact with provenance `agent` and no evidence, and `review promote` refuses such
+  a fact ("Code knowledge promotion requires evidence."). So until ContextOS lets an accepted owner rule be promoted, every promote falls back
+  to the plain accept and the owner is told so; facts written with user provenance (for example through the MCP `ctx_remember`) do promote.
 * The `remember` CLI can only propose (`--proposed` is required and there is no provenance option), so the owner's own rule is proposed and then
   **accepted at once**: that accept is what makes it verified, on the owner's word. The fact's category `owner-rule` marks it as the owner's.
   An answer that is an existing fact, someone else's, or not `proposed` is reported as "already known" and left alone.

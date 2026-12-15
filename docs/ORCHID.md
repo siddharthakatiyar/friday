@@ -81,6 +81,17 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
   repo's configured `owned_files` and outside `prohibited_files` (plus the configured test paths); otherwise the configured default is used and the card
   says **"Scope not determined"**. Paths outside the owned set are ignored and listed. No acceptance criteria in the ticket is flagged too, and the base
   commit is left for Orchid to pick (`base_sha` is not guessed).
+* **Your rules and F.R.I.D.A.Y.'s lessons.** Orchid's workers have no ContextOS and never see F.R.I.D.A.Y.'s prompts, so the submission carries
+  what a local task of the same knowledge context gets (`Bot.task_notes`, frozen per task): each owner rule as a `requirements` item
+  `Owner rule: …`, then each lesson for `general` and the repo as `Lesson F.R.I.D.A.Y. recorded in an earlier task [<scope>] (background, not a
+  requirement; …): …` (lessons come from F.R.I.D.A.Y.'s own reflection on earlier transcripts, so they are never attributed to you). Both are
+  cleaned and capped like ticket text and used for nothing else (never scope). At most 50 items and 12,000 characters (a full rules file always
+  fits); beyond that the first items in that order are kept and one `…(N more owner rules and lessons omitted …)` item says so. The card counts
+  them. No rules or lessons: the submission is exactly as before.
+  Once made, the items never change for that revision: the confirmed card keeps its whole submission; without routing the items are recorded in
+  `orchid:submitting:<task>` before the first send of a revision (so a retry after a lost answer or a restart sends the same bytes, even if
+  learning was switched or the task closed and reopened meanwhile) and then kept verbatim in the binding, which a resubmit of the same revision
+  reuses. A binding from before items were attached resends its revision exactly as it was. A new revision takes the task's frozen block again.
 * **Card.** Start (the triage Start button, `/work`, or any work turn for a rule-routed task) posts the compiled summary instead of queueing it, in Slack
   (through `to_mrkdwn`) and the web UI, with **Start on Orchid**, **Edit scope** and **Keep local**:
   * *Start on Orchid* stores the confirmed contract and queues the task; the work turn then submits exactly that document (a new `revision` on a
@@ -246,9 +257,12 @@ the chat tool says so and the web UI shows no plan action).
   revision, notes?)` approves, rejects or revises, only when you said so about that plan and only for the revision you saw.
 * In the web UI: **Plan with Orchid** on a task. The objective is the task's title and description; the repo is the task's own when Orchid may
   plan there, the only one when there is one, otherwise you are asked; optional notes go to the planner as `owner_notes`.
+* `owner_notes` also carries your standing rules of the task's knowledge context (work for the chat), never F.R.I.D.A.Y.'s lessons: after your
+  notes, a head and one cleaned line per rule, within the contract's 20,000 characters (whole rules only, then a marker). They are recorded per
+  request (`orchid:plan_rules:<key>`) before the first send, so asking again sends the same document even if the rules changed meanwhile.
 * The request is a `plan_submission`: the task defaults every child task shares (risk, prohibited files, frozen interfaces, required tests,
   budget, provider) come from `[orchid.repos.<name>]` exactly as for a single task; each node brings its own scope and acceptance criteria. Its
-  `correlation_id` (`friday-<task or chat>-<hash of repo, objective and notes>`) is the idempotency key: the same request again (a double
+  `correlation_id` (`friday-<task or chat>-<hash of repo, objective, notes and those rules>`) is the idempotency key: the same request again (a double
   click, a retry) is the same plan, which Orchid replays. Asking again for a plan that was rejected, failed or is done says so: revise it with
   notes, or ask with notes that say what is different (that is a new plan). A task that is itself a node of a plan cannot ask for a plan (`400`),
   nor can a repo outside `[orchid.repos]` or an empty objective. When Orchid does not answer, nothing is known: asking again is safe.

@@ -32,7 +32,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Mapping
+from typing import Any, AsyncIterator, Mapping, Sequence
 from urllib.parse import urlparse
 
 import httpx
@@ -255,9 +255,10 @@ GLOB_CHARS = re.compile(r"[*?\[]")
 
 
 def build_submission(tid: str, title: str, description: str, repo: OrchidRepo, cfg: OrchidConfig, revision: int = 1,
-                     extra: str = "", frozen_required: bool = True) -> dict:
+                     extra: str = "", frozen_required: bool = True, owner: Sequence[str] = ()) -> dict:
     """The `task_submission` document for one F.R.I.D.A.Y. task. Everything about the repository comes from `[orchid.repos.<name>]`;
-    nothing is guessed. Orchid validates it (JSON Schema, then server-side checks) and a refusal is reported with its details."""
+    nothing is guessed. `owner`: the finished `requirements` items of the owner's rules and the lessons (orchid_compile.owner_items),
+    appended verbatim. Orchid validates it (JSON Schema, then server-side checks) and a refusal is reported with its details."""
     if not TASK_ID_RE.match(tid):
         raise OrchidAPIError(400, "invalid_task_id", f"task id {tid!r} cannot be an Orchid correlation id")
     title = " ".join((title or tid).split())
@@ -285,7 +286,7 @@ def build_submission(tid: str, title: str, description: str, repo: OrchidRepo, c
             "contract_version": "1",
             "risk": repo.risk,
             "objective": objective,
-            "requirements": [title[:500] or tid],
+            "requirements": [title[:500] or tid, *owner],
             "owned_files": list(repo.owned_files),
             "prohibited_files": list(repo.prohibited_files),
             "frozen_interfaces": frozen,
@@ -562,20 +563,44 @@ class OrchidExecutor:
         bound = load_binding(bot.store, tid)
         revision = bound["revision"] + 1 if bound and bound.get("ended") else (bound["revision"] if bound else 1)
         details = bot.store.details(tid)
-        if conf:                                          # exactly what the owner saw on the card, with this revision
+        owner: list[str] = []
+        if conf:                                          # exactly what the owner saw on the card (its rules and lessons included), with this revision
             sub = oc.with_revision(conf["submission"], revision, extra)
         else:
-            sub = build_submission(tid, task["title"], str(details.get("description") or ""), repo, self.cfg, revision, extra)
+            owner = self.owner_items(bot, tid, task, repo, revision, bound)
+            sub = build_submission(tid, task["title"], str(details.get("description") or ""), repo, self.cfg, revision, extra, owner=owner)
         doc, created = await self.client.submit(sub)
         audit.action("orchid_submit", tid, revision=revision, created=created)
         got = str(doc.get("task_id") or orchid_task_id(tid, revision))
         if not TASK_ID_RE.match(got):
             raise OrchidProtocolError("Orchid returned an invalid task id")
-        save_binding(bot.store, tid, {"task_id": got, "revision": revision, "ended": False, "state": doc.get("state")})
+        save_binding(bot.store, tid, {"task_id": got, "revision": revision, "ended": False, "state": doc.get("state"),
+                                      **({"owner": owner} if owner else {})})
+        bot.store.kv_set(f"orchid:submitting:{tid}", None)
         bot.store.kv_set(f"orchid:tid:{got}", tid)
         run = OrchidRun(self, None, tid, revision)
         run.task_id = got
         return run, created
+
+    @staticmethod
+    def owner_items(bot: Any, tid: str, task: Any, repo: OrchidRepo, revision: int, bound: dict | None) -> list[str]:
+        """The owner-rule and lesson items a submission without a confirmed card carries, the same bytes for every send of one revision:
+        * the revision the binding names again (a restart, a Resume): the items it was sent with, kept verbatim in the binding (none for
+          a binding from before items were attached, so that revision is resent exactly as it was);
+        * a revision not yet bound (the first one, or the next one after an end): the items recorded for it in `orchid:submitting:<tid>`
+          before an earlier try was sent (its answer lost, F.R.I.D.A.Y. restarted), else made now from the task's frozen notes block
+          (Bot.task_notes) and recorded there BEFORE the send. The record is cleared once the binding is saved.
+        So a later change to the labels, the limits, the learning switch or the notes never changes a document Orchid may already hold."""
+        if bound and not bound.get("ended"):
+            kept = bound.get("owner")
+            return [str(x) for x in kept] if isinstance(kept, list) else []
+        key = f"orchid:submitting:{tid}"
+        pend = bot.store.kv_json(key, None)
+        if isinstance(pend, dict) and pend.get("revision") == revision and isinstance(pend.get("items"), list):
+            return [str(x) for x in pend["items"]]
+        items = list(oc.owner_items(bot.task_notes(task, also=(repo.name,))).items)
+        bot.store.kv_set_json(key, {"revision": revision, "items": items})
+        return items
 
     async def start(self, bot: Any, sess: Any, *, session_id: str | None = None) -> OrchidRun:
         self.refuse_teammate(sess)
@@ -784,7 +809,9 @@ class OrchidBridge:
         if d.get("extra_context"):
             d["description"] = f"{d.get('description') or ''}\n\nContext from the owner:\n{d['extra_context']}"
         amend = oc.Amend.from_json(store.kv_json(f"orchid:amend:{tid}", None))
-        return oc.compile_ticket(tid, task["title"], d, repo, self.cfg, amend=amend, require_narrow=self.cfg.routing.require_narrow_scope), dec
+        notes = self.bot.task_notes(task, also=(repo.name,))      # frozen at the first card, so Start sends what the card counted
+        return oc.compile_ticket(tid, task["title"], d, repo, self.cfg, amend=amend, require_narrow=self.cfg.routing.require_narrow_scope,
+                                 notes=notes), dec
 
     async def offer(self, tid: str, *, note: str = "", notice: str = "") -> bool:
         """Post the compiled submission as a card (Start / Edit scope / Keep local). Submits nothing. False: it does not route to Orchid."""

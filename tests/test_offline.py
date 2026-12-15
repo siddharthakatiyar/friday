@@ -132,6 +132,7 @@ def new_bot(tmp: Path):
     b = botmod.Bot(tg=FakeTG(), store=Store(tmp / "t.db"), force=True)
     b.self_review = False   # tests that exercise the self-review turn it on explicitly
     b.inbox_dir = tmp / "inbox"   # never the real state/tmp/inbox
+    b.learner.root = tmp / "notes"   # never the checkout's state/notes (a task prompt or an Orchid submission would carry them)
     b.find_holders = lambda sid, path: []   # never run ps/lsof against the real machine
     b.deploys = []
 
@@ -5415,6 +5416,41 @@ async def test_unreview_moves_a_handed_off_task_back_to_in_progress():
 
 
 @test
+def test_web_handed_off_is_the_bots_rule_with_slack_off_and_on():
+    from friday.web import portal, webui
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        st = b.store
+        st.create_task("T-9", "adhoc", "handed off", status="pr_open")
+        st.update("T-9", pr_url="https://github.com/o/r/pull/7")
+
+        def flags():
+            row = st.get("T-9")
+            got = {portal.task_view(b, row, dt.datetime.now())["handed_off"], webui.light_task(b, row, set())["handed_off"],
+                   webui.task_detail(b, row)["handed_off"], next(t for t in webui.web_state(b)["tasks"] if t["id"] == "T-9")["handed_off"]}
+            assert got == {b.handed_off("T-9")}, got                     # every payload says what the bot says
+            return got.pop()
+
+        ok = {"jira": {"status": "done"}, "ready": {"status": "already done"}, "slack": {"status": "skipped"}}     # a live hand-off with Slack off
+        st.kv_set_json("handoff:T-9", {"steps": ok})
+        with patched((config, "SLACK_ENABLED", False), (config, "SLACK_PR_POST", True)):
+            assert flags() is True
+            st.kv_set_json("handoff:T-9", {"steps": {**ok, "ready": {"status": "failed"}}})
+            assert flags() is False
+        st.kv_set_json("handoff:T-9", {"steps": ok})
+        with patched((config, "SLACK_ENABLED", True), (config, "SLACK_PR_POST", True)):
+            assert flags() is False                                        # the Slack post is the hand-off: skipped is not done
+            st.kv_set_json("handoff:T-9", {"steps": {**ok, "slack": {"status": "done"}}})
+            assert flags() is True
+        st.kv_set_json("handoff:T-9", {"steps": ok})
+        with patched((config, "SLACK_ENABLED", True), (config, "SLACK_PR_POST", False)):
+            assert flags() is True                                         # Slack on, but PRs are not posted there
+        st.kv_set("handoff:T-9", None)
+        with patched((config, "SLACK_ENABLED", False), (config, "SLACK_PR_POST", False)):
+            assert flags() is False
+
+
+@test
 async def test_unreview_refuses_a_running_or_settled_task():
     from friday.web import portal
     with tempfile.TemporaryDirectory() as d:
@@ -10030,6 +10066,218 @@ async def test_orchid_card_start_is_refused_when_stale_and_edit_by_reply_recompi
             assert "src/auth/legacy/**" in t["prohibited_files"] and orchid_errors("task_submission", posts(fake)[0][2]) == []
             # once confirmed, a reply is an ordinary task reply again, not an amendment
             assert b.route(cid)[0] == "task"
+        finally:
+            fake.stop()
+
+
+@test
+def test_orchid_owner_rules_and_lessons_become_labelled_requirements_rules_first_and_capped():
+    from friday import learn
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d) / "work"
+        assert learn.add_rule("Add no new code comments.", "owner", root)[0] == "added"
+        assert learn.add_rule("Keep PRs slim: only the `change` the ticket asks for.‮", "owner", root)[0] == "added"
+        assert learn.add_note("general", "Run the linter before committing anything.", "T-1", root)
+        assert learn.add_note("acme-api", "Changes under src/billing/** and src/auth/secrets.ts need a second look.", "T-2", root)
+        block = learn.notes_block(["acme-api"], root, "work")
+        rules, lessons = learn.split_block(block)
+        assert rules == ["Add no new code comments.", "Keep PRs slim: only the `change` the ticket asks for.‮"]          # no "(source, date)" tails
+        assert lessons == [("general", "Run the linter before committing anything."),
+                           ("acme-api", "Changes under src/billing/** and src/auth/secrets.ts need a second look.")]
+        own = occ.owner_items(block)
+        assert own.items == ("Owner rule: Add no new code comments.", "Owner rule: Keep PRs slim: only the 'change' the ticket asks for.",
+                             occ.LESSON_LABEL.format(scope="general") + "Run the linter before committing anything.",
+                             occ.LESSON_LABEL.format(scope="acme-api") + "Changes under src/billing/** and src/auth/secrets.ts need a second look.")
+        assert (own.rules, own.lessons, own.omitted) == (2, 2, 0) and own == occ.owner_items(block)
+        # a lesson is F.R.I.D.A.Y.'s own reflection: never attributed to the owner, never framed as a requirement
+        assert own.items[2] == ("Lesson F.R.I.D.A.Y. recorded in an earlier task [general] (background, not a requirement; verify before relying "
+                                "on it): Run the linter before committing anything.")
+        assert all(i.startswith("Owner rule: ") for i in own.items[:2]) and not any("Owner" in i for i in own.items[2:])
+        assert occ.owner_items(learn.notes_block(["acme-api"], root, "work", lessons=False)).items == own.items[:2]   # learning off: the rules alone
+        # data only: the notes add requirements and change nothing else (the paths a note names are not scope, nor "ignored" ones)
+        base, withn = compiled(), compiled(notes=block)
+        assert withn.submission["task"]["requirements"] == [*base.submission["task"]["requirements"], *own.items]
+        assert {k: v for k, v in withn.submission["task"].items() if k != "requirements"} == {k: v for k, v in base.submission["task"].items() if k != "requirements"}
+        assert {k: v for k, v in withn.submission.items() if k != "task"} == {k: v for k, v in base.submission.items() if k != "task"}
+        assert (withn.blockers, withn.warnings, withn.scope_source) == (base.blockers, base.warnings, base.scope_source) and withn.digest != base.digest
+        assert occ.validate_submission(withn.submission) == [] and orchid_errors("task_submission", withn.submission) == []
+        assert "**Rules and lessons:** 2 owner rules and 2 lessons attached (lessons marked as background, not requirements)" in occ.card_text(OTID, withn)
+        assert "Rules and lessons" not in occ.card_text(OTID, base)
+        sub = orchidmod.build_submission(OTID, "t", "", OREPO, CFG0, owner=own.items)
+        assert sub["task"]["requirements"] == ["t", *own.items] and orchid_errors("task_submission", sub) == []
+        # no notes: exactly as before
+        assert occ.owner_items("") == occ.OwnerNotes() and compiled(notes="") == base and compiled(notes="").digest == base.digest
+        assert orchidmod.build_submission(OTID, "t", "", OREPO, CFG0, owner=()) == orchidmod.build_submission(OTID, "t", "", OREPO, CFG0)
+        # a full rules file always fits, ahead of any lesson
+        assert learn.MAX_RULES * (len(occ.RULE_LABEL) + learn.NOTE_CHARS) <= occ.MAX_OWNER_CHARS and learn.MAX_RULES < occ.MAX_OWNER_ITEMS
+        # over the item limit (a hand-edited rules file): the first rules in order, then one marker that counts the rest
+        many = Path(d) / "many"
+        many.mkdir()
+        (many / learn.RULES_FILE).write_text("".join(f"- Rule {i:02d} keeps item{i} tidy (owner, 2026-01-01)\n" for i in range(60)))
+        learn.add_note("general", "A lesson that comes after every rule.", "T-1", many)
+        cut = occ.owner_items(learn.notes_block([], many, "work"))
+        assert len(cut.items) == occ.MAX_OWNER_ITEMS and (cut.rules, cut.lessons, cut.omitted) == (occ.MAX_OWNER_ITEMS - 1, 0, 61 - occ.MAX_OWNER_ITEMS + 1)
+        assert list(cut.items[:-1]) == [f"Owner rule: Rule {i:02d} keeps item{i} tidy" for i in range(occ.MAX_OWNER_ITEMS - 1)]
+        assert cut.items[-1] == occ.OMITTED.format(n=cut.omitted) == "…(12 more owner rules and lessons omitted: over the size limit)"
+        # over the size limit: every rule, then the lessons that fit, then the marker; the same block always gives the same items
+        rtxt = [(f"Rule {i:02d} " + " ".join(f"r{i}w{j}" for j in range(60)))[:learn.NOTE_CHARS].rstrip() for i in range(learn.MAX_RULES)]
+        ntxt = [(f"Lesson {i:02d} " + " ".join(f"n{i}w{j}" for j in range(60)))[:learn.NOTE_CHARS].rstrip() for i in range(20)]
+        big = ("<owner_rules>\n" + "\n".join(f"- {r} (owner, 2026-01-01)" for r in rtxt) + "\n</owner_rules>\n\n<lessons>\n"
+               + "\n".join(f"[general] {n} (T-1, 2026-01-01)" for n in ntxt) + "\n</lessons>")
+        cap = occ.owner_items(big)
+        full = [occ.RULE_LABEL + r for r in rtxt] + [occ.LESSON_LABEL.format(scope="general") + n for n in ntxt]
+        assert cap.rules == learn.MAX_RULES and 0 < cap.lessons < 20 and cap.omitted == 20 - cap.lessons and cap == occ.owner_items(big)
+        assert list(cap.items[:-1]) == full[:len(cap.items) - 1] and cap.items[-1] == occ.OMITTED.format(n=cap.omitted)
+        assert sum(map(len, cap.items)) <= occ.MAX_OWNER_CHARS and len(cap.items) <= occ.MAX_OWNER_ITEMS
+        capped = compiled(notes=big)
+        assert capped.startable and occ.validate_submission(capped.submission) == [] and orchid_errors("task_submission", capped.submission) == []
+        assert f"30 owner rules and {cap.lessons} lessons attached (lessons marked as background, not requirements), {cap.omitted} more left out (size limit)" in occ.card_text(OTID, capped)
+
+
+@orchid_test
+async def test_orchid_submission_carries_the_tasks_frozen_owner_rules_and_resubmits_byte_stable():
+    from friday import learn
+    with tempfile.TemporaryDirectory() as d, patched((config, "LEARN", True)):
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            work = b.learner.dir_for("work")
+            learn.add_rule("Add no new code comments.", "owner", work)
+            learn.add_rule("Keep PRs slim: only what the ticket asks for.", "owner", work)
+            learn.add_rule("Book the dentist only on Fridays.", "owner", b.learner.dir_for("personal"))     # another context: never sent
+            learn.add_note("acme-api", "The auth tests need the redis container running.", "T-1", work)
+            learn.add_note("web-app", "Another repo's lesson this task must not get.", "T-1", work)
+            assert await orchid_handoff(b) is True
+            first = posts(fake)[0][2]
+            assert orchid_errors("task_submission", first) == [] and first["task"]["requirements"] == [
+                "auth: rotate refresh tokens on use", "Owner rule: Add no new code comments.", "Owner rule: Keep PRs slim: only what the ticket asks for.",
+                occ.LESSON_LABEL.format(scope="acme-api") + "The auth tests need the redis container running."]
+            assert "dentist" not in json.dumps(first) and "Another repo" not in json.dumps(first)
+            assert orchidmod.load_binding(b.store, OTID)["owner"] == first["task"]["requirements"][1:]      # what this revision was sent with
+            assert b.store.kv_get(f"orchid:submitting:{OTID}") is None                                        # bound: the pre-send record is gone
+            # rules and lessons written after the hand-off change nothing: the same revision again is the same document (Orchid answers 200)
+            learn.add_rule("A rule the owner set later on.", "owner", work)
+            learn.add_note("acme-api", "A lesson written while Orchid had the task.", "T-9", work)
+            assert await orchid_handoff(b) is True
+            assert len(fake.tasks) == 1 and posts(fake)[1][2] == first and any("already there" in t for t in texts(b))
+            # and the next revision carries the same frozen notes
+            fake.push("done", f"{OTID}-r1", {"summary": "Rotation implemented."})
+            await b.orchid.poll_once()
+            assert await orchid_handoff(b) is True
+            second = posts(fake)[-1][2]
+            assert second["revision"] == 2 and second["task"] == first["task"] and sorted(fake.tasks) == [f"{OTID}-r1", f"{OTID}-r2"]
+        finally:
+            fake.stop()
+    # an Orchid task sent before notes were attached (its binding has none): that revision is resent exactly as it was, never a conflict
+    with tempfile.TemporaryDirectory() as d, patched((config, "LEARN", True)):
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            old = orchidmod.build_submission(OTID, "auth: rotate refresh tokens on use", "Rotate on every use.", OREPO, cfg)
+            await b.orchid.ex.client.submit(old)
+            orchidmod.save_binding(b.store, OTID, {"task_id": f"{OTID}-r1", "revision": 1, "ended": False, "state": "READY"})
+            learn.add_rule("Add no new code comments.", "owner", b.learner.dir_for("work"))
+            assert await orchid_handoff(b) is True
+            assert len(fake.tasks) == 1 and posts(fake)[-1][2] == old and any("already there" in t for t in texts(b))
+            assert "owner" not in orchidmod.load_binding(b.store, OTID)
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_card_counts_the_owner_rules_it_attaches_and_start_sends_them_frozen():
+    from friday import learn
+    with tempfile.TemporaryDirectory() as d, patched((config, "LEARN", True)):
+        fake, cfg, b = routed_setup(d)
+        try:
+            work = b.learner.dir_for("work")
+            learn.add_rule("Add no new code comments.", "owner", work)
+            learn.add_rule("Keep PRs slim: only what the ticket asks for.", "owner", work)
+            learn.add_note("acme-api", "The auth tests need the redis container running.", "T-1", work)
+            await b.enqueue(OTID)
+            text, buttons = last_card(b)
+            assert "2 owner rules and 1 lesson attached (lessons marked as background, not requirements)" in text
+            learn.add_rule("A rule the owner set later on.", "owner", work)          # after the card: Start still sends what the card counted
+            await tap(b, buttons[0][0][1])
+            conf = orchidmod.load_confirmed(b.store, OTID)
+            assert conf is not None and posts(fake) == []
+            assert await orchid_handoff(b) is True
+            sent = posts(fake)[0][2]
+            assert sent["task"] == conf["submission"]["task"] and orchid_errors("task_submission", sent) == []
+            assert sent["task"]["requirements"] == ["Rotate the token on each refresh.", "Revoke the previous one.", "Owner rule: Add no new code comments.",
+                                                    "Owner rule: Keep PRs slim: only what the ticket asks for.",
+                                                    occ.LESSON_LABEL.format(scope="acme-api") + "The auth tests need the redis container running."]
+            assert "set later" not in json.dumps(sent)
+            fake.push("done", f"{OTID}-r1", {"summary": "Rotation implemented."})
+            await b.orchid.poll_once()
+            assert await orchid_handoff(b) is True
+            assert posts(fake)[-1][2]["revision"] == 2 and posts(fake)[-1][2]["task"] == sent["task"]
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_owner_items_once_sent_or_recorded_never_change_bytes():
+    from friday import learn
+    # a bound revision resends the items stored with it, even after the labels, the limits or clean() change in a new release
+    with tempfile.TemporaryDirectory() as d, patched((config, "LEARN", True)):
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            work = b.learner.dir_for("work")
+            learn.add_rule("Add no new code comments.", "owner", work)
+            learn.add_note("acme-api", "The auth tests need the redis container running.", "T-1", work)
+            assert await orchid_handoff(b) is True
+            first = posts(fake)[0][2]
+            assert orchidmod.load_binding(b.store, OTID)["owner"] == first["task"]["requirements"][1:] and len(first["task"]["requirements"]) == 3
+            with patched((occ, "RULE_LABEL", "Rule: "), (occ, "LESSON_LABEL", "Note [{scope}]: "), (occ, "OWNER_ITEM_CHARS", 30)):
+                now = occ.owner_items(b.task_notes(b.store.get(OTID), also=("acme-api",))).items
+                assert now and list(now) != first["task"]["requirements"][1:]                # what the changed code would make today
+                assert await orchid_handoff(b) is True
+            assert posts(fake)[1][2] == first and len(fake.tasks) == 1 and any("already there" in t for t in texts(b))
+        finally:
+            fake.stop()
+    # the answer to the first send is lost; before the retry learning is switched off, the task is closed and reopened (its frozen block
+    # dropped) and a rule is added: the retry still sends the very same bytes, so Orchid replays it instead of a 409
+    with tempfile.TemporaryDirectory() as d, patched((config, "LEARN", True)):
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            work = b.learner.dir_for("work")
+            learn.add_rule("Add no new code comments.", "owner", work)
+            learn.add_note("acme-api", "The auth tests need the redis container running.", "T-1", work)
+            ex, client = b.orchid.ex, b.orchid.ex.client
+            real = client.submit
+
+            async def lost(sub):
+                await real(sub)                                               # Orchid took it...
+                raise orchidmod.OrchidUnreachable("connection reset")            # ...and the answer never arrived
+
+            client.submit = lost
+            try:
+                await ex.submit_task(b, OTID)
+                raise AssertionError("the lost answer must surface")
+            except orchidmod.OrchidUnreachable:
+                pass
+            sent = posts(fake)[0][2]
+            assert orchidmod.load_binding(b.store, OTID) is None and len(fake.tasks) == 1
+            assert b.store.kv_json(f"orchid:submitting:{OTID}", None) == {"revision": 1, "items": sent["task"]["requirements"][1:]}
+            client.submit = real
+            with patched((config, "LEARN", False)):
+                b.store.set_status(OTID, "done")
+                b.store.set_status(OTID, "triaged")
+                learn.add_rule("A rule the owner set later on.", "owner", work)
+                block = b.task_notes(b.store.get(OTID), also=("acme-api",))
+                assert "set later" in block and "redis" not in block                    # a fresh freeze would differ (rules only, one more)
+                run, created = await ex.submit_task(b, OTID)
+            assert created is False and posts(fake)[-1][2] == sent and len(fake.tasks) == 1
+            assert orchidmod.load_binding(b.store, OTID)["owner"] == sent["task"]["requirements"][1:]
+            assert b.store.kv_get(f"orchid:submitting:{OTID}") is None
+            # the next revision is made fresh from the task's frozen block (now rules only), and is bound with exactly what it carried
+            fake.push("done", f"{OTID}-r1", {"summary": "Rotation implemented."})
+            await b.orchid.poll_once()
+            with patched((config, "LEARN", False)):
+                run, created = await ex.submit_task(b, OTID)
+            second = posts(fake)[-1][2]
+            assert created and second["revision"] == 2 and second["task"]["requirements"][1:] == [
+                "Owner rule: Add no new code comments.", "Owner rule: A rule the owner set later on."]
+            assert orchidmod.load_binding(b.store, OTID)["owner"] == second["task"]["requirements"][1:]
         finally:
             fake.stop()
 
@@ -17332,10 +17580,16 @@ a = sys.argv[1:]
 if a[:2] == ["review", "list"]:
     st = a[a.index("--status") + 1] if "--status" in a else None
     print(json.dumps([r for r in rows if st is None or r["status"] == st])); sys.exit(0)
-if a[:2] in (["review", "accept"], ["review", "reject"]):
+if a[:2] in (["review", "accept"], ["review", "reject"], ["review", "promote"]):
     fid = a[2]
     if not any(r["id"] == fid for r in rows):
         print("Knowledge not found in selected scope: " + fid, file=sys.stderr); sys.exit(1)
+    if a[1] == "promote" and mode == "promotefail":
+        print("Code knowledge promotion requires evidence.", file=sys.stderr); sys.exit(1)
+    if a[1] == "promote":
+        for r in rows:
+            if r["id"] == fid: r["status"], r["scope"] = "verified", "group"
+        json.dump(rows, open(db, "w")); print("[]"); sys.exit(0)
     if mode == "actfail":
         print("Knowledge changed during review; refresh and retry.", file=sys.stderr); sys.exit(1)
     if mode == "slowstuck":
@@ -17604,6 +17858,70 @@ async def test_web_ui_lesson_review_after_a_timeout_relists():
             config.CONTEXTOS = saved
 
 
+@test
+async def test_web_ui_accepting_a_waiting_work_rule_promotes_it_to_the_work_group():
+    from friday import learn
+    L6, L7 = "66666666-6666-4666-8666-666666666666", "77777777-7777-4777-8777-777777777777"
+    with tempfile.TemporaryDirectory() as d:
+        b, log, db, saved = review_setup(d)
+        config.CONTEXTOS = _dc.replace(config.CONTEXTOS, work_project="code", personal_project="home", work_group="acme")
+        rows = json.loads(db.read_text())
+        rows += [{"id": f, "kind": "fact", "status": "proposed", "author": "friday", "taskId": None, "content": t, "createdAt": 1765700000000,
+                  "scope": "project", "payload": {"category": "owner-rule"}} for f, t in ((L6, "Keep PRs slim."), (L7, "Water the plants."))]
+        db.write_text(json.dumps(rows))
+        b.store.kv_set(learn.rule_fact_kv("work", "Keep PRs slim."), L6)          # saved by F.R.I.D.A.Y. as a work rule; its accept had failed
+        b.store.kv_set(learn.rule_fact_kv("personal", "Water the plants."), L7)
+        assert (ctxmod.rule_context(b, L6), ctxmod.rule_context(b, L7), ctxmod.rule_context(b, L1)) == ("work", "personal", "")
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            ok = {"origin": f"http://127.0.0.1:{p.port}"}
+            code, _, body = await whttp(p.port, "POST", "/api/web/lesson", body={"id": L6, "verdict": "accept", "confirm": True}, **ok)
+            r = json.loads(body)
+            assert code == 200 and r["ok"] and r["message"] == "Accepted, promoted to group acme. ContextOS will use it from now on.", r
+            assert ctx_calls(log)[-1]["argv"] == ["review", "promote", L6, "--to", "group", "--scope", "group:acme", "--accept", "--json"]
+            assert next(x for x in json.loads(db.read_text()) if x["id"] == L6)["scope"] == "group"
+            rec = _audit_actions("contextos_lesson_accept")[-1]
+            assert (rec["fact"], rec["group"], rec["promoted"], rec["ok"]) == (L6, "acme", True, True)
+            # a lesson and a personal rule: the plain accept
+            for fid in (L1, L7):
+                code, _, body = await whttp(p.port, "POST", "/api/web/lesson", body={"id": fid, "verdict": "accept", "confirm": True}, **ok)
+                assert code == 200 and json.loads(body)["message"] == "Accepted. ContextOS will use it from now on."
+                assert ctx_calls(log)[-1]["argv"] == ["review", "accept", fid, "--scope", "all", "--json"]
+                assert "promoted" not in _audit_actions("contextos_lesson_accept")[-1]
+        finally:
+            await p.stop()
+            config.CONTEXTOS = saved
+    # the promote is refused: accepted anyway, and the answer says it stayed in its project
+    with tempfile.TemporaryDirectory() as d:
+        b, log, db, saved = review_setup(d, mode="promotefail")
+        config.CONTEXTOS = _dc.replace(config.CONTEXTOS, work_project="code", work_group="acme")
+        rows = json.loads(db.read_text()) + [{"id": L6, "kind": "fact", "status": "proposed", "author": "friday", "content": "Keep PRs slim.",
+                                              "createdAt": 1765700000000, "payload": {"category": "owner-rule"}}]
+        db.write_text(json.dumps(rows))
+        b.store.kv_set(learn.rule_fact_kv("work", "Keep PRs slim."), L6)
+        try:
+            got = await ctxmod.review_lesson(b, L6, "accept")
+            assert got["promoted"] is False and "promotion requires evidence" in got["why"]
+            assert [c["argv"][:2] for c in ctx_calls(log)] == [["review", "list"], ["review", "promote"], ["review", "accept"]]
+            assert next(x for x in json.loads(db.read_text()) if x["id"] == L6)["status"] == "verified"
+            assert ctxmod.group_note(False, got["why"]) == " (not promoted to group acme: ContextOS said: Code knowledge promotion requires evidence)"
+        finally:
+            config.CONTEXTOS = saved
+    # with no work_group the same rule is a plain accept
+    with tempfile.TemporaryDirectory() as d:
+        b, log, db, saved = review_setup(d)
+        rows = json.loads(db.read_text()) + [{"id": L6, "kind": "fact", "status": "proposed", "author": "friday", "content": "Keep PRs slim.",
+                                              "createdAt": 1765700000000, "payload": {"category": "owner-rule"}}]
+        db.write_text(json.dumps(rows))
+        b.store.kv_set(learn.rule_fact_kv("work", "Keep PRs slim."), L6)
+        try:
+            got = await ctxmod.review_lesson(b, L6, "accept")
+            assert got["promoted"] is None and ctx_calls(log)[-1]["argv"] == ["review", "accept", L6, "--scope", "all", "--json"]
+        finally:
+            config.CONTEXTOS = saved
+
+
 # ───────────────────────── knowledge contexts (work / personal) and owner rules ─────────────────────────
 
 from friday import prompts  # noqa: E402
@@ -17624,22 +17942,28 @@ if sys.argv[1] == "remember":
     print(json.dumps({"id": fid, "status": "proposed", "existing": False}))
 elif sys.argv[1] == "review":
     if sys.argv[2] == "show":
-        print(json.dumps({"id": sys.argv[3], "author": os.environ.get("FAKE_SHOW_AUTHOR", "friday"), "payload": {"category": "owner-rule"}}))
+        print(json.dumps({"id": sys.argv[3], "author": os.environ.get("FAKE_SHOW_AUTHOR", "friday"), "payload": {"category": "owner-rule"},
+                          "scope": os.environ.get("FAKE_SHOW_SCOPE", "project")}))
         sys.exit(0)
+    promote = os.environ.get("FAKE_CTX_PROMOTE", "ok")
+    if sys.argv[2] == "promote" and promote == "fail":
+        print("Code knowledge promotion requires evidence.", file=sys.stderr); sys.exit(1)
+    if sys.argv[2] == "promote" and promote == "slow":
+        import time; time.sleep(5)
     if mode == "noaccept":
         print("Error: review is locked", file=sys.stderr); sys.exit(1)
     print(json.dumps({sys.argv[2]: [sys.argv[3]]}))
 """
 
 
-def rules_setup(d, mode="ok", work="code", personal=""):
+def rules_setup(d, mode="ok", work="code", personal="", group=""):
     script = Path(d) / "fake-contextos"
     script.write_text(FAKE_RULES.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
     script.chmod(0o755)
     log = Path(d) / "ctx.log"
     os.environ["FAKE_CTX_LOG"], os.environ["FAKE_CTX_MODE"] = str(log), mode
     saved = (config.CONTEXTOS, config.AUDIT_PATH)
-    config.CONTEXTOS = ContextOS(binary=str(script), timeout_seconds=30, work_project=work, personal_project=personal)
+    config.CONTEXTOS = ContextOS(binary=str(script), timeout_seconds=30, work_project=work, personal_project=personal, work_group=group)
     config.AUDIT_PATH = Path(d) / "audit.jsonl"
     b = new_bot(Path(d))
     b.learner.root = Path(d) / "notes"
@@ -17819,6 +18143,80 @@ async def test_teammate_remember_rule_saves_locally_and_accepts_it_in_the_work_p
                     assert again.startswith("already saved") and "accepted in ContextOS" in again, again
             finally:
                 rules_restore(saved)
+
+
+@test
+async def test_work_rules_are_promoted_to_the_work_group_and_fall_back_to_a_plain_accept():
+    from friday import audit, learn
+    promote = lambda n: ["review", "promote", fid_n(n), "--to", "group", "--scope", "group:acme", "--accept", "--json"]  # noqa: E731
+    with tempfile.TemporaryDirectory() as d:
+        b, log, saved = rules_setup(d, personal="home", group="acme")
+        os.environ["FAKE_SHOW_SCOPE"] = "group"
+        try:
+            fn = teammate.build_tools(b)["remember_rule"][2]
+            out = await fn({"text": "Do not add any comments to newly written code.", "context": "work"})
+            assert out.startswith("saved as a new work rule") and "accepted in ContextOS project code, promoted to group acme." in out, out
+            assert [c["argv"] for c in ctx_calls(log)][1:] == [promote(0)]           # one step: accepted and widened, no separate accept
+            # reworded: the new wording is promoted too, and the old one (group-scoped now) is still found and rejected with --scope all
+            out = await fn({"text": "Do not add any comments to newly written code, please.", "context": "work"})
+            assert "promoted to group acme" in out and "old wording's fact was dropped" in out, out
+            assert [c["argv"] for c in ctx_calls(log)[3:]] == [promote(2), ["review", "show", fid_n(0), "--scope", "all", "--json"],
+                                                               ["review", "reject", fid_n(0), "--scope", "all", "--json"]]
+            assert b.store.kv_get(learn.rule_fact_kv("work", "Do not add any comments to newly written code.")) is None
+            # a personal rule is never promoted: the plain accept, as before
+            n = len(ctx_calls(log))
+            out = await fn({"text": "Keep my laptop volume at thirty percent.", "context": "personal"})
+            assert "accepted in ContextOS project home." in out and "group" not in out, out
+            assert [c["argv"][:2] for c in ctx_calls(log)[n:]] == [["remember", "--project"], ["review", "accept"]]
+            recs = [r for r in audit.read(50, "action") if r["what"] == "owner_rule_contextos"]
+            assert [(r.get("group"), r.get("promoted")) for r in recs] == [("acme", True), ("acme", True), (None, None)], recs
+        finally:
+            os.environ.pop("FAKE_SHOW_SCOPE", None)
+            rules_restore(saved)
+    # ContextOS refuses the promote (an agent-written fact has no evidence; or the project is not in the group): the accept still happens
+    with tempfile.TemporaryDirectory() as d:
+        b, log, saved = rules_setup(d, group="acme")
+        os.environ["FAKE_CTX_PROMOTE"] = "fail"
+        try:
+            out = await teammate.build_tools(b)["remember_rule"][2]({"text": "Always rebase on main before pushing.", "context": "work"})
+            assert out.endswith("accepted in ContextOS project code (not promoted to group acme: ContextOS said: Code knowledge promotion "
+                                "requires evidence).") and "evidence.)" not in out, out
+            assert [c["argv"] for c in ctx_calls(log)][1:] == [promote(0), ["review", "accept", fid_n(0), "--scope", "all", "--json"]]
+            rec = [r for r in audit.read(50, "action") if r["what"] == "owner_rule_contextos"][-1]
+            assert (rec["state"], rec["group"], rec["promoted"]) == ("accepted", "acme", False)
+            assert b.store.kv_keys(ctxmod.LESSON_KV) == []                           # accepted: nothing left waiting for review
+        finally:
+            os.environ.pop("FAKE_CTX_PROMOTE", None)
+            rules_restore(saved)
+    # a promote that times out may have been applied: no accept after it; the rule waits in the Lessons review
+    with tempfile.TemporaryDirectory() as d:
+        b, log, saved = rules_setup(d, group="acme")
+        config.CONTEXTOS = _dc.replace(config.CONTEXTOS, timeout_seconds=2)
+        os.environ["FAKE_CTX_PROMOTE"] = "slow"
+        try:
+            out = await teammate.build_tools(b)["remember_rule"][2]({"text": "Always rebase on main before pushing.", "context": "work"})
+            assert "accept failed" in out and "didn't answer in time" in out, out
+            assert [c["argv"][:2] for c in ctx_calls(log)] == [["remember", "--project"], ["review", "promote"]]
+            assert b.store.kv_keys(ctxmod.LESSON_KV) == [ctxmod.LESSON_KV + fid_n(0)]
+        finally:
+            os.environ.pop("FAKE_CTX_PROMOTE", None)
+            rules_restore(saved)
+    # no work_group: the plain accept, exactly as before
+    with tempfile.TemporaryDirectory() as d:
+        b, log, saved = rules_setup(d)
+        try:
+            await teammate.build_tools(b)["remember_rule"][2]({"text": "Always rebase on main before pushing.", "context": "work"})
+            assert [c["argv"] for c in ctx_calls(log)][1:] == [["review", "accept", fid_n(0), "--scope", "all", "--json"]]
+        finally:
+            rules_restore(saved)
+    assert _load('[contextos]\nwork_project = "code"\nwork_group = "acme"\n').contextos.work_group == "acme"
+    assert _load('[contextos]\nwork_project = "code"\n').contextos.work_group == ""
+    for bad in ('work_group = "acme"\n', 'work_project = "code"\nwork_group = "--all"\n', 'work_project = "code"\nwork_group = "a b"\n',
+                'work_project = "code"\nwork_group = "a/b"\n'):
+        try:
+            _load("[contextos]\n" + bad); raise AssertionError(bad)
+        except fsettings.SettingsError:
+            pass
 
 
 @test
@@ -18048,6 +18446,63 @@ def test_orchid_plan_documents_match_the_plan_contract():
         raise AssertionError("not a plan")
     except orchidmod.OrchidProtocolError:
         pass
+
+
+def plan_posts(fake):
+    return [r[2] for r in fake.requests if r[:2] == ("POST", "/v1/plans")]
+
+
+@orchid_test
+async def test_orchid_plan_request_carries_the_owner_rules_frozen_per_request_and_never_lessons():
+    from friday import learn
+    with tempfile.TemporaryDirectory() as d, patched((config, "LEARN", True)):
+        fake, cfg, b = plan_setup(d)
+        m = b.orchid.plans
+        try:
+            # no rules: the request is exactly as before (the same key, the typed notes alone)
+            code, msg, pid0 = await m.start("acme-api", PLAN_OBJ, "keep it small")
+            first = plan_posts(fake)[0]
+            assert code == 200 and first["owner_notes"] == "keep it small" and "standing rule" not in msg, msg
+            assert first["correlation_id"] == oplans.plan_correlation_id("chat", "acme-api", PLAN_OBJ, "keep it small")
+            work = b.learner.dir_for("work")
+            learn.add_rule("Add no new code comments.", "owner", work)
+            learn.add_rule("Keep PRs slim: only the `change` the ticket asks for.", "owner", work)
+            learn.add_rule("Book the dentist only on Fridays.", "owner", b.learner.dir_for("personal"))     # another context: never sent
+            learn.add_note("acme-api", "A lesson F.R.I.D.A.Y. wrote that a plan never gets.", "T-1", work)
+            code, msg, pid = await m.start("acme-api", PLAN_OBJ, "keep it small", task=OTID)
+            sub = plan_posts(fake)[-1]
+            rules = "\n".join([oplans.PLAN_RULES_HEAD.format(ctx="work"), "- Add no new code comments.",
+                               "- Keep PRs slim: only the 'change' the ticket asks for."])
+            assert code == 200 and sub["owner_notes"] == "keep it small\n\n" + rules and "with your 2 standing rules" in msg, msg
+            assert sub["correlation_id"] == oplans.plan_correlation_id(OTID, "acme-api", PLAN_OBJ, "keep it small", rules)
+            assert sub["correlation_id"] != oplans.plan_correlation_id(OTID, "acme-api", PLAN_OBJ, "keep it small")
+            assert "dentist" not in json.dumps(sub) and "never gets" not in json.dumps(sub)
+            assert orchid_errors("plan_submission", sub) == [] and oplans.validate_plan_submission(sub) == []
+            # a rule added and learning switched off before the same request comes again: the same bytes, so Orchid replays the same plan
+            learn.add_rule("A rule the owner set later on.", "owner", work)
+            with patched((config, "LEARN", False)):
+                code, msg, again = await m.start("acme-api", PLAN_OBJ, "keep it small", task=OTID)
+            assert code == 200 and again == pid and plan_posts(fake)[-1] == sub and len(fake.plans) == 2
+            # the chat's request from before the rules existed stays frozen without them too
+            code, msg, again0 = await m.start("acme-api", PLAN_OBJ, "keep it small")
+            assert again0 == pid0 and plan_posts(fake)[-1] == first
+            # a new request takes today's rules; with nothing typed, the rules alone
+            code, msg, pid2 = await m.start("acme-api", PLAN_OBJ + " (second part)", "", task=OTID)
+            assert plan_posts(fake)[-1]["owner_notes"] == rules + "\n- A rule the owner set later on." and pid2 not in (pid, pid0)
+        finally:
+            fake.stop()
+    # the limit: owner_notes never passes the contract's 20,000 characters; whole rules only, then a marker; the typed notes always first
+    big = [f"Rule {i:02d} " + " ".join(f"w{j}" for j in range(80)) for i in range(30)]
+    full = oplans.plan_rules(big, "work")
+    assert full.splitlines()[0] == oplans.PLAN_RULES_HEAD.format(ctx="work") and len(full.splitlines()) == 31
+    typed = "n" * 18000
+    cut = oplans.plan_rules(big, "work", oplans.MAX_OWNER_NOTES - len(typed) - 2)
+    notes = oplans.plan_owner_notes(typed, cut)
+    kept = [ln for ln in cut.splitlines() if ln.startswith("- ")]
+    assert len(notes) <= oplans.MAX_OWNER_NOTES and notes.startswith(typed + "\n\n") and 0 < len(kept) < 30
+    assert kept == [f"- {occ.clean(r)}" for r in big[:len(kept)]] and cut.splitlines()[-1] == oplans.PLAN_RULES_OMITTED.format(n=30 - len(kept))
+    assert oplans.plan_rules(big, "work", 50) == "" and oplans.plan_rules([], "work") == ""
+    assert oplans.plan_owner_notes("x" * 20000, oplans.plan_rules(big, "work", 0)) == "x" * 20000
 
 
 @orchid_test

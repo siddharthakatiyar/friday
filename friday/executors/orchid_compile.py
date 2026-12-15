@@ -5,7 +5,12 @@ Ticket text is untrusted. It only ever lands in free-text contract fields (objec
 as data, cleaned of control characters and length-capped. Nothing structural is taken from it: the repository, base, test commands,
 budget and risk come from `[orchid.repos.<name>]` (owner-written config), and the scope is the owner's configured `owned_files` unless the
 ticket names concrete paths that fall INSIDE that configured set and outside the prohibited set (anything else it names is ignored and
-reported). What the compiler cannot determine is listed for the owner (`blockers` stop Start, `warnings` do not); it never widens a guess."""
+reported). What the compiler cannot determine is listed for the owner (`blockers` stop Start, `warnings` do not); it never widens a guess.
+
+The owner's standing rules and the lessons of the task's knowledge context (the block a local task gets, frozen per task by Bot.task_notes)
+get the same treatment: cleaned and capped like ticket text, appended to `requirements` as labelled items, and never used for anything
+structural. A rule is the owner's ("Owner rule: ..."); a lesson is F.R.I.D.A.Y.'s own reflection on earlier transcripts, so it is labelled
+as such and as background, never as the owner's word or as a requirement."""
 from __future__ import annotations
 
 import hashlib
@@ -15,6 +20,7 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import Any, Mapping
 
+from friday import learn
 from friday.settings import OrchidRepo
 
 SCHEMA_VERSION = "orchid.execution-api/v1"
@@ -49,6 +55,49 @@ def commit_subject(title: str, tid: str, n: int = 72) -> str:
 
 def clean_block(text: Any, n: int = 20000) -> str:
     return _CTRL.sub(" ", str(text or "").replace("\r\n", "\n").replace("\r", "\n")).strip()[:n]
+
+
+# ───────────────────────────── the owner's standing rules and F.R.I.D.A.Y.'s lessons ─────────────────────────────
+
+# The contract puts no bound on `requirements` (non-empty strings, at least one), so these are F.R.I.D.A.Y.'s own: an item is capped like a
+# ticket's requirement, and the totals leave room for a full rules file (learn.MAX_RULES rules of learn.NOTE_CHARS) ahead of any lesson.
+# A sent submission keeps its items verbatim (the binding's `owner`, the confirmed card's submission): changing these labels or limits
+# never changes the bytes of a revision Orchid already has.
+OWNER_ITEM_CHARS = 500
+MAX_OWNER_ITEMS = 50
+MAX_OWNER_CHARS = 12000
+RULE_LABEL = "Owner rule: "
+LESSON_LABEL = "Lesson F.R.I.D.A.Y. recorded in an earlier task [{scope}] (background, not a requirement; verify before relying on it): "
+OMITTED = "…({n} more owner rules and lessons omitted: over the size limit)"
+
+
+@dataclass(frozen=True)
+class OwnerNotes:
+    """The `requirements` items made from a task's frozen notes block, and what they hold (for the card)."""
+    items: tuple[str, ...] = ()
+    rules: int = 0
+    lessons: int = 0
+    omitted: int = 0
+
+
+def owner_items(block: str) -> OwnerNotes:
+    """Owner rules first, then lessons, each one labelled item, in the block's order. Over MAX_OWNER_ITEMS or MAX_OWNER_CHARS the longest
+    prefix that fits is kept and one marker item says how many were left out, so the same block always gives the same items."""
+    rules, lessons = learn.split_block(block)
+    cand = [("rule", clean(RULE_LABEL + r, OWNER_ITEM_CHARS)) for r in rules]
+    cand += [("lesson", clean(LESSON_LABEL.format(scope=sc) + n, OWNER_ITEM_CHARS)) for sc, n in lessons]
+    if len(cand) <= MAX_OWNER_ITEMS and sum(len(t) for _, t in cand) <= MAX_OWNER_CHARS:
+        kept = cand
+    else:
+        room, kept = MAX_OWNER_CHARS - len(OMITTED.format(n=len(cand))), []
+        for kind, text in cand:
+            if len(kept) >= MAX_OWNER_ITEMS - 1 or len(text) > room:
+                break
+            kept.append((kind, text))
+            room -= len(text)
+    omitted = len(cand) - len(kept)
+    items = [t for _, t in kept] + ([OMITTED.format(n=omitted)] if omitted else [])
+    return OwnerNotes(tuple(items), sum(k == "rule" for k, _ in kept), sum(k == "lesson" for k, _ in kept), omitted)
 
 
 # ───────────────────────────── the owner's amendments ─────────────────────────────
@@ -185,6 +234,7 @@ class Compiled:
     size: str = ""
     digest: str = ""                        # of repo + task: what the owner saw is what Start submits
     errors: tuple[str, ...] = field(default=(), compare=False)    # schema problems (never offered; a bug if non-empty)
+    owner: OwnerNotes = OwnerNotes()        # the owner's rules and the lessons attached to `requirements`
 
     @property
     def startable(self) -> bool:
@@ -197,8 +247,9 @@ def digest_of(sub: Mapping[str, Any]) -> str:
 
 
 def compile_ticket(tid: str, title: str, details: Mapping[str, Any], repo: OrchidRepo, cfg: Any, *, revision: int = 1,
-                   amend: Amend | None = None, require_narrow: bool = False) -> Compiled:
-    """Compile one triaged ticket. `cfg` carries attempts / wall_clock_seconds / usd (an OrchidConfig). Never raises on odd ticket text."""
+                   amend: Amend | None = None, require_narrow: bool = False, notes: str = "") -> Compiled:
+    """Compile one triaged ticket. `cfg` carries attempts / wall_clock_seconds / usd (an OrchidConfig). `notes` is the task's frozen
+    notes block (Bot.task_notes): its rules and lessons follow the ticket's own requirements. Never raises on odd ticket text."""
     from friday.executors.orchid import build_submission           # lazy: orchid.py imports this module
     from friday.executors.orchid_routing import linked_details
     amend = amend or Amend()
@@ -246,7 +297,8 @@ def compile_ticket(tid: str, title: str, details: Mapping[str, Any], repo: Orchi
 
     # requirements and acceptance criteria: the ticket's own words, as data
     reqs = section_items(desc, ("requirements?", "what to do"))
-    task["requirements"] = reqs or task["requirements"]
+    own = owner_items(notes)
+    task["requirements"] = [*(reqs or task["requirements"]), *own.items]
     crit = section_items(desc, ("acceptance criteria", "acceptance", "definition of done", "done when"))
     if not crit:
         warnings.append("No acceptance criteria in the ticket: only 'every required test passes' applies. Reply `criteria: ...` to add some.")
@@ -256,7 +308,7 @@ def compile_ticket(tid: str, title: str, details: Mapping[str, Any], repo: Orchi
     task["acceptance_criteria"] = allc
     errs = validate_submission(sub)
     size = str(d.get("size") or "").strip().upper()
-    return Compiled(sub, tuple(blockers), tuple(warnings), source, size if size in ("S", "M", "L") else "", digest_of(sub), tuple(errs))
+    return Compiled(sub, tuple(blockers), tuple(warnings), source, size if size in ("S", "M", "L") else "", digest_of(sub), tuple(errs), own)
 
 
 def with_revision(sub: Mapping[str, Any], revision: int, extra: str = "") -> dict:
@@ -374,6 +426,11 @@ def card_text(tid: str, c: Compiled, *, reason: str = "") -> str:
     lines.append("**Tests:** " + "; ".join(f"`{clean(' '.join(x['command']), 120)}`" for x in t["required_tests"][:4]))
     lines.append("**Acceptance criteria:**")
     lines += [f"- {clean(a, 300)}" for a in t["acceptance_criteria"][:8]]
+    if c.owner.items:
+        o = c.owner
+        got = [f"{n} {word}{'' if n == 1 else 's'}" for n, word in ((o.rules, "owner rule"), (o.lessons, "lesson")) if n]
+        lines.append("**Rules and lessons:** " + (" and ".join(got) or "none") + " attached (lessons marked as background, not requirements)"
+                     + (f", {o.omitted} more left out (size limit)" if o.omitted else ""))
     b = s["budget"]
     lines.append(f"**Budget:** {b['attempts']} attempts, {b.get('wall_clock_seconds', 0) // 60} min" + (f", ${b['usd']:g}" if b.get("usd") else ""))
     if c.errors:

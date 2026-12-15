@@ -352,6 +352,27 @@ def notes_block(repos: list[str] | None = None, root: Path | None = None, ctx: s
     return "\n\n".join(parts)
 
 
+_LESSON_LINE = re.compile(r"^\[([a-z0-9._-]+)\] (.+)$")
+
+
+def split_block(block: str) -> tuple[list[str], list[tuple[str, str]]]:
+    """A notes_block (as frozen for a task) -> (owner rules, (scope, lesson) pairs), in the block's order, without their "(source, date)"
+    tails. For a reader that cannot take the block as prompt text (an Orchid submission)."""
+    rules: list[str] = []
+    lessons: list[tuple[str, str]] = []
+    section = ""
+    for ln in (block or "").splitlines():
+        if ln in ("<owner_rules>", "<lessons>"):
+            section = ln[1:-1]
+        elif ln in ("</owner_rules>", "</lessons>"):
+            section = ""
+        elif section == "owner_rules" and ln.startswith("- ") and (r := bare(ln[2:])):
+            rules.append(r)
+        elif section == "lessons" and (m := _LESSON_LINE.match(ln)) and (n := bare(m.group(2))):
+            lessons.append((m.group(1), n))
+    return rules, lessons
+
+
 def _newest_fit(lines: list[str], budget: int) -> list[str]:
     keep: set[int] = set()
     used = 0

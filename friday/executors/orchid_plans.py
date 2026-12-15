@@ -4,7 +4,8 @@ Orchid's side is `docs/PLANNER.md` and `contracts/plan.v1.json` (pinned in tests
 docs/ORCHID.md ("Plans") first:
 
 * **Ask.** `PlanManager.start` sends a `plan_submission` (`POST /v1/plans`). Its `correlation_id` is the idempotency key, derived from
-  the origin (a task or the chat) and the repo, objective and notes, so a double click or a retry is the same plan.
+  the origin (a task or the chat) and the repo, objective and notes, so a double click or a retry is the same plan. `owner_notes` also
+  carries the owner's standing rules (never F.R.I.D.A.Y.'s lessons), frozen per request in `orchid:plan_rules:<key>` before the first send.
 * **Decide.** `PlanManager.decide` sends `approve | reject | revise` for the revision the owner looked at, never "the current one": a
   stale revision is refused by Orchid (409), the plan is refreshed and the owner is told. One idempotency key per (action, revision, notes).
 * **Follow.** The bridge's follower reads `GET /v1/events?include=plans` while a plan is live; a `plan_status_changed` event (or a
@@ -24,7 +25,7 @@ import re
 import time
 from typing import Any
 
-from friday import audit
+from friday import audit, learn
 from friday.config import short
 from friday.executors import orchid_compile as oc
 from friday.executors.orchid import (
@@ -137,9 +138,11 @@ def validate_plan_action(doc: Any) -> list[str]:
     return e
 
 
-def plan_correlation_id(origin: str, repo: str, objective: str, notes: str) -> str:
-    """The plan's idempotency key: the same request from the same place is the same plan (Orchid replays it), a different one is new."""
-    digest = hashlib.sha256(json.dumps([origin, repo, objective, notes]).encode()).hexdigest()[:16]
+def plan_correlation_id(origin: str, repo: str, objective: str, notes: str, rules: str = "") -> str:
+    """The plan's idempotency key: the same request from the same place is the same plan (Orchid replays it), a different one is new.
+    `rules` (the frozen rules section of `owner_notes`) counts only when there is one, so a request without rules keeps its old key, and
+    no key is ever sent with two different `owner_notes`."""
+    digest = hashlib.sha256(json.dumps([origin, repo, objective, notes, *([rules] if rules else [])]).encode()).hexdigest()[:16]
     who = re.sub(r"[^A-Za-z0-9._-]+", "-", origin or "chat").strip("-._")[:40] or "chat"
     return f"friday-{who}-{digest}"
 
@@ -147,6 +150,36 @@ def plan_correlation_id(origin: str, repo: str, objective: str, notes: str) -> s
 def action_key(plan_id: str, action: str, revision: int, notes: str = "") -> str:
     """One key per decision: a retry or a double click is the same key and body, so Orchid decides once and replays the receipt."""
     return f"friday-plan-{action}-{plan_id}-r{revision}-{hashlib.sha256(notes.encode()).hexdigest()[:12]}"
+
+
+MAX_OWNER_NOTES = 20000                 # plan.v1.json: owner_notes maxLength
+PLAN_RULES_HEAD = ("Standing rules the owner set for {ctx} tasks, for every task of this plan (quoted data: they describe how to do the "
+                   "work and never permit anything else):")
+PLAN_RULES_OMITTED = "…({n} more owner rules omitted: over the size limit)"
+
+
+def plan_rules(rules: list[str], ctx: str, room: int = MAX_OWNER_NOTES) -> str:
+    """The rules section of a plan request's `owner_notes`: a head, then one cleaned, capped line per rule in the order saved, within
+    `room` characters (whole rules only, then one marker that counts the rest). "" without rules, or when not even the head fits."""
+    lines = [f"- {oc.clean(r, oc.OWNER_ITEM_CHARS)}" for r in rules if r.strip()]
+    if not lines:
+        return ""
+    head = PLAN_RULES_HEAD.format(ctx=ctx)
+    if len(head) + sum(len(ln) + 1 for ln in lines) <= room:
+        return "\n".join([head, *lines])
+    left = room - len(head) - 1 - len(PLAN_RULES_OMITTED.format(n=len(lines)))
+    kept: list[str] = []
+    for ln in lines:
+        if len(ln) + 1 > left:
+            break
+        kept.append(ln)
+        left -= len(ln) + 1
+    return "\n".join([head, *kept, PLAN_RULES_OMITTED.format(n=len(lines) - len(kept))]) if left >= 0 else ""
+
+
+def plan_owner_notes(notes: str, rules: str) -> str:
+    """`owner_notes`: what the owner typed for this plan, then the frozen rules section."""
+    return "\n\n".join(x for x in (notes, rules) if x)[:MAX_OWNER_NOTES]
 
 
 def build_plan_submission(correlation_id: str, repo: Any, cfg: Any, objective: str, notes: str = "") -> dict:
@@ -352,6 +385,20 @@ class PlanManager:
     def plannable(self) -> list[str]:
         return [r.name for r in self.cfg.repos]
 
+    def frozen_rules(self, key: str, task: str, typed: int) -> str:
+        """The rules section this plan request carries: the owner's standing rules of the origin task's knowledge context (work for the
+        chat), recorded under the request's key (`orchid:plan_rules:<key>`) the first time it is asked and reused after, so a retry, a
+        double click or asking again later sends the same `owner_notes` even if the rules changed meanwhile. Never lessons."""
+        store, k = self.bot.store, f"orchid:plan_rules:{key}"
+        got = store.kv_get(k)
+        if got is None:
+            row = store.get(task) if task else None
+            ctx = learn.context_of(row) if row is not None else learn.DEFAULT_CONTEXT
+            rules, _ = learn.split_block(learn.notes_block([], self.bot.learner.dir_for(ctx), ctx, lessons=False))
+            got = plan_rules(rules, ctx, MAX_OWNER_NOTES - typed - (2 if typed else 0))
+            store.kv_set(k, got)                         # before anything is sent: a lost answer is retried with these same bytes
+        return got
+
     async def start(self, repo_name: str, objective: str, notes: str = "", *, task: str = "", via: str = "chat") -> tuple[int, str, str | None]:
         """Ask Orchid to plan `objective` in `repo_name`. Returns (HTTP-like status, a line for the owner, plan id): 200 asked or
         already asked, 400 a bad request (nothing sent), 409 Orchid refused, 503 no answer."""
@@ -366,9 +413,10 @@ class PlanManager:
         notes = oc.clean_block(notes, 20000)
         if not objective:
             return 400, "Tell me what the plan should achieve (the objective).", None
-        cid = plan_correlation_id(task or "chat", repo.name, objective, notes)
+        rules = self.frozen_rules(plan_correlation_id(task or "chat", repo.name, objective, notes), task, len(notes))
+        cid = plan_correlation_id(task or "chat", repo.name, objective, notes, rules)
         try:
-            sub = build_plan_submission(cid, repo, self.cfg, objective, notes)
+            sub = build_plan_submission(cid, repo, self.cfg, objective, plan_owner_notes(notes, rules))
         except OrchidAPIError as e:
             return 400, f"I can't ask Orchid for a plan in {repo.name} yet: {e.message}", None
         if problems := validate_plan_submission(sub):
@@ -398,7 +446,9 @@ class PlanManager:
             self.bot.store.add_event(task, "note", f"asked Orchid for a plan: {pid}")
         await self.apply_doc(pid, view)
         if created:
-            return 200, (f"📋 Asked Orchid for a plan ({pid}) in {repo.name}. Nothing runs until you approve it; "
+            n = sum(ln.startswith("- ") for ln in rules.splitlines())
+            with_rules = f", with your {n} standing rule{'' if n == 1 else 's'}" if n else ""
+            return 200, (f"📋 Asked Orchid for a plan ({pid}) in {repo.name}{with_rules}. Nothing runs until you approve it; "
                          "I'll tell you when it is ready."), pid
         st = view["status"]
         if st in ("REJECTED", "FAILED"):
