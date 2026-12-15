@@ -55,11 +55,24 @@ export function useReviewLesson(): (l: Lesson, verdict: Verdict) => Promise<void
 
 /** The Lessons screen (#/lessons). */
 export function LessonsView() {
-  const { data, failed, busy, pending, refresh } = useLessonsCtx();
+  const { data, failed, busy, pending, refresh, acceptAll } = useLessonsCtx();
+  const confirm = useConfirm();
+  const notify = useNotify();
   const { go } = useShell();
   const onReview = useReviewLesson();
   const items = data?.available ? data.lessons : [];
   const note = lessonsNote(data, failed);
+  async function onAcceptAll() {
+    const ids = items.map((l) => l.id);
+    if (!await confirm({
+      title: `Accept all ${ids.length} ${ids.length === 1 ? "lesson" : "lessons"}?`,
+      body: "ContextOS will make the lessons shown here available to agents. New arrivals will stay pending.",
+      ok: "Accept all",
+    })) return;
+    const accepted = await acceptAll(ids);
+    if (accepted === ids.length) notify(`Accepted ${accepted} ${accepted === 1 ? "lesson" : "lessons"}.`);
+    else notify(`Accepted ${accepted} of ${ids.length} lessons. Check the remaining proposals and try again.`, "error");
+  }
   return (
     <section className="pane lessons-pane">
       <div className="scroll">
@@ -69,7 +82,10 @@ export function LessonsView() {
               <h1>Lessons</h1>
               <p className="quiet">What I learned from tasks and proposed to ContextOS. Agents are only given a lesson after you accept it.</p>
             </div>
-            <button type="button" className={`btn sm ${busy ? "busy" : ""}`} onClick={() => void refresh(true)} disabled={busy} title="Ask ContextOS again"><Icon name="refresh" size={12} /><span className="l">Refresh</span></button>
+            <div className="lesson-actions">
+              {items.length > 0 && <button type="button" className="btn sm pri" disabled={busy || pending.size > 0 || !!note} onClick={onAcceptAll}><Icon name="check" size={12} /><span className="l">Accept all ({items.length})</span></button>}
+              <button type="button" className={`btn sm ${busy ? "busy" : ""}`} onClick={() => void refresh(true)} disabled={busy} title="Ask ContextOS again"><Icon name="refresh" size={12} /><span className="l">Refresh</span></button>
+            </div>
           </div>
           {items.length > 0 && <LessonList items={items} pending={pending} onReview={(l, v) => void onReview(l, v)} onTask={(id) => go({ kind: "task", id })} />}
           {note && <p className="empty">{note}</p>}

@@ -648,6 +648,8 @@ body { font-size: 13px; }
 .navbtn.sel { color: var(--text); border-color: var(--line-2); }
 .navbtn .nbadge { min-width: 18px; height: 16px; padding: 0 5px; border-radius: 8px; background: color-mix(in srgb, var(--attn) 18%, transparent); color: var(--attn); font: 500 9px/16px var(--mono); text-align: center; }
 .lhead { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; padding: 18px 0 10px; border-bottom: 1px solid var(--line); }
+.lesson-actions { display: flex; gap: 6px; flex: none; }
+@media (max-width: 680px) { .lhead { flex-wrap: wrap; gap: 10px; } }
 .lhead h1 { font: 500 18px/1.25 var(--sans); letter-spacing: -.005em; }
 .lhead .quiet { margin-top: 4px; font-size: 12px; }
 .lhead .btn.busy svg { animation: spin 1.3s linear infinite; }

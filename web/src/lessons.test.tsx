@@ -18,7 +18,7 @@ const A = L({});
 const B = L({ id: "22222222-2222-4222-8222-222222222222", text: "Keep the fix when slimming a PR.", task: "T-26", repo: "urlextractor-service", task_known: false, created: 0 });
 const st = (lessons: Lesson[], o: Partial<LessonsState> = {}): LessonsState => ({ available: true, message: "", error: "", lessons, ...o });
 const ctx = (data: LessonsState | null, o: Partial<LessonsApi> = {}): LessonsApi => ({
-  data, failed: "", busy: false, pending: new Set(), refresh: vi.fn(async () => undefined), review: vi.fn(async () => "Accepted."), ...o,
+  data, failed: "", busy: false, pending: new Set(), refresh: vi.fn(async () => undefined), review: vi.fn(async () => "Accepted."), acceptAll: vi.fn(async (ids: string[]) => ids.length), ...o,
 });
 
 const later = () => vi.setSystemTime(Date.now() + 1000);   // past the confirm dialog's arming window
@@ -79,6 +79,25 @@ describe("the Lessons screen", () => {
     expect(screen.getByText("T-26")).toBeTruthy();
     expect(screen.getAllByRole("button", { name: /^Accept lesson/ })).toHaveLength(2);
     expect(screen.getAllByRole("button", { name: /^Reject lesson/ })).toHaveLength(2);
+  });
+  it("accepts only the displayed proposals after confirmation and reports partial success", async () => {
+    const notify = vi.fn();
+    const a = ctx(st([A, B]), { acceptAll: vi.fn(async () => 1) });
+    mount(a, <LessonsView />, notify);
+    const button = screen.getByRole("button", { name: "Accept all (2)" });
+    fireEvent.click(button);
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(a.acceptAll).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    await screen.findByRole("alertdialog");
+    later();
+    fireEvent.click(screen.getByRole("button", { name: "Accept all" }), { detail: 1 });
+    await waitFor(() => expect(a.acceptAll).toHaveBeenCalledWith([A.id, B.id]));
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("Accepted 1 of 2"), "error");
+  });
+  it("disables bulk acceptance during individual reviews", () => {
+    mount(ctx(st([A, B]), { pending: new Set([A.id]) }), <LessonsView />);
+    expect((screen.getByRole("button", { name: /Accept all/ }) as HTMLButtonElement).disabled).toBe(true);
   });
   it("Accept goes straight through and tells the owner", async () => {
     const notify = vi.fn();
@@ -175,6 +194,21 @@ function deferred<T>() {
 }
 
 describe("useLessons", () => {
+  it("marks the whole batch pending, continues after errors and refreshes once", async () => {
+    const list = vi.spyOn(api, "lessons").mockResolvedValueOnce(st([A, B])).mockResolvedValue(st([A]));
+    const send = vi.spyOn(api, "reviewLesson").mockRejectedValueOnce(new Error("busy"))
+      .mockResolvedValue({ ok: true, message: "Accepted.", id: B.id, task: B.task });
+    const { result } = renderHook(() => useLessons());
+    await waitFor(() => expect(result.current.data?.lessons).toHaveLength(2));
+    let done!: Promise<number>;
+    act(() => { done = result.current.acceptAll([A.id, B.id]); });
+    expect(result.current.pending).toEqual(new Set([A.id, B.id]));
+    await act(async () => { expect(await done).toBe(1); });
+    expect(send.mock.calls).toEqual([[A.id, "accept"], [B.id, "accept"]]);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(result.current.pending.size).toBe(0);
+    expect(result.current.data?.lessons).toEqual([A]);
+  });
   it("drops a lesson on a successful review, clears its pending mark and asks again", async () => {
     const list = vi.spyOn(api, "lessons").mockResolvedValueOnce(st([A, B])).mockResolvedValue(st([B]));
     const answer = deferred<{ ok: boolean; message: string; id: string; task: string }>();

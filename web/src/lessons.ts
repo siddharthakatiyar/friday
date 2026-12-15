@@ -19,13 +19,14 @@ export interface LessonsApi {
   pending: ReadonlySet<string>;
   refresh: (force?: boolean) => Promise<void>;
   /** Accept or reject one lesson; the server's message, or throws. The lesson leaves the list on success. */
+  acceptAll: (ids: string[]) => Promise<number>;
   review: (id: string, verdict: Verdict) => Promise<string>;
 }
 
 const NONE: ReadonlySet<string> = new Set();
 export const LessonsCtx = createContext<LessonsApi>({
   data: null, failed: "", busy: false, pending: NONE,
-  refresh: async () => undefined, review: async () => "",
+  refresh: async () => undefined, review: async () => "", acceptAll: async () => 0,
 });
 export const useLessonsCtx = (): LessonsApi => useContext(LessonsCtx);
 
@@ -52,28 +53,46 @@ export function useLessons(): LessonsApi {
       if (alive.current && inflight.current === 0) setBusy(false);
     }
   }, []);
-  const review = useCallback(async (id: string, verdict: Verdict) => {
-    setPending((p) => new Set(p).add(id));
+  const reviewOne = useCallback(async (id: string, verdict: Verdict) => {
+    const r = await api.reviewLesson(id, verdict);
+    if (alive.current) {
+      applied.current = issued.current; // discard earlier list requests
+      setData((d) => (d ? { ...d, lessons: withoutLesson(d.lessons, id) } : d));
+    }
+    return r.message;
+  }, []);
+  const withPending = useCallback(async <T>(ids: string[], run: () => Promise<T>) => {
+    setPending((p) => new Set([...p, ...ids]));
     try {
-      const r = await api.reviewLesson(id, verdict);
+      return await run();
+    } finally {
       if (alive.current) {
-        applied.current = issued.current;          // a list asked for before this review landed is older than it: drop it
-        setData((d) => (d ? { ...d, lessons: withoutLesson(d.lessons, id) } : d));
+        setPending((p) => {
+          const next = new Set(p);
+          for (const id of ids) next.delete(id);
+          return next;
+        });
+        void refresh(true); // also reconcile proposals reviewed elsewhere
       }
-      return r.message;
-    } finally {                                   // also after a failure: "not waiting any more" (404) means it was reviewed elsewhere
-
-      if (alive.current) setPending((p) => { const n = new Set(p); n.delete(id); return n; });
-      void refresh(true);
     }
   }, [refresh]);
+  const review = useCallback((id: string, verdict: Verdict) =>
+    withPending([id], () => reviewOne(id, verdict)), [withPending, reviewOne]);
+  const acceptAll = useCallback((ids: string[]) => withPending(ids, async () => {
+    let accepted = 0;
+    for (const id of ids) {
+      try { await reviewOne(id, "accept"); accepted++; }
+      catch { /* Keep going. The final refresh reconciles failures. */ }
+    }
+    return accepted;
+  }), [withPending, reviewOne]);
   useEffect(() => {
     alive.current = true;
     void refresh();
     const h = window.setInterval(() => { if (!document.hidden) void refresh(); }, LESSONS_EVERY);
     return () => { alive.current = false; window.clearInterval(h); };
   }, [refresh]);
-  return { data, failed, busy, pending, refresh, review };
+  return { data, failed, busy, pending, refresh, review, acceptAll };
 }
 
 export const withoutLesson = (items: Lesson[], id: string): Lesson[] => items.filter((l) => l.id !== id);
