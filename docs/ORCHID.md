@@ -73,7 +73,8 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
 * **Rules** (`friday/executors/orchid_routing.py`, pure). Inputs: repo, ticket labels, issue type, size estimate, and the owner's override
   (`/route TASK orchid|local|auto`, or Keep local on the card), which beats every rule. A verdict of `orchid` for a repo that is not under
   `[orchid.repos]` is downgraded to local (Orchid never gets a task F.R.I.D.A.Y. has no contract data for). More than one repo, or none, in the
-  triage verdict leaves the repo unknown, so the task stays local. No table = the allowlist alone; an empty table = nothing routes.
+  triage verdict leaves the repo unknown, so the task stays local. No table = the allowlist alone, except that `/route TASK local` still keeps that one task local (use it for a task already running
+  locally when its repo is added to `[orchid.repos]`); an empty table = nothing routes.
 * **Compiler** (`friday/executors/orchid_compile.py`, pure). Builds the `task_submission` and validates it (a mirror of Orchid's schema, checked against
   the real schema file in the tests; Orchid validates again on receipt). **Ticket text is data**: it only fills `objective`, `requirements`,
   `acceptance_criteria` and the commit subject, cleaned of control characters, capped, never interpreted. Repo URL, base, test commands, budget, risk

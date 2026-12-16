@@ -8915,6 +8915,11 @@ async def test_orchid_routing_rule_only_allowlisted_repos_go_to_orchid():
                 assert await b.orchid.route(b.make_session(name), t, b.store.get(name)) is False       # stays local: the caller carries on
             assert fake.requests == []                                                                      # and Orchid was never contacted
             assert b.orchid.repo_for(b.store.get(OTID)) is OREPO
+            # `/route TASK local` keeps a task local under the plain allowlist too, and `auto` gives it back to the allowlist
+            assert "routing: local" in b.orchid.set_override(OTID, "local")
+            assert b.orchid.repo_for(b.store.get(OTID)) is None and not b.orchid_bound(OTID)
+            assert await b.orchid.route(b.make_session(OTID), orchid_turn(b, "work"), b.store.get(OTID)) is False and fake.requests == []
+            assert "routing: auto" in b.orchid.set_override(OTID, "auto") and b.orchid.repo_for(b.store.get(OTID)) is OREPO
             # fix / ship turns of a task Orchid never owned stay local too
             for kind in ("fix", "ship"):
                 assert await b.orchid.route(b.make_session(OTID), orchid_turn(b, kind), b.store.get(OTID)) is False
