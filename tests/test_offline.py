@@ -1088,7 +1088,9 @@ def test_dataguard_pathological_inputs_stay_fast():
         dataaccess.check("Bash", {"command": cmd}, "/tmp")
         gate.needs_gate("Bash", {"command": cmd})
         worst = max(worst, _t.perf_counter() - t0)
-    assert worst < 0.5, worst
+    # the regressions this catches were quadratic (10 s); the slowest case here is the linear 1 MB command (~0.3 s on a laptop,
+    # ~0.6 s on a GitHub runner), so CI gets headroom for its slower machines
+    assert worst < (1.5 if os.environ.get("CI") else 0.5), worst
 
 
 @test
