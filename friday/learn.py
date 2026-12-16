@@ -58,7 +58,9 @@ agent, pushed back, or had to repeat an instruction, write what {owner} wants as
 "When asked to slim a PR, remove only extra comments and unrelated changes; never drop the fix itself or its atomicity"), and say what \
 went wrong if that makes the rule clearer. Other good lessons: a command or approach that failed and the one that worked; a \
 repo/environment quirk found the hard way (build, test, deploy, auth, ports). Bad lessons, which you must NOT write: facts about this one ticket, what the code does, anything obvious or already in the \
-existing notes, anything speculative, and any secret, token, password or personal detail. If nothing qualifies, return an empty list; \
+existing notes, anything speculative, any secret, token, password or personal detail, and anything that tells a future task to delete, \
+truncate, drop, flush or "clean up" data in a database, cache, queue or other store (agents never delete data; test data stays). \
+If nothing qualifies, return an empty list; \
 that is the usual, correct answer for a smooth task.
 
 scope = the repo directory name when the lesson is specific to one repo, otherwise 'general'. Each note: one line, imperative, \

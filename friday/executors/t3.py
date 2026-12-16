@@ -15,7 +15,9 @@ How a task maps onto T3:
   `kv` table, so a restart resumes from it. A request still waiting for an answer holds the stored sequence back so its
   replay is never lost, and an answered one is remembered so it is never asked twice.
 * Approval requests go through the bot's own gate (`Bot.gate_hook`, the PreToolUse policy), so outward-facing actions get the
-  same cards, and an unanswered card is a deny after `PERM_TIMEOUT`. Anything that fails or times out here is declined.
+  same cards, and an unanswered card is a deny after `PERM_TIMEOUT`. Anything that fails or times out here is declined, and so
+  is a command or tool request whose command or tool item never shows up (it would be judged blind). Requests carry no cwd:
+  the gate gets the session shell's directory (the worktree followed through each finished `cd`, `_request_cwd`).
 * A `usage_limit` failure becomes a `RateLimitEvent`, which the bot folds into `friday/availability.py` under the key
   `t3/<instance>/<model>`.
 * The teammate never runs here: it needs the PreToolUse gate and in-process MCP tools that T3 cannot reproduce.
@@ -47,6 +49,7 @@ TEAMMATE_SESSION_IDS = frozenset({"TEAM"})  # the teammate's session id (friday.
 SHELL_TAG, DISPATCH_TAG = "orchestration.subscribeThread", "orchestration.dispatchCommand"
 LAUNCH_TAG, PROJECTION_TAG = "orchestration.launchThread", "orchestration.getThreadProjection"
 TERMINAL = {"completed", "failed", "interrupted", "cancelled", "rolled_back"}
+ITEM_WAIT = 3.0                             # seconds a request waits for the tool item it asks about (it can trail by an event)
 _END = object()
 
 
@@ -156,10 +159,15 @@ class T3Executor:
         if getattr(sess, "tid", None) in TEAMMATE_SESSION_IDS or getattr(sess, "is_teammate", False):
             raise T3Refused("the teammate never runs on T3: its PreToolUse gate and in-process tools cannot be reproduced there")
 
+    @staticmethod
+    def worktree(bot: Any, sess: Any) -> str:
+        """The directory a T3 session works in (its thread's worktree; also the cwd the gate resolves relative paths against)."""
+        return str(bot.work_dir)
+
     def session_options(self, bot: Any, sess: Any, *, resume: str | None = None, session_id: str | None = None,
                         resume_at: str | None = None, fork: bool = False) -> T3SessionOptions:
         self.refuse_teammate(sess)
-        return T3SessionOptions(self.cfg.instance, self.cfg.model, RUNTIME_MODE, str(bot.work_dir), f"friday {sess.tid}")
+        return T3SessionOptions(self.cfg.instance, self.cfg.model, RUNTIME_MODE, self.worktree(bot, sess), f"friday {sess.tid}")
 
     async def connect(self, bot: Any, sess: Any, **kw: Any) -> Any:
         if kw.get("resume"):
@@ -216,6 +224,7 @@ class T3Run:
         self.head = 0                       # sequence of the thread when this run attached: at or below it = replay
         self.pending: dict[str, int] = {}   # request id -> sequence, while the owner has not been answered
         self.items: dict[str, dict] = {}    # turn items by id (the command or path an approval asks about lives here)
+        self._cwd_memo: tuple[list[str], str] = ([], "")   # finished command items already folded into the shell's cwd
         self.run_id: str | None = None      # the run in flight (needed to interrupt)
         self._tasks: dict[str, asyncio.Task] = {}
         self._pump: asyncio.Task | None = None
@@ -546,23 +555,73 @@ class T3Run:
                 return str(it.get("requestKind") or p.get("kind") or ""), str(it["prompt"])
         return None
 
-    async def _tool_view(self, p: dict) -> tuple[str, dict]:
-        """The tool name and input the bot's gate understands, from a T3 runtime request."""
+    def _request_item(self, p: dict) -> dict | None:
+        """The tool turn item (a command, a file change, an MCP or provider tool call) a request asks about, matched by the
+        request's native id, else None."""
+        native = (p.get("nativeRequestRef") or {}).get("nativeId") if isinstance(p.get("nativeRequestRef"), dict) else None
+        if not native:
+            return None
+        for it in list(self.items.values()):
+            ref = it.get("nativeItemRef") if isinstance(it.get("nativeItemRef"), dict) else {}
+            if it.get("type") in ("command_execution", "file_change", "dynamic_tool") and ref.get("nativeId") == native:
+                return it
+        return None
+
+    def _request_tool(self, p: dict) -> tuple[str, dict] | None:
+        """The tool name and input of the tool item a request asks about, else None (an empty command or path is not one)."""
+        it = self._request_item(p)
+        if it is None or (it.get("type") == "command_execution" and not it.get("input")) or (
+                it.get("type") == "file_change" and not it.get("fileName")):
+            return None
+        return self._tool_use(it)
+
+    def _request_cwd(self, p: dict) -> str:
+        """The directory a request's command runs in, for the gate's relative paths: a `cwd` the request or its tool item
+        carries (none in the recorded shapes), else the session shell's: the worktree, followed through every finished
+        command's `cd` / `pushd` the way the Claude Code shell keeps it (a move outside the worktree falls back to it)."""
+        root = self.ex.worktree(self.bot, self.sess)
+        it = self._request_item(p) or {}
+        raw = it.get("input") if isinstance(it.get("input"), dict) else {}
+        for src in (p, it, raw):
+            for k in ("cwd", "workingDirectory", "workdir", "working_directory"):
+                v = src.get(k)
+                if isinstance(v, str) and os.path.isabs(v):
+                    return v
+        done = [x for x in list(self.items.values()) if x.get("type") == "command_execution" and isinstance(x.get("input"), str)
+                and x.get("status") in ("completed", "failed") and not x.get("toolNonExecutionKind")]
+        done.sort(key=lambda x: _n(x.get("ordinal")))
+        ids = [str(x.get("id")) for x in done]
+        seen, cwd = self._cwd_memo
+        if not cwd or ids[:len(seen)] != seen:
+            seen, cwd = [], root
+        from friday.safety.dataguard import cwd_after
+        for x in done[len(seen):]:
+            nxt = os.path.normpath(cwd_after(str(x["input"]), cwd))
+            cwd = nxt if nxt == root or nxt.startswith(root.rstrip(os.sep) + os.sep) else root
+        self._cwd_memo = (ids, cwd)
+        return cwd
+
+    async def _tool_view(self, p: dict) -> tuple[str, dict, bool]:
+        """(tool name, input, known): what the bot's gate is shown for a T3 runtime request. `known` is False when what the
+        request would run or touch could not be found (its tool item never arrived)."""
         kind = str(p.get("kind", ""))
-        detail = self._request_detail(p)
-        for _ in range(30):                                     # the detail can trail the request by one event
-            if detail is not None or kind not in ("command", "file-change", "file-read"):
+        tool, detail = self._request_tool(p), self._request_detail(p)
+        for _ in range(round(ITEM_WAIT * 10)):                  # the tool item / its detail can trail the request by one event
+            if tool is not None or detail is not None and kind != "dynamic_tool_call" or kind not in (
+                    "command", "file-change", "file-read", "dynamic_tool_call", "permission", "mcp-elicitation"):
                 break
             await asyncio.sleep(0.1)
-            detail = self._request_detail(p)
+            tool, detail = self._request_tool(p), self._request_detail(p)
+        if tool is not None and (kind != "file-read" or tool[0] != "Edit"):
+            return tool[0], tool[1], True
         text = detail[1] if detail else ""
         if kind == "command":
-            return "Bash", {"command": text}
-        if kind == "file-change":
-            return "Edit", {"file_path": text}
-        if kind == "file-read":
-            return "Read", {"file_path": text}
-        return kind or "request", {}
+            return "Bash", {"command": text}, bool(text)
+        if kind in ("file-change", "file-read"):
+            return "Edit" if kind == "file-change" else "Read", {"file_path": text}, bool(text)
+        # a dynamic tool call, permission or elicitation without its tool item: a prompt is not the call itself, so it is not
+        # known (the first is declined; the others go to the owner unless the gate already decides on the prompt)
+        return kind or "request", ({"prompt": text} if text else {}), False
 
     async def _decide(self, rid: str, p: dict) -> tuple[str, str]:
         """(decision, feedback). The bot's gate decides; every failure is a decline."""
@@ -573,16 +632,22 @@ class T3Run:
             return "accept", answer
         if kind not in ("command", "file-read", "file-change", "permission", "dynamic_tool_call", "mcp-elicitation"):
             return "cancel", f"F.R.I.D.A.Y. does not answer {kind or 'this kind of'} requests"
-        name, tin = await self._tool_view(p)
-        out = await self.bot.gate_hook(self.sess, {"tool_name": name, "tool_input": tin}, rid, None)
+        name, tin, known = await self._tool_view(p)
+        if not known and kind in ("command", "file-read", "file-change", "dynamic_tool_call"):
+            # what would run (or be touched) never showed up: a blind accept could be anything, so say no and let it retry
+            return "decline", ("F.R.I.D.A.Y. could not see what this request would run or touch, so it was declined. "
+                               "Retry it as an ordinary tool call.")
+        cwd = self._request_cwd(p)
+        out = await self.bot.gate_hook(self.sess, {"tool_name": name, "tool_input": tin, "cwd": cwd}, rid, None)
         hso = (out or {}).get("hookSpecificOutput") or {}
         verdict = hso.get("permissionDecision")
         if verdict == "deny":
             return "decline", hso.get("permissionDecisionReason", "denied")
         if verdict == "allow":
             return "accept", ""
-        # the gate has no opinion (a routine action): the configured policy
-        if self.ex.cfg.routine_approvals == "accept":
+        # the gate has no opinion (a routine action): the configured policy, except that a permission / elicitation request
+        # whose subject is unknown always goes to the owner (it is judged on what it asks, never accepted blind)
+        if self.ex.cfg.routine_approvals == "accept" and known:
             return "accept", ""
         from friday.bot import describe_tool
         detail = describe_tool(name, tin) + (f"\n\n{p['description']}" if p.get("description") else "")

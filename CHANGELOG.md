@@ -9,6 +9,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security (SOC 2 controls, [docs/SECURITY_CONTROLS.md](docs/SECURITY_CONTROLS.md))
 
+- **No data deletion, ever (owner rule, 2026-12-16).** An agent's smoke test "cleaned up" its test rows on the shared dev Postgres with a
+  `DELETE ... WHERE chunk_file_id IN (SELECT ...)` that matched about two million rows, with no backup. New `friday/safety/dataguard.py`
+  (`deletes_data(tool_name, tool_input, cwd)`), checked first in `Bot.gate_hook` (right after the Orchid hand-off deny, before the plan
+  gate, the 🔐 card, the Ship pre-approval and the dev allow-list; every turn kind, the teammate and T3 sessions), denies a destructive SQL
+  statement sent through a DB client / driver / URL / env var / helper script (heredocs, `ssh` and `docker exec` wrappers, `psql -f`,
+  `< file`, `\i` includes and scratch scripts run with `python`, `node`, `bash`, `./x`, ... included), Redis key and queue-entry removal
+  (`DEL`, `LREM`, `LPOP`, `FLUSHALL`, ...), Mongo deletes, HTTP `DELETE` to any host (also the dev APIs the allow-list pre-approves),
+  data-store CLI deletes, volume removal and delete-type database MCP tools. There is no approval path; the deny tells the agent to leave
+  test data, list it in its report and ask the owner to remove anything by hand. Each deny is a `note` task event and a `data_delete_denied`
+  audit record. `python -m friday.safety.dataguard` runs the same check as a plain Claude Code PreToolUse hook (stdin JSON in, a deny
+  decision out on a match, always exit 0). The work rules and the smoke-test rules now say test data stays (the old "fixing what your tests
+  break" wording is gone), and the lesson extractor no longer proposes lessons that delete data. Known gaps: docs/ARCHITECTURE.md 5.1a.
+  After review: code that is run counts on its own (inline `-c`/`-e` code, interpreter heredocs and scratch scripts: a destructive statement
+  alone, or an ORM / client delete with a driver or a local data-layer import; Python through its syntax tree); a script is skipped only when
+  byte-identical to its repo's default branch copy (`origin/HEAD`, else `origin/main` / `origin/master`), and in a modified code file only the
+  added lines count; scripts piped into a shell, ssh or `docker|kubectl exec`, and the local source of `scp` / `rsync` / `docker cp` /
+  `kubectl cp`, are read; variables set in the command are expanded; Redis pops, `EXPIRE` and `RENAME` and HTTP deletes from code are caught;
+  Redis verbs count in command position only (`redis-cli GET del` passes), SQL inside a `SELECT`'s string literals and `DROP INDEX` pass;
+  Redis-command-named MCP tools and any tool input with method `DELETE` are denied; Monitor and any tool with a string `command` are read like
+  Bash; the parsing is linear (a regex tokenizer and heredoc finder in `gate.py`), bounded (100,000 characters, 40 files, 5 s; past them, and
+  on an internal error, which is logged, a coarse keyword check decides) and runs off the event loop. The deny now says: "Do not work around
+  this guard. If this was a false match on a read-only command, rewrite it so it plainly doesn't delete anything (...); otherwise leave the data
+  and report it." The teammate prompt carries the rule too.
+- **The dev databases and Redis only through deploy-scripts (owner rule, 2026-12-16: "always access [the DBs] from [deploy-scripts] and never
+  direct").** New `friday/safety/dataaccess.py`: `check(tool_name, tool_input, cwd, deploy_dir)` runs the deletion check and then denies, with
+  no approval path, reaching the dev Postgres or Redis around deploy-scripts' guarded `db.sh` / `redis.sh` (ssh / scp / rsync / tunnels to
+  `pgsql-dev` or `redis`, `sudo -u postgres` / `su postgres` with a Postgres client, psql and `pg_*` tools as the `dev` / `postgres` role or to
+  `pgsql-dev`, psql or redis-cli on a dev app host or in `docker exec` over ssh, redis-cli run directly), in commands, the scripts they run and
+  Python they run; and agent changes to deploy-scripts' guard (`db.sh`, `redis.sh`, `lib/**`, `config/db.json`) by Write / Edit / NotebookEdit or
+  shell writes. `db.sh` / `redis.sh` invocations are allowed (by real path; the deletion rule still judges their arguments). Local test
+  databases (psql against localhost or a compose service, psql or redis-cli inside a local `docker exec` / `docker compose exec`) stay allowed;
+  the line is written down in docs/ARCHITECTURE.md 5.1b. The deny points to `~/Documents/code/deploy-scripts/db.sh <db> "SQL"` or
+  `redis.sh <target> <command>`; each one is a task event and a `data_access_denied` audit record. The task and teammate prompts state the rule.
+- **T3 sessions:** approval requests reach the gate with the session's worktree as `cwd` (relative paths resolve), and an MCP / dynamic tool
+  request with its real tool name and input instead of a bare request kind, so the data rules and the MCP gate see them.
+- **Data rules, review round three.** `$(...)` and backtick bodies are checked as commands (`STATUS=$(curl -X DELETE ...)`,
+  `X=$(redis-cli del k)`, `OUT=$(ssh pgsql-dev ...)`, `docker exec $(docker ps -q ...) psql` on a dev host; `$(cat F)` / `$(< F)` given to a
+  client is its input file; `$(cat <<'EOF' ...)` stays text), and a subshell's `)` no longer sticks to its last word
+  (`(cd repo && python3 cleanup.py)`), with splitters local to the data rules (`gate.split_segments` is unchanged). Merged is no longer
+  approved: the default-branch exemption now covers only Python / JS whose findings are local (the repo's own SQLite tests), never a shell or
+  SQL script or code naming a dev host, role or remote database, and the access rule judges every script. Backtick SQL (Go raw strings,
+  JS / TS templates, `` sql`TRUNCATE ...` ``), psql `\gexec`, `manage.py dbshell` / `rails dbconsole`, Redis `MOVE` / `SMOVE` / `MIGRATE` /
+  `HGETDEL` / `HEXPIRE*` / `SETEX` / `SET` or `GETEX` with an expiry, `.obliterate(` and `newman` / `postman collection run` of a local
+  collection with a DELETE request are caught; `redis.sh` options before the verb no longer hide it. Inline and heredoc Python goes through
+  the syntax tree check, so text edits (`.replace('DELETE FROM ...', ...)`, writing a migration file) pass, and so do perl / node one-liners
+  that reach nothing. Local test databases are never blocked (owner rule): psql / createdb on this machine with any role, `redis-cli ping`,
+  `redis-cli -h localhost`, `nc -z redis 6379` inside a local compose run; dev hosts, tunnels to them and remote hosts stay denied, code
+  with a DB / Redis client run on a dev host is denied, and `config/redis.json` is part of the protected guard. T3: relative paths resolve
+  against the session shell (the worktree followed through finished `cd`s), and a command or tool request whose command or tool call never
+  shows up is declined, not accepted blind under `routine_approvals = "accept"`; a permission request with nothing to judge goes to the owner.
+  The prompts say `redis.sh` allows reads and additive writes (RPUSH a copy of a DLQ entry to retry it).
+
 - Outbound redaction. `claudetrace.redact` now also covers Slack `xox*`/`xapp-` tokens and webhook URLs, AWS/Google keys, `Authorization: Bearer|Basic`,
   `user:password@` URLs, private-key blocks and `password=`/`secret=`/`token=`/`api_key=` assignments including .env-style names (`DB_PASSWORD=...`).
   `chat.registry.build` wraps every adapter (any registered one, so also `web`) in `chat.guard.Guarded`, which redacts send, send_ids, edit and captions;
@@ -37,6 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A task moved back to a local run after an Orchid hand-off (its `orchid:task:<id>` binding removed or ended) no longer stays pinned to the
+  `orchid` provider: its next local turn clears that pin, so the local executor is pinned and recorded as the provider again.
 - A turn's own result is matched by prompt uuid, not by `origin`. Every prompt, mid-turn steer and `/compact` is sent as a user-message dict with a uuid and `origin: human`, and a result is ours when `user_message_uuid(s)` carries one of them. The Claude CLI warns that a prompt sent during an injected turn (task notification, ...) can be answered inside it, so that result carries the injected origin; the old origin check ignored it and kept waiting for a result that never came. A result for other uuids is still skipped, an injected result that errored still ends the turn, and a steer is cleared by its uuid (echo or result) instead of its text. Only a CLI that reports no uuids (older CLI, empty or a full 64-entry list without ours) falls back to the origin check; the log says which path decided. T3 and Orchid ignore the uuid and keep using the origin.
 - Orchid: a task that failed and was then retried in Orchid itself (`orchidctl retry`) is followed again. With no active task, F.R.I.D.A.Y. still polls Orchid's event log once a minute, and a later live state reopens a task it had recorded as failed. DONE and CANCELLED tasks are never reopened.
 - Files other than images (a PDF in a Slack DM, a Telegram document) are no longer silently dropped. `SlackChat.feed_message` passes them on as a `document`
