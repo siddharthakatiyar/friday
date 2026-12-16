@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security (SOC 2 controls, [docs/SECURITY_CONTROLS.md](docs/SECURITY_CONTROLS.md))
 
+- **No data deletion, ever (owner rule, 2026-12-16).** An agent's smoke test "cleaned up" its test rows on the shared dev Postgres with a
+  `DELETE ... WHERE chunk_file_id IN (SELECT ...)` that matched about two million rows, with no backup. New `friday/safety/dataguard.py`
+  (`deletes_data(tool_name, tool_input, cwd)`), checked first in `Bot.gate_hook` (right after the Orchid hand-off deny, before the plan
+  gate, the 🔐 card, the Ship pre-approval and the dev allow-list; every turn kind, the teammate and T3 sessions), denies a destructive SQL
+  statement sent through a DB client / driver / URL / env var / helper script (heredocs, `ssh` and `docker exec` wrappers, `psql -f`,
+  `< file`, `\i` includes and scratch scripts run with `python`, `node`, `bash`, `./x`, ... included), Redis key and queue-entry removal
+  (`DEL`, `LREM`, `LPOP`, `FLUSHALL`, ...), Mongo deletes, HTTP `DELETE` to any host (also the dev APIs the allow-list pre-approves),
+  data-store CLI deletes, volume removal and delete-type database MCP tools. There is no approval path; the deny tells the agent to leave
+  test data, list it in its report and ask the owner to remove anything by hand. Each deny is a `note` task event and a `data_delete_denied`
+  audit record. `python -m friday.safety.dataguard` runs the same check as a plain Claude Code PreToolUse hook (stdin JSON in, a deny
+  decision out on a match, always exit 0). The work rules and the smoke-test rules now say test data stays (the old "fixing what your tests
+  break" wording is gone), and the lesson extractor no longer proposes lessons that delete data. Known gaps: docs/ARCHITECTURE.md 5.1a.
+
 - Outbound redaction. `claudetrace.redact` now also covers Slack `xox*`/`xapp-` tokens and webhook URLs, AWS/Google keys, `Authorization: Bearer|Basic`,
   `user:password@` URLs, private-key blocks and `password=`/`secret=`/`token=`/`api_key=` assignments including .env-style names (`DB_PASSWORD=...`).
   `chat.registry.build` wraps every adapter (any registered one, so also `web`) in `chat.guard.Guarded`, which redacts send, send_ids, edit and captions;

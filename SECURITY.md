@@ -23,6 +23,11 @@ Please read this before running the bot; several protections are intentionally n
   as you outside the machine: non-draft `gh pr create` outside a ship turn, `gh pr merge`, `gh pr close`,
   `gh pr comment|review`, `gh issue create|comment|close|edit`, Jira write commands, and write-type Slack, Atlassian, GitHub,
   Linear and Notion MCP tools. Its deny is honoured even in bypass mode. Merging is never automatic.
+- **Data deletion is denied outright.** `friday/safety/dataguard.py`, the first check of the same PreToolUse hook, refuses any tool call that
+  would delete data from a database, cache, queue or data store, dev included (SQL `DELETE`/`TRUNCATE`/`DROP` through a client, driver or
+  script; Redis key and queue-entry removal; Mongo deletes; HTTP `DELETE`; data-store CLI deletes; volume removal; delete-type database
+  MCP tools). There is no approval path. It is a pattern match, not a sandbox: a delete built at run time or hidden in a program that the
+  command runs without naming a client, driver or script file is not caught (docs/ARCHITECTURE.md 5.1a lists the gaps).
 - **The dev allow-list cannot deny.** `friday/safety/devpolicy.py` only decides which dev commands are pre-approved so they never page you.
   Commands that are not on the list are not blocked; they simply run under bypass mode. "No production access" is an
   instruction to the agent plus the absence of production from the allow-list, not a sandbox. Do not keep production
@@ -42,5 +47,5 @@ Please read this before running the bot; several protections are intentionally n
 - **Secrets.** Tokens live in `.env` (mode 600, git-ignored) and in the `gh` / `twg` / Claude credential stores. The bot
   never logs tokens; HTTP client logging is silenced because request URLs can contain tokens.
 
-Reports that show a way to bypass the approval gate, the chat allowlist, the teammate's read-only guard, the portal's
+Reports that show a way to bypass the approval gate, the data-deletion guard, the chat allowlist, the teammate's read-only guard, the portal's
 same-origin protections or the outbound path checks are especially welcome.

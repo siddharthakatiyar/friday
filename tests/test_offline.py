@@ -792,6 +792,255 @@ async def test_gate_hook_dev_allow_and_gated_wins():
         assert len(asked) == 1
 
 
+# ───────────────────────── no data deletion, ever (owner rule 2026-12-16) ─────────────────────────
+
+INCIDENT_SQL = ("psql \"$DATABASE_URL\" <<'SQL'\n"
+                "DELETE FROM jsmonitor WHERE chunk_file_id IN (SELECT id FROM file_chunks WHERE created_at > now() - interval '1 hour');\n"
+                "SQL")
+
+
+@test
+def test_dataguard_blocks_data_deletion_and_lets_reads_through():
+    from friday.safety import dataguard
+    with tempfile.TemporaryDirectory() as d:
+        x = Path(d) / "x"
+        x.mkdir()
+        (x / "cleanup.py").write_text("import psycopg2\ncur = psycopg2.connect('dbname=jsmon').cursor()\n"
+                                      "cur.execute('DELETE FROM jsmonitor WHERE id = ANY(%s)', (ids,))\n")
+        (x / "clean.sql").write_text("BEGIN;\nDELETE FROM jsmonitor WHERE id = 1;\nCOMMIT;\n")
+        (x / "inc.sql").write_text("\\i clean.sql\n")
+        (x / "count.sql").write_text("SELECT count(*) FROM jsmonitor WHERE deleted_at IS NULL;\n")
+        (x / "report.py").write_text("import psycopg2\nprint(psycopg2.connect('').cursor().execute('SELECT 1'))\n")
+        (x / "wipe.sh").write_text("#!/bin/bash\n# reset the test queue\nredis-cli -h redis-dev LTRIM jsmon:queue 1 0\n")
+        (x / "drain.js").write_text("const Redis = require('ioredis');\nnew Redis().del('jsmon:test');\n")
+        B = lambda c: dataguard.deletes_data("Bash", {"command": c}, str(x))  # noqa: E731
+        blocked = {
+            # (a) a data client and a destructive statement, however it is wrapped
+            INCIDENT_SQL: "DELETE FROM jsmonitor",
+            "ssh pgsql-dev \"sudo -u postgres psql jsmon -c 'DELETE FROM jsmonitor WHERE id=1'\"": "DELETE FROM jsmonitor via psql",
+            "deploy-scripts/redis.sh redis-user lrem jsmon:queue 0 x": "Redis LREM via redis.sh",
+            "~/code/deploy-scripts/redis.sh redis-org RPOP jsmon:dlq": "Redis RPOP",
+            "redis-cli -h x DEL k": "Redis DEL via redis-cli",
+            "redis-cli --scan --pattern 'test:*' | xargs redis-cli unlink": "Redis UNLINK",
+            "kubectl exec redis-0 -- redis-cli FLUSHALL": "Redis FLUSHALL",
+            "echo 'DELETE FROM scans' | psql jsmon": "DELETE FROM scans",
+            "psql -c 'TRUNCATE jsmonitor'": "TRUNCATE jsmonitor",
+            "mysql -e 'DROP TABLE users'": "DROP TABLE users",
+            "docker exec -i pg psql -U postgres jsmon -c 'delete from scans where id = 3'": "delete from scans",
+            "psql -c 'ALTER TABLE t DROP COLUMN c'": "DROP COLUMN",
+            "clickhouse-client --query 'ALTER TABLE events DELETE WHERE ts < now()'": "DELETE WHERE",
+            "clickhouse-client -q \"ALTER TABLE events DROP PARTITION '2024-01'\"": "DROP PARTITION",
+            "mongosh jsmon --eval 'db.scans.deleteMany({})'": "Mongo deleteMany",
+            "sqlite3 state/workbot.db 'DELETE FROM kv'": "DELETE FROM kv via sqlite3",
+            "python3 -c \"import psycopg2; psycopg2.connect('').cursor().execute('TRUNCATE x')\"": "TRUNCATE x",
+            "python3 - <<'PY'\nimport redis\nredis.Redis().delete('k')\nPY": "redis",
+            "ssh pgsql-dev bash -s <<'EOF'\npsql jsmon -c 'DROP TABLE tmp_scans'\nEOF": "DROP TABLE tmp_scans",
+            "dropdb jsmon_test": "dropdb",
+            "N=$(psql -tAc \"DELETE FROM jsmonitor WHERE id = 1 RETURNING 1\") && echo $N": "DELETE FROM jsmonitor via psql",
+            # (b) files a command runs or feeds to a client
+            "python3 /tmp/x/cleanup.py".replace("/tmp/x", str(x)): "DELETE FROM jsmonitor via psycopg2 (in ",
+            "uv run python cleanup.py": "cleanup.py, run with python",
+            f"psql -f {x}/clean.sql": "DELETE FROM jsmonitor in ",
+            "psql jsmon < clean.sql": "clean.sql (fed to psql)",
+            "cat clean.sql | ssh pgsql-dev psql jsmon": "clean.sql",
+            "psql -f inc.sql": "DELETE FROM jsmonitor",
+            "psql jsmon -c '\\i clean.sql'": "DELETE FROM jsmonitor in clean.sql",
+            "bash wipe.sh": "Redis LTRIM",
+            "./wipe.sh": "Redis LTRIM",
+            "node drain.js": "ioredis",
+            "cat > c.py <<'EOF'\nimport psycopg2\npsycopg2.connect('').cursor().execute('DELETE FROM t')\nEOF\npython3 c.py": "DELETE FROM t",
+            # (c) HTTP deletes, whatever the host
+            "curl -X DELETE https://api-dev.example/v1/thing/1": "HTTP DELETE with curl",
+            "curl -sXDELETE https://api-dev.example/v1/thing/1": "HTTP DELETE with curl",
+            "curl --request=DELETE http://localhost:8080/x": "HTTP DELETE with curl",
+            "http DELETE https://api-dev.example/x": "httpie",
+            "xh delete api-dev.example/x": "httpie",
+            "wget --method=DELETE https://x/y": "wget",
+            "curl -XPOST 'http://es:9200/idx/_delete_by_query' -d '{}'": "_delete_by_query",
+            "node -e \"fetch('http://x/y', {method: 'DELETE'})\"": "HTTP DELETE in code",
+            # (d) data-store CLIs and volumes
+            "docker compose down -v": "docker compose down -v",
+            "docker-compose -f x.yml down --volumes": "docker compose down -v",
+            "docker volume rm pgdata": "docker volume",
+            "docker system prune -af --volumes": "prune --volumes",
+            "kubectl -n dev delete pvc data-postgres-0": "kubectl delete",
+            "aws s3 rm s3://bucket/key --recursive": "aws s3 rm",
+            "aws s3api delete-objects --bucket b --delete file://x.json": "aws s3api delete",
+            "aws dynamodb delete-item --table-name t --key '{}'": "aws dynamodb delete",
+            "aws sqs purge-queue --queue-url u": "aws sqs purge",
+            "aws rds delete-db-instance --db-instance-identifier x": "aws data-store delete",
+            "gsutil -m rm gs://b/**": "gsutil rm",
+            "gcloud sql instances delete x": "gcloud",
+            "pg_restore --clean -d jsmon dump.pgc": "pg_restore --clean",
+            "ssh pgsql-dev 'sudo rm -rf /var/lib/postgresql/16/main'": "data dir",
+        }
+        for cmd, want in blocked.items():
+            got = B(cmd)
+            assert got and want in got, (cmd, got)
+        allowed = [
+            'grep -rn "DELETE FROM" .', "rg TRUNCATE", 'git log -S "DROP TABLE"', "cat migration.sql", "cat clean.sql",
+            'git commit -m "fix: smoke test no longer runs DELETE FROM jsmonitor via psql to delete its rows"',
+            "git commit -F - <<'EOF'\nfix: psql cleanup no longer runs DELETE FROM jsmonitor\nEOF",
+            "git commit -m \"$(cat <<'EOF'\nfix: psql -c 'DELETE FROM jsmonitor' is gone from the smoke test\nEOF\n)\"",
+            "COUNT=$(psql -tAc 'SELECT count(*) FROM jsmonitor') && echo $COUNT",
+            'psql -c "SELECT count(*) FROM jsmonitor WHERE deleted_at IS NULL AND NOT is_deleted"',
+            "psql -c 'select 1' | grep -i 'delete from'", f"psql -f {x}/count.sql",
+            "psql -c \"CREATE TABLE t (id int REFERENCES u(id) ON DELETE CASCADE, deleted_at timestamptz, is_deleted bool)\"",
+            "psql -c \"INSERT INTO t VALUES (1)\"", "psql -c \"UPDATE t SET x = 1 WHERE id = 2\"",
+            "redis-cli LLEN q", "redis-cli LRANGE q 0 10", "redis-cli GET k", "redis-cli -h x KEYS 'del*'",
+            "deploy-scripts/redis.sh redis-user llen jsmon:queue",
+            "ssh dev1-host 'docker logs alice --tail 50'",
+            "gh pr merge 3 --squash --delete-branch", "git branch -D feature/x", "git push origin --delete old-branch",
+            "grep -rn '\"DELETE\"' src/ | head", "rg 'method: \"DELETE\"' web/", "rg -n 'requests.delete' .",
+            "cat > /tmp/drop.sql <<'SQL'\nDROP TABLE t;\nSQL", "sed -n 1,40p migrations/0003_drop_old.sql",
+            "python3 report.py", "python3 -m pytest -k delete", "uv run --frozen python tests/test_offline.py",
+            "curl -X POST https://api-dev.example/v1/x -d '{\"delete\": false}'", "curl -s 'https://api-dev.example/v1/x?action=delete'",
+            "docker compose down", "docker compose up -d --build", "kubectl delete pod api-123", "rm -rf node_modules",
+            "aws s3 ls s3://b", "aws s3 cp x s3://b/x", "ls /etc/mysql", "npm test", "go test ./...",
+            "python3 missing_script.py", "psql -f /nonexistent/clean.sql",
+        ]
+        wrongly = {c: B(c) for c in allowed if B(c)}
+        assert not wrongly, wrongly
+        # editing source that contains SQL is not a data operation
+        for tool in ("Edit", "Write", "MultiEdit", "Read"):
+            assert dataguard.deletes_data(tool, {"file_path": str(x / "m.sql"), "new_string": "DELETE FROM t", "content": "DROP TABLE t"}) is None
+        assert dataguard.deletes_data("Bash", {"command": None}) is None and dataguard.deletes_data("Bash", "x") is None  # type: ignore[arg-type]
+
+
+@test
+def test_dataguard_committed_scripts_are_not_read_but_new_ones_are():
+    """A script committed in its repo is the repo's own code (its test suite may well contain DELETE): not read. A new file is."""
+    import subprocess
+    from friday.safety import dataguard
+    with tempfile.TemporaryDirectory() as d:
+        repo = Path(d)
+        g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)  # noqa: E731
+        g("init", "-q")
+        (repo / "test_db.py").write_text("import sqlite3\nsqlite3.connect(':memory:').execute('DELETE FROM t')\n")
+        g("add", "test_db.py")
+        g("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "tests")
+        (repo / "scratch.py").write_text("import sqlite3\nsqlite3.connect('x.db').execute('DELETE FROM t')\n")
+        B = lambda c: dataguard.deletes_data("Bash", {"command": c}, str(repo))  # noqa: E731
+        assert B("python3 test_db.py") is None
+        assert "DELETE FROM t" in (B("python3 scratch.py") or "")
+        g("add", "scratch.py")                    # staged but not committed: still a new file
+        assert B("python3 scratch.py")
+
+
+@test
+def test_dataguard_mcp_tools():
+    from friday.safety import dataguard
+    M = dataguard.deletes_data
+    for name, tin, want in (
+            ("mcp__postgres__query", {"sql": "DELETE FROM jsmonitor WHERE id = 1"}, "DELETE FROM jsmonitor"),
+            ("mcp__supabase__execute_sql", {"query": "truncate scans"}, "truncate scans"),
+            ("mcp__plugin_clickhouse_clickhouse__run_query", {"query": "DROP TABLE events"}, "DROP TABLE events"),
+            ("mcp__supabase__delete_branch", {"branch_id": "x"}, "delete on a data store"),
+            ("mcp__redis__flush_db", {}, "flush on a data store"),
+            ("mcp__redis__run", {"command": "DEL jsmon:test"}, "Redis DEL"),
+            ("mcp__mongodb__aggregate", {"pipeline": "db.scans.deleteMany({})"}, "Mongo deleteMany"),
+            ("mcp__claude_ai_jsmon_MCP_Server__remove_monitor", {"id": 3}, "remove on a data store"),
+            ("mcp__neon__run_sql", {"params": {"sql": ["SELECT 1", "DROP DATABASE jsmon"]}}, "DROP DATABASE jsmon")):
+        got = M(name, tin)
+        assert got and want in got, (name, got)
+    for name, tin in (("mcp__postgres__query", {"sql": "SELECT count(*) FROM jsmonitor"}),
+                      ("mcp__contextos__ctx_forget", {"id": "fact-1"}),
+                      ("mcp__workbot__report_progress", {"text": "next: DROP TABLE x? no, never"}),
+                      ("mcp__claude-artifacts__delete_artifact", {"slug": "x"}),
+                      ("mcp__claude_ai_Google_Calendar__delete_event", {"id": "e"}),
+                      ("mcp__redis__get", {"key": "jsmon:queue:deleted"}),
+                      ("mcp__slack__post_message", {"text": "DELETE FROM x"})):
+        assert M(name, tin) is None, name
+
+
+@test
+async def test_gate_hook_denies_data_deletion_before_anything_can_allow_it():
+    from friday import audit
+    from friday.safety import devpolicy
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("ABC-5", "jira", "five", status="working")
+        b.store.update("ABC-5", branch="feature/five")
+        asked = []
+
+        async def yes(title, detail, tid=None):
+            asked.append(detail)
+            return True                           # the owner would tap Allow: it must never get that far
+        b.approve = yes  # type: ignore[assignment]
+        sess = b.make_session("ABC-5")
+        hook = lambda cmd, s=sess: s.gate_hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": DS}, "id", None)  # noqa: E731
+        dev_delete = "curl -s -X DELETE https://api-alice.dev.example.com/api/v2/scans/1"
+        assert devpolicy.dev_allowed("Bash", {"command": dev_delete}, DS)          # a dev API call, on the auto-allow list
+        for kind in ("work", "fix", "chat", "ship"):
+            sess.kind = kind
+            for cmd in (dev_delete, INCIDENT_SQL, "gh pr create --title x && psql -c 'DELETE FROM jsmonitor'",
+                        "gh pr merge 3 && redis-cli DEL jsmon:queue"):
+                r = await hook(cmd)
+                hso = r["hookSpecificOutput"]
+                assert hso["permissionDecision"] == "deny", (kind, cmd, r)
+                assert hso["permissionDecisionReason"].startswith("F.R.I.D.A.Y. never deletes data (owner rule, 2026-12-16)")
+                assert "Do not retry this another way." in hso["permissionDecisionReason"]
+        assert asked == []                        # no card was ever raised for them
+        sess.kind = "ship"                        # the same push/PR without the delete is still pre-approved in a Ship turn
+        assert (await hook("gh pr create --title x"))["hookSpecificOutput"]["permissionDecision"] == "allow"
+        sess.kind = "work"
+        assert (await hook(f"{DS}/deploy.sh dev1 alice feature/x build"))["hookSpecificOutput"]["permissionDecision"] == "allow"
+        assert await hook("psql -c 'SELECT count(*) FROM jsmonitor'") == {}
+        events = [e["text"] for e in b.store.recent_events("ABC-5", 50)]
+        assert any(t.startswith("denied data deletion: DELETE FROM jsmonitor") for t in events), events
+        assert any("HTTP DELETE with curl" in t for t in events)
+        recs = [r for r in audit.read(200, "action") if r["what"] == "data_delete_denied" and r.get("task") == "ABC-5"]
+        assert len(recs) == 16 and recs[0]["actor"] == "model" and recs[0]["tool"] == "Bash" and recs[0]["matched"]
+        # before the plan gate too, and for an MCP tool; the chat and team sessions are covered as well (no task events for them)
+        sess.plan_pending = True
+        r = await sess.gate_hook({"tool_name": "mcp__postgres__query", "tool_input": {"sql": "DROP TABLE scans"}}, "i", None)
+        assert "never deletes data" in r["hookSpecificOutput"]["permissionDecisionReason"]
+        sess.plan_pending = False
+        for s in (b.make_session("chat"), b.team.sess):
+            r = await b.gate_hook(s, {"tool_name": "Bash", "tool_input": {"command": "redis-cli FLUSHALL"}}, "i", None)
+            assert r["hookSpecificOutput"]["permissionDecision"] == "deny"
+        # an Orchid hand-off keeps its own deny first
+        sess.orchid_taken = True
+        r = await hook(INCIDENT_SQL)
+        assert "handed to Orchid" in r["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+@test
+def test_dataguard_hook_entry_point():
+    """`python -m friday.safety.dataguard` (or the file itself) is a plain Claude Code PreToolUse hook."""
+    import subprocess
+    root = Path(__file__).resolve().parent.parent
+
+    def run(payload: str, *args: str) -> subprocess.CompletedProcess:
+        argv = list(args) or ["-m", "friday.safety.dataguard"]
+        return subprocess.run([sys.executable, *argv], input=payload, cwd=str(root), capture_output=True, text=True, timeout=60)
+
+    hit = json.dumps({"session_id": "s", "hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": "/tmp",
+                      "tool_input": {"command": "ssh pgsql-dev \"psql jsmon -c 'DELETE FROM jsmonitor WHERE id=1'\""}})
+    for args in ((), (str(root / "friday" / "safety" / "dataguard.py"),)):
+        out = run(hit, *args)
+        assert out.returncode == 0, out.stderr
+        hso = json.loads(out.stdout)["hookSpecificOutput"]
+        assert hso["hookEventName"] == "PreToolUse" and hso["permissionDecision"] == "deny"
+        assert "Matched: DELETE FROM jsmonitor via psql." in hso["permissionDecisionReason"]
+    for payload in (json.dumps({"tool_name": "Bash", "tool_input": {"command": "psql -c 'SELECT 1'"}, "cwd": "/tmp"}),
+                    json.dumps({"tool_name": "Edit", "tool_input": {"file_path": "x.sql", "new_string": "DROP TABLE t"}}),
+                    "not json", "", "[1, 2]", json.dumps({"tool_name": "Bash", "tool_input": "DELETE FROM x"})):
+        out = run(payload)
+        assert out.returncode == 0 and out.stdout == "", (payload, out.stdout, out.stderr)
+
+
+@test
+def test_prompts_forbid_deleting_data():
+    from friday import learn
+    from friday.prompts import dev_rules, work_rules
+    r = work_rules()
+    assert "Never delete data from any database, cache, queue or other data store, dev included" in r
+    assert "list what you created" in r and "fixing what your tests break" not in r
+    assert "stays on dev" in dev_rules()
+    assert '"clean up" data' in learn.PROMPT
+
+
 # ───────────────────────── v3: deploy locks ─────────────────────────
 
 @test
@@ -1560,9 +1809,12 @@ async def test_bypass_nothing_prod_like_asks():
         hook = lambda tool, tin: sess.gate_hook({"tool_name": tool, "tool_input": tin, "cwd": wt}, "i", None)  # noqa: E731
         for cmd in (f"{DS}/deploy.sh scanprod public-scans main", f"{DS}/deploy.sh dev1 backend", f"{DS}/deploy.sh dev1 alice main down",
                     "ssh scanprod ls", "curl https://api.example.com/x", "rm -rf /tmp/x ~/code/acme-frontend/src", "docker stop x", "docker compose down",
-                    "psql -h db -c 'select 1'", "redis-cli flushall", "sed -i s/a/b/ config/prod.yaml", "git push --force origin main", "git merge main",
+                    "psql -h db -c 'select 1'", "sed -i s/a/b/ config/prod.yaml", "git push --force origin main", "git merge main",
                     "gh api repos/o/r -X DELETE", "gh release create v1", "gh repo delete o/r --yes"):
             assert (await hook("Bash", {"command": cmd})).get("hookSpecificOutput", {}).get("permissionDecision") != "deny", cmd
+        # the one exception since 2026-12-16: deleting data is denied outright (no card either), see friday/safety/dataguard.py
+        r = await hook("Bash", {"command": "redis-cli flushall"})
+        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and "never deletes data" in r["hookSpecificOutput"]["permissionDecisionReason"]
         for tool, tin in (("Edit", {"file_path": "/x/config/prod.yaml"}), ("Write", {"file_path": "/x/.env.production"})):
             assert await hook(tool, tin) == {}
         assert asked == []                                                       # not one card

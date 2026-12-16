@@ -97,6 +97,7 @@ from friday.prompts import (
     CONFLICT_HEAD, chat_context, conflict_prompt, dead_jobs_prompt, TRIAGE_PROMPT, TRIAGE_SCHEMA, continue_prompt, fix_prompt, initial_prompt, seed_context,
     jira_ticket_block, ship_prompt, side_prompt, work_rules, SKIP_TESTING_HEAD, skip_testing_reminder, test_prompt,
 )
+from friday.safety import dataguard
 from friday.safety import devpolicy
 from friday.safety import repoguard
 from friday.safety import targets
@@ -1117,12 +1118,29 @@ class Bot:
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
                                        "permissionDecisionReason": why}}
 
+    def _data_delete_denied(self, sess: "Session", name: str, inp: dict) -> dict | None:
+        """The deny for a tool call that would delete data from a database or data store (friday/safety/dataguard.py), else None.
+        No approval path: every turn kind, the team chat and T3 sessions alike."""
+        tin = inp.get("tool_input") or {}
+        why = dataguard.deletes_data(name, tin, inp.get("cwd"))
+        if not why:
+            return None
+        tid = sess.tid
+        log.warning("data deletion denied for %s: %s", tid, why)
+        audit.action("data_delete_denied", tid, actor="model", tool=name, matched=why, turn=getattr(sess, "kind", None))
+        if tid not in NO_TAG:
+            self.store.add_event(tid, "note", f"denied data deletion: {why}: {short(describe_tool(name, tin), 200)}")
+        return dataguard.hook_output(why)
+
     async def gate_hook(self, sess: "Session", inp: dict, tool_use_id: str | None, ctx: Any) -> dict:
         name = inp.get("tool_name", "")
         if sess.orchid_taken and name != "mcp__workbot__report_progress":
             # the plan step just handed this task to Orchid: only progress reporting is left, nothing may change
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                            "permissionDecisionReason": "This task was just handed to Orchid. End the turn now; do not change anything."}}
+        if denied := self._data_delete_denied(sess, name, inp):
+            # owner rule 2026-12-16: never delete data, dev included. Checked before everything that can allow (Ship, a card, devpolicy)
+            return denied
         if sess.plan_pending and name in self.PLAN_GATE_TOOLS:
             # the repo is still unknown: a batched Bash/Write beside propose_plan must not change anything before the plan
             # step decides local vs Orchid
