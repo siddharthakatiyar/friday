@@ -4043,7 +4043,7 @@ class Bot:
                 "/focus ID – note which task you mean by \"it\"\n/attach ID <session-uuid> – bind an existing Claude Code session to a task\n/resume ID [extra] – continue a task's session\n"
                 "/done ID – close a task\n/log ID – last events\n/audit [n] – the last n audit records (messages, files, actions)\n"
                 "/status – what's running, queued, locked, usage limit\n/digest – summary now\n/overnight – keep working past sign-off until the queue drains\n"
-                "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work KEY [context] – queue a ticket\n/route KEY orchid|local|auto – where a ticket runs (only with [orchid.routing])\n/skip KEY – drop a ticket\n"
+                "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work KEY [context] – queue a ticket\n/route KEY orchid|local|auto – where a ticket runs (without [orchid.routing] only local|auto matter)\n/skip KEY – drop a ticket\n"
                 "/queue – show queue\n"
                 "/progress [ID] – last steps of a task (default: all running)\n/live on|off – the self-updating \"working\" message per turn\n"
                 "/mentions – check Slack for mentions of you now\n/notes – lessons I wrote down from earlier tasks; /learn ID – write them for a task now\n/trace ID [n] – what Claude is really doing on a task (its own transcript, plus a link to the task in the web UI)\n/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – start our chat over (tasks are untouched)\n/quit – shut down\n\n"

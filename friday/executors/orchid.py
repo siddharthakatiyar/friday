@@ -721,12 +721,14 @@ class OrchidBridge:
 
     # ── routing ──
     def repo_for(self, task: Any) -> OrchidRepo | None:
-        """The routing rule. Without `[orchid.routing]`: a task goes to Orchid only when it has a repo and that repo is under
-        `[orchid.repos]`. With it: a task the owner confirmed stays with Orchid, otherwise the rules decide (routing.decide).
+        """The routing rule. Without `[orchid.routing]`: a task goes to Orchid only when it has a repo, that repo is under
+        `[orchid.repos]` and the owner has not kept the task local (`/route TASK local`). With it: a task the owner confirmed stays with Orchid, otherwise the rules decide (routing.decide).
         Everything else stays local."""
         if task is None:
             return None
         if self.cfg.routing is None:
+            if self.bot.store.kv_get(f"orchid:route:{task['id']}") == "local":
+                return None                                  # `/route TASK local` keeps a task local under the plain allowlist too
             return self.cfg.repo(repo_name(task))
         conf = load_confirmed(self.bot.store, task["id"])
         if conf:
