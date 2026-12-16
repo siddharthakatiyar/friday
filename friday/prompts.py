@@ -110,11 +110,13 @@ def data_access_rule() -> str:
     ds = config.tilde(targets.DEPLOY_DIR)
     return (f"Reach the dev databases and Redis ONLY through deploy-scripts, never directly ({OWNER}'s rule; a hook denies the rest, "
             f"with no approval path): SQL with `{ds}/db.sh <db> \"SQL\"` (jsmon, jsmon_org, jsmon_admin_portal, benchmark_db; "
-            f"read-only unless `--write`), Redis with `{ds}/redis.sh <target> <command>` (cache-user, redis-user, redis-org; read "
-            "commands only). No `ssh pgsql-dev` or `ssh redis`, no `sudo -u postgres`, no psql as the `dev` / `postgres` role or "
-            "with a postgres:// URL or .env credential, no redis-cli outside the repo's own local docker compose, no `docker exec ... "
-            "psql|redis-cli` on the dev hosts, no tunnels. Never edit db.sh, redis.sh, lib/ or config/db.json there. A local test "
-            "database (psql -h localhost, or the repo's own local docker compose) is fine.")
+            f"read-only unless `--write`), Redis with `{ds}/redis.sh <target> <command>` (cache-user, redis-user, redis-org; reads "
+            "and additive writes: to retry a DLQ entry, read it and RPUSH a copy; never a delete, pop, expiry or rename). No `ssh "
+            "pgsql-dev` or `ssh redis`, no `sudo -u postgres` there, no psql as the `dev` / `postgres` role on a remote host or with a "
+            "postgres:// URL or .env credential for one, no redis-cli against a remote host, no `docker exec ... psql|redis-cli` on "
+            "the dev hosts, no tunnels. Never edit db.sh, redis.sh, lib/, config/db.json or config/redis.json there. A local test "
+            "database or Redis is fine: psql / createdb / redis-cli on this machine (socket or localhost, any role), or inside the "
+            "repo's own local docker compose.")
 
 
 def work_rules() -> str:

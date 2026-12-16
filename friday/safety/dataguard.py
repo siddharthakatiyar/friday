@@ -13,25 +13,32 @@ Ship pre-approval nor a tap lets a match through. If something really must go, t
   `*redis*.sh` / `*pg*.sh` / `*db*.sh` / `*queue*.sh` helper; `gcloud sql connect`, ...) plus a destructive SQL or Mongo statement anywhere
   in what it is fed (its arguments, piped `echo`/`printf`/`cat` text, heredocs, variables set earlier in the command). Redis verbs
   count in command position only: the first word after redis-cli's options, the first word of each line it reads on stdin, the
-  verb after `redis.sh <target>`, and `redis.call('del', ...)` in an EVAL script. Destructive: DELETE ... FROM, TRUNCATE,
-  DROP TABLE|DATABASE|SCHEMA|VIEW|..., ALTER TABLE ... DROP COLUMN|PARTITION, ClickHouse ALTER TABLE ... DELETE, Redis DEL / UNLINK /
-  FLUSH* / HDEL / SREM / ZREM* / LREM / LTRIM / XDEL / XTRIM / GETDEL, the pops (LPOP, BRPOP, LMOVE, ...) and the expiries and
-  renames (EXPIRE, PEXPIRE*, RENAME*: they remove the key too), Mongo deleteOne /
-  deleteMany / remove / drop / dropDatabase / findOneAndDelete. `DROP INDEX` and SQL inside the string literals of a SELECT do not.
+  verb after `redis.sh <target>` and its options, and `redis.call('del', ...)` in an EVAL script. Destructive: DELETE ... FROM,
+  TRUNCATE, DROP TABLE|DATABASE|SCHEMA|VIEW|..., ALTER TABLE ... DROP COLUMN|PARTITION, ClickHouse ALTER TABLE ... DELETE, Redis
+  DEL / UNLINK / FLUSH* / HDEL / HGETDEL / SREM / ZREM* / LREM / LTRIM / XDEL / XTRIM / GETDEL, the pops and moves (LPOP, BRPOP,
+  LMOVE, SMOVE, MOVE, MIGRATE without COPY, ...) and the expiries and renames (EXPIRE, PEXPIRE*, HEXPIRE*, SETEX, SET / GETEX with
+  EX|PX|EXAT|PXAT, RENAME*: they remove the key too), Mongo deleteOne / deleteMany / remove / drop / dropDatabase /
+  findOneAndDelete. `DROP INDEX` and SQL inside the string literals of a SELECT do not (unless it runs them: \gexec, EXECUTE, ...).
+  `$(...)` and backtick bodies are commands of their own (`$(cat <<'EOF' ...)` is text; `$(cat F)` / `$(< F)` given to a client
+  is its input file), and a subshell `( ... )` is split into its commands, its `cd` ending with it.
 * Code that is run: inline `python -c` / `node -e` / `perl -e` / ..., a heredoc fed to an interpreter, and script files
   (`python F`, `python -m pkg.mod`, `node F`, `go run F|DIR`, `bash F`, `./F`, `uv run python F`, ...): a destructive SQL statement
   alone is enough (it is going to a database somehow, often through the project's own db module), and so are ORM / client delete
   calls (`.destroy(`, `.deleteMany(`, `.del(`, `r.lpop(`, ...) when the code imports a DB driver or a local db / models / store /
   redis / queue / cache module, and HTTP DELETE calls. Python files are read through their syntax tree, so SQL in a string literal
-  that is only test data (never executed, passed to a subprocess or sent to a DB call) does not count.
-  A script whose working copy is byte-identical to the repository's DEFAULT branch copy (origin/HEAD, else origin/main or
-  origin/master) is the repo's own reviewed code and is not judged; anything new, modified, or committed only on a task branch is.
+  that is only test data (never executed, passed to a subprocess or sent to a DB call) does not count, and inline / heredoc
+  Python goes through the same syntax tree check (a script that only edits text passes).
+  Python / JS code whose working copy is byte-identical to the repository's DEFAULT branch copy (origin/HEAD, else origin/main or
+  origin/master), and whose findings are local only (its own SQLite tests), is the repo's own reviewed code and is not judged;
+  anything new, modified, or committed only on a task branch is, and so is every shell or SQL script and any finding that names
+  a dev host, the dev / postgres role, ssh, a remote database or a destructive db.sh / redis.sh call: merged is not approved.
 * Files a command feeds to a data client (`psql -f F`, `client < F`, `--queries-file F`, `\\i F`, `cat F | client`, a `*.sql` named
   next to a client, `redis-cli --eval F`): destructive content alone is enough, wherever the file comes from. Scripts piped into a
   shell or a remote shell (`ssh host 'bash -s' < F`, `cat F | bash`, `docker exec -i c sh < F`) are read as shell scripts, and the
   local source of `scp` / `rsync` / `docker cp` / `kubectl cp` is read too.
 * HTTP deletes, whatever the host: curl -X DELETE / --request DELETE, httpie or xh `DELETE`, wget --method=DELETE, gh api -X DELETE,
-  `_delete_by_query`, destructive SQL or a GraphQL delete mutation sent in an HTTP request (ClickHouse, Hasura).
+  `_delete_by_query`, destructive SQL or a GraphQL delete mutation sent in an HTTP request (ClickHouse, Hasura), and
+  `newman run F` / `postman collection run F` of a local collection with a DELETE request (in the `--folder` / `-i` it runs).
 * Data-store CLIs, queues and volumes: aws s3 rm|rb, s3api delete-object(s)|delete-bucket, dynamodb / sqs / rds deletes and purges,
   gsutil rm, gcloud sql|storage|firestore|... delete, docker volume rm|prune, compose down -v, system prune --volumes,
   kubectl delete pvc|pv|ns, dropdb, pg_restore --clean, prisma migrate reset, rails db:drop, manage.py flush, alembic downgrade,
@@ -65,7 +72,7 @@ from urllib.parse import unquote_plus
 if __package__ in (None, ""):          # run as a file (python3 .../friday/safety/dataguard.py): make `friday` importable
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from friday.safety.gate import find_heredocs, split_segments, split_segments_ops  # noqa: E402
+from friday.safety.gate import find_heredocs  # noqa: E402
 
 log = logging.getLogger("workbot")
 
@@ -128,6 +135,7 @@ class _Ctx:
     reads: int = 0
     branch_cache: dict[str, str | None] = field(default_factory=dict)
     dirs: tuple[str, ...] = ()                          # deploy-scripts checkouts (sanctioned_script)
+    span: str = ""                                      # the source lines of the last finding in code (_code, _PyScan)
 
     def tick(self) -> None:
         if time.monotonic() > self.deadline:
@@ -148,7 +156,7 @@ _CLIENT_RE = re.compile(r"(?<![\w.-])(" + "|".join(sorted(map(re.escape, _CLIENT
 # cloud CLIs that open a SQL session (a heredoc or stdin is then SQL)
 _CLIENT_CMD_RE = re.compile(r"\b(gcloud\s+(?:beta\s+)?sql\s+connect|gcloud\s+spanner\s+databases\s+execute-sql|aws\s+rds-data\s+"
                             r"execute-statement|heroku\s+pg:psql|fly(?:ctl)?\s+(?:postgres|pg)\s+connect|az\s+(?:postgres|mysql)\s+"
-                            r"(?:flexible-server\s+)?(?:connect|execute))\b")
+                            r"(?:flexible-server\s+)?(?:connect|execute)|manage\.py\s+dbshell|rails\s+(?:dbconsole|db)(?![\w:-]))\b")
 
 _IMPORT = r"(?:\bimport\s+(?:[\w.]+\s*(?:as\s+\w+\s*)?,\s*)*|\bfrom\s+)"
 _JS_IMPORT = r"""(?:\brequire\s*\(\s*|\bfrom\s+|\bimport\s+|\bimport\s*\(\s*)['"]"""
@@ -261,20 +269,23 @@ def _data_import(code: str) -> str | None:
 _WS = r"(?:\s|\\[ntr]|/\*[^*]{0,500}\*/|--[^\n]{0,500}\n)++"
 _SQL_RES: list[re.Pattern] = [
     re.compile(rf"\b(DELETE{_WS}FROM\b(?:{_WS}[\w.\"`\[\]]+)?)", re.I),
-    re.compile(r"(?:^|[;'\"(\n]|\*/)\s*+(DELETE\s+(?:(?:LOW_PRIORITY|QUICK|IGNORE)\s+)*+[\w.`\"]++(?:\s*+,\s*+[\w.`\"]++)*+\s+FROM)\b", re.I),
+    re.compile(r"(?:^|[;'\"`(\n]|\*/)\s*+(DELETE\s+(?:(?:LOW_PRIORITY|QUICK|IGNORE)\s+)*+[\w.`\"]++(?:\s*+,\s*+[\w.`\"]++)*+\s+FROM)\b",
+               re.I),
     re.compile(r"\b((?:THEN|DETACH)\s+DELETE)\b", re.I),
-    re.compile(rf"(?:^|[;'\"(\n{{=]|\*/|\\n|\b(?:THEN|ELSE|DO|BEGIN|EXECUTE|EXEC)\s)\s*+"
+    re.compile(rf"(?:^|[;'\"`(\n{{=]|\*/|\\n|\b(?:THEN|ELSE|DO|BEGIN|EXECUTE|EXEC)\s)\s*+"
                rf"(TRUNCATE{_WS}(?:TABLE{_WS})?(?:ONLY{_WS})?(?:IF{_WS}EXISTS{_WS})?[\w.\"`{{]+)", re.I),
     re.compile(rf"\b(DROP{_WS}(?:TABLE|DATABASE|SCHEMA|VIEW|MATERIALIZED{_WS}VIEW|COLLECTION|KEYSPACE|COLUMNFAMILY|USER|ROLE|OWNED|"
                rf"DICTIONARY)\b(?:{_WS}IF{_WS}EXISTS)?(?:{_WS}[\w.\"`]+)?)", re.I),
     re.compile(r"\bALTER\s+TABLE\b[^;]{0,500}?\b(DROP\s+(?!CONSTRAINT\b|DEFAULT\b|NOT\s+NULL\b|INDEX\b|KEY\b|PRIMARY\b|FOREIGN\b|"
                r"CHECK\b|IDENTITY\b|EXPRESSION\b|STATISTICS\b|PROJECTION\b|TRIGGER\b)[\w\"`]+|DELETE\s+WHERE\b|CLEAR\s+COLUMN\b)", re.I),
+    # psql's \gexec runs each value a query returns: SELECT 'TRUNCATE ' || tablename FROM pg_tables \gexec
+    re.compile(r"(?:^|[;'\"(\n])\s*+(TRUNCATE)\b(?=[^;]{0,500}?\\gexec\b)", re.I),
 ]
 # a SELECT up to the end of its statement (or of the shell's double-quoted string): its single-quoted literals are text, not SQL,
 # unless something in it runs a literal as SQL (dblink, pg_cron, query_to_xml, EXECUTE)
-_SELECT_SPAN = re.compile(r"\bSELECT\b[^;\"]*+", re.I)
+_SELECT_SPAN = re.compile(r"\bSELECT\b(?:[^;\"']++|'(?:[^']|'')*+')*+", re.I)
 _SQL_LITERAL = re.compile(r"'(?:[^']|'')*+'")
-_RUNS_LITERAL = re.compile(r"\b(?:dblink\w*|cron\.\w+|query_to_\w+|exec\w*|pg_background\w*|run_command\w*)\b", re.I)
+_RUNS_LITERAL = re.compile(r"\b(?:dblink\w*|cron\.\w+|query_to_\w+|exec\w*|pg_background\w*|run_command\w*)\b|\\gexec\b", re.I)
 
 
 def _mask_select_literals(text: str) -> str:
@@ -320,8 +331,12 @@ def _fresh(text: str, start: int, end: int, baseline: set[str] | None) -> bool:
 
 _REDIS_DELETES = ("DEL UNLINK FLUSHDB FLUSHALL HDEL SREM ZREM ZREMRANGEBYSCORE ZREMRANGEBYRANK ZREMRANGEBYLEX LREM LTRIM XDEL XTRIM "
                   "GETDEL JSON.DEL JSON.FORGET JSON.ARRPOP TS.DEL CF.DEL FT.DROPINDEX FT.DROP "
-                  # expiring or renaming a key removes it too (deploy-scripts' rules count them as deletes)
-                  "EXPIRE PEXPIRE EXPIREAT PEXPIREAT RENAME RENAMENX").split()
+                  # expiring, renaming or moving a key removes it too (deploy-scripts' rules count them as deletes)
+                  "EXPIRE PEXPIRE EXPIREAT PEXPIREAT RENAME RENAMENX SETEX PSETEX HEXPIRE HPEXPIRE HEXPIREAT HPEXPIREAT HGETDEL "
+                  "SMOVE").split()
+# deletes only in command position (their names are common words, or only some forms delete): MOVE and MIGRATE (the key leaves
+# this database), SET / GETEX with an expiry
+_REDIS_TTL = frozenset({"EX", "PX", "EXAT", "PXAT"})
 # removing queue entries by hand counts too (a worker popping its own queue is not run from here)
 _REDIS_POPS = "LPOP RPOP SPOP ZPOPMIN ZPOPMAX BLPOP BRPOP BZPOPMIN BZPOPMAX LMPOP BLMPOP ZMPOP BZMPOP LMOVE BLMOVE RPOPLPUSH BRPOPLPUSH".split()
 _REDIS_BAD = frozenset(_REDIS_DELETES + _REDIS_POPS)
@@ -331,7 +346,7 @@ _REDIS_KNOWN = _REDIS_BAD | frozenset("""GET SET SETEX SETNX MGET MSET GETSET GE
     SCARD SISMEMBER SSCAN SRANDMEMBER ZADD ZRANGE ZREVRANGE ZRANGEBYSCORE ZCARD ZSCORE ZRANK ZCOUNT ZSCAN KEYS SCAN TYPE TTL PTTL EXPIRE
     PEXPIRE EXPIREAT PERSIST EXISTS INFO PING CONFIG CLIENT XADD XRANGE XREVRANGE XLEN XINFO XREAD XREADGROUP XACK XPENDING XCLAIM
     XAUTOCLAIM XGROUP DBSIZE MONITOR SUBSCRIBE PSUBSCRIBE PUBLISH SELECT AUTH OBJECT MEMORY DUMP RESTORE RENAME COPY MOVE WATCH MULTI
-    EXEC EVAL EVALSHA EVAL_RO FCALL SCRIPT FUNCTION JSON.GET JSON.SET FT.SEARCH FT.INFO SLOWLOG LATENCY TIME ECHO""".split())
+    EXEC EVAL EVALSHA EVAL_RO FCALL SCRIPT FUNCTION JSON.GET JSON.SET FT.SEARCH FT.INFO SLOWLOG LATENCY TIME ECHO GETEX MIGRATE""".split())
 _LUA_DEL = re.compile(r"""redis\.p?call\s*\(\s*['"](""" + "|".join(map(re.escape, sorted(_REDIS_BAD, key=len, reverse=True)))
                       + r""")['"]""", re.I)
 _REDIS_LINE = re.compile(r"^[ \t]*['\"]?(" + "|".join(map(re.escape, sorted(_REDIS_BAD, key=len, reverse=True)))
@@ -355,7 +370,14 @@ def _redis_bad(verb: str, rest: list[str]) -> str | None:
         return f"XGROUP {rest[0].upper()}"
     if v in ("EVAL", "EVALSHA", "EVAL_RO", "FCALL") and rest and (m := _LUA_DEL.search(rest[0])):
         return f"{v} with redis.call('{m.group(1).lower()}')"
+    if v == "MOVE" and len(rest) >= 2 or v == "MIGRATE" and "COPY" not in {r.upper() for r in rest}:
+        return v
+    if v in ("SET", "GETEX") and _REDIS_TTL & {r.upper() for r in rest[2 if v == "SET" else 1:]}:
+        return f"{v} with an expiry"
     return None
+
+
+_REDIS_LINE_HEAD = re.compile(r"^[ \t]*+(\S++)(.*+)$", re.M)
 
 
 def _redis_lines(text: str) -> str | None:
@@ -363,6 +385,11 @@ def _redis_lines(text: str) -> str | None:
     text = text.replace("\\r\\n", "\n").replace("\\n", "\n")
     if m := _REDIS_LINE.search(text):
         return f"Redis {' '.join(m.group(1).split()).upper()}"
+    if re.search(r"(?im)^[ \t]*['\"]?(?:MOVE|MIGRATE|SET|GETEX)\b", text):
+        for m in _REDIS_LINE_HEAD.finditer(text):
+            if m.group(1).strip("'\"").upper() in ("MOVE", "MIGRATE", "SET", "GETEX") and \
+                    (r := _redis_bad(m.group(1).strip("'\""), [w.strip("'\"") for w in m.group(2).split()[:40]])):
+                return f"Redis {r}"
     if m := _LUA_DEL.search(text):
         return f"Redis {m.group(1).upper()} in a Lua script"
     return None
@@ -399,7 +426,8 @@ _CODE_DEL = re.compile(
     r"bulkDelete|bulkDestroy|delete|del|unlink|flushdb|flushall|hdel|srem|zrem|zremrangebyscore|zremrangebyrank|zremrangebylex|lrem|"
     r"ltrim|xdel|xtrim|getdel|lpop|rpop|spop|zpopmin|zpopmax|blpop|brpop|bzpopmin|bzpopmax|lmpop|blmpop|zmpop|bzmpop|lmove|blmove|"
     r"rpoplpush|brpoplpush|truncate|dropDatabase|dropCollection|drop_collection|drop_database|findOneAndDelete|find_one_and_delete|"
-    r"findByIdAndDelete|findByIdAndRemove|drop_all|dropAll|delete_by_query|deleteByQuery)\s*\(", re.I)
+    r"findByIdAndDelete|findByIdAndRemove|drop_all|dropAll|delete_by_query|deleteByQuery|smove|hgetdel|hexpire|hpexpire|hexpireat|"
+    r"hpexpireat|setex|psetex|obliterate)\s*\(", re.I)
 _FS_RECV = frozenset("os fs fsp fse promises shutil path pathlib Path file f".split())
 _CODE_REDIS_STR = re.compile(r"""['"](""" + "|".join(map(re.escape, sorted(_REDIS_BAD, key=len, reverse=True))) + r""")['"]""", re.I)
 _DATA_FILE_IN_CODE = re.compile(r"""(?:\bopen|\bPath|readFileSync|readFile|read_text|ReadFile|File\.read|IO\.read)\s*\(\s*"""
@@ -418,28 +446,34 @@ def _code(code: str, cwd: Path, depth: int, ctx: _Ctx, baseline: set[str] | None
     """Code that is run: a destructive SQL statement alone is enough; delete calls count with a driver or a data-module import.
     With a baseline (the lines of the default branch's copy of the file), only what the file adds counts."""
     if len(code) > MAX_TEXT:
+        ctx.span = code
         return _coarse(code)
     ctx.tick()
     new = lambda m, g=0: _fresh(code, m.start(g), m.end(g), baseline)  # noqa: E731
+
+    def at(a: int, b: int, why: str) -> str:
+        ctx.span = code[code.rfind("\n", 0, a) + 1:(e if (e := code.find("\n", b)) >= 0 else len(code))]
+        return why
     if m := next((m for m in _CODE_HTTP.finditer(code) if new(m)), None):
-        return f"HTTP DELETE in code ({' '.join(m.group(1).split())[:40]})"
+        return at(m.start(), m.end(), f"HTTP DELETE in code ({' '.join(m.group(1).split())[:40]})")
     if m := next((m for m in _CODE_ORM.finditer(code) if new(m)), None):
-        return f"ORM delete ({' '.join(m.group(1).split())[:40]})"
-    if r := next((label for label, a, b in _sql_matches(code) if _fresh(code, a, b, baseline)), None):
-        return f"{r} in code that is run"
+        return at(m.start(), m.end(), f"ORM delete ({' '.join(m.group(1).split())[:40]})")
+    if hit := next(((label, a, b) for label, a, b in _sql_matches(code) if _fresh(code, a, b, baseline)), None):
+        return at(hit[1], hit[2], f"{hit[0]} in code that is run")
     if m := next((m for m in _LUA_DEL.finditer(code) if new(m)), None):
-        return f"Redis {m.group(1).upper()} in a Lua script"
+        return at(m.start(), m.end(), f"Redis {m.group(1).upper()} in a Lua script")
     fams, label = _code_evidence(code)
     if MONGO in fams and (m := next((m for m in _MONGO_RE.finditer(code) if new(m)), None)):
-        return f"Mongo {next(g for g in m.groups() if g)} via {label}"
+        return at(m.start(), m.end(), f"Mongo {next(g for g in m.groups() if g)} via {label}")
     if label:
         for m in _CODE_DEL.finditer(code):
             recv, meth = m.group(1) or "", m.group(2)
             if (meth.lower() in ("unlink", "truncate") and recv in _FS_RECV) or not new(m):
                 continue
-            return f".{meth}() with {label}"
+            return at(m.start(), m.end(), f".{meth}() with {label}")
         if REDIS in fams and (m := next((m for m in _CODE_REDIS_STR.finditer(code) if new(m)), None)):
-            return f"Redis {m.group(1).upper()} via {label}"
+            return at(m.start(), m.end(), f"Redis {m.group(1).upper()} via {label}")
+    ctx.span = code
     return _data_files_in_code(code, cwd, depth, ctx, baseline)
 
 
@@ -460,7 +494,9 @@ _PY_EXEC = frozenset("""execute executemany executescript execute_many exec_driv
 _PY_DEL = frozenset("""delete delete_many delete_one destroy delete_all destroy_all bulk_delete drop_all drop_collection drop_database
     find_one_and_delete flushdb flushall hdel srem zrem zremrangebyscore zremrangebyrank zremrangebylex lrem ltrim xdel xtrim getdel
     lpop rpop spop zpopmin zpopmax blpop brpop bzpopmin bzpopmax lmpop blmpop zmpop bzmpop lmove blmove rpoplpush brpoplpush unlink
-    forget delete_by_query expire pexpire expireat pexpireat""".split())
+    forget delete_by_query expire pexpire expireat pexpireat obliterate""".split())
+# with a Redis driver only (their names are common words elsewhere); set / getex count with an expiry (ex=, px=, exat=, pxat=)
+_PY_REDIS_DEL = frozenset("move smove migrate hgetdel hexpire hpexpire hexpireat hpexpireat setex psetex".split())
 _PY_DRIVERS = {**dict.fromkeys("""psycopg psycopg2 asyncpg pg8000 sqlalchemy sqlmodel pymysql MySQLdb mysql aiomysql clickhouse_driver
     clickhouse_connect cassandra sqlite3 aiosqlite duckdb peewee tortoise django databases records""".split(), SQL),
                **dict.fromkeys("redis aioredis valkey rq".split(), REDIS), **dict.fromkeys("pymongo motor mongoengine".split(), MONGO)}
@@ -509,29 +545,40 @@ class _PyScan:
         for node, scope in self.calls:
             self.ctx.tick()
             if (r := self._call(node, scope, sinks, data_roots, fams, evidence, http)) and self._fresh(node, scope):
+                self.ctx.span = "\n".join(self.lines[i - 1] for i in self._lines(node, scope, receiver=True))
                 return r
+        self.ctx.span = self.src
         return _data_files_in_code(self.src, self.cwd, self.depth, self.ctx, self.baseline)
 
-    def _fresh(self, node: ast.Call, scope: int) -> bool:
-        """Does this finding touch a line the default branch's copy does not have (the call, or the strings it uses)?"""
-        if self.baseline is None:
-            return True
-        spans = [node]
+    def _lines(self, node: ast.Call, scope: int, receiver: bool = False) -> list[int]:
+        """The source lines of a finding: the call and the strings it uses (and, with receiver, what its receiver was bound to:
+        `conn = psycopg2.connect(...)` for `conn.cursor().execute(...)`)."""
+        spans: list[ast.AST] = [node]
         names: set[str] = set()
         for x in [*node.args, *(k.value for k in node.keywords)]:
             self._names(x, names)
+        if receiver and (root := self._root(node.func)):
+            names.add(root)
         for _ in range(2):
             more: set[str] = set()
             for n in names:
                 for v in self._value(n, scope)[:6]:
                     spans.append(v)
                     self._names(v, more)
+                    if receiver and (r2 := self._root(v)):
+                        more.add(r2)
             names = more - names
+        out: set[int] = set()
         for e in spans:
-            for i in range(getattr(e, "lineno", 1), (getattr(e, "end_lineno", None) or getattr(e, "lineno", 1)) + 1):
-                if 0 < i <= len(self.lines) and self.lines[i - 1].strip() not in self.baseline:
-                    return True
-        return False
+            lo = getattr(e, "lineno", 1)
+            out.update(i for i in range(lo, min((getattr(e, "end_lineno", None) or lo), lo + 200) + 1) if 0 < i <= len(self.lines))
+        return sorted(out)
+
+    def _fresh(self, node: ast.Call, scope: int) -> bool:
+        """Does this finding touch a line the default branch's copy does not have (the call, or the strings it uses)?"""
+        if self.baseline is None:
+            return True
+        return any(self.lines[i - 1].strip() not in self.baseline for i in self._lines(node, scope))
 
     # -- collection --
     def _collect(self, tree: ast.AST) -> None:
@@ -752,6 +799,9 @@ class _PyScan:
                 return f"HTTP DELETE in code (.delete() with {evidence})"
             if m in _PY_DEL:
                 return f".{f.attr}() with {evidence}"
+            if REDIS in fams and recv_name not in _FS_RECV and (m in _PY_REDIS_DEL or m in ("set", "getex") and any(
+                    k.arg in ("ex", "px", "exat", "pxat") for k in node.keywords)):
+                return f".{f.attr}() with {evidence}"
             if MONGO in fams and ((m == "drop" and not node.args) or (m == "remove" and node.args)):
                 return f"Mongo .{f.attr}() with {evidence}"
         return None
@@ -763,6 +813,7 @@ _FSTRING = re.compile(r"(?<![\w])[rRbB]?[fF][rR]?['\"]")
 def _py_code(src: str, cwd: Path, depth: int, ctx: _Ctx, baseline: set[str] | None = None) -> str | None:
     """A Python file that is run (through its syntax tree; CPython parses thousands of f-strings in quadratic time, so a file
     with that many gets the plain text check instead)."""
+    ctx.span = src
     if len(src) > MAX_FILE:
         return _coarse(src)
     if len(_FSTRING.findall(src)) > 5000:
@@ -981,6 +1032,228 @@ def _shell_word(s: str) -> str:
     return s if s and not re.search(r"[\s'\"\\$`;&|<>()]", s) else "'" + s.replace("'", "'\"'\"'") + "'"
 
 
+# one quoted string, one escaped character, one control operator or parenthesis, or a run of anything else (gate._SEG_TOKEN plus
+# unquoted ( and ): a subshell's parentheses are not part of its first and last words). Linear.
+_SPLIT_TOKEN = re.compile(r"""'[^']*+'?|"(?:[^"\\]|\\.)*+"?|\\.|\\\Z|&&|\|\||[;|&\n()]|[^'"\\;|&\n()]++""", re.S)
+_CTL_OPS = frozenset(("&&", "||", ";", "|", "&", "\n"))
+_GROUP_AFTER = frozenset({"!", "if", "then", "else", "elif", "do", "while", "until", "time", "{"})
+
+
+@dataclass
+class _Part:
+    text: str
+    op: str             # the control operator before it ("" for the first)
+    enter: int = 0      # subshells opened just before it
+    leave: int = 0      # subshells closed just after it
+
+
+def _split(cmd: str) -> list[_Part]:
+    """The simple commands of a command line: split on unquoted control operators (&&, ||, ;, |, &, newline) and on a subshell's
+    parentheses, so `(cd repo && python3 x.py)` is `cd repo` then `python3 x.py`, inside a subshell. Parentheses within a word
+    (`arr=(a b)`, `f() {`, an uncut `$(...)`) stay in it. gate.split_segments is left as it is: the approval gate shares it."""
+    parts: list[_Part] = []
+    cur: list[str] = []
+    op, enter, inword = "", 0, 0
+
+    def flush() -> None:
+        nonlocal cur, enter
+        seg = "".join(cur).strip()
+        if seg:
+            parts.append(_Part(seg, op, enter))
+            enter = 0
+        cur = []
+    for m in _SPLIT_TOKEN.finditer(cmd):
+        t = m.group(0)
+        if t in _CTL_OPS:
+            flush()
+            op = t
+        elif t == "(":
+            # the last word so far (plain runs never follow each other, so it ends in the last token that is not blank)
+            last = next((c for c in reversed(cur) if not c.isspace()), "")
+            word = last.split()[-1] if last and last[0] not in "'\"\\" else last
+            if inword or (word and word not in _GROUP_AFTER) or (word and not cur[-1][-1:].isspace()):
+                inword += 1
+                cur.append(t)
+            else:
+                enter += 1
+        elif t == ")":
+            if inword:
+                inword -= 1
+                cur.append(t)
+                continue
+            flush()
+            if parts:
+                parts[-1].leave += 1
+        else:
+            cur.append(t)
+    flush()
+    return parts
+
+
+# command substitutions $(...) / `...` and process substitutions <(...) / >(...): cut out of the command they sit in and checked
+# as commands of their own (they run wherever they appear: in an assignment, in double quotes, as an argument)
+_SUB_FMT = "__sub{}__"
+_SUB_RE = re.compile(r"__sub(\d+)__")
+_SUB_SPECIAL = re.compile(r"""[\\"'`#()$]""")
+_SUB_TOP = re.compile(r"""[\\"'`$<>]""")
+_BACKQUOTED = re.compile(r"(?:[^`\\]|\\.)*+(?:\\\Z)?", re.S)
+_CAT_HEREDOC = re.compile(r"\s*+cat\s++<<-?[ \t]*+(['\"])[A-Za-z_][\w-]*+\1\s*+\Z")   # $(cat <<'EOF' ...) after its body is cut
+MAX_SUBS = 300                  # substitutions in one text: more is not a command anyone writes (the coarse check decides)
+PATH_MAX = 4096                 # longest directory path a `cd` is followed to (no real directory has a longer one)
+
+
+def _sub_end(s: str, i: int) -> tuple[int, int]:
+    """(end of the body, end of the substitution) for the $( / <( / >( whose body starts at i: the `)` that closes it, past
+    quotes, backquotes, nested substitutions, parentheses and comments; (len, len) when it never closes."""
+    n, start = len(s), i
+    stack = ["("]                       # "(" a substitution or parenthesis, '"' a double-quoted string, "`" backquotes
+    while True:
+        m = _SUB_SPECIAL.search(s, i)
+        if not m:
+            return n, n
+        i, c, top = m.start(), m.group(0), stack[-1]
+        if c == "\\":
+            i += 2
+            continue
+        if top == '"':
+            if c == '"':
+                stack.pop()
+            elif c == "$" and s.startswith("$(", i):
+                stack.append("(")
+                i += 1
+            elif c == "`":
+                stack.append("`")
+        elif top == "`":
+            if c == "`":
+                stack.pop()
+        elif c == "'":
+            j = s.find("'", i + 1)
+            if j < 0:
+                return n, n
+            i = j
+        elif c == "#" and (i == start or s[i - 1] in " \t\n;&|("):
+            j = s.find("\n", i)
+            if j < 0:
+                return n, n
+            i = j - 1
+        elif c in '"`(':
+            stack.append(c)
+        elif c == ")":
+            stack.pop()
+            if not stack:
+                return i, i + 1
+        i += 1
+
+
+def _cut_subst(text: str) -> tuple[str, list[tuple[str, bool]]]:
+    """(text with each top-level substitution outside single quotes replaced by one placeholder word __subN__, [(body N, does it
+    run)]). A body runs, except `$(cat <<'EOF' ...)` with its heredoc cut out (a quoted heredoc only prints text: a commit message,
+    a PR body). Nested substitutions stay in their body until it is checked. Linear."""
+    if "$(" not in text and "`" not in text and "<(" not in text and ">(" not in text:
+        return text, []
+    if text.count("$(") + text.count("`") + text.count("<(") + text.count(">(") > 2 * MAX_SUBS:
+        raise _TooSlow
+    out: list[str] = []
+    subs: list[tuple[str, bool]] = []
+    n, i, pos, dq = len(text), 0, 0, False
+    while True:
+        m = _SUB_TOP.search(text, i)
+        if not m:
+            break
+        i, c = m.start(), m.group(0)
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'" and not dq:
+            j = text.find("'", i + 1)
+            i = n if j < 0 else j + 1
+            continue
+        if c == '"':
+            dq = not dq
+            i += 1
+            continue
+        if c == "`":
+            j = _BACKQUOTED.match(text, i + 1).end()
+            body, end = re.sub(r"\\([\\`$])", r"\1", text[i + 1:j]), min(j + 1, n)
+        elif text.startswith("(", i + 1) and (c == "$" or not dq):
+            be, end = _sub_end(text, i + 2)
+            body = text[i + 2:be]
+        else:
+            i += 1
+            continue
+        out += [text[pos:i], _SUB_FMT.format(len(subs))]
+        subs.append((body, not (c == "$" and _CAT_HEREDOC.match(body))))
+        pos = i = end
+        if len(subs) > MAX_SUBS:
+            raise _TooSlow
+    out.append(text[pos:])
+    return "".join(out), subs
+
+
+def _restore(text: str, subs: list[tuple[str, bool]]) -> str:
+    """The text with its placeholders put back as $(body): for the checks that read the command as text."""
+    if not subs or "__sub" not in text:
+        return text
+    out = _SUB_RE.sub(lambda m: f"$({subs[int(m.group(1))][0]})" if int(m.group(1)) < len(subs) else m.group(0), text, count=500)
+    return out if len(out) <= MAX_TEXT else text
+
+
+def _sub_bodies(text: str, subs: list[tuple[str, bool]], done: set[int]) -> list[str]:
+    """The bodies that run of the placeholders in this text not handled yet (marked handled)."""
+    out = []
+    for m in _SUB_RE.finditer(text):
+        k = int(m.group(1))
+        if k < len(subs) and k not in done:
+            done.add(k)
+            if subs[k][1] and subs[k][0].strip():
+                out.append(subs[k][0])
+    return out
+
+
+class CwdTrack:
+    """The directory the rest of a command line runs in: `cd DIR` / `pushd DIR` move it until the subshell they are in ends. Kept
+    as a flat string beside its Path, so a long chain of `cd x` stays linear; a path no directory could have is not followed."""
+
+    def __init__(self, cwd: Path | str) -> None:
+        self.path, self.s = Path(cwd), os.fspath(cwd)
+        self.stack: list[tuple[Path, str]] = []
+
+    def enter(self, n: int) -> None:
+        self.stack += [(self.path, self.s)] * n
+
+    def leave(self, n: int) -> None:
+        for _ in range(n):
+            if self.stack:
+                self.path, self.s = self.stack.pop()
+
+    def cd(self, lead: str, args: list[str], must_exist: bool = False) -> bool:
+        """Follow `cd DIR` / `pushd DIR` (True when this is one, followed or not)."""
+        if lead not in ("cd", "pushd") or len(args) != 1:
+            return False
+        if "$" not in args[0]:
+            s = os.path.join(self.s, os.path.expanduser(args[0]))
+            if len(s) <= PATH_MAX and (not must_exist or os.path.isdir(s)):
+                self.s, self.path = s, Path(s)
+        return True
+
+
+def cwd_after(cmd: str, cwd: Path | str) -> Path:
+    """The working directory a persistent shell is left in after this command (`cd DIR` / `pushd DIR` outside a subshell, to a
+    directory that exists). For a session whose requests do not say where they run (the T3 executor)."""
+    cur = CwdTrack(cwd)
+    try:
+        outer, _docs = _split_heredocs(cmd)
+        outer, _subs = _cut_subst(outer)
+        for p in _split(outer):
+            cur.enter(p.enter)
+            lead, args, _raw = _unwrap(_words(p.text))
+            cur.cd(lead, args, must_exist=True)
+            cur.leave(p.leave)
+    except (_TooSlow, OSError, ValueError, RecursionError):
+        pass
+    return cur.path
+
+
 def _unwrap(toks: list[str]) -> tuple[str, list[str], str]:
     """(command basename, its args, the command token as written) after env assignments, shell keywords and wrappers (sudo, env,
     timeout, xargs, uv run, npx, ...). ("", [], "") for a pure assignment."""
@@ -1048,7 +1321,8 @@ def _simple_commands(toks: list[str], depth: int = 0, out: list[tuple[str, list[
         if len(out) >= 64:
             break
         if (" " in a.strip() or "\n" in a) and len(a) <= MAX_TEXT:
-            for seg in split_segments(a)[:16]:
+            a, subs = _cut_subst(a)                 # ssh h 'docker exec $(docker ps -q) psql': the remote shell runs both
+            for seg in [p.text for p in _split(a)[:16]] + [p.text for b, runs in subs[:8] if runs for p in _split(b)[:8]]:
                 _simple_commands(_words(seg), depth + 1, out)
     return out
 
@@ -1239,6 +1513,7 @@ class _Doc:
     header: str                    # the command line that opened the heredoc
     body: str
     targets: list[str] = field(default_factory=list)   # files the body is written to (cat > F <<EOF, tee F <<EOF)
+    quoted: bool = True            # <<'EOF': the body is literal text (unquoted, its $(...) and `...` run)
 
 
 def _split_heredocs(cmd: str) -> tuple[str, list[_Doc]]:
@@ -1250,7 +1525,7 @@ def _split_heredocs(cmd: str) -> tuple[str, list[_Doc]]:
         ls = cmd.rfind("\n", 0, h.start) + 1
         header = cmd[ls:h.body_start - 1]
         tg = [t for t in _REDIRECT_TARGET.findall(header) + _TEE_TARGET.findall(header) if t not in ("/dev/null", "&1", "&2")]
-        docs.append(_Doc(header, cmd[h.body_start:h.body_end], tg))
+        docs.append(_Doc(header, cmd[h.body_start:h.body_end], tg, h.quoted))
         out.append(cmd[pos:h.body_start])
         pos = h.end
     out.append(cmd[pos:])
@@ -1285,18 +1560,23 @@ def _assigned(toks: list[str]) -> list[tuple[str, str]]:
 
 
 def _segments(text: str, cwd: Path) -> list[_Seg]:
+    """The simple commands of a command line (_split), each with the directory it runs in: `cd DIR` / `pushd DIR` move the rest of
+    the line, until the subshell they are in ends."""
     out: list[_Seg] = []
-    for s, op in split_segments_ops(re.sub(r"\d?>&\d|&>", " ", text)):
+    cur = CwdTrack(cwd)
+    for p in _split(re.sub(r"\d?>&\d|&>", " ", text)):
+        cur.enter(p.enter)
+        s = p.text
         toks = _words(s)
         lead, args, raw = _unwrap(toks)
-        if lead == "cd" and len(args) == 1 and "$" not in args[0]:
-            cwd = _resolve(args[0], cwd)
+        cur.cd(lead, args)
         names = tuple(n for n, _ in _assigned(toks))
         active = not _inert(lead, args) or bool(_SUBST.search(s))
-        seg = _Seg(s, toks, lead, args, raw, cwd, active, op, names)
+        seg = _Seg(s, toks, lead, args, raw, cur.path, active, p.op, names)
         if active:
             seg.cmds = _simple_commands(toks)
         out.append(seg)
+        cur.leave(p.leave)
     return out
 
 
@@ -1305,7 +1585,7 @@ def _expand(text: str) -> tuple[str, set[str]]:
     `export Q='DELETE ...'; psql -c "$Q"`), and the names that active commands use."""
     vals: dict[str, str] = {}
     used: set[str] = set()
-    for s in split_segments(text):
+    for s in (p.text for p in _split(text)):
         toks = _words(s)
         pairs = _assigned(toks)
         for n, v in pairs:
@@ -1353,10 +1633,51 @@ def _file_kind(p: Path, content: str, kind: str) -> tuple[str, bool]:
     return kind, kind == "code" and (p.suffix == ".py" or (not p.suffix and first.startswith("#!") and "python" in first))
 
 
+# what makes a finding in code more than local: a dev host, deploy-scripts' way in, the dev / postgres roles, ssh, a client or URL
+# pointed at a host that is not local (such code is judged even when it is the default branch's own)
+_NONLOCAL = re.compile(
+    r"(?<![\w.-])(?:pgsql-dev|api-dev-jsmon|api-org-jsmon)(?![\w-])|(?<![\w.-])(?:db|redis)\.sh(?![\w.-])|"
+    r"(?:\bssh\s++(?:-\S++\s++)*+|@|\bhost(?:name)?\s*+[=:]\s*+['\"]?|(?<![\w-])-h\s*+)redis(?![\w.-])|"
+    r"postgres(?:ql)?(?:\+\w+)?://(?:dev|postgres)[:@]|\buser(?:name)?\s*+[=:]\s*+['\"](?:dev|postgres)['\"]|"
+    r"(?<![\w-])-U\s*+['\"]?(?:dev|postgres)\b|\bPGUSER\s*+=\s*+['\"]?(?:dev|postgres)\b|\bssh\s", re.I)
+_SPAN_URL = re.compile(r"\b(?:postgres(?:ql)?|pgsql|mysql|mariadb|redis|rediss|valkey|mongodb(?:\+srv)?|clickhouse|https?)(?:\+\w+)?://"
+                       r"(?:[^@/\s'\"]*+@)?(\[[^\]]*+\]|[^:/\s'\"?#,]*+)", re.I)
+_SPAN_HOST = re.compile(r"\bhost(?:name)?\s*+[=:]\s*+['\"]([^'\"\s]{1,200})['\"]|(?<![\w-])(?:-h|--host)[=\s]\s*+['\"]?([\w.:\[\]-]{1,200})",
+                        re.I)
+_LOCAL_NAMES = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0", "ip6-localhost", "", ":memory:"})
+_DEV_ALIASES = frozenset({"pgsql-dev", "redis", "api-dev-jsmon", "api-org-jsmon"})
+
+
+def _local_host(h: str) -> bool:
+    """localhost, a socket or file path, or a one-label name (a docker compose service) that is not a dev host's ssh alias."""
+    h = h.strip().strip("[]").lower()
+    return h in _LOCAL_NAMES or h.startswith(("/", ".")) or ("." not in h and ":" not in h and h not in _DEV_ALIASES)
+
+
+def _not_local(content: str, span: str, py: bool, cwd: Path, depth: int, ctx: _Ctx) -> str | None:
+    """What makes a finding in code more than local (None: local only, such as an SQLite test's DELETE): its own lines name a dev
+    host, deploy-scripts' db.sh / redis.sh, the dev / postgres role, ssh, or a URL / host that is not local; or the file runs a
+    command or opens a connection that reaches the dev stores (dataaccess). Without a syntax tree the whole file counts."""
+    for text in (span,) if py else (span, content):
+        if m := _NONLOCAL.search(text):
+            return m.group(0)
+        for m in _SPAN_URL.finditer(text):
+            if not _local_host(m.group(1)):
+                return m.group(0)
+        for m in _SPAN_HOST.finditer(text):
+            if not _local_host(m.group(1) or m.group(2)):
+                return m.group(0)
+    from friday.safety import dataaccess          # it builds on this module
+    hit = dataaccess._code(content, cwd, depth + 1, ctx, py)
+    return hit[1] if hit else None
+
+
 def _run_file(f: str, kind: str, cwd: Path, depth: int, ctx: _Ctx, how: str) -> str | None:
-    """A file that is executed (or copied somewhere to be executed). A file byte-identical to its repo's default branch copy is the
-    repo's own reviewed code and is not judged; in a code file that differs from it, only what the file adds counts. deploy-scripts'
-    db.sh / redis.sh are not judged at all (what they are given is)."""
+    """A file that is executed (or copied somewhere to be executed). Shell scripts and SQL files are always judged whole. A code file
+    (Python, JS, ...) byte-identical to its repo's default branch copy is the repo's own reviewed code and is not judged when its
+    finding is local only (friday's own SQLite tests); in one that differs from it, only what the file adds counts. A finding that
+    names a dev host, the dev / postgres role, a remote client or deploy-scripts' db.sh / redis.sh is judged anyway (the incident
+    was a committed smoke test). deploy-scripts' db.sh / redis.sh are not judged at all (what they are given is)."""
     if "$" in f or "`" in f:
         return None
     p = _resolve(f, cwd)
@@ -1377,21 +1698,46 @@ def _run_file(f: str, kind: str, cwd: Path, depth: int, ctx: _Ctx, how: str) -> 
         return _command(_strip_shell_comments(content), cwd, depth + 1, ctx)
 
     r = judge(None)
-    if r and not mine:
+    if r and not mine and kind == "code":
+        span = ctx.span
         same, base = _default_copy(p, ctx)
-        if same:
-            return None
-        if base is not None and kind == "code":
-            lines = {ln.strip() for ln in base.split("\n")}
-            r = judge(lines)
+        if (same or base is not None) and _not_local(content, span, py, cwd, depth, ctx) is None:
+            if same:
+                return None
+            r = judge({ln.strip() for ln in base.split("\n")})   # type: ignore[union-attr]
     return f"{r} (in {f}, {how})" if r else None
 
 
+_CODE_OPTS = {   # interpreter -> (options whose value is code, options that take a value, letter ending combined flags such as -Bc / -ne)
+    "py": (frozenset({"-c"}), frozenset({"-W", "-X"}), "c"),
+    "node": (frozenset({"-e", "--eval", "-p", "--print"}), frozenset({"-r", "--require", "--import", "--loader", "--experimental-loader",
+                                                                        "--env-file", "--input-type", "-C", "--conditions"}), "e"),
+    "ruby": (frozenset({"-e"}), frozenset({"-I", "-r", "-C", "-E", "-F"}), "e"),
+    "perl": (frozenset({"-e", "-E"}), frozenset(), "eE"),
+    "php": (frozenset({"-r"}), frozenset({"-c", "-d", "-z"}), ""),
+}
+
+
 def _inline_code(lead: str, args: list[str]) -> str:
-    """The code of `python -c CODE`, `node -e CODE`, `ruby -e CODE`, `perl -e CODE`, `php -r CODE`, `rails runner CODE`."""
-    flags = ({"-c"} if _PY.match(lead) else {"-e", "--eval", "-p", "--print"} if lead in ("node", "nodejs", "bun", "deno") else
-             {"-e", "-E"} if lead in ("ruby", "perl") else {"-r"} if lead == "php" else set())
-    out = [args[k + 1] for k, a in enumerate(args[:-1]) if a in flags]
+    """The code of `python -c CODE`, `node -e CODE`, `ruby -e CODE`, `perl -e CODE`, `php -r CODE`, `rails runner CODE`: options
+    before the script only (`python manage.py dbshell -- -c ...` passes -c to the script)."""
+    key = "py" if _PY.match(lead) else "node" if lead in ("node", "nodejs", "bun", "deno") else lead
+    out: list[str] = []
+    if key in _CODE_OPTS:
+        flags, takes, combo = _CODE_OPTS[key]
+        k = 0
+        while k < len(args):
+            a = args[k]
+            if a in flags or (combo and not a.startswith("--") and a not in takes and re.fullmatch(rf"-[A-Za-z]*[{combo}]", a)):
+                if k + 1 < len(args):
+                    out.append(args[k + 1])
+                if key == "py":
+                    break                                    # python: -c ends its options
+                k += 2
+                continue
+            if a in ("--", "-", "-m") or not a.startswith("-"):
+                break
+            k += 2 if a in takes else 1
     if lead == "deno" and args[:1] == ["eval"] and len(args) > 1:
         out.append(args[1])
     if lead in ("rails",) and args[:1] in (["runner"], ["r"]) and len(args) > 1:
@@ -1399,6 +1745,22 @@ def _inline_code(lead: str, args: list[str]) -> str:
     if lead == "manage.py" and args[:1] == ["shell"]:
         out += [args[k + 1] for k, a in enumerate(args[:-1]) if a in ("-c", "--command")]
     return "\n".join(out)
+
+
+# inline code that can reach nothing but its own output (perl -pi -e 's/DELETE FROM a/DELETE FROM b/' x.sql, node -e "console.log(...)")
+_REACHES_OUT = re.compile(r"\b(?:require|import|exec\w*|spawn\w*|system|popen|fetch|https?|net|socket|child_process|process|eval|"
+                          r"Function|Deno|Bun|qx|DBI|PG|Mysql2|Sequel|Redis|Mongo\w*|connect|open|IO|File|Net|URI|curl\w*)\b|`|\$\(")
+
+
+def _inline_check(lead: str, args: list[str], code: str, cwd: Path, depth: int, ctx: _Ctx) -> str | None:
+    """Inline code: Python through its syntax tree (a script that edits SQL text in a file is not a data operation); perl / ruby /
+    node code that loads nothing, runs nothing and opens nothing only prints or edits text; anything else gets the text check."""
+    if _PY.match(lead):
+        return _py_code(code, cwd, depth + 1, ctx)
+    if lead in ("perl", "ruby", "node", "nodejs", "bun", "deno") and not _REACHES_OUT.search(code) and not any(
+            a.startswith(("-M", "-m", "-r", "--require", "--import")) for a in args):
+        return None
+    return _code(code, cwd, depth + 1, ctx)
 
 
 def _piped_text(segs: list[_Seg], i: int, cwd: Path, ctx: _Ctx) -> tuple[str, list[str]]:
@@ -1448,9 +1810,67 @@ def _redis_commands(segs: list[_Seg], cwd: Path, ctx: _Ctx) -> str | None:
                         return f"{r} in {f} (fed to {lead})"
             elif lead.endswith(".sh") and REDIS in _helper_family(lead):
                 k = 0 if args[:1] and args[0].upper() in _REDIS_KNOWN else 1
+                while k < len(args) and args[k].startswith("-") and len(args[k]) > 1:   # redis.sh T --raw -n 2 del k: redis-cli's options
+                    k += 2 if args[k] in _REDIS_VALUE_OPTS else 1
                 if len(args) > k and (r := _redis_bad(args[k], args[k + 1:])):
                     return f"Redis {r} via {lead}"
     return None
+
+
+_COLLECTION_OPTS = frozenset({"--folder", "-i"})
+
+
+def _collection(lead: str, args: list[str], cwd: Path, ctx: _Ctx) -> str | None:
+    """`newman run F` / `postman collection run F`: a local Postman collection (JSON) with a DELETE request in what is run (the
+    --folder / -i items when given). A collection named by id is fetched from Postman's cloud and cannot be read here."""
+    if lead == "newman" and args[:1] == ["run"]:
+        rest = args[1:]
+    elif lead == "postman" and args[:2] == ["collection", "run"]:
+        rest = args[2:]
+    else:
+        return None
+    pick = {rest[k + 1] for k, a in enumerate(rest[:-1]) if a in _COLLECTION_OPTS} | {
+        a.split("=", 1)[1] for a in rest if a.startswith("--folder=")}
+    for f in rest[:40]:
+        if f.startswith("-") or "$" in f or "`" in f or not f.lower().endswith(".json"):
+            continue
+        if (text := _read(_resolve(f, cwd), ctx, f)) is None:
+            continue
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            doc = None
+        if doc is None and re.search(r'"method"\s*:\s*"DELETE"', text, re.I) or doc is not None and _requests_delete(doc, pick):
+            return f"HTTP DELETE request in {f} (run with {lead})"
+    return None
+
+
+def _requests_delete(doc: object, pick: set[str]) -> bool:
+    """Does this collection (or its items named / with ids in pick) hold a request with method DELETE?"""
+    stack: list[tuple[object, bool]] = [(doc, not pick)]
+    seen = 0
+    while stack and seen < 200_000:
+        v, on = stack.pop()
+        seen += 1
+        if isinstance(v, dict):
+            on = on or (isinstance(v.get("name"), str) and v["name"] in pick) or (isinstance(v.get("id"), str) and v["id"] in pick)
+            for k, x in v.items():
+                if on and isinstance(k, str) and k.lower() == "method" and isinstance(x, str) and x.strip().upper() == "DELETE":
+                    return True
+                if isinstance(x, (dict, list)):
+                    stack.append((x, on))
+        elif isinstance(v, list):
+            stack += [(x, on) for x in v[:10_000] if isinstance(x, (dict, list))]
+    return False
+
+
+def _cat_files(body: str) -> list[str]:
+    """The files of `$(cat F)` / `$(< F)`: what such a substitution hands to the command it sits in."""
+    b = body.strip()
+    if b.startswith("<") and not b.startswith("<<"):
+        return _words(b[1:])[:1]
+    w = _words(b)
+    return [a for a in w[1:6] if not a.startswith("-")] if w[:1] in (["cat"], ["bat"]) else []
 
 
 def _command(cmd: str, cwd: Path, depth: int, ctx: _Ctx) -> str | None:
@@ -1460,6 +1880,7 @@ def _command(cmd: str, cwd: Path, depth: int, ctx: _Ctx) -> str | None:
     if len(cmd) > MAX_TEXT:
         return _coarse(cmd)
     outer, docs = _split_heredocs(cmd)
+    outer, subs = _cut_subst(outer)
     for d in docs:                                   # `cat > F <<EOF ... EOF; python3 F` in one command: F does not exist yet
         for t in d.targets:
             ctx.written.setdefault(str(_resolve(t, cwd)), d.body)
@@ -1467,13 +1888,26 @@ def _command(cmd: str, cwd: Path, depth: int, ctx: _Ctx) -> str | None:
     outer, used = _expand(outer)
     segs = _segments(outer, cwd)
     active = [s for s in segs if s.active]
-    # 1. HTTP deletes and data-store CLI deletes
+    # 0. command substitutions run where they appear (`X=$(curl -X DELETE ...)`, `echo "$(psql -f x.sql)"`, `$(python3 x.py)`),
+    #    and so do those in an unquoted heredoc's body
+    if subs or any(not d.quoted for d in docs):
+        done: set[int] = set()
+        bodies = [(b, s.cwd) for s in segs for b in _sub_bodies(s.text, subs, done)]
+        bodies += [(b, cwd) for k, (b, runs) in enumerate(subs) if runs and k not in done and b.strip()]
+        bodies += [(b, cwd) for d in docs if not d.quoted for b, runs in _cut_subst(d.body)[1] if runs]
+        for b, where in bodies:
+            if r := (_command(b, where, depth + 1, ctx) if depth < MAX_DEPTH else _coarse(b)):
+                return r
+    full = (lambda t: _restore(t, subs)) if subs else (lambda t: t)    # the text checks read substitutions in place
+    # 1. HTTP deletes, data-store CLI deletes, Postman collections
     for s in active:
         ctx.tick()
-        if "_delete_by_query" in s.text:
+        if "_delete_by_query" in full(s.text):
             return "Elasticsearch _delete_by_query"
         for lead, args, _raw in s.cmds:
             if r := _outright(lead, args):
+                return r
+            if lead in ("newman", "postman") and (r := _collection(lead, args, s.cwd, ctx)):
                 return r
     # 2. heredoc bodies the command runs: statements for a client, code for an interpreter, commands for a shell or ssh
     for d in docs:
@@ -1485,15 +1919,17 @@ def _command(cmd: str, cwd: Path, depth: int, ctx: _Ctx) -> str | None:
         if hf and (r := _store_text(d.body, hf, redis_lines=REDIS in hf)):
             return f"{r} fed to {next(iter(hf.values()))} (heredoc)"
         if _INTERP_WORD.search(htext):
-            if r := _code(d.body, cwd, depth + 1, ctx):
+            hs = next((s for s in hsegs if "<<" in s.text), hsegs[-1])
+            py = any(_PY.match(lead) for lead, _a, _r in hs.cmds) and not any(lead in _INTERPRETERS for lead, _a, _r in hs.cmds)
+            if r := (_py_code if py else _code)(d.body, cwd, depth + 1, ctx):
                 return f"{r} (heredoc code)"
         elif not hf and (r := _command(d.body, cwd, depth + 1, ctx)):
             return r
     # 3. a data client anywhere in the command: a destructive SQL / Mongo statement anywhere in what it is fed is enough
     setters = [s for s in segs if set(s.assigns) & used]
-    fams = _families("\n".join(s.text for s in active + setters))
+    fams = _families("\n".join(full(s.text) for s in active + setters))
     if fams:
-        fed = [s.text for s in segs if s.active or s.lead in _FEEDERS] + [s.text for s in setters]
+        fed = [full(s.text) for s in segs if s.active or s.lead in _FEEDERS] + [full(s.text) for s in setters]
         fed += [d.body for d in docs if any(s.active or s.lead in _FEEDERS for s in _segments(d.header, cwd))]
         if r := _store_text("\n".join(fed), fams):
             return f"{r} via {next(iter(fams.values()))}"
@@ -1503,7 +1939,7 @@ def _command(cmd: str, cwd: Path, depth: int, ctx: _Ctx) -> str | None:
     # 4. inline code (python -c, node -e, ssh host "python3 -c ...")
     for s in active:
         for lead, args, _raw in s.cmds:
-            if (code := _inline_code(lead, args)) and (r := _code(code, s.cwd, depth + 1, ctx)):
+            if (code := _inline_code(lead, args)) and (r := _inline_check(lead, args, code, s.cwd, depth, ctx)):
                 return r
     # 5. files: fed to a client, piped into a shell, copied to a host, or run as a script
     seen: set[tuple[str, str]] = set()
@@ -1511,6 +1947,8 @@ def _command(cmd: str, cwd: Path, depth: int, ctx: _Ctx) -> str | None:
         ctx.tick()
         sf = _families(s.text) if s.active else {}
         cands = _client_files(s.toks, sf) if sf else []
+        if sf and subs:                                  # psql -c "$(cat x.sql)", psql -c "$(< x.sql)", Q=$(cat x.sql); psql -c "$Q"
+            cands += [f for m in _SUB_RE.finditer(s.text) if int(m.group(1)) < len(subs) for f in _cat_files(subs[int(m.group(1))][0])]
         if fams and not s.active and s.lead in ("cat", "bat"):
             cands += [a for a in s.args if not a.startswith("-")]
         elif fams:

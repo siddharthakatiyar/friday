@@ -419,13 +419,14 @@ Be clear about what this does and does not protect against:
   queue-entry removal (`DEL`, `LREM`, `LPOP`, `FLUSHALL`, ...), Mongo deletes, HTTP `DELETE` calls (any host), data-store CLI deletes
   (`aws s3 rm`, `gsutil rm`, `dropdb`, ...), volume removal (`docker compose down -v`, `kubectl delete pvc`) and delete-type database MCP
   tools are denied outright: no card, no Ship pre-approval, no dev allow-list. Test data stays; if something really must go, the agent
-  says so and you remove it by hand. Code and scripts the command runs are read too, unless byte-identical to their repo's default branch.
+  says so and you remove it by hand. Code and scripts the command runs are read too (a merged script is not an approved one).
   Pattern based (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 5.1a for what it cannot catch).
 - **The dev databases and Redis only through deploy-scripts** (`friday/safety/dataaccess.py`, same place in the hook): SQL goes through
   `deploy-scripts/db.sh <db> "SQL"` and Redis through `deploy-scripts/redis.sh <target> <command>`, both guarded by deploy-scripts' own
-  `lib/guard.py`. `ssh pgsql-dev` / `ssh redis`, `sudo -u postgres`, psql as the `dev` / `postgres` role, redis-cli run directly, `docker exec
-  ... psql|redis-cli` on the dev hosts and ssh tunnels to them are denied, and so are agent changes to that guard (`db.sh`, `redis.sh`, `lib/`,
-  `config/db.json`). Local test databases (psql against localhost, psql or redis-cli inside the repo's own local docker compose) are fine
+  `lib/guard.py`. `ssh pgsql-dev` / `ssh redis`, psql as the `dev` / `postgres` role on a remote host, redis-cli against a remote host,
+  `docker exec ... psql|redis-cli` on the dev hosts and ssh tunnels to them are denied, and so are agent changes to that guard (`db.sh`, `redis.sh`, `lib/`,
+  `config/db.json`, `config/redis.json`). Local test databases are never blocked: psql / createdb / redis-cli on this machine (socket or
+  localhost, any role), or inside the repo's own local docker compose, are fine
   (the exact line: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 5.1b).
   Both checks work as a plain Claude Code hook: `python3 <checkout>/friday/safety/dataguard.py` as a `PreToolUse` command.
 - **The dev allow-list cannot deny.** `friday/safety/devpolicy.py` only decides what is pre-approved as a dev command so it never pages you;

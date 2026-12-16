@@ -44,6 +44,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `redis.sh <target> <command>`; each one is a task event and a `data_access_denied` audit record. The task and teammate prompts state the rule.
 - **T3 sessions:** approval requests reach the gate with the session's worktree as `cwd` (relative paths resolve), and an MCP / dynamic tool
   request with its real tool name and input instead of a bare request kind, so the data rules and the MCP gate see them.
+- **Data rules, review round three.** `$(...)` and backtick bodies are checked as commands (`STATUS=$(curl -X DELETE ...)`,
+  `X=$(redis-cli del k)`, `OUT=$(ssh pgsql-dev ...)`, `docker exec $(docker ps -q ...) psql` on a dev host; `$(cat F)` / `$(< F)` given to a
+  client is its input file; `$(cat <<'EOF' ...)` stays text), and a subshell's `)` no longer sticks to its last word
+  (`(cd repo && python3 cleanup.py)`), with splitters local to the data rules (`gate.split_segments` is unchanged). Merged is no longer
+  approved: the default-branch exemption now covers only Python / JS whose findings are local (the repo's own SQLite tests), never a shell or
+  SQL script or code naming a dev host, role or remote database, and the access rule judges every script. Backtick SQL (Go raw strings,
+  JS / TS templates, `` sql`TRUNCATE ...` ``), psql `\gexec`, `manage.py dbshell` / `rails dbconsole`, Redis `MOVE` / `SMOVE` / `MIGRATE` /
+  `HGETDEL` / `HEXPIRE*` / `SETEX` / `SET` or `GETEX` with an expiry, `.obliterate(` and `newman` / `postman collection run` of a local
+  collection with a DELETE request are caught; `redis.sh` options before the verb no longer hide it. Inline and heredoc Python goes through
+  the syntax tree check, so text edits (`.replace('DELETE FROM ...', ...)`, writing a migration file) pass, and so do perl / node one-liners
+  that reach nothing. Local test databases are never blocked (owner rule): psql / createdb on this machine with any role, `redis-cli ping`,
+  `redis-cli -h localhost`, `nc -z redis 6379` inside a local compose run; dev hosts, tunnels to them and remote hosts stay denied, code
+  with a DB / Redis client run on a dev host is denied, and `config/redis.json` is part of the protected guard. T3: relative paths resolve
+  against the session shell (the worktree followed through finished `cd`s), and a command or tool request whose command or tool call never
+  shows up is declined, not accepted blind under `routine_approvals = "accept"`; a permission request with nothing to judge goes to the owner.
+  The prompts say `redis.sh` allows reads and additive writes (RPUSH a copy of a DLQ entry to retry it).
 
 - Outbound redaction. `claudetrace.redact` now also covers Slack `xox*`/`xapp-` tokens and webhook URLs, AWS/Google keys, `Authorization: Bearer|Basic`,
   `user:password@` URLs, private-key blocks and `password=`/`secret=`/`token=`/`api_key=` assignments including .env-style names (`DB_PASSWORD=...`).

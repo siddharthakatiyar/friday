@@ -10,25 +10,31 @@ first data rule a tool call breaks, else None. kind is
 
 * "delete": it deletes data (friday/safety/dataguard.py; this runs first);
 * "db": a shell command (Bash, Monitor, any tool with a string `command`) that reaches the dev Postgres around db.sh: ssh / scp /
-  rsync / sftp to pgsql-dev (also as a jump host, in a ProxyCommand or through a tunnel); `sudo -u postgres` / `sudo -iu postgres` /
-  `su postgres` with psql or a pg_* tool; psql / pg_dump / pg_restore / pgcli / ... with host pgsql-dev or as the `dev` / `postgres`
-  role (-U, PGUSER, a postgres://dev: URL, user=dev) unless the host is plainly local; psql run over ssh on a dev host
-  (api-dev-jsmon, api-org-jsmon, redis), `docker exec ... psql` there included; an ssh tunnel to a Postgres port on a dev host;
-* "redis": the same for the dev Redis around redis.sh: ssh / scp to the `redis` host, redis-cli / valkey-cli / keydb-cli run
-  directly (any host, over ssh too) or in a container over ssh, an ssh tunnel to a Redis port on a dev host;
-* "guard": a change to deploy-scripts' own guard: Write / Edit / NotebookEdit of db.sh, redis.sh, lib/** or config/db.json, or a
-  shell command that writes onto, moves, removes or chmods them (or a directory above them).
+  rsync / sftp to pgsql-dev (also as a jump host, in a ProxyCommand or through a tunnel); `sudo -u postgres` / `su postgres` with
+  psql or a pg_* tool on a dev host or against a host that is not local; psql / pg_dump / pg_restore / pgcli / ... with host
+  pgsql-dev, or as the `dev` / `postgres` role (-U, PGUSER, a postgres://dev: URL, user=dev) on a host that is not local; psql run
+  over ssh on a dev host (api-dev-jsmon, api-org-jsmon, redis), `docker exec ... psql` there included; code with a database client
+  run there; an ssh tunnel to a Postgres port on a dev host;
+* "redis": the same for the dev Redis around redis.sh: ssh / scp to the `redis` host, redis-cli / valkey-cli / keydb-cli against a
+  host that is not local, on a dev host (over ssh, in a container there) or through a remote docker daemon, code with a Redis
+  client run on a dev host, an ssh tunnel to a Redis port on a dev host;
+* "guard": a change to deploy-scripts' own guard: Write / Edit / NotebookEdit of db.sh, redis.sh, lib/**, config/db.json or
+  config/redis.json, or a shell command that writes onto, moves, removes or chmods them (or a directory above them).
 
-Where the line is (what is NOT the dev store): a local test database. psql with a plainly local host (-h localhost / 127.0.0.1 /
-::1 / a socket directory, a localhost URL), psql as any other role, and psql or redis-cli inside a local `docker exec` /
-`docker compose exec` / `docker compose run` (no ssh, no DOCKER_HOST=ssh://, no -H ssh://) are fine. redis-cli anywhere else is not:
-the owner's rule says any host, since a local port can be a tunnel to the dev Redis.
+Where the line is (what is NOT the dev store): a local test database or Redis is never blocked (owner rule). psql / createdb /
+pg_* on this machine's socket or a plainly local host (-h localhost / 127.0.0.1 / ::1 / a socket directory, a localhost URL) with
+any role, the postgres OS user here, psql as any role other than dev / postgres anywhere, redis-cli with no host or a local one, and
+psql / redis-cli / nc inside a local `docker exec` / `docker compose exec` / `docker compose run` (no ssh, no DOCKER_HOST=ssh://,
+no -H ssh://, no remote --context) are fine. PGHOST from the bot's own environment counts for a command run on this machine.
+
+Command substitutions (`$(...)`, backticks) are commands too, and a subshell's parentheses are not part of its words; both are
+checked like the rest of the line.
 
 deploy-scripts' db.sh / redis.sh invocations themselves (absolute, ~ or relative path; by real path, so a copy elsewhere does not
 count) are allowed and their content is not read; the deletion check still judges what they are given, so
 `db.sh jsmon "delete ..."` is denied while `db.sh jsmon "select ..."` and `redis.sh redis-user lrange q 0 5` pass.
-Scripts a command runs (`bash x.sh`, `./x.sh`, `ssh host 'bash -s' < x.sh`, `cat x.sh | bash`) are read the same way, unless
-byte-identical to their repo's default branch copy; Python code is read for the commands it runs (subprocess, os.system) and the
+Scripts a command runs (`bash x.sh`, `./x.sh`, `ssh host 'bash -s' < x.sh`, `cat x.sh | bash`) are read the same way, merged or not
+(the default branch is not an approval path here); Python code is read for the commands it runs (subprocess, os.system) and the
 connections it opens (connect / create_engine with a dev role URL or user).
 
 Standard library only; every check is bounded like dataguard's (MAX_TEXT, the time budget), with a coarse keyword check past them
@@ -52,7 +58,6 @@ if __package__ in (None, ""):          # run as a file: make `friday` importable
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from friday.safety import dataguard as dg  # noqa: E402
-from friday.safety.gate import split_segments  # noqa: E402
 
 log = logging.getLogger("workbot")
 
@@ -101,13 +106,17 @@ def reason(kind: str, matched: str, deploy_dir: str | None = None) -> str:
                 f"Matched: {matched}. Use `{ds}/db.sh <db> \"SQL\"` instead (databases jsmon, jsmon_org, jsmon_admin_portal, "
                 "benchmark_db; read-only unless you pass --write; rules in deploy-scripts/README.md, \"Hard rules for data access\"). "
                 "Do not work around this guard (another ssh hop, role, tunnel, client or credential). A local test database is "
-                "fine: psql -h localhost, or psql inside the repo's own local docker compose.")
+                "fine: psql / createdb on this machine's socket or -h localhost (any role), or inside the repo's own local docker "
+                "compose.")
     if kind == REDIS:
         return ("F.R.I.D.A.Y. reaches the dev Redis only through deploy-scripts, never directly (owner rule, 2026-12-16). "
                 f"Matched: {matched}. Use `{ds}/redis.sh <target> <command>` instead (targets cache-user, redis-user, redis-org; "
-                "read commands only; rules in deploy-scripts/README.md, \"Hard rules for data access\"). Do not work around this "
-                "guard (another ssh hop, tunnel, client or container). redis-cli inside the repo's own local docker compose is fine.")
-    return ("deploy-scripts' data-access guard (db.sh, redis.sh, lib/, config/db.json) belongs to the owner: agents never change, "
+                "reads and additive writes, e.g. RPUSH a copy of a DLQ entry to retry it; never a delete, pop, expiry or rename; "
+                "rules in deploy-scripts/README.md, \"Hard rules for data access\"). Do not work around this guard (another ssh hop, "
+                "tunnel, client or container). A local test Redis is fine: redis-cli with no host or -h localhost, or inside the "
+                "repo's own local docker compose.")
+    return ("deploy-scripts' data-access guard (db.sh, redis.sh, lib/, config/db.json, config/redis.json) belongs to the owner: "
+            "agents never change, "
             f"move or remove it (owner rule, 2026-12-16). Matched: {matched}. If it is wrong or blocks real work, stop and tell "
             "the owner what you need.")
 
@@ -143,6 +152,12 @@ def _local(host: str) -> bool:
         return True
     h = _host(host)
     return h in LOCAL_HOSTS or (bool(h) and "." not in h and ":" not in h and not _named(h, DB_HOSTS | APP_HOSTS))
+
+
+def _here_local(host: str) -> bool:
+    """On this machine (not in a container): a socket directory or localhost only."""
+    host = host.strip()
+    return host.startswith("/") or _host(host) in LOCAL_HOSTS
 
 
 @dataclass(frozen=True)
@@ -187,9 +202,9 @@ def _ssh(args: list[str], lead: str) -> tuple[str, list[str], list[str], list[st
     i = 0
     while i < len(args):
         a = args[i]
-        if a == "--":
+        if a == "--":                               # ssh [options] -- host [command]
             i += 1
-            break
+            return (args[i], jumps, fwds, proxies, args[i + 1:]) if i < len(args) else ("", jumps, fwds, proxies, [])
         if a.startswith("--"):
             i += 1
             continue
@@ -290,8 +305,12 @@ _CONNINFO = re.compile(r"(\w+)\s*=\s*('(?:[^'\\]|\\.)*'|[^\s']+)")
 
 
 def _pg(lead: str, args: list[str], env: dict[str, str], where: _Where) -> str | None:
-    """psql / pg_dump / pgcli / ...: to pgsql-dev, on a dev host, or as the dev / postgres role somewhere not plainly local."""
-    hosts = [env["PGHOST"]] if env.get("PGHOST") else []
+    """psql / pg_dump / createdb / pgcli / ...: to pgsql-dev, on a dev host, or as the dev / postgres role on a host that is not
+    local (over ssh, in a remote container, or with a host / PGHOST that is not local). On this machine's socket or a plainly local
+    host any role is a local test database (owner rule: local test databases are never blocked)."""
+    here = not where.remote and not where.docker and not where.container
+    pghost = env.get("PGHOST") or (os.environ.get("PGHOST", "") if here else "")
+    hosts = [pghost] if pghost else []
     users = [env["PGUSER"]] if env.get("PGUSER") else []
     conns: list[str] = []
     i = 0
@@ -348,8 +367,10 @@ def _pg(lead: str, args: list[str], env: dict[str, str], where: _Where) -> str |
     if place := where.dev():
         return f"{lead} on {place}" + (" (docker exec over ssh)" if where.container else " (over ssh)")
     role = next((u.lower() for u in users if u.strip().lower() in DEV_ROLES), None)
-    if role and not (hosts and all(_local(h) for h in hosts)) and not (where.local_container() and not hosts):
-        return f"{lead} as the {role} role" + (f" on {where.remote}" if where.remote else "")
+    if role and (where.remote or where.docker):
+        return f"{lead} as the {role} role on {where.remote or where.docker}"
+    if role and not all(_local(h) for h in hosts):
+        return f"{lead} as the {role} role"
     return None
 
 
@@ -420,6 +441,7 @@ def _dash_c(lead: str, args: list[str]) -> str:
 
 
 _DOCKER_VALUE = frozenset({"-H", "--host", "-c", "--context", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"})
+_LOCAL_CONTEXTS = frozenset({"", "default", "desktop-linux", "docker-desktop", "colima", "orbstack", "rancher-desktop", "podman"})
 _COMPOSE_VALUE = frozenset({"-f", "--file", "-p", "--project-name", "--project-directory", "--env-file", "--profile", "--ansi",
                             "--parallel", "--progress"})
 _EXEC_VALUE = frozenset({"-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "--detach-keys", "--index"})
@@ -446,6 +468,8 @@ def _container(lead: str, args: list[str], env: dict[str, str]) -> tuple[list[st
             return args[args.index("--") + 1:], "kubernetes"
         return None
     daemon = _daemon(env.get("DOCKER_HOST") or env.get("CONTAINER_HOST") or os.environ.get("DOCKER_HOST", ""))
+    if not daemon and (cx := env.get("DOCKER_CONTEXT") or os.environ.get("DOCKER_CONTEXT", "")) not in _LOCAL_CONTEXTS:
+        daemon = cx
     compose = lead.endswith("-compose")
     i = 0
     while i < len(args) and args[i].startswith("-"):
@@ -455,20 +479,23 @@ def _container(lead: str, args: list[str], env: dict[str, str]) -> tuple[list[st
             a, val = a.split("=", 1)
         if a in ("-H", "--host") and val:
             daemon = _daemon(val) or daemon
-        elif a in ("-c", "--context") and val and val != "default":
-            daemon = f"docker context {val}"
+        elif a in ("-c", "--context") and val:
+            daemon = "" if val in _LOCAL_CONTEXTS else val      # a context named after a dev host is that host
         i += 1 if "=" in args[i] or val is None else 2
     if i < len(args) and args[i] == "compose" and not compose:
         compose = True
         i += 1
         while i < len(args) and args[i].startswith("-"):
             i += 2 if args[i] in _COMPOSE_VALUE else 1
+    if i < len(args) and args[i] == "container" and not compose:      # docker container exec | run
+        i += 1
     if i >= len(args) or args[i] not in ("exec", "run"):
         return None
     vf = _EXEC_VALUE if args[i] == "exec" else _RUN_VALUE
     i += 1
     while i < len(args) and args[i].startswith("-"):
-        i += 2 if args[i] in vf else 1
+        a = args[i]          # -itu postgres: the last letter of a group of short flags can take the value
+        i += 2 if a in vf or (not a.startswith("--") and "=" not in a and len(a) > 2 and f"-{a[-1]}" in vf) else 1
     return args[i + 1:], daemon
 
 
@@ -486,7 +513,10 @@ def _toks(toks: list[str], cwd: Path, env: dict[str, str], where: _Where, depth:
     if asg := [m.groups() for t in pre if (m := dg._ASSIGN_TOK.match(t))]:
         env = {**env, **dict(asg)}
     if _as_postgres(pre, lead, args) and _PG_WORD.search(full):
-        return DB, "sudo / su to the postgres user with a Postgres client"
+        if where.remote or where.docker:
+            return DB, f"sudo / su to the postgres user with a Postgres client on {where.remote or where.docker}"
+        if lead in PG_TOOLS or lead.startswith("pg_"):        # the postgres OS user is the postgres role: fine on this machine only
+            env = {**env, "PGUSER": env.get("PGUSER") or "postgres"}
     if any(c.isspace() for c in raw):                 # watch 'redis-cli llen q': the command is one quoted word
         return _toks(dg._words(raw) + args, cwd, env, where, depth + 1, ctx, full)
     if raw.endswith(".sh") and dg.sanctioned_script(dg._resolve(raw, cwd), ctx.dirs):
@@ -512,15 +542,20 @@ def _toks(toks: list[str], cwd: Path, env: dict[str, str], where: _Where, depth:
             if r := _cmd(sh, cwd, env, where, depth + 1, ctx):
                 return r
         return None
-    if lead in NET_LIKE:
-        return _host_hit([p for a in args if not a.startswith("-") for p in re.split(r"[:,]", a)], f"{lead} to")
+    if lead in NET_LIKE:                              # inside a local compose container, `redis` / `db` are its own services
+        return None if where.local_container() else _host_hit([p for a in args if not a.startswith("-") for p in re.split(r"[:,]", a)],
+                                                              f"{lead} to")
     if lead in PG_TOOLS or lead.startswith("pg_"):
         r = _pg(lead, args, env, where)
         return (DB, r) if r else None
-    if lead in REDIS_TOOLS:
-        if where.local_container() and all(_local(h) for h in _redis_hosts(args)):
-            return None
-        return REDIS, f"{lead} run directly" + (f" on {where.remote}" if where.remote else f" on {where.docker}" if where.docker else "")
+    if where.dev() and (dg._PY.match(lead) or lead in dg._INTERPRETERS) and (fams := dg._families(dg._inline_code(lead, args))):
+        kind = REDIS if dg.REDIS in fams else DB      # code run on a dev host that loads a database / Redis client
+        return kind, f"{lead} code with {fams.get(dg.REDIS) or next(iter(fams.values()))} on {where.dev()}"
+    if lead in REDIS_TOOLS:                           # a local test Redis is fine: this machine's, or a local container's service
+        if where.remote or where.docker:
+            return REDIS, f"{lead} run directly on {where.remote or where.docker}"
+        bad = next((h for h in _redis_hosts(args) if not (_local(h) if where.container else _here_local(h))), None)
+        return (REDIS, f"{lead} run directly against {bad}") if bad is not None else None
     if lead in CONTAINER:
         if inner := _container(lead, args, env):
             itoks, daemon = inner
@@ -571,6 +606,7 @@ def _cmd(cmd: str, cwd: Path, env: dict[str, str], where: _Where, depth: int, ct
     if len(cmd) > dg.MAX_TEXT:
         return _coarse(cmd, ctx.dirs)
     outer, docs = dg._split_heredocs(cmd)
+    outer, subs = dg._cut_subst(outer)
     for d in docs:
         for t in d.targets:
             ctx.written.setdefault(str(dg._resolve(t, cwd)), d.body)
@@ -580,14 +616,21 @@ def _cmd(cmd: str, cwd: Path, env: dict[str, str], where: _Where, depth: int, ct
     env = dict(env)
     for s in segs:
         env.update(dg._assigned(s.toks))
+    full = (lambda t: dg._restore(t, subs)) if subs else (lambda t: t)
+    deeper = depth < dg.MAX_DEPTH + 4
+    done: set[int] = set()
     for i, s in enumerate(segs):
-        if s.assigns and (h := _url_hit(s.text)):        # export DATABASE_URL=postgres://dev:...@<dev ip>/jsmon
+        # command substitutions run where they appear: OUT=$(ssh pgsql-dev ...), echo `ssh pgsql-dev psql -l`
+        for b in dg._sub_bodies(s.text, subs, done):
+            if r := (_cmd(b, s.cwd, env, where, depth + 1, ctx) if deeper else _coarse(b, ctx.dirs)):
+                return r
+        if s.assigns and (h := _url_hit(full(s.text))):  # export DATABASE_URL=postgres://dev:...@<dev ip>/jsmon
             return DB, h
         if not s.active:
             continue
         if r := _toks(s.toks, s.cwd, env, where, depth, ctx, cmd):
             return r
-        if h := _url_hit(s.text):
+        if h := _url_hit(full(s.text)):
             return DB, h
         if (w := _stdin_runs(s, env, where)) is not None:   # echo CMD | bash, cat x.sh | ssh h, ssh h 'bash -s' < x.sh
             text, files = dg._piped_text(segs, i, s.cwd, ctx) if s.op == "|" else ("", [])
@@ -602,6 +645,11 @@ def _cmd(cmd: str, cwd: Path, env: dict[str, str], where: _Where, depth: int, ct
                     return r
             if (code := dg._inline_code(lead, args)) and (r := _code(code, s.cwd, depth + 1, ctx, bool(dg._PY.match(lead)))):
                 return r
+    rest = [b for k, (b, runs) in enumerate(subs) if runs and k not in done and b.strip()]
+    rest += [b for d in docs if not d.quoted for b, runs in dg._cut_subst(d.body)[1] if runs]
+    for b in rest:
+        if r := (_cmd(b, cwd, env, where, depth + 1, ctx) if deeper else _coarse(b, ctx.dirs)):
+            return r
     for d in docs:
         hsegs = [s for s in dg._segments(d.header, cwd) if s.active]
         if not hsegs:
@@ -617,8 +665,8 @@ def _cmd(cmd: str, cwd: Path, env: dict[str, str], where: _Where, depth: int, ct
 
 def _file(f: str, kind: str, cwd: Path, where: _Where, depth: int, ctx: dg._Ctx) -> tuple[str, str] | None:
     """A script that is run: read like a command (shell) or for its commands and connections (code). deploy-scripts' db.sh /
-    redis.sh and a file byte-identical to its repo's default branch copy are not judged; in a changed code file only what it
-    adds counts."""
+    redis.sh are not judged. Every other script is, committed or not: direct access to a dev store is never the repo's own
+    reviewed business (a committed `ssh pgsql-dev psql` script is still direct access)."""
     if "$" in f or "`" in f:
         return None
     p = dg._resolve(f, cwd)
@@ -633,18 +681,10 @@ def _file(f: str, kind: str, cwd: Path, where: _Where, depth: int, ctx: dg._Ctx)
     if kind == "sql":
         return None
 
-    def judge(baseline: set[str] | None) -> tuple[str, str] | None:
-        if kind == "code":
-            return _code(content, cwd, depth + 1, ctx, py, baseline)
-        return _cmd(dg._strip_shell_comments(content), cwd, {}, where, depth + 1, ctx)
-
-    r = judge(None)
-    if r and not mine:
-        same, base = dg._default_copy(p, ctx)
-        if same:
-            return None
-        if base is not None and kind == "code":
-            r = judge({ln.strip() for ln in base.split("\n")})
+    if kind == "code":
+        r = _code(content, cwd, depth + 1, ctx, py)
+    else:
+        r = _cmd(dg._strip_shell_comments(content), cwd, {}, where, depth + 1, ctx)
     return (r[0], f"{r[1]} (in {f})") if r else None
 
 
@@ -709,7 +749,7 @@ def _py(src: str, cwd: Path, depth: int, ctx: dg._Ctx, baseline: set[str] | None
 
 # ───────────── the guard's own files ─────────────
 
-_PROTECTED_FILES = ("db.sh", "redis.sh", os.path.join("config", "db.json"))
+_PROTECTED_FILES = ("db.sh", "redis.sh", os.path.join("config", "db.json"), os.path.join("config", "redis.json"))
 _REDIR_TOK = re.compile(r"^(?:\d*>>?|&>>?|>\||\d*<>)(.*)$", re.S)
 _REDIR_GLUED = re.compile(r"[^\s<>&\d](?:\d?>>?|>\|)([^\s<>&|;]+)$")
 _RM_LIKE = frozenset("rm unlink shred rmdir srm trash truncate chmod chown chgrp chattr chflags xattr setfacl".split())
@@ -719,7 +759,7 @@ _CP_VALUE = frozenset("""-S --suffix -m --mode -o --owner -g --group -e --rsh --
     --copy-dest --log-file --password-file --port -B --block-size --timeout --bwlimit --max-size --min-size --max-delete --out-format
     --info --debug --iconv -M --remote-option""".split())
 _CODE_WRITE = re.compile(r"""open\s*\([^)]{0,300}?['"][rbt]*[wax+][rwabt+]*['"]|write_text|write_bytes|writeFile|appendFile|"""
-                         r"""createWriteStream|\bunlink|rmtree|\bremove\s*\(|\brename|\.replace\s*\(|\bchmod|\bchown|shutil\.\w+|"""
+                         r"""createWriteStream|\bunlink|rmtree|\bremove\s*\(|\brename|(?<!read\(\))(?<!read_text\(\))(?<!['"])\.replace\s*\(|\bchmod|\bchown|shutil\.\w+|"""
                          r"""copyfile|\btruncate|\bFile\.(?:write|delete|open)|\bIO\.write|\brmSync|\brm\s*\(|\bfs\.cp""")
 
 
@@ -780,7 +820,54 @@ def _redirects(toks: list[str]) -> list[str]:
     return out
 
 
-def _write_targets(lead: str, args: list[str], cwd: Path) -> list[tuple[str, str]]:
+_DIFF_PATH = re.compile(r"^(?:\+\+\+|---)[ \t]+([^\t\n]+)", re.M)
+
+
+def _patch_files(args: list[str], cwd: Path, ctx: dg._Ctx | None) -> list[str] | None:
+    """The files a `patch` with no file operand writes: the paths in its diff (-i F, < F), with -pN and -d DIR applied; None when
+    the diff cannot be read."""
+    if ctx is None:
+        return None
+    src = d = None
+    strip: int | None = None
+    for k, a in enumerate(args):
+        nxt = args[k + 1] if k + 1 < len(args) else ""
+        if a in ("-i", "--input", "<"):
+            src = nxt
+        elif a.startswith("--input="):
+            src = a.split("=", 1)[1]
+        elif a.startswith("<") and len(a) > 1 and not a.startswith("<<"):
+            src = a[1:]
+        elif a in ("-d", "--directory"):
+            d = nxt
+        elif a.startswith("--directory="):
+            d = a.split("=", 1)[1]
+        elif re.fullmatch(r"-p\d+|--strip=\d+", a):
+            strip = int(re.sub(r"\D", "", a))
+        elif a in ("-p", "--strip") and nxt.isdigit():
+            strip = int(nxt)
+    if not src or "$" in src:
+        return None                                   # read from a pipe: it may touch anything
+    sp = dg._resolve(src, cwd)
+    if src not in ctx.written and str(sp) not in ctx.written and not sp.exists():
+        return []                                     # no such diff: patch writes nothing
+    if (text := dg._read(sp, ctx, src)) is None:
+        return None
+    base = dg._resolve(d, cwd) if d else cwd
+    out: list[str] = []
+    for path in dict.fromkeys(m.group(1).strip() for m in _DIFF_PATH.finditer(text[:dg.MAX_FILE])):
+        if path == "/dev/null":
+            continue
+        parts = path.split("/")
+        for cand in ([parts[-1], path] if strip is None else ["/".join(parts[strip:])]):
+            if cand:
+                out.append(os.path.join(str(base), cand))
+        if len(out) > 400:
+            break
+    return out
+
+
+def _write_targets(lead: str, args: list[str], cwd: Path, ctx: dg._Ctx | None = None) -> list[tuple[str, str]]:
     """(path, mode) this simple command writes onto ("write"), copies into ("into") or moves, removes or chmods ("remove")."""
     out = [(t, "write") for t in _redirects(args)]
     if lead == "tee":
@@ -795,7 +882,12 @@ def _write_targets(lead: str, args: list[str], cwd: Path) -> list[tuple[str, str
         out += [(a[3:], "write") for a in args if a.startswith("of=")]
     elif lead == "patch":
         pos = _positional(args, frozenset({"-p", "-i", "--input", "-o", "--output", "-d", "--directory", "-B", "-z", "-r"}))
-        out += [(pos[0], "write")] if pos else [(".", "into")]
+        if pos:
+            out.append((pos[0], "write"))
+        elif (files := _patch_files(args, cwd, ctx)) is not None:
+            out += [(f, "write") for f in files]
+        else:
+            out.append((".", "into"))                 # a diff that cannot be read: it may touch anything below here
     elif lead == "find" and any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for a in args):
         k = next((j for j, a in enumerate(args) if a.startswith("-") or a in ("(", "!")), len(args))
         out += [(a, "remove") for a in args[:k]]
@@ -828,9 +920,9 @@ def _markers(dirs: tuple[str, ...], cwd: Path) -> list[str]:
     out: list[str] = []
     for d in dirs:
         b = os.path.basename(d)
-        out += [d, f"{b}/db.sh", f"{b}/redis.sh", f"{b}/lib", f"{b}/config/db.json"]
+        out += [d, f"{b}/db.sh", f"{b}/redis.sh", f"{b}/lib", f"{b}/config/db.json", f"{b}/config/redis.json"]
         if str(cwd) == d or str(cwd).startswith(d + os.sep):
-            out += ["db.sh", "redis.sh", "lib/", "guard.py", "db.json"]
+            out += ["db.sh", "redis.sh", "lib/", "guard.py", "db.json", "redis.json"]
     return out
 
 
@@ -849,22 +941,33 @@ def _guard(cmd: str, cwd: Path, depth: int, ctx: dg._Ctx) -> tuple[str, str] | N
     if len(cmd) > dg.MAX_TEXT:
         return _coarse(cmd, ctx.dirs)
     outer, docs = dg._split_heredocs(cmd)
+    outer, subs = dg._cut_subst(outer)
     outer, _used = dg._expand(outer)
-    cur = cwd
-    for seg in split_segments(outer):
+    track = dg.CwdTrack(cwd)
+    done: set[int] = set()
+    for p in dg._split(outer):
+        track.enter(p.enter)
+        cur = track.path
+        seg = p.text
+        for b in dg._sub_bodies(seg, subs, done):          # echo $(sed -i ... db.sh): the substitution runs too
+            if r := _guard(b, cur, depth + 1, ctx):
+                return r
         toks = dg._words(seg)
         lead, args, _raw = dg._unwrap(toks)
-        if lead == "cd" and len(args) == 1 and "$" not in args[0]:
-            cur = dg._resolve(args[0], cur)
-            continue
-        targets = [(t, "write") for t in _redirects(toks)]
-        for lead2, args2, _r2 in dg._simple_commands(toks):
-            targets += _write_targets(lead2, args2, cur)
-            if (code := dg._inline_code(lead2, args2)) and (r := _guard_code(code, cur, ctx.dirs)):
-                return GUARD, r
-        for t, mode in list(dict.fromkeys(targets))[:400]:
-            if hit := _protected(t, cur, ctx.dirs, mode):
-                return GUARD, f"{lead or 'a redirection'} {'onto' if mode == 'write' else 'on'} {hit}"
+        if not track.cd(lead, args):
+            targets = [(t, "write") for t in _redirects(toks)]
+            for lead2, args2, _r2 in dg._simple_commands(toks):
+                targets += _write_targets(lead2, args2, cur, ctx)
+                if (code := dg._inline_code(lead2, args2)) and (r := _guard_code(code, cur, ctx.dirs)):
+                    return GUARD, r
+            for t, mode in list(dict.fromkeys(targets))[:400]:
+                if hit := _protected(t, cur, ctx.dirs, mode):
+                    return GUARD, f"{lead or 'a redirection'} {'onto' if mode == 'write' else 'on'} {hit}"
+        track.leave(p.leave)
+    for b in [b for k, (b, runs) in enumerate(subs) if runs and k not in done] + [
+            b for d in docs if not d.quoted for b, runs in dg._cut_subst(d.body)[1] if runs]:
+        if r := _guard(b, cwd, depth + 1, ctx):
+            return r
     for d in docs:
         hsegs = [s for s in dg._segments(d.header, cwd) if s.active]
         if not hsegs:
@@ -882,6 +985,8 @@ def _guard(cmd: str, cwd: Path, depth: int, ctx: dg._Ctx) -> tuple[str, str] | N
 
 _COARSE_SSH = re.compile(r"\b(?:ssh|scp|rsync|sftp|autossh|mosh)\b[^\n;|&]{0,300}?(?<![\w.-])(?:[\w.-]+@)?(pgsql-dev|redis)(?![\w-])")
 _COARSE_REDIS_CLI = re.compile(r"(?:^|[;&|(`'\"]\s*|\b(?:sudo|exec|ssh\s+\S+)\s+)(?:redis|valkey|keydb)-cli(?![\w.-])", re.M)
+_COARSE_REMOTE = re.compile(r"\bssh\b|(?<![\w-])-h\s*+(?!localhost\b|127\.0\.0\.1\b|/)\S|\bhost=(?!localhost\b|127\.0\.0\.1\b)\w|"
+                            r"@(?!localhost\b|127\.0\.0\.1\b)[\w-]|\bPGHOST=")
 _COARSE_ROLE = re.compile(r"(?:-U\s*|--username[=\s]\s*|PGUSER=['\"]?|\buser=)(?:dev|postgres)\b|"
                           r"postgres(?:ql)?://(?:dev|postgres)[:@]", re.I)
 _COARSE_LOCAL_CONTAINER = re.compile(r"\b(?:docker|podman)(?:-compose|\s+compose)?\s+(?:exec|run)\b")
@@ -891,9 +996,10 @@ _COARSE_WRITE = re.compile(r">|\btee\b|\bsed\s+-i|\b(?:cp|mv|rm|ln|install|rsync
 def _coarse(text: str, dirs: tuple[str, ...]) -> tuple[str, str] | None:
     if m := _COARSE_SSH.search(text):
         return (DB if m.group(1) == "pgsql-dev" else REDIS), f"ssh to {m.group(1)} (coarse check)"
-    if _COARSE_REDIS_CLI.search(text) and not (_COARSE_LOCAL_CONTAINER.search(text) and "ssh" not in text):
+    remote = _COARSE_REMOTE.search(text)
+    if _COARSE_REDIS_CLI.search(text) and remote and not (_COARSE_LOCAL_CONTAINER.search(text) and "ssh" not in text):
         return REDIS, "redis-cli (coarse check)"
-    if _PG_WORD.search(text) and (m := _COARSE_ROLE.search(text)) and not re.search(r"localhost|127\.0\.0\.1", text):
+    if _PG_WORD.search(text) and (m := _COARSE_ROLE.search(text)) and remote and not re.search(r"localhost|127\.0\.0\.1", text):
         return DB, f"{m.group(0)} (coarse check)"
     if dirs and any(m in text for m in _markers(dirs, Path("/"))) and _COARSE_WRITE.search(text):
         return GUARD, "a write beside a guard path (coarse check)"
