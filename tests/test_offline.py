@@ -838,7 +838,7 @@ def test_dataguard_blocks_data_deletion_and_lets_reads_through():
             "dropdb jsmon_test": "dropdb",
             "N=$(psql -tAc \"DELETE FROM jsmonitor WHERE id = 1 RETURNING 1\") && echo $N": "DELETE FROM jsmonitor via psql",
             # (b) files a command runs or feeds to a client
-            "python3 /tmp/x/cleanup.py".replace("/tmp/x", str(x)): "DELETE FROM jsmonitor via psycopg2 (in ",
+            "python3 /tmp/x/cleanup.py".replace("/tmp/x", str(x)): "DELETE FROM jsmonitor sent by execute() (in ",
             "uv run python cleanup.py": "cleanup.py, run with python",
             f"psql -f {x}/clean.sql": "DELETE FROM jsmonitor in ",
             "psql jsmon < clean.sql": "clean.sql (fed to psql)",
@@ -907,24 +907,176 @@ def test_dataguard_blocks_data_deletion_and_lets_reads_through():
         assert dataguard.deletes_data("Bash", {"command": None}) is None and dataguard.deletes_data("Bash", "x") is None  # type: ignore[arg-type]
 
 
-@test
-def test_dataguard_committed_scripts_are_not_read_but_new_ones_are():
-    """A script committed in its repo is the repo's own code (its test suite may well contain DELETE): not read. A new file is."""
+def _git_repo_with_origin(root: Path) -> tuple[Path, "Callable[..., Any]"]:
+    """A repo at root/repo whose origin (a bare repo) has a main branch: (repo, git runner)."""
     import subprocess
+    origin, repo = root / "origin.git", root / "repo"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True, capture_output=True)
+    repo.mkdir()
+    g = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=t", *a],  # noqa: E731
+                                  check=True, capture_output=True)
+    g("init", "-q", "-b", "main")
+    g("remote", "add", "origin", str(origin))
+    return repo, g
+
+
+@test
+def test_dataguard_judges_scripts_against_the_default_branch():
+    """A script byte-identical to the default branch's copy (origin/HEAD, else origin/main / origin/master) is the repo's own
+    reviewed code and is not judged; a new, modified or branch-only one is, and in a modified code file only the added lines count.
+    With no default branch to compare with, everything is judged."""
     from friday.safety import dataguard
     with tempfile.TemporaryDirectory() as d:
-        repo = Path(d)
-        g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)  # noqa: E731
-        g("init", "-q")
+        repo, g = _git_repo_with_origin(Path(d))
         (repo / "test_db.py").write_text("import sqlite3\nsqlite3.connect(':memory:').execute('DELETE FROM t')\n")
-        g("add", "test_db.py")
-        g("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "tests")
-        (repo / "scratch.py").write_text("import sqlite3\nsqlite3.connect('x.db').execute('DELETE FROM t')\n")
+        (repo / "smoke.sh").write_text("#!/bin/bash\npsql -c 'DELETE FROM jsmonitor WHERE id = 1'\n")
+        g("add", "test_db.py", "smoke.sh")
+        g("commit", "-qm", "tests")
+        g("push", "-q", "origin", "HEAD:main")
+        g("fetch", "-q", "origin")
         B = lambda c: dataguard.deletes_data("Bash", {"command": c}, str(repo))  # noqa: E731
+        assert B("python3 test_db.py") is None and B("bash smoke.sh") is None and B("./smoke.sh") is None
+        with open(repo / "test_db.py", "a") as f:                  # changed, but the DELETE line is the default branch's own
+            f.write("print('ok')\n")
         assert B("python3 test_db.py") is None
+        with open(repo / "test_db.py", "a") as f:                  # a DELETE the branch adds counts
+            f.write("sqlite3.connect('x.db').execute('DELETE FROM users')\n")
+        assert "DELETE FROM users" in (B("python3 test_db.py") or "")
+        with open(repo / "smoke.sh", "a") as f:                    # a changed shell script is judged whole
+            f.write("echo done\n")
+        assert "DELETE FROM jsmonitor" in (B("bash smoke.sh") or "")
+        (repo / "scratch.py").write_text("import sqlite3\nsqlite3.connect('x.db').execute('DELETE FROM t')\n")
         assert "DELETE FROM t" in (B("python3 scratch.py") or "")
-        g("add", "scratch.py")                    # staged but not committed: still a new file
+        g("add", "scratch.py")                                      # staged, then committed on a task branch: still not reviewed
         assert B("python3 scratch.py")
+        g("checkout", "-q", "-b", "task/x")
+        g("commit", "-qm", "scratch")
+        assert B("python3 scratch.py")
+        # no remote: nothing to compare with, so a committed script is judged
+        bare = Path(d) / "bare"
+        bare.mkdir()
+        (bare / "test_db.py").write_text("import sqlite3\nsqlite3.connect(':memory:').execute('DELETE FROM t')\n")
+        import subprocess
+        subprocess.run(["git", "-C", str(bare), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(bare), "add", "test_db.py"], check=True)
+        subprocess.run(["git", "-C", str(bare), "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "x"], check=True)
+        assert dataguard.deletes_data("Bash", {"command": "python3 test_db.py"}, str(bare))
+    # friday's own test suite and bot run as they are (their DELETEs on temp SQLite are the default branch's own)
+    root = Path(__file__).resolve().parent.parent
+    assert dataguard.deletes_data("Bash", {"command": "uv run --frozen python tests/test_offline.py"}, str(root)) is None
+
+
+@test
+def test_dataguard_reads_the_code_and_scripts_a_command_runs():
+    """Review round two: inline code, heredocs, scratch scripts, scripts piped into a shell or copied to a host, variables,
+    Redis pops and HTTP deletes from code, Monitor, and the false positives that must stay allowed."""
+    from friday.safety import dataguard
+    with tempfile.TemporaryDirectory() as d:
+        x = Path(d)
+        (x / "remote.sh").write_text("#!/bin/bash\npsql jsmon -c 'DELETE FROM jsmonitor WHERE id = 1'\n")
+        (x / "ok.sh").write_text("#!/bin/bash\npsql jsmon -c 'SELECT 1'\n")
+        (x / "lib").mkdir()
+        (x / "lib" / "db.py").write_text("def session(): ...\n")
+        B = lambda c: dataguard.deletes_data("Bash", {"command": c}, str(x))  # noqa: E731
+        blocked = {
+            # 1. code that is run: a destructive statement alone is enough; ORM deletes with a local data module
+            "python3 -c \"from lib.db import session; session().execute('DELETE FROM t')\"": "DELETE FROM t",
+            "node -e \"const db = require('./models'); db.User.destroy({where: {}})\"": ".destroy() with ./models",
+            "python3 - <<'PY'\nfrom app import db\ndb.session.query(User).delete()\nPY": "delete",
+            f"cat > {x}/c.js <<'EOF'\nconst {{ pool }} = require('./db');\npool.query('TRUNCATE scans');\nEOF\nnode {x}/c.js": "TRUNCATE",
+            # 3. scripts piped into a shell / ssh / docker exec, and files copied to a host or a container
+            "ssh dev1-host 'bash -s' < remote.sh": "remote.sh",
+            "ssh dev1-host < remote.sh": "remote.sh",
+            "cat remote.sh | bash": "remote.sh",
+            "cat remote.sh | ssh dev1-host": "remote.sh",
+            "docker exec -i pg sh < remote.sh": "remote.sh",
+            "scp remote.sh dev1-host:/tmp/ && ssh dev1-host bash /tmp/remote.sh": "copied with scp",
+            "docker cp remote.sh pg:/tmp/r.sh": "copied with docker",
+            "kubectl cp remote.sh pod-0:/tmp/r.sh": "copied with kubectl",
+            # 4. client commands and SQL held in variables
+            "PSQL=\"psql jsmon\"; $PSQL -c 'DELETE FROM t'": "DELETE FROM t via psql",
+            "export Q='DELETE FROM t'; psql -c \"$Q\"": "DELETE FROM t via psql",
+            "declare -r Q='TRUNCATE t'; psql -c \"$Q\"": "TRUNCATE t",
+            "f() { local Q='DROP TABLE t'; psql -c \"$Q\"; }; f": "DROP TABLE t",
+            # 5. Redis pops and HTTP deletes from code; expiries and renames remove a key too
+            "python3 -c \"import redis; redis.Redis().lpop('q')\"": ".lpop() with redis",
+            "python3 -c \"import requests; requests.Session().delete('http://x/y')\"": "HTTP DELETE in code",
+            "node -e \"const axios = require('axios'); axios.delete('http://x/y')\"": "HTTP DELETE in code",
+            "redis-cli -n 2 EXPIRE k 10": "Redis EXPIRE", "redis-cli RENAME a b": "Redis RENAME",
+            # 13. the reason names the table without quotes
+            "psql -c 'DELETE FROM \"public\".\"jsmonitor\" WHERE id = 1'": "DELETE FROM public.jsmonitor via psql",
+        }
+        for cmd, want in blocked.items():
+            got = B(cmd)
+            assert got and want in got, (cmd, got)
+        # 9. any tool with a string command is read like Bash
+        assert "Redis DEL" in (dataguard.deletes_data("Monitor", {"command": "redis-cli DEL k", "description": "x"}, str(x)) or "")
+        allowed = [
+            # 10. SQL in the literals of a SELECT, Redis verbs outside command position, DROP INDEX
+            "psql -c \"SELECT * FROM audit WHERE note = 'DELETE FROM jsmonitor'\"",
+            "psql -c \"SELECT count(*) FROM log WHERE line LIKE '%TRUNCATE%'\"",
+            "redis-cli GET del", "redis-cli SET k lpop", "redis-cli HGET h flushall", "redis-cli TTL k",
+            "psql -c 'DROP INDEX idx_scans_created'", "psql -c 'DROP INDEX CONCURRENTLY IF EXISTS idx_x'",
+            "ssh dev1-host 'bash -s' < ok.sh", "cat ok.sh | bash", "scp ok.sh dev1-host:/tmp/",
+            "python3 -c \"import requests; print(requests.get('http://x').json())\"",
+        ]
+        wrongly = {c: B(c) for c in allowed if B(c)}
+        assert not wrongly, wrongly
+
+
+@test
+def test_dataguard_internal_error_falls_back_to_the_coarse_check():
+    """A bug in the full check never fails open blindly: the coarse keyword check decides, and the error is logged."""
+    import logging
+    from friday.safety import dataaccess, dataguard
+    logs: list[str] = []
+    h = logging.Handler()
+    h.emit = lambda r: logs.append(r.getMessage())  # type: ignore[method-assign]
+    logging.getLogger("workbot").addHandler(h)
+    real_cmd, real_acc = dataguard._command, dataaccess._cmd
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+    dataguard._command = boom  # type: ignore[assignment]
+    dataaccess._cmd = boom  # type: ignore[assignment]
+    try:
+        assert "(coarse check)" in (dataguard.deletes_data("Bash", {"command": "psql -c 'DELETE FROM t'"}) or "")
+        assert dataguard.deletes_data("Bash", {"command": "psql -c 'SELECT 1'"}) is None
+        assert any("dataguard: check of Bash failed" in m for m in logs)
+        assert dataaccess.direct_access("Bash", {"command": "ssh pgsql-dev"}) == ("db", "ssh to pgsql-dev (coarse check)")
+        assert dataaccess.direct_access("Bash", {"command": "ls"}) is None
+        assert any("dataaccess: check of Bash failed" in m for m in logs)
+    finally:
+        dataguard._command, dataaccess._cmd = real_cmd, real_acc
+        logging.getLogger("workbot").removeHandler(h)
+
+
+@test
+def test_dataguard_pathological_inputs_stay_fast():
+    """Every check is linear and bounded: hostile shapes finish well inside the 0.5 s a tool call may spend here."""
+    import time as _t
+    from friday.safety import dataaccess, gate
+    cases = [
+        "http " + " ".join(["--verbose-output-flag"] * 24) + " POST https://x/y",
+        ("http " + " ".join(["--verbose-output-flag"] * 24) + " x ") * 1000, "aws " * 15000, "x << y " * 30000,
+        "cat <<EOF\n" * 20000, "cat <<EOF\n" * 10000 + "EOF\n", "gh pr create --body \"$(cat <<'EOF'\n" * 10000, ";" * 200000,
+        "echo x | " * 20000 + "psql", "a" * 200000, "'\"" * 100000, "\\" * 200000, "psql " * 20000 + "-c 'select 1'",
+        "redis-cli " * 20000, "curl " + "-X " * 30000, "psql -c \"" + "SELECT 'a' " * 20000 + "\"",
+        "psql -c \"SELECT " + "'" * 100000 + "\"", "psql -c 'DELETE " + "/* x */ " * 20000 + "'",
+        "psql <<'S'\nDELETE " + "-- x\n" * 30000 + "S\n", "mongosh --eval '" + "findAndModify(" * 20000 + "'",
+        "A=1 " * 30000 + "; $A", "A='" + "x" * 5000 + "'; " + "$A " * 3000, "bash -c \"" + "bash -c 'x' " * 5000 + "\"",
+        "ssh h " + "\"bash -c " * 50 + "psql" + "\"" * 50, " ; ".join(f"python3 /tmp/nonexistent{i}.py" for i in range(5000)),
+        "python3 -c \"import " + "a, " * 30000 + "\"", "ssh " * 20000 + "pgsql-dev", "ssh " + "-o x=y " * 10000 + "h",
+        "sudo " + "-u x " * 10000 + "psql", "docker exec " + "-e A=1 " * 10000 + "c psql", "echo " + "> /tmp/x " * 20000,
+        "cp " + "a " * 30000 + "/tmp/", "psql " + "postgres://u@h/d " * 5000, "echo " + "x" * 1_000_000,
+    ]
+    worst = 0.0
+    for cmd in cases:
+        t0 = _t.perf_counter()
+        dataaccess.check("Bash", {"command": cmd}, "/tmp")
+        gate.needs_gate("Bash", {"command": cmd})
+        worst = max(worst, _t.perf_counter() - t0)
+    assert worst < 0.5, worst
 
 
 @test
@@ -940,7 +1092,14 @@ def test_dataguard_mcp_tools():
             ("mcp__redis__run", {"command": "DEL jsmon:test"}, "Redis DEL"),
             ("mcp__mongodb__aggregate", {"pipeline": "db.scans.deleteMany({})"}, "Mongo deleteMany"),
             ("mcp__claude_ai_jsmon_MCP_Server__remove_monitor", {"id": 3}, "remove on a data store"),
-            ("mcp__neon__run_sql", {"params": {"sql": ["SELECT 1", "DROP DATABASE jsmon"]}}, "DROP DATABASE jsmon")):
+            ("mcp__neon__run_sql", {"params": {"sql": ["SELECT 1", "DROP DATABASE jsmon"]}}, "DROP DATABASE jsmon"),
+            # a Redis command as the tool name; an HTTP DELETE through any tool
+            ("mcp__redis__lpop", {"key": "jsmon:queue"}, "Redis LPOP"), ("mcp__redis__hdel", {"key": "h", "field": "f"}, "Redis HDEL"),
+            ("mcp__upstash__json_del", {"key": "k"}, "on a data store"), ("mcp__redis__expire", {"key": "k", "seconds": 1}, "EXPIRE"),
+            ("redis.rpop", {"key": "q"}, "Redis RPOP"),
+            ("mcp__fetch__request", {"url": "https://api-dev.example/v1/x", "method": "DELETE"}, "HTTP DELETE request"),
+            ("mcp__http__call", {"request": {"http_method": "delete", "url": "u"}}, "HTTP DELETE request"),
+            ("mcp__postgres__query", {"sql": "SELECT 1; DELETE FROM jsmonitor"}, "DELETE FROM jsmonitor")):
         got = M(name, tin)
         assert got and want in got, (name, got)
     for name, tin in (("mcp__postgres__query", {"sql": "SELECT count(*) FROM jsmonitor"}),
@@ -948,7 +1107,9 @@ def test_dataguard_mcp_tools():
                       ("mcp__workbot__report_progress", {"text": "next: DROP TABLE x? no, never"}),
                       ("mcp__claude-artifacts__delete_artifact", {"slug": "x"}),
                       ("mcp__claude_ai_Google_Calendar__delete_event", {"id": "e"}),
-                      ("mcp__redis__get", {"key": "jsmon:queue:deleted"}),
+                      ("mcp__redis__get", {"key": "jsmon:queue:deleted"}), ("mcp__redis__get", {"key": "del"}),
+                      ("mcp__redis__set", {"key": "k", "value": "lpop"}), ("mcp__fetch__request", {"url": "u", "method": "GET"}),
+                      ("mcp__postgres__query", {"sql": "SELECT * FROM audit WHERE note = 'DELETE FROM jsmonitor'"}),
                       ("mcp__slack__post_message", {"text": "DELETE FROM x"})):
         assert M(name, tin) is None, name
 
@@ -979,7 +1140,9 @@ async def test_gate_hook_denies_data_deletion_before_anything_can_allow_it():
                 hso = r["hookSpecificOutput"]
                 assert hso["permissionDecision"] == "deny", (kind, cmd, r)
                 assert hso["permissionDecisionReason"].startswith("F.R.I.D.A.Y. never deletes data (owner rule, 2026-12-16)")
-                assert "Do not retry this another way." in hso["permissionDecisionReason"]
+                assert "Do not work around this guard. If this was a false match on a read-only command, rewrite it so it plainly " \
+                       "doesn't delete anything (e.g. without the delete keyword in the command); otherwise leave the data and report it." \
+                       in hso["permissionDecisionReason"]
         assert asked == []                        # no card was ever raised for them
         sess.kind = "ship"                        # the same push/PR without the delete is still pre-approved in a Ship turn
         assert (await hook("gh pr create --title x"))["hookSpecificOutput"]["permissionDecision"] == "allow"
@@ -1005,6 +1168,230 @@ async def test_gate_hook_denies_data_deletion_before_anything_can_allow_it():
         assert "handed to Orchid" in r["hookSpecificOutput"]["permissionDecisionReason"]
 
 
+# ───────────────────────── dev data stores only through deploy-scripts (owner rule 2026-12-16) ─────────────────────────
+
+def _deploy_fixture(root: Path) -> Path:
+    """A deploy-scripts checkout: db.sh / redis.sh (which ssh to the dev hosts by design), its guard, a plain deploy.sh."""
+    ds = root / "code" / "deploy-scripts"
+    (ds / "lib").mkdir(parents=True)
+    (ds / "config").mkdir()
+    for f in ("db.sh", "redis.sh", "mydb.sh"):
+        (ds / f).write_text("#!/bin/bash\nssh pgsql-dev \"psql -U dev -c '$2'\"\nssh redis redis-cli -n 0 \"$@\"\n")
+    (ds / "deploy.sh").write_text("#!/bin/bash\nssh \"$SSH_ALIAS\" \"$DOCKER_CMD\"\n")
+    (ds / "lib" / "guard.py").write_text("RULES = []\n")
+    (ds / "config" / "db.json").write_text("{}")
+    (ds / "config" / "components.json").write_text("{}")
+    return ds
+
+
+@test
+def test_dataaccess_dev_postgres_only_through_db_sh():
+    from friday.safety import dataaccess
+    with tempfile.TemporaryDirectory() as d:
+        ds = _deploy_fixture(Path(d).resolve())
+        D = str(ds)
+        A = lambda c: dataaccess.check("Bash", {"command": c}, d, D)  # noqa: E731
+        denied = {
+            # (a) ssh / scp / rsync / sftp to pgsql-dev, also as a jump host, a ProxyCommand or a tunnel
+            "ssh pgsql-dev": "ssh to pgsql-dev", "ssh support@pgsql-dev psql -c 'select 1'": "ssh to pgsql-dev",
+            "ssh -J pgsql-dev other": "ssh to pgsql-dev", "ssh -o ProxyJump=pgsql-dev other ls": "ssh to pgsql-dev",
+            "ssh -o 'ProxyCommand=ssh -W %h:%p pgsql-dev' other ls": "pgsql-dev",
+            "ssh -fNL 5433:localhost:5432 api-dev-jsmon": "ssh tunnel", "ssh -L 15432:pgsql-dev:5432 api-dev-jsmon -N": "ssh tunnel",
+            "scp dump.sql pgsql-dev:/tmp/": "scp to pgsql-dev", "rsync -av x/ me@pgsql-dev:/tmp/x": "rsync to pgsql-dev",
+            "rsync -e 'ssh -J pgsql-dev' -av x/ other:/tmp/x": "pgsql-dev", "sftp pgsql-dev": "sftp to pgsql-dev",
+            "timeout 10 ssh pgsql-dev": "ssh to pgsql-dev", "bash -c 'ssh pgsql-dev psql'": "ssh to pgsql-dev",
+            "P='ssh pgsql-dev'; $P psql": "ssh to pgsql-dev", "nc -z pgsql-dev 5432": "nc to pgsql-dev",
+            # the postgres OS user with a Postgres client
+            "sudo -u postgres psql -c 'select 1'": "postgres user", "sudo -iu postgres psql": "postgres user",
+            "echo 'select 1' | sudo -iu postgres psql": "postgres user", "sudo su - postgres -c 'psql -l'": "postgres user",
+            "su postgres -c psql": "postgres user", "runuser -u postgres -- psql": "postgres user",
+            # the dev / postgres role (-U, PGUSER, a URL, user=) on a host that is not plainly local
+            "psql -U dev -c 'select 1'": "psql as the dev role", "psql -U postgres jsmon": "psql as the postgres role",
+            "psql --username=dev jsmon": "as the dev role", "PGUSER=dev psql jsmon": "as the dev role",
+            "export PGUSER=postgres; psql -h 10.0.0.5 jsmon": "as the postgres role",
+            "psql postgresql://dev:pw@10.0.0.5:5432/jsmon": "as the dev role", "psql 'host=10.0.0.5 user=dev dbname=jsmon'": "dev role",
+            "pg_dump -U dev -h 10.1.1.1 jsmon > x.sql": "pg_dump as the dev role", "pgcli postgres://dev:x@1.2.3.4/jsmon": "dev role",
+            "psql -h pgsql-dev -U friday_agent jsmon": "psql to pgsql-dev", "kubectl exec pg -- psql -U postgres": "postgres role",
+            "export DATABASE_URL=postgresql://dev:pw@10.0.0.5/jsmon": "a Postgres URL as the dev role",
+            "DATABASE_URL=postgresql://dev:pw@10.0.0.5/jsmon npm test": "a Postgres URL as the dev role",
+            # psql on a dev host: over ssh, in a container there, through a remote docker daemon
+            "ssh api-dev-jsmon docker exec jsmon-postgres psql -U dev -c 'select 1'": "psql on api-dev-jsmon (docker exec over ssh)",
+            "ssh api-dev-jsmon 'cd ~/jsmon-backend && docker compose exec -T db psql jsmon'": "psql on api-dev-jsmon",
+            "ssh api-org-jsmon psql jsmon": "psql on api-org-jsmon (over ssh)",
+            "DOCKER_HOST=ssh://u@api-dev-jsmon docker exec pg psql jsmon": "psql on api-dev-jsmon",
+            "docker -H ssh://api-dev-jsmon exec pg psql": "psql on api-dev-jsmon",
+            "ssh api-dev-jsmon bash -s <<'EOF'\ndocker exec pg psql -U dev\nEOF": "psql on api-dev-jsmon",
+            # code that is run
+            "python3 -c \"import subprocess; subprocess.run(['ssh','pgsql-dev','psql'])\"": "ssh to pgsql-dev (run from Python)",
+            "python3 -c \"import psycopg2; psycopg2.connect(host='10.0.0.5', user='dev')\"": "connect(user='dev') on 10.0.0.5",
+            "python3 -c \"import sqlalchemy; sqlalchemy.create_engine('postgresql://dev:x@10.0.0.5/jsmon')\"": "URL as the dev role",
+            "python3 -c \"import psycopg2; psycopg2.connect(host='pgsql-dev')\"": "connect(host='pgsql-dev') (from Python)",
+            "node -e \"require('child_process').execSync('ssh pgsql-dev psql')\"": "ssh to pgsql-dev (run from code)",
+            # a script beside db.sh is just a script: only db.sh and redis.sh themselves are the way in
+            f"{D}/mydb.sh jsmon 'select 1'": "ssh to pgsql-dev (in ",
+        }
+        for cmd, want in denied.items():
+            got = A(cmd)
+            assert got and got[0] == "db" and want in got[1], (cmd, got)
+        allowed = [
+            # (c) the way in: db.sh, by absolute, ~-relative or relative path, alone or fed on stdin
+            f"{D}/db.sh jsmon \"select count(*) from jsmonitor\"", f"cd {D} && ./db.sh jsmon 'select 1'",
+            f"cd {ds.parent} && deploy-scripts/db.sh jsmon 'select 1'", f"bash {D}/db.sh jsmon 'select 1'",
+            f"echo 'select 1' | {D}/db.sh jsmon", f"{D}/db.sh jsmon --write --dry-run \"update t set x = 1 where id = 2\"",
+            f"{D}/deploy.sh api-dev api",
+            # (e) local test databases: a plainly local host, a local container, another role
+            "psql -h localhost -U postgres -c 'select 1'", "psql -h 127.0.0.1 -U dev test", "psql -h /tmp -U postgres test",
+            "psql postgresql://postgres:pw@localhost:5432/test", "psql -U app_user -h 10.0.0.5 jsmon", "psql", "psql --version",
+            "docker compose exec db psql -U postgres -c 'select 1'", "docker exec pg psql -U dev",
+            "docker compose exec -T db psql postgresql://postgres:pw@db:5432/test", "docker-compose -f x.yml exec db sh -c 'psql -U postgres'",
+            "DATABASE_URL=postgresql://postgres:pw@localhost/test pytest", "pg_config --version",
+            # ordinary dev-host work and text that only mentions these things
+            "ssh api-dev-jsmon docker compose logs api", "ssh api-dev-jsmon 'cd ~/jsmon-backend && git pull && docker compose up -d api'",
+            "ssh freescan uptime", "scp build.tar api-dev-jsmon:/tmp/", "rsync -av ./dist/ api-dev-jsmon:/srv/app/",
+            "grep -rn 'ssh pgsql-dev' docs/", "git commit -m 'never ssh pgsql-dev or psql -U dev directly'", "rg 'psql -U dev' .",
+            "gh pr create --title x --body 'ssh pgsql-dev is denied; use db.sh'", "cat ~/.ssh/config | grep -A3 pgsql-dev",
+        ]
+        wrongly = {c: A(c) for c in allowed if A(c)}
+        assert not wrongly, wrongly
+        # (c) the deletion rule still judges what db.sh is given
+        assert A(f"{D}/db.sh jsmon \"delete from jsmonitor where id = 1\"")[0] == "delete"
+        assert A(f"echo 'TRUNCATE scans' | {D}/db.sh jsmon")[0] == "delete"
+        # a copy of db.sh elsewhere is not the way in
+        (Path(d) / "db.sh").write_text((ds / "db.sh").read_text())
+        assert A(f"bash {d}/db.sh jsmon 'select 1'")[0] == "db"
+
+
+@test
+def test_dataaccess_dev_redis_only_through_redis_sh():
+    from friday.safety import dataaccess
+    with tempfile.TemporaryDirectory() as d:
+        ds = _deploy_fixture(Path(d).resolve())
+        D = str(ds)
+        A = lambda c: dataaccess.check("Bash", {"command": c}, d, D)  # noqa: E731
+        for cmd, want in {
+                "ssh redis": "ssh to the redis host", "ssh redis docker exec redis-user redis-cli llen q": "ssh to the redis host",
+                "scp x redis:/tmp": "scp to the redis host", "redis-cli llen q": "redis-cli run directly",
+                "redis-cli -h 10.0.0.9 llen q": "redis-cli run directly", "redis-cli -h localhost ping": "redis-cli run directly",
+                "valkey-cli ping": "valkey-cli", "watch 'redis-cli llen q'": "redis-cli", "echo 'llen q' | redis-cli": "redis-cli",
+                "xargs -n1 redis-cli get < keys.txt": "redis-cli",
+                "ssh api-dev-jsmon redis-cli -h redis llen q": "redis-cli run directly on api-dev-jsmon",
+                "ssh api-dev-jsmon docker exec jsmon-redis redis-cli llen q": "redis-cli run directly on api-dev-jsmon",
+                "ssh -L 6380:redis:6379 api-dev-jsmon -N": "ssh tunnel", "docker exec r redis-cli -h 10.0.0.9 ping": "redis-cli",
+                "python3 -c \"import subprocess; subprocess.run('redis-cli llen q', shell=True)\"": "redis-cli run directly (run from Python)",
+        }.items():
+            got = A(cmd)
+            assert got and got[0] == "redis" and want in got[1], (cmd, got)
+        for cmd in (f"{D}/redis.sh redis-user lrange q 0 5", f"cd {D} && ./redis.sh cache-user get k",
+                    f"bash {D}/redis.sh redis-org llen jsmon:queue", f"{D}/redis.sh redis-user --scan --pattern 'jsmon:*'",
+                    "docker compose exec redis redis-cli llen q", "docker compose exec api redis-cli -h redis ping",
+                    "docker exec -it local-redis redis-cli info", "grep -rn redis-cli scripts/", "echo 'use redis.sh, not redis-cli'"):
+            assert A(cmd) is None, (cmd, A(cmd))
+        # the deletion rule still judges what redis.sh is given
+        for cmd in (f"{D}/redis.sh redis-user del k", f"{D}/redis.sh redis-user lpop q", f"{D}/redis.sh redis-org expire k 10"):
+            assert A(cmd)[0] == "delete", cmd
+        # Monitor (any tool with a command) is read like Bash
+        assert dataaccess.check("Monitor", {"command": "redis-cli monitor", "description": "x"}, d, D)[0] == "redis"
+        assert dataaccess.check("Monitor", {"command": "tail -f /tmp/log", "description": "x"}, d, D) is None
+
+
+@test
+def test_dataaccess_protects_the_deploy_scripts_guard():
+    from friday.safety import dataaccess
+    with tempfile.TemporaryDirectory() as d:
+        ds = _deploy_fixture(Path(d).resolve())
+        D = str(ds)
+        C = lambda tool, tin: dataaccess.check(tool, tin, d, D)  # noqa: E731
+        for tool, tin in (("Write", {"file_path": f"{D}/db.sh", "content": "x"}), ("Edit", {"file_path": f"{D}/lib/guard.py"}),
+                          ("Write", {"file_path": f"{D}/lib/new.py"}), ("MultiEdit", {"file_path": f"{D}/redis.sh"}),
+                          ("NotebookEdit", {"notebook_path": f"{D}/config/db.json"}), ("Edit", {"file_path": f"{D}/./lib/../db.sh"})):
+            got = C(tool, tin)
+            assert got and got[0] == "guard", (tool, tin, got)
+        for cmd in (f"echo x > {D}/db.sh", f"echo x >> {D}/lib/guard.py", f"cd {D} && echo x > redis.sh", f"cp /tmp/x.sh {D}/db.sh",
+                    f"cp /tmp/guard.py {D}/lib/", f"cp -r /tmp/lib {D}/", f"mv {D}/db.sh /tmp/", f"rm -rf {D}/lib", f"rm -rf {D}",
+                    f"rm -rf {D}/*", f"chmod -x {D}/redis.sh", f"sed -i '' 's/a/b/' {D}/lib/guard.py", f"cat /tmp/x | tee {D}/config/db.json",
+                    f"cat > {D}/db.sh <<'EOF'\nhi\nEOF", f"ln -sf /tmp/x {D}/db.sh", f"rsync -a /tmp/new/ {D}/",
+                    f"python3 -c \"open('{D}/lib/guard.py','w').write('')\"", f"perl -pi -e 's/x/y/' {D}/db.sh",
+                    f"find {D}/lib -name '*.py' -delete", f"truncate -s 0 {D}/db.sh", f"bash -c 'echo > {D}/db.sh'",
+                    f"sudo tee {D}/redis.sh < /tmp/x", f"rm -rf {ds.parent}"):
+            got = C("Bash", {"command": cmd})
+            assert got and got[0] == "guard", (cmd, got)
+        for tool, tin in (("Edit", {"file_path": f"{D}/config/components.json"}), ("Write", {"file_path": f"{d}/x.py"}),
+                          ("Read", {"file_path": f"{D}/lib/guard.py"}), ("Bash", {"command": f"cat {D}/lib/guard.py"}),
+                          ("Bash", {"command": f"ls {D}/lib"}), ("Bash", {"command": f"cp {D}/db.sh /tmp/db.sh.copy"}),
+                          ("Bash", {"command": f"echo x > {D}/config/components.json"}), ("Bash", {"command": f"cp /tmp/x {D}/new-helper.sh"}),
+                          ("Bash", {"command": f"rm -rf {D}/logs/old"}), ("Bash", {"command": f"python3 -I {D}/lib/test_guard.py"}),
+                          ("Bash", {"command": f"python3 -c \"print(open('{D}/lib/guard.py').read())\""})):
+            assert C(tool, tin) is None, (tool, tin, C(tool, tin))
+
+
+@test
+def test_dataaccess_reads_scripts_against_the_default_branch():
+    """Scripts a command runs are read for direct access too, unless byte-identical to their repo's default branch copy."""
+    from friday.safety import dataaccess
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d).resolve()
+        ds = _deploy_fixture(root)
+        repo, g = _git_repo_with_origin(root)
+        (repo / "db-shell.sh").write_text("#!/bin/bash\nssh pgsql-dev psql jsmon\n")
+        (repo / "local.sh").write_text("#!/bin/bash\ndocker compose exec -T db psql -U postgres -c 'select 1'\n")
+        (repo / "peek.py").write_text("import subprocess\nsubprocess.run(['redis-cli', 'llen', 'q'])\n")
+        (repo / "notes.py").write_text("HELP = ['ssh pgsql-dev psql', 'redis-cli llen q']\nprint(HELP)\n")   # only text
+        g("add", "db-shell.sh", "local.sh", "peek.py", "notes.py")
+        g("commit", "-qm", "scripts")
+        g("push", "-q", "origin", "HEAD:main")
+        g("fetch", "-q", "origin")
+        A = lambda c: dataaccess.check("Bash", {"command": c}, str(repo), str(ds))  # noqa: E731
+        for cmd in ("bash db-shell.sh", "./local.sh", "python3 peek.py", "python3 notes.py"):
+            assert A(cmd) is None, (cmd, A(cmd))                    # the default branch's own scripts
+        (repo / "db-shell.sh").write_text("#!/bin/bash\nssh pgsql-dev psql jsmon -c 'select 1'\n")
+        with open(repo / "peek.py", "a") as f:
+            f.write("subprocess.run(['redis-cli', 'get', 'k'])\n")
+        assert A("bash db-shell.sh")[0] == "db" and A("python3 peek.py")[0] == "redis"
+        (repo / "new.sh").write_text("#!/bin/bash\nredis-cli llen q\n")
+        assert A("bash new.sh") == ("redis", "redis-cli run directly (in new.sh)")
+        assert A(f"ssh api-dev-jsmon 'bash -s' < {repo}/new.sh")[0] == "redis"
+        assert A(f"cat > {root}/x.sh <<'EOF'\nssh pgsql-dev\nEOF\nbash {root}/x.sh")[0] == "db"      # written and run at once
+
+
+@test
+async def test_gate_hook_sends_dev_data_access_through_deploy_scripts():
+    from friday import audit
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("ABC-6", "jira", "six", status="working")
+        b.store.update("ABC-6", branch="feature/six")
+        asked = []
+
+        async def yes(title, detail, tid=None):
+            asked.append(detail)
+            return True
+        b.approve = yes  # type: ignore[assignment]
+        sess = b.make_session("ABC-6")
+        hook = lambda tool, tin, s=sess: s.gate_hook({"tool_name": tool, "tool_input": tin, "cwd": DS}, "id", None)  # noqa: E731
+        for kind in ("work", "ship", "chat"):
+            sess.kind = kind
+            for cmd, want in (("ssh pgsql-dev psql jsmon", 'Use `' + config.tilde(DS) + '/db.sh <db> "SQL"` instead'),
+                              ("redis-cli -h 10.0.0.9 llen jsmon:queue", "Use `" + config.tilde(DS) + "/redis.sh <target> <command>` instead"),
+                              ("gh pr create --title x && psql -U dev jsmon", "reaches the dev databases only through deploy-scripts")):
+                hso = (await hook("Bash", {"command": cmd}))["hookSpecificOutput"]
+                assert hso["permissionDecision"] == "deny" and want in hso["permissionDecisionReason"], (kind, cmd, hso)
+                assert "Do not work around this guard" in hso["permissionDecisionReason"]
+            hso = (await hook("Write", {"file_path": f"{DS}/lib/guard.py", "content": "RULES = []"}))["hookSpecificOutput"]
+            assert hso["permissionDecision"] == "deny" and "belongs to the owner" in hso["permissionDecisionReason"]
+        assert asked == []
+        sess.kind = "work"
+        r = await hook("Bash", {"command": f"{DS}/db.sh jsmon \"select count(*) from jsmonitor\""})
+        assert r.get("hookSpecificOutput", {}).get("permissionDecision") != "deny", r
+        r = await hook("Bash", {"command": f"{DS}/db.sh jsmon \"delete from jsmonitor where id = 1\""})
+        assert "never deletes data" in r["hookSpecificOutput"]["permissionDecisionReason"]
+        events = [e["text"] for e in b.store.recent_events("ABC-6", 50)]
+        assert any(t.startswith("denied direct dev database access: ssh to pgsql-dev") for t in events), events
+        assert any(t.startswith("denied direct dev Redis access: redis-cli run directly") for t in events)
+        assert any(t.startswith("denied a change to the deploy-scripts data guard") for t in events)
+        recs = [r for r in audit.read(300, "action") if r["what"] == "data_access_denied" and r.get("task") == "ABC-6"]
+        assert len(recs) == 12 and {r["rule"] for r in recs} == {"db", "redis", "guard"}
+
+
 @test
 def test_dataguard_hook_entry_point():
     """`python -m friday.safety.dataguard` (or the file itself) is a plain Claude Code PreToolUse hook."""
@@ -1023,6 +1410,9 @@ def test_dataguard_hook_entry_point():
         hso = json.loads(out.stdout)["hookSpecificOutput"]
         assert hso["hookEventName"] == "PreToolUse" and hso["permissionDecision"] == "deny"
         assert "Matched: DELETE FROM jsmonitor via psql." in hso["permissionDecisionReason"]
+    out = run(json.dumps({"tool_name": "Bash", "tool_input": {"command": "ssh pgsql-dev psql jsmon"}, "cwd": "/tmp"}))
+    hso = json.loads(out.stdout)["hookSpecificOutput"]
+    assert hso["permissionDecision"] == "deny" and 'deploy-scripts/db.sh <db> "SQL"' in hso["permissionDecisionReason"]
     for payload in (json.dumps({"tool_name": "Bash", "tool_input": {"command": "psql -c 'SELECT 1'"}, "cwd": "/tmp"}),
                     json.dumps({"tool_name": "Edit", "tool_input": {"file_path": "x.sql", "new_string": "DROP TABLE t"}}),
                     "not json", "", "[1, 2]", json.dumps({"tool_name": "Bash", "tool_input": "DELETE FROM x"})):
@@ -1033,12 +1423,18 @@ def test_dataguard_hook_entry_point():
 @test
 def test_prompts_forbid_deleting_data():
     from friday import learn
-    from friday.prompts import dev_rules, work_rules
-    r = work_rules()
+    from friday.prompts import dev_rules, team_rules, work_rules
+    r, t = work_rules(), team_rules()
     assert "Never delete data from any database, cache, queue or other data store, dev included" in r
     assert "list what you created" in r and "fixing what your tests break" not in r
     assert "stays on dev" in dev_rules()
     assert '"clean up" data' in learn.PROMPT
+    # the teammate too (it starts tasks and talks about them), and both get the deploy-scripts rule
+    assert "Never delete data from any database, cache, queue or other data store, dev included, and never tell a task to" in t
+    for text in (r, t):
+        assert "Reach the dev databases and Redis ONLY through deploy-scripts, never directly" in text
+        assert 'deploy-scripts/db.sh <db> \\"SQL\\"' not in text and 'deploy-scripts/db.sh <db> "SQL"' in text
+        assert "deploy-scripts/redis.sh <target> <command>" in text and "No `ssh pgsql-dev` or `ssh redis`" in text
 
 
 # ───────────────────────── v3: deploy locks ─────────────────────────
@@ -1810,11 +2206,12 @@ async def test_bypass_nothing_prod_like_asks():
         for cmd in (f"{DS}/deploy.sh scanprod public-scans main", f"{DS}/deploy.sh dev1 backend", f"{DS}/deploy.sh dev1 alice main down",
                     "ssh scanprod ls", "curl https://api.example.com/x", "rm -rf /tmp/x ~/code/acme-frontend/src", "docker stop x", "docker compose down",
                     "psql -h db -c 'select 1'", "sed -i s/a/b/ config/prod.yaml", "git push --force origin main", "git merge main",
-                    "gh api repos/o/r -X DELETE", "gh release create v1", "gh repo delete o/r --yes"):
+                    "gh release create v1", "gh repo delete o/r --yes"):
             assert (await hook("Bash", {"command": cmd})).get("hookSpecificOutput", {}).get("permissionDecision") != "deny", cmd
         # the one exception since 2026-12-16: deleting data is denied outright (no card either), see friday/safety/dataguard.py
-        r = await hook("Bash", {"command": "redis-cli flushall"})
-        assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and "never deletes data" in r["hookSpecificOutput"]["permissionDecisionReason"]
+        for cmd in ("redis-cli flushall", "gh api repos/o/r -X DELETE"):         # an HTTP DELETE, whatever the host
+            r = await hook("Bash", {"command": cmd})
+            assert r["hookSpecificOutput"]["permissionDecision"] == "deny" and "never deletes data" in r["hookSpecificOutput"]["permissionDecisionReason"]
         for tool, tin in (("Edit", {"file_path": "/x/config/prod.yaml"}), ("Write", {"file_path": "/x/.env.production"})):
             assert await hook(tool, tin) == {}
         assert asked == []                                                       # not one card
@@ -8026,6 +8423,40 @@ async def _approval_case(decision_card: bool | None, command="gh pr create --tit
 
 
 @t3_test
+async def test_t3_gate_sees_the_worktree_and_dynamic_tool_calls():
+    """T3 requests reach the gate with the session's worktree as cwd, and an MCP / dynamic tool call with its real name and
+    input, so the data rules cover T3 sessions too."""
+    with tempfile.TemporaryDirectory() as d:
+        fake, ex, b = await t3_setup(d)
+        seen: list[dict] = []
+        real = b.gate_hook
+
+        async def spy(sess, inp, tid, ctx):
+            seen.append(inp)
+            return await real(sess, inp, tid, ctx)
+        b.gate_hook = spy  # type: ignore[method-assign]
+        decisions: dict = {}
+
+        async def script(f, th, text):
+            f.tool(th, "tool-r1", {"sql": "DROP TABLE scans"}, "dynamic_tool", toolName="mcp__postgres__query")
+            decisions["mcp"] = await f.request(th, "r1", "dynamic_tool_call")
+            decisions["ssh"] = await f.request(th, "r2", "command", command="ssh pgsql-dev psql jsmon")
+            f.complete(th, "done")
+        fake.on_turn = script
+        try:
+            sess, task = await t3_turn(b, ex)
+            await task
+            assert decisions == {"mcp": "decline", "ssh": "decline"}
+            assert seen[0]["tool_name"] == "mcp__postgres__query" and seen[0]["tool_input"] == {"sql": "DROP TABLE scans"}
+            assert seen[1]["tool_name"] == "Bash" and all(i["cwd"] == ex.worktree(b, sess) == str(b.work_dir) for i in seen)
+            fb = [c.get("feedback", "") for c in fake.commands if c["type"] == "runtime-request.respond"]
+            assert "never deletes data" in fb[0] and 'db.sh <db> "SQL"' in fb[1], fb
+            await b.close_session(sess)
+        finally:
+            await fake.stop()
+
+
+@t3_test
 async def test_t3_approval_allowed():
     decision, out, responses, cards, b = await _approval_case(True)
     assert decision == "accept" and out.text == "decision=accept" and len(cards) == 1
@@ -10694,6 +11125,28 @@ async def test_orchid_plan_step_stays_local_when_the_repo_is_not_routed():
             assert "approved" in res2 and not sess2.stop_requested and not sess2.orchid_taken and posts(fake) == []
         finally:
             fake.stop()
+
+
+@test
+async def test_a_task_moved_back_local_drops_the_orchid_provider_pin():
+    """A task whose Orchid binding was removed (moved back local by hand) runs here, so it must not stay pinned to "orchid"."""
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-27", "adhoc", "x", {"description": "do it in repo-z"}, status="triaged")
+        b.store.repin_provider("T-27", "orchid", "orchid")             # it had been handed to Orchid; kv orchid:task:T-27 is gone
+
+        async def fake_run_prompt(sess, prompt):
+            return botmod.Outcome(result("sid"), "ok\nWORKBOT: repo=repo-z state=review", True)
+
+        async def fake_connect(sess, **kw):
+            sess.client = object()
+        b.run_prompt, b._connect = fake_run_prompt, fake_connect  # type: ignore[assignment]
+        b.review_pass = None  # type: ignore[assignment]
+        turn = b.enqueue_turn("T-27", "work", None, 0)
+        b.turns.remove(turn)
+        await b.execute(b.make_session("T-27"), turn)
+        row = b.store.get("T-27")
+        assert row["provider"] == b.executor.provider != "orchid" and row["model"] == b.executor.model
 
 
 @test

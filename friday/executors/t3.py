@@ -156,10 +156,15 @@ class T3Executor:
         if getattr(sess, "tid", None) in TEAMMATE_SESSION_IDS or getattr(sess, "is_teammate", False):
             raise T3Refused("the teammate never runs on T3: its PreToolUse gate and in-process tools cannot be reproduced there")
 
+    @staticmethod
+    def worktree(bot: Any, sess: Any) -> str:
+        """The directory a T3 session works in (its thread's worktree; also the cwd the gate resolves relative paths against)."""
+        return str(bot.work_dir)
+
     def session_options(self, bot: Any, sess: Any, *, resume: str | None = None, session_id: str | None = None,
                         resume_at: str | None = None, fork: bool = False) -> T3SessionOptions:
         self.refuse_teammate(sess)
-        return T3SessionOptions(self.cfg.instance, self.cfg.model, RUNTIME_MODE, str(bot.work_dir), f"friday {sess.tid}")
+        return T3SessionOptions(self.cfg.instance, self.cfg.model, RUNTIME_MODE, self.worktree(bot, sess), f"friday {sess.tid}")
 
     async def connect(self, bot: Any, sess: Any, **kw: Any) -> Any:
         if kw.get("resume"):
@@ -546,9 +551,30 @@ class T3Run:
                 return str(it.get("requestKind") or p.get("kind") or ""), str(it["prompt"])
         return None
 
+    def _request_tool(self, p: dict) -> tuple[str, dict] | None:
+        """The tool name and input of the `dynamic_tool` item (an MCP or provider tool call) a request asks about, matched by the
+        request's native id, else None."""
+        native = (p.get("nativeRequestRef") or {}).get("nativeId") if isinstance(p.get("nativeRequestRef"), dict) else None
+        if not native:
+            return None
+        for it in list(self.items.values()):
+            ref = it.get("nativeItemRef") if isinstance(it.get("nativeItemRef"), dict) else {}
+            if it.get("type") == "dynamic_tool" and ref.get("nativeId") == native:
+                return self._tool_use(it)
+        return None
+
     async def _tool_view(self, p: dict) -> tuple[str, dict]:
         """The tool name and input the bot's gate understands, from a T3 runtime request."""
         kind = str(p.get("kind", ""))
+        if kind in ("dynamic_tool_call", "permission", "mcp-elicitation"):
+            tool = self._request_tool(p)
+            for _ in range(30):                                 # the tool item can trail the request by one event
+                if tool is not None or kind != "dynamic_tool_call" or not isinstance(p.get("nativeRequestRef"), dict):
+                    break
+                await asyncio.sleep(0.1)
+                tool = self._request_tool(p)
+            if tool is not None:
+                return tool
         detail = self._request_detail(p)
         for _ in range(30):                                     # the detail can trail the request by one event
             if detail is not None or kind not in ("command", "file-change", "file-read"):
@@ -574,7 +600,8 @@ class T3Run:
         if kind not in ("command", "file-read", "file-change", "permission", "dynamic_tool_call", "mcp-elicitation"):
             return "cancel", f"F.R.I.D.A.Y. does not answer {kind or 'this kind of'} requests"
         name, tin = await self._tool_view(p)
-        out = await self.bot.gate_hook(self.sess, {"tool_name": name, "tool_input": tin}, rid, None)
+        cwd = self.ex.worktree(self.bot, self.sess)
+        out = await self.bot.gate_hook(self.sess, {"tool_name": name, "tool_input": tin, "cwd": cwd}, rid, None)
         hso = (out or {}).get("hookSpecificOutput") or {}
         verdict = hso.get("permissionDecision")
         if verdict == "deny":

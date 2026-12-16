@@ -97,7 +97,7 @@ from friday.prompts import (
     CONFLICT_HEAD, chat_context, conflict_prompt, dead_jobs_prompt, TRIAGE_PROMPT, TRIAGE_SCHEMA, continue_prompt, fix_prompt, initial_prompt, seed_context,
     jira_ticket_block, ship_prompt, side_prompt, work_rules, SKIP_TESTING_HEAD, skip_testing_reminder, test_prompt,
 )
-from friday.safety import dataguard
+from friday.safety import dataaccess
 from friday.safety import devpolicy
 from friday.safety import repoguard
 from friday.safety import targets
@@ -1118,19 +1118,25 @@ class Bot:
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
                                        "permissionDecisionReason": why}}
 
-    def _data_delete_denied(self, sess: "Session", name: str, inp: dict) -> dict | None:
-        """The deny for a tool call that would delete data from a database or data store (friday/safety/dataguard.py), else None.
-        No approval path: every turn kind, the team chat and T3 sessions alike."""
+    async def _data_rules_denied(self, sess: "Session", name: str, inp: dict) -> dict | None:
+        """The deny for a tool call that breaks a data rule, else None (friday/safety/dataaccess.py): it deletes data from a database
+        or data store (dataguard.py), reaches the dev Postgres / Redis around deploy-scripts' db.sh / redis.sh, or changes their
+        guard. No approval path: every turn kind, the team chat and T3 sessions alike. The check reads files and runs git, so it
+        runs off the event loop."""
         tin = inp.get("tool_input") or {}
-        why = dataguard.deletes_data(name, tin, inp.get("cwd"))
-        if not why:
+        hit = await asyncio.to_thread(dataaccess.check, name, tin, inp.get("cwd"), str(targets.DEPLOY_DIR))
+        if not hit:
             return None
+        kind, why = hit
         tid = sess.tid
-        log.warning("data deletion denied for %s: %s", tid, why)
-        audit.action("data_delete_denied", tid, actor="model", tool=name, matched=why, turn=getattr(sess, "kind", None))
+        what = {"delete": "data deletion", "db": "direct dev database access", "redis": "direct dev Redis access",
+                "guard": "a change to the deploy-scripts data guard"}.get(kind, kind)
+        log.warning("%s denied for %s: %s", what, tid, why)
+        audit.action("data_delete_denied" if kind == "delete" else "data_access_denied", tid, actor="model", tool=name,
+                     matched=why, rule=kind, turn=getattr(sess, "kind", None))
         if tid not in NO_TAG:
-            self.store.add_event(tid, "note", f"denied data deletion: {why}: {short(describe_tool(name, tin), 200)}")
-        return dataguard.hook_output(why)
+            self.store.add_event(tid, "note", f"denied {what}: {why}: {short(describe_tool(name, tin), 200)}")
+        return dataaccess.hook_output(kind, why, config.tilde(targets.DEPLOY_DIR))
 
     async def gate_hook(self, sess: "Session", inp: dict, tool_use_id: str | None, ctx: Any) -> dict:
         name = inp.get("tool_name", "")
@@ -1138,8 +1144,9 @@ class Bot:
             # the plan step just handed this task to Orchid: only progress reporting is left, nothing may change
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                            "permissionDecisionReason": "This task was just handed to Orchid. End the turn now; do not change anything."}}
-        if denied := self._data_delete_denied(sess, name, inp):
-            # owner rule 2026-12-16: never delete data, dev included. Checked before everything that can allow (Ship, a card, devpolicy)
+        if denied := await self._data_rules_denied(sess, name, inp):
+            # owner rules 2026-12-16: never delete data, dev included; the dev Postgres / Redis only through deploy-scripts.
+            # Checked before everything that can allow (Ship, a card, devpolicy)
             return denied
         if sess.plan_pending and name in self.PLAN_GATE_TOOLS:
             # the repo is still unknown: a batched Bash/Write beside propose_plan must not change anything before the plan
@@ -2059,6 +2066,9 @@ class Bot:
                                self.task_buttons(tid, "error"), kind="status")
                 sess.turn = None
                 return
+        if task is not None and task["provider"] == "orchid" and not self.orchid_running(tid):
+            # it runs here now (the Orchid binding was removed or ended): drop Orchid's pin so this turn pins the local executor
+            self.store.repin_provider(tid, None, None)
         fresh = bool(task) and not (task["session_id"] or task["started_at"])
         probe_prov = self.turn_provider(turn)
         try:
