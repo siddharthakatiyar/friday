@@ -1430,6 +1430,30 @@ def test_dataguard_reads_substitutions_and_subshells():
 
 
 @test
+def test_dataguard_function_bodies_and_app_shell_heredocs():
+    """Review round four: a shell function's body is the command (`f() { ssh pgsql-dev; }; f`), and a Django / Flask shell heredoc
+    runs with the models preloaded, so an ORM delete there counts without an import; Python that only edits text still passes."""
+    from friday.safety import dataaccess, dataguard
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d).resolve()
+        ds = _deploy_fixture(root)
+        work = ds.parent
+        B = lambda c: dataguard.deletes_data("Bash", {"command": c}, str(work))  # noqa: E731
+        A = lambda c: dataaccess.check("Bash", {"command": c}, str(work), str(ds))  # noqa: E731
+        for cmd in ("python3 manage.py shell <<'EOF'\nScan.objects.filter(test=True).delete()\nEOF",
+                    "python manage.py shell_plus <<'EOF'\nScan.objects.all().delete()\nEOF",
+                    "f(){ redis-cli -h 10.0.0.9 DEL k; }; f"):
+            assert B(cmd), cmd
+        for cmd in ("f() { ssh pgsql-dev psql; }; f", "function f { ssh pgsql-dev; }; f", "g () { ssh pgsql-dev; }; g"):
+            got = A(cmd)
+            assert got and got[0] == "db", (cmd, got)
+        for cmd in ("python3 manage.py shell <<'EOF'\nprint(Scan.objects.count())\nEOF",
+                    "python3 - <<'EOF'\ns = open('a.py').read().replace('Scan.objects.all().delete()', 'pass')\nopen('a.py', 'w').write(s)\nEOF",
+                    "f() { npm test; }; f", "function build { go build ./...; }; build"):
+            assert B(cmd) is None and A(cmd) is None, (cmd, B(cmd), A(cmd))
+
+
+@test
 def test_dataguard_review3_code_queues_and_collections():
     """Backtick SQL in Go / JS / TS, Python that only edits text, Redis moves and expiries, psql \\gexec, Django / Rails DB
     shells, queue obliteration, and Postman / newman collections with a DELETE request."""

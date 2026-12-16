@@ -1,4 +1,4 @@
-"""No data deletion, ever (owner rule, 2026-12-16).
+r"""No data deletion, ever (owner rule, 2026-12-16).
 
 Why: an agent's smoke test "cleaned up" its test rows on the shared dev Postgres with
 `DELETE FROM jsmonitor WHERE chunk_file_id IN (SELECT ...)`. The subselect matched two million rows and there was no backup.
@@ -988,6 +988,8 @@ _RUNNERS = frozenset({"uv", "poetry", "pipenv", "pdm", "rye", "hatch"})
 _ASSIGN = re.compile(r"^[A-Za-z_]\w*=")
 _ASSIGN_TOK = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.S)
 _PY = re.compile(r"^python(?:\d+(?:\.\d+)?)?$")
+_APP_SHELL = re.compile(r"\b(?:manage\.py|django-admin)\s+(?:shell|shell_plus)\b|\bflask\s+shell\b")  # models preloaded
+_FUNC_DEF = re.compile(r"^[A-Za-z_][\w.:-]*\(\)\{?$")
 _INTERPRETERS = frozenset({"node", "nodejs", "ruby", "perl", "php", "tsx", "ts-node", "bun", "deno"})
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 _INTERP_WORD = re.compile(r"(?<![\w.-])(?:python[\d.]*|node|nodejs|bun|deno|ruby|perl|php|tsx|ts-node|irb|rails\s+(?:runner|r|console|c)|"
@@ -1263,6 +1265,11 @@ def _unwrap(toks: list[str]) -> tuple[str, list[str], str]:
         base = t.rsplit("/", 1)[-1]
         if not t or _ASSIGN.match(t) or t in _KEYWORDS or toks[i] in _KEYWORDS:
             i += 1
+            continue
+        if _FUNC_DEF.match(t) or t == "function" or (i + 1 < n and toks[i + 1] in ("()", "(){")):
+            i += 1 if _FUNC_DEF.match(t) else 2                      # f() { body; } / f () { ... } / function f { ... }: judge the body
+            while i < n and toks[i] in ("()", "{", "(){"):
+                i += 1
             continue
         if base in _WRAPPERS:
             i += 1
@@ -1550,8 +1557,24 @@ _SUBST = re.compile(r"\$\((?!\s*cat\s+<<)|`")      # runs code even inside a rea
 _VAR_REF = re.compile(r"\$\{?([A-Za-z_]\w*)")
 
 
+def _after_funcdef(toks: list[str]) -> list[str]:
+    """The tokens after a leading function definition head (`f() {`, `f () {`, `function f {`) and group braces."""
+    i, n = 0, len(toks)
+    while i < n:
+        t = toks[i]
+        if t in ("{", "()", "(){") or _FUNC_DEF.match(t):
+            i += 1
+        elif t == "function" and i + 1 < n or i + 1 < n and toks[i + 1] in ("()", "(){"):
+            i += 2
+        else:
+            break
+    return toks[i:]
+
+
 def _assigned(toks: list[str]) -> list[tuple[str, str]]:
-    """NAME=VALUE pairs of a segment that only sets variables (`A=1 B=2`, `export Q='...'`, `local x=...`)."""
+    """NAME=VALUE pairs of a segment that only sets variables (`A=1 B=2`, `export Q='...'`, `local x=...`, also as the first
+    command of a function body: `f() { local Q='...'`)."""
+    toks = _after_funcdef(toks)
     if toks and toks[0] in _DECLARE:
         toks = [t for t in toks[1:] if not t.startswith("-")]
     if not toks or not all(_ASSIGN.match(t) for t in toks):
@@ -1922,6 +1945,8 @@ def _command(cmd: str, cwd: Path, depth: int, ctx: _Ctx) -> str | None:
             hs = next((s for s in hsegs if "<<" in s.text), hsegs[-1])
             py = any(_PY.match(lead) for lead, _a, _r in hs.cmds) and not any(lead in _INTERPRETERS for lead, _a, _r in hs.cmds)
             if r := (_py_code if py else _code)(d.body, cwd, depth + 1, ctx):
+                return f"{r} (heredoc code)"
+            if py and _APP_SHELL.search(htext) and (r := _code(d.body, cwd, depth + 1, ctx)):
                 return f"{r} (heredoc code)"
         elif not hf and (r := _command(d.body, cwd, depth + 1, ctx)):
             return r
