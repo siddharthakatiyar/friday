@@ -198,11 +198,12 @@ _KEY = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
 
 
 async def ticket_key(store: Any, tid: str, links: list[str]) -> str:
-    """The Jira ticket a task belongs to: its own id for a Jira task; for an ad-hoc task (T-5) the key found in its first PR's title or its
-    description, but only if that ticket really exists. '' when there is none. Remembered per task."""
+    """The Jira ticket a task belongs to: its own id for a Jira task, the ticket linked to it (Bot.link_ticket, db.ticket_key_of); for any
+    other ad-hoc task (T-5) the key found in its first PR's title or its description, but only if that ticket really exists. '' when there is
+    none. A found key is remembered per task."""
     row = store.get(tid)
-    if row is not None and row["source"] == "jira":
-        return tid
+    if key := store.ticket_key(tid):
+        return key
     if cached := store.kv_get(f"jira_key:{tid}"):
         return cached
     texts = []

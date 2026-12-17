@@ -69,6 +69,7 @@ EFFORT = _S.providers.effort
 API_CALLS = _S.providers.api_calls                 # small calls go straight to the provider API (off by default)
 EXECUTOR = _S.providers.executor                      # which Executor runs a task session
 CONTEXTOS = _S.contextos                              # optional ContextOS hooks (off by default, docs/CONTEXTOS.md)
+VOICE = _S.voice                                      # voice notes, transcribed locally (friday/voice.py)
 ORCHID = _S.orchid                                    # optional hand-off of routed tasks to Orchid (off by default, docs/ORCHID.md)
 JQL = _S.jira.jql                                     # which Jira tickets the 09:00 triage looks at
 ASK_TIMEOUT = 4 * 3600
@@ -138,6 +139,7 @@ CHAT_ARCHIVE = _S.chat.archive                                  # daily Markdown
 CHAT_ARCHIVE_DIR = Path(_S.chat.archive_dir).expanduser() if _S.chat.archive_dir else Path("~/.friday/chat-archive").expanduser()
 CHAT_COMPACT_TOKENS = _S.sessions.chat_compact_tokens         # compact the main / scratch chat session above this context size (0 = off)
 TASK_COMPACT_TOKENS = _S.sessions.task_compact_tokens         # compact a task session above this context size (0 = off)
+CHAT_IDLE_COMPACT_MINUTES = _S.sessions.chat_idle_compact_minutes   # compact the idle main chat this long after its last model call (0 = off)
 MENTION_POLL_SECONDS = _S.chat.slack.mention_poll_seconds     # Slack mentions of the owner, every 5 min (0 = off)
 SLACK_ENGAGE_MINUTES = _S.chat.slack.engage_minutes             # followed channel threads go quiet after this long (0 = off: tags only)
 MENTION_BACKFILL_HOURS = _S.chat.slack.mention_backfill_hours   # first look at a channel goes this far back
@@ -146,6 +148,7 @@ JIRA_REVIEW_MOVE = _S.jira.review_move                         # hand-off moves 
 JIRA_REVIEW_STATUS = _S.jira.review_status                     # the status a ticket moves to on hand-off
 JIRA_REVIEWER_ID = _S.jira.reviewer_id                         # Atlassian account id the hand-off assigns (only with JIRA_REVIEW_MOVE)
 JIRA_CLOSE_ON_DONE = _S.jira.close_on_done                     # ticket in the Done status category -> task done (never a Jira write)
+JIRA_DONE_STATUSES = _S.jira.done_statuses                     # statuses outside the Done category that still mean done (e.g. MERGED)
 JIRA_BACKLOG_JQL = _S.jira.backlog_jql                         # the web UI's Backlog: open tickets assigned to the owner
 JIRA_POLL_SECONDS = _S.jira.poll_seconds                       # board check every 5 min
 LID_AWAKE = os.environ.get("WORKBOT_LID_AWAKE", "1") != "0"                      # keep awake with the lid closed (power.py)

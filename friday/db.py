@@ -17,6 +17,9 @@ STATUSES = (
 # statuses that mean "this task is closed out". `discontinued`: the owner stopped it without finishing (web UI "Discontinue");
 # it is settled everywhere done/skipped are, but shown differently. The status column is plain TEXT, so no migration is needed.
 CLOSED = ("done", "skipped", "discontinued")
+# A task in one of these statuses no longer covers the Jira ticket linked to it: the Backlog lists that ticket again and the triage may take it
+# (as for the ticket's own task: one stopped this way is still the owner's open ticket, while one finished here stays finished).
+LINK_RELEASED = ("skipped", "discontinued")
 # statuses in which the daily Jira triage must not re-propose a ticket
 NO_RETRIAGE = ("queued", "working", "waiting", "review", "shipping", "pr_open", "done", "skipped", "interrupted",
                "deploy_wait", "job_wait", "discontinued")
@@ -42,7 +45,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     started_at TEXT,
     done_at TEXT,
     provider TEXT,
-    model TEXT
+    model TEXT,
+    context TEXT NOT NULL DEFAULT 'work',
+    skip_testing INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
 CREATE TABLE IF NOT EXISTS sessions (
@@ -134,14 +139,26 @@ CHAT_TEXT_MAX = 20000
 # history instead of replaying (friday/web/webui.py).
 CHAT_CHANGES_KEEP = 5000
 
+CONTEXTS = ("work", "personal")         # which knowledge a task sees and writes (friday/learn.py); every task is work today
 _FIELDS = {
     "source", "title", "details_json", "status", "priority", "session_id", "repo", "branch",
     "worktree", "pr_url", "pr_state_json", "summary", "cost_usd", "started_at", "done_at",
-    "provider", "model",
+    "provider", "model", "context", "skip_testing",
 }
 # Migration default when an older DB has no model column. The bot passes config.MODEL explicitly;
 # this matches that constant so a Store opened elsewhere (the deploy guard) stamps the same value.
 _DEFAULT_MODEL = "claude-sonnet-5-5"
+
+
+def ticket_key_of(row: Any) -> str:
+    """A task row's Jira ticket: the row's own id for a Jira task, the key linked to it (details_json["jira_key"]), else ""."""
+    if row["source"] == "jira":
+        return row["id"]
+    try:
+        k = json.loads(row["details_json"] or "{}").get("jira_key")
+    except (ValueError, AttributeError):
+        return ""
+    return k if isinstance(k, str) else ""
 
 
 def now_str(now: dt.datetime | None = None) -> str:
@@ -185,6 +202,10 @@ class Store:
         if "model" not in cols:
             self.db.execute("ALTER TABLE tasks ADD COLUMN model TEXT")
             added = True
+        if "context" not in cols:
+            self.db.execute("ALTER TABLE tasks ADD COLUMN context TEXT NOT NULL DEFAULT 'work'")
+        if "skip_testing" not in cols:          # the owner's per-task "no dev deploy / smoke test" choice (0 = test as usual)
+            self.db.execute("ALTER TABLE tasks ADD COLUMN skip_testing INTEGER NOT NULL DEFAULT 0")
         if added:
             # Only tasks that already started. A triaged ticket keeps NULL until its first turn.
             self.db.execute(
@@ -268,6 +289,11 @@ class Store:
     def get(self, id: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM tasks WHERE id=?", (id,)).fetchone()
 
+    def testing_off(self, id: str) -> bool:
+        """The owner turned testing off for this task: implement only, no dev deploy or smoke test until 🧪 Test turns it back on."""
+        r = self.get(id)
+        return bool(r is not None and r["skip_testing"])
+
     def session_owner(self, sid: str) -> str | None:
         r = self.db.execute("SELECT id FROM tasks WHERE session_id = ? LIMIT 1", (sid,)).fetchone()
         return r["id"] if r else None
@@ -300,6 +326,8 @@ class Store:
             raise KeyError(f"unknown task fields: {bad}")
         if "status" in fields:
             assert fields["status"] in STATUSES, fields["status"]
+        if "context" in fields and fields["context"] not in CONTEXTS:
+            raise ValueError(f"unknown task context: {fields['context']!r}")
         if "details_json" in fields and not isinstance(fields["details_json"], str):
             fields["details_json"] = json.dumps(fields["details_json"])
         row = self.get(id)
@@ -357,9 +385,37 @@ class Store:
         if status == "done":
             extra["done_at"] = now_str()
         if status in CLOSED:
-            self.kv_set(f"notes:{id}", None)   # the task's frozen lessons block (bot.task_notes) is no longer needed
+            self.kv_set(f"notes:{id}", None)
+            self.kv_set(f"rules:{id}", None)   # the task's frozen lessons block (bot.task_notes) is no longer needed
             self.kv_set(f"orchid:extra:{id}", None)   # owner text stashed for a hand-off that will not happen now
         self.update(id, status=status, **extra)
+
+    # ── a Jira ticket linked to a task (details_json["jira_key"]): the task keeps its own id, the ticket is recorded beside it ──
+    def ticket_key(self, id: str) -> str:
+        """The Jira ticket a task is for: its own id for a Jira task, the linked key (details_json["jira_key"]) for a task linked to one, else ""."""
+        r = self.get(id)
+        return ticket_key_of(r) if r is not None else ""
+
+    def linked_tasks(self, key: str) -> list[sqlite3.Row]:
+        """Every task (any status) that is linked to Jira ticket `key`; not the ticket's own task."""
+        return self.db.execute(
+            "SELECT * FROM tasks WHERE json_valid(details_json) AND json_extract(details_json, '$.jira_key') = ? AND id != ? ORDER BY updated_at DESC, id",
+            (key, key)).fetchall()
+
+    def linked_owner(self, key: str, closed: tuple[str, ...] = CLOSED) -> str:
+        """The id of the task that covers ticket `key` by a link, or "". A task whose status is in `closed` does not count: the default (CLOSED)
+        asks for an open one; ("skipped", "discontinued") also counts one finished as done, as the Backlog and the triage do for a ticket's
+        own task."""
+        return next((r["id"] for r in self.linked_tasks(key) if r["status"] not in closed), "")
+
+    def linked_map(self, released: tuple[str, ...] = LINK_RELEASED) -> dict[str, str]:
+        """{ticket key: id of the task linked to it} for every link whose task's status is not in `released` (one query, for the Backlog)."""
+        out: dict[str, str] = {}
+        for r in self.db.execute("SELECT id, status, json_extract(details_json, '$.jira_key') AS k FROM tasks "
+                                 "WHERE json_valid(details_json) AND json_extract(details_json, '$.jira_key') IS NOT NULL ORDER BY updated_at, id"):
+            if isinstance(r["k"], str) and r["k"] != r["id"] and r["status"] not in released:
+                out[r["k"]] = r["id"]
+        return out
 
     def merge_details(self, id: str, **kw: Any) -> dict:
         d = self.details(id)
@@ -504,6 +560,46 @@ class Store:
             self._chat_change("edit", message_id - CHAT_ID_BASE)
         return True
 
+    def chat_update(self, message_id: int, text: str | None = None, attach: dict | None = None) -> bool:
+        """Change a message in place, keeping its buttons: a new text and/or keys merged into its attachment (a voice note's transcript and
+        its transcription state). False: no such message, or it has no attachment to merge into."""
+        rid = message_id - CHAT_ID_BASE
+        with self._tx():
+            row = self.db.execute("SELECT attach FROM chat_log WHERE id=?", (rid,)).fetchone()
+            if row is None:
+                return False
+            sets, args = [], []
+            if attach:
+                try:
+                    cur = json.loads(row["attach"]) if row["attach"] else None
+                except ValueError:
+                    cur = None
+                if not isinstance(cur, dict):
+                    return False
+                sets.append("attach=?")
+                args.append(json.dumps({**cur, **attach}))
+            if text is not None:
+                sets.append("text=?")                     # not an "edit" of his words: edited_at stays unset
+                args.append(text[:CHAT_TEXT_MAX])
+            if not sets:
+                return False
+            self.db.execute(f"UPDATE chat_log SET {', '.join(sets)} WHERE id=?", (*args, rid))
+            self._chat_change("edit", rid)
+        return True
+
+    def chat_pending_voice(self) -> list[int]:
+        """The owner's voice notes whose transcription never finished (attach.stt = "pending"), oldest first, as message ids."""
+        rows = self.db.execute("SELECT id, attach FROM chat_log WHERE role='user' AND attach LIKE '%\"stt\": \"pending\"%' ORDER BY id").fetchall()
+        out = []
+        for r in rows:
+            try:
+                a = json.loads(r["attach"])
+            except ValueError:
+                continue
+            if isinstance(a, dict) and a.get("kind") == "audio" and a.get("stt") == "pending":
+                out.append(CHAT_ID_BASE + r["id"])
+        return out
+
     def chat_get(self, message_id: int) -> dict | None:
         r = self.db.execute("SELECT * FROM chat_log WHERE id=?", (message_id - CHAT_ID_BASE,)).fetchone()
         return self._chat_row(r) if r else None
@@ -538,7 +634,7 @@ class Store:
                 continue
             if a.get("file"):
                 out.append(str(a["file"]))
-            keep = {k: a[k] for k in ("kind", "name", "size", "mime") if k in a}
+            keep = {k: a[k] for k in ("kind", "name", "size", "mime", "stt") if k in a}
             with self._tx():                              # a mutation like any other: open tabs get it as an edit
                 self.db.execute("UPDATE chat_log SET attach=? WHERE id=?", (json.dumps({**keep, "file": "", "expired": True}), r["id"]))
                 self._chat_change("edit", r["id"])

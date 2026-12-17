@@ -4,15 +4,19 @@ import { Composer } from "./Composer";
 import { EMPTY, taskVoice } from "./copy";
 import { hm, when } from "./format";
 import { Icon } from "./icons";
+import { TaskLessons } from "./LessonsView";
+import { useTaskVoice } from "./taskVoice";
 import { Markdown } from "./markdown";
+import { planRepoChoice, planStartSpec, planStatusLabel } from "./plans";
+import { useShell } from "./shellctx";
 import { Spark } from "./Spark";
 import { bucketize } from "./sparkMath";
 import { PrCell, prCellLabel, TokensCell } from "./TaskMeta";
-import { statusLabel } from "./tasks";
+import { canToggleTesting, isSettled, linkedTicket, statusLabel, taskLabel, ticketKeyProblem } from "./tasks";
 import { jiraUrl } from "./ticket";
 import { Linkify, useTickets } from "./TicketCtx";
 import type { Task, TaskDetail, TraceEvent } from "./types";
-import { errText, useNotify } from "./ui";
+import { errText, useConfirm, useNotify, usePrompt, type ConfirmSpec } from "./ui";
 
 type Item =
   | { key: string; t: number; type: "event"; kind: string; text: string }
@@ -22,12 +26,13 @@ type Item =
 /** What Mark done and Discontinue do besides closing (friday/bot.py settle_task): said in the confirm step, before anything happens. */
 const CLOSE_NOTE = "A running agent session on it is stopped. If it is running in Orchid, that run is left alone. Jira is not changed.";
 
-const ACTION: Record<string, { label: string; tone?: string; confirm?: string; icon?: "play" | "stop" | "check" | "refresh" | "back" | "close" }> = {
+const ACTION: Record<string, { label: string; tone?: string; confirm?: ConfirmSpec; icon?: "play" | "stop" | "check" | "refresh" | "back" | "close" }> = {
   start: { label: "Start", tone: "pri", icon: "play" }, stop: { label: "Stop", tone: "danger", icon: "stop" },
-  done: { label: "Mark done", confirm: `Mark this task done? ${CLOSE_NOTE}`, icon: "check" },
-  discontinue: { label: "Discontinue", confirm: `Discontinue this task? It closes without being finished (shown as discontinued, not done). ${CLOSE_NOTE}`, icon: "close" },
-  skip: { label: "Skip", confirm: "Skip this task?" }, reopen: { label: "Reopen", icon: "refresh" }, handoff: { label: "Hand off for review", tone: "pri" },
+  done: { label: "Mark done", confirm: { title: "Mark this task done?", body: CLOSE_NOTE, ok: "Mark done" }, icon: "check" },
+  discontinue: { label: "Discontinue", confirm: { title: "Discontinue this task?", body: `It closes without being finished (shown as discontinued, not done). ${CLOSE_NOTE}`, ok: "Discontinue", danger: true }, icon: "close" },
+  skip: { label: "Skip", confirm: { title: "Skip this task?", ok: "Skip" } }, reopen: { label: "Reopen", icon: "refresh" }, handoff: { label: "Hand off for review", tone: "pri" },
   unreview: { label: "Back to in progress", icon: "back" },
+  test: { label: "🧪 Test", tone: "pri", confirm: { title: "Test this task now?", body: "Testing turns on for it, and I deploy the branch to dev and smoke-test it, then report as usual.", ok: "Test" } },
 };
 
 /** One row of the timeline: a node on the rule, and what happened. */
@@ -63,7 +68,11 @@ interface Props { task: Task; rowKey: string; lastMessageId: number; paused: boo
 
 export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   const notify = useNotify();
+  const confirm = useConfirm();
+  const prompt = usePrompt();
   const { site, view, draft } = useTickets();
+  const { go, plans: planInfo } = useShell();
+  const planning = useRef(false);
   const [d, setD] = useState<TaskDetail | null>(null);
   const [trace, setTrace] = useState<TraceEvent[]>([]);
   const [total, setTotal] = useState(0);
@@ -72,6 +81,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   const stick = useRef(true);
   const box = useRef<HTMLDivElement>(null);
   const [show, setShow] = useState({ steps: true, output: false, thinking: false, prompts: false });
+
   const id = task.id;
 
   const loadDetail = useCallback(async () => {
@@ -119,12 +129,55 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
 
   async function act(a: string) {
     const spec = ACTION[a];
-    if (spec?.confirm && !window.confirm(spec.confirm)) return;
+    if (spec?.confirm && !(await confirm(spec.confirm))) return;
     try {
       const r = await api.act(a, id);
       notify(r.message, r.ok ? "info" : "error");
       void loadDetail();
     } catch (e) { notify(errText(e), "error"); }
+  }
+
+  async function linkTicket() {
+    const key = await prompt({
+      title: `Link a Jira ticket to ${id}`,
+      body: "The task keeps its id. Hand-off comments on this ticket and moves it to review, the task closes when the ticket is done, and the ticket leaves the Backlog.",
+      label: "Ticket key", placeholder: "ABC-123", ok: "Link", check: ticketKeyProblem,
+    });
+    if (!key) return;
+    try {
+      const r = await api.linkTicket(id, key.toUpperCase());
+      notify(r.message, r.ok ? "info" : "error");
+    } catch (e) { notify(errText(e), "error"); }
+    void loadDetail();
+  }
+
+  async function unlinkTicket(key: string) {
+    if (!(await confirm({ title: `Unlink ${key} from ${id}?`, body: "Nothing changes in Jira. The ticket shows in the Backlog again.", ok: "Unlink" }))) return;
+    try {
+      const r = await api.unlinkTicket(id);
+      notify(r.message, r.ok ? "info" : "error");
+    } catch (e) { notify(errText(e), "error"); }
+    void loadDetail();
+  }
+
+  /** "Plan with Orchid": the repo (the task's own when Orchid may plan there, else asked), optional notes, then the request. */
+  async function planIt() {
+    if (!planInfo?.enabled || planning.current) return;
+    let repo = planRepoChoice(planInfo.repos, d?.repo || task.repo);
+    if (!repo) {
+      const r = await prompt({ title: "Which repo should Orchid plan in?", label: "Repo", placeholder: planInfo.repos.join(", "), ok: "Next",
+        check: (v) => (planInfo.repos.includes(v) ? "" : `Orchid can plan in: ${planInfo.repos.join(", ")}`) });
+      if (!r) return;
+      repo = r;
+    }
+    const notes = await prompt(planStartSpec(id));
+    if (notes === null) return;
+    planning.current = true;
+    try {
+      const r = await api.planStart({ task: id, repo, notes });
+      notify(r.message, r.ok ? "info" : "error");
+      if (r.plan) go({ kind: "plan", id: r.plan });
+    } catch (e) { notify(errText(e), "error"); } finally { planning.current = false; }
   }
 
   async function tap(messageId: number, data: string) {
@@ -138,10 +191,24 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
     void loadDetail();
   }
 
+  /** A voice note: "transcribing…" (with Cancel) in the timeline while the bot's Mac turns it into text, then the text as his reply. */
+  const heard = useCallback((text: string) => {
+    setD((cur) => (cur ? { ...cur, events: [...cur.events, { t: Date.now(), kind: "answer", text: `(chat) ${text}` }] } : cur));
+    stick.current = true;
+    void loadDetail();
+  }, [loadDetail]);
+  const hear = useTaskVoice(id, heard);
+
   const running = d?.running ?? task.running;
+  const testingOff = (d?.testing ?? task.testing) === false;
   const tone = paused && running ? "paused" : running ? "work" : task.needs ? "need" : task.status === "queued" || task.status === "triaged" ? "queued" : task.status === "discontinued" ? "off" : task.status === "done" || task.status === "skipped" ? "done" : "work";
   const title = d?.title || task.title || "(untitled)";
-  const url = jiraUrl(site, id);
+  const named = { id, ticket: d?.ticket ?? task.ticket };
+  const label = taskLabel(named);
+  const linked = linkedTicket(named);
+  const ticketKey = named.ticket || id;
+  const canLink = (d?.source ?? task.source) !== "jira";
+  const url = jiraUrl(site, ticketKey);
   const percent = d?.percent ?? task.percent;
   const segs = (n: number, f: number) => Array.from({ length: n }, (_, i) => <i key={i} className={`${i < f ? "f" : ""} ${running && !paused && i === f ? "h" : ""}`} />);
 
@@ -150,14 +217,24 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
       <div className="colw thead">
         <div className="trow1">
           <div className="thead-l">
-            <div className="tkey"><b>{id}</b><span className={`st ${tone}`}><i />{paused && running ? "Paused" : running ? "Working" : statusLabel(task)}</span></div>
+            <div className="tkey"><b>{label.key}</b>{label.sub && <span className="tsub" title={`linked to task ${label.sub}`}>{label.sub}</span>}
+              {linked && <button type="button" className="tlink" onClick={() => void unlinkTicket(linked)} title={`Remove the link to ${linked}`}>unlink</button>}<span className={`st ${tone}`}><i />{paused && running ? "Paused" : running ? "Working" : statusLabel(task)}</span>
+              {testingOff && <span className="st off notest" title="Testing is off: it implements only (no dev deploy or smoke test) until you tap Test">testing off</span>}</div>
             <h1>{title}</h1>
             <p className="tvoice"><Linkify text={taskVoice(task, d, paused)} /></p>
           </div>
           <div className="tact" role="toolbar" aria-label="Task actions">
-            <button type="button" className="btn sm" onClick={() => view(id)}><Icon name="ticket" size={14} /><span className="l">View ticket</span></button>
+            <button type="button" className="btn sm" onClick={() => view(ticketKey)}><Icon name="ticket" size={14} /><span className="l">View ticket</span></button>
+            {canLink && !linked && <button type="button" className="btn sm" onClick={() => void linkTicket()} title="Record which Jira ticket this task is for"><Icon name="ticket" size={14} /><span className="l">Link ticket</span></button>}
             {url && <a className="btn sm" href={url} target="_blank" rel="noopener noreferrer" title="Open in Jira" aria-label="Open in Jira"><Icon name="ext" size={14} /><span className="l">Jira</span></a>}
             <button type="button" className="btn sm" onClick={() => draft({ task: id })} title="Draft a new ticket from this task"><Icon name="plus" size={14} /><span className="l">New ticket</span></button>
+            {planInfo?.enabled && !d?.plan && !isSettled(task.status) && <button type="button" className="btn sm" onClick={() => void planIt()} title="Ask Orchid to break this into small tasks; nothing runs until you approve"><Icon name="branch" size={14} /><span className="l">Plan with Orchid</span></button>}
+            {canToggleTesting(task.status, running, d?.orchid) && (
+              <label className="btn sm tskip" title="Implement only: no dev deploy or smoke test until you tap Test">
+                <input type="checkbox" checked={testingOff} onChange={(e) => void act(e.currentTarget.checked ? "testing_off" : "testing_on")} />
+                <span className="l">Skip testing</span>
+              </label>
+            )}
             {(d?.actions ?? []).map((a) => <button type="button" key={a} className={`btn sm ${ACTION[a]?.tone ?? ""}`} onClick={() => void act(a)}>{ACTION[a]?.icon && <Icon name={ACTION[a].icon!} size={13} />}<span className="l">{ACTION[a]?.label ?? a}</span></button>)}
             <button type="button" className="btn sm icon-only" onClick={() => void act(paused ? "unpause" : "pause")} title={paused ? "Resume everything" : "Pause everything (nothing new starts)"} aria-label={paused ? "Resume the whole bot" : "Pause the whole bot"}><Icon name={paused ? "play" : "pause"} size={13} /></button>
           </div>
@@ -171,6 +248,15 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
           <div className="cell"><TokensCell t={d?.tokens} /></div>
           <div className="cell w2"><label>{prCellLabel(d?.prs ?? [])}</label>{d?.pr ? <PrCell pr={d.pr} prs={d.prs} /> : <div className="v none">No PR yet. Not before it’s ready.</div>}</div>
         </div>
+        {(d?.plan || (d?.plans?.length ?? 0) > 0) && (
+          <p className="tplans">
+            {d?.plan && <button type="button" className="tklink" onClick={() => go({ kind: "plan", id: d.plan!.id })} title={d.plan.title}>
+              Part of a plan ({planStatusLabel(d.plan.status)}), task {d.plan.node}<Icon name="chev" size={10} /></button>}
+            {d?.plans?.map((p) => <button type="button" key={p.id} className="tklink" onClick={() => go({ kind: "plan", id: p.id })} title={p.title}>
+              Plan {planStatusLabel(p.status)}<Icon name="chev" size={10} /></button>)}
+          </p>
+        )}
+        <TaskLessons task={id} />
       </div>
 
       <div className="timeline scroll" ref={box} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }} role="log" aria-label="Task timeline">
@@ -207,11 +293,12 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
               if (it.kind === "note") return <Row key={it.key} time={it.t} node="dot" kind="note"><div className="note"><Markdown text={it.text} /></div></Row>;
               return <Row key={it.key} time={it.t} node="sq" kind="step"><div className="step"><span className="vb">{it.kind}</span><span className="tg">{it.text}</span></div></Row>;
             })}
+            {hear.since > 0 && <Row time={hear.since} node="you" kind="you"><div className="youm"><div className="who">YOU</div><div className="stt-row"><div className="stt" role="status"><Icon name="mic" size={12} />Transcribing your voice note…</div><button type="button" className="mini ghost" onClick={() => { hear.cancel(); window.setTimeout(() => void loadDetail(), 1500); }}>Cancel</button></div></div></Row>}
           </div>
         </div>
       </div>
 
-      <div className="colw dock-wrap"><Composer placeholder={`Tell me what to change on ${id}…`} onSend={async (t) => reply(t)} focusKey={id} scope={id} /></div>
+      <div className="colw dock-wrap"><Composer placeholder={`Tell me what to change on ${id}…`} onSend={async (t) => reply(t)} onVoice={async (b) => { stick.current = true; await hear.send(b); }} focusKey={id} scope={id} /></div>
     </section>
   );
 }

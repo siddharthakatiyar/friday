@@ -105,9 +105,17 @@ api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x
 
 # Optional: after a task's PR merges, run `contextos task promote <task> --merge-commit <sha> --yes` (docs/CONTEXTOS.md). Off by default; best effort.
 # `propose_lessons` also proposes each recorded lesson via `contextos remember --proposed` (text on stdin, needs the task's repo).
+# `work_project` names the ContextOS project for work rules and lessons (rules you state in chat are saved there at project level and accepted);
+# `personal_project` the same for personal ones. Unset = that context's rules stay in the local notes only (state/notes/<context>/).
+# `work_group` names the ContextOS group of the work repos: an accepted work rule is then also promoted to it, so every repo of the group
+# sees it (`contextos review promote <id> --to group --scope group:<work_group> --accept`; a refused promote falls back to the plain accept).
+# Unset = off. Needs work_project.
 # [contextos]
 # promote_on_merge = true
 # propose_lessons = true
+# work_project = "code"
+# personal_project = ""
+# work_group = "acme"
 # binary = "contextos"
 # timeout_seconds = 120
 
@@ -117,6 +125,8 @@ api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x
 [sessions]
 chat_compact_tokens = 128000  # the main chat (the teammate) and the scratch chat
 task_compact_tokens = 256000  # every task session
+chat_idle_compact_minutes = 55  # the main chat, idle this long since its last model call and over half of chat_compact_tokens: compact it
+                                # while its 1-hour prompt cache is still warm, not on the next message after the cache expired (0 = off)
 
 [chat]
 adapter = "web"               # web | slack (friday/chat/registry.py). web = the browser UI at http://127.0.0.1:<portal_port>/ui/ (`friday ui --open` opens it; no login, loopback only; `/` redirects to `/ui/`)
@@ -143,6 +153,14 @@ engage_minutes = 120          # a channel thread you tagged me in stays followed
 [chat.web]
 attachment_retention_days = 90   # files in the web chat history are deleted this long after their message; the text stays (0 = keep forever)
 
+[voice]                       # voice notes from the web UI, transcribed on this Mac (the audio never leaves it); README "Voice notes"
+enabled = true                # needs the optional extra + a one-time model download: uv sync --frozen --extra voice && uv run --frozen python -m friday.voice --setup
+backend = "faster-whisper"    # the local engine (the only one today)
+model = "small"               # tiny | base | small | medium | turbo ... (.en = English only), a Hugging Face repo id, or a local model dir
+language = ""                 # "en", "de", ... ; "" = detect it from the audio
+max_seconds = 300             # longer notes are refused (the web UI stops recording at this length)
+timeout_seconds = 120         # a transcription that takes longer is stopped
+
 [jira]
 project = "ABC"               # examples
 jql = "assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC"   # 09:00 triage
@@ -155,6 +173,8 @@ review_status = "PR Reviewing"
 reviewer_id = ""
 close_on_done = true          # a ticket moved to a Done-category status in Jira closes its task here (stops a local session; never cancels Orchid)
 backlog_jql = "assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC"   # web UI sidebar "Backlog"
+# done_statuses = ["MERGED"]  # statuses that mean done although Jira files them outside the Done category (names, or ids as strings such as "10655"): they close the task
+                              # like Done does, are never triaged, and are dropped from the Backlog
 
 [github]
 accounts = ["alex-work"]      # your own gh accounts (their reviews are not "feedback")

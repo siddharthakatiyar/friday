@@ -34,8 +34,18 @@ describe("backlog", () => {
   });
   it("asks before starting and says Orchid needs its own Start", () => {
     const c = startConfirm({ key: "ABC-9", summary: "Fix it" });
-    expect(c).toContain("Start ABC-9 (Fix it)?");
-    expect(c).toContain("Orchid");
+    expect(c.title).toBe("Start ABC-9 (Fix it)?");
+    expect(c.body).toContain("Orchid");
+    expect(c.ok).toBe("Start");
+    expect(c.option).toBeUndefined();
+  });
+  it("offers a Skip testing box when the caller listens for it", () => {
+    let got: boolean | null = null;
+    const c = startConfirm({ key: "ABC-9", summary: "" }, (v) => { got = v; });
+    expect(c.option?.label).toBe("Skip testing");
+    expect(c.option?.hint).toContain("Test");
+    c.option?.onChange(true);
+    expect(got).toBe(true);
   });
   it("the ticket drawer offers Start only when asked to", () => {
     const noop = () => undefined;

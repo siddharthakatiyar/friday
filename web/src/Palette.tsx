@@ -1,19 +1,20 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Icon, type IconName } from "./icons";
+import { linkedTicket } from "./tasks";
 import type { Task } from "./types";
 
 export interface PaletteItem { group: string; label: string; icon: IconName; hint?: string; run: () => void }
 
-/** Pure: what the palette lists for a query. A task matches on key or title; actions match on their label. */
-export function paletteItems(actions: PaletteItem[], tasks: Pick<Task, "id" | "title">[], go: (id: string) => void, query: string): PaletteItem[] {
+/** Pure: what the palette lists for a query. A task matches on key, linked ticket or title; actions match on their label. */
+export function paletteItems(actions: PaletteItem[], tasks: (Pick<Task, "id" | "title"> & { ticket?: string })[], go: (id: string) => void, query: string): PaletteItem[] {
   const q = query.trim().toLowerCase();
   const words = q.split(/\s+/).filter(Boolean);
   const hit = (s: string): boolean => words.every((w) => s.toLowerCase().includes(w));
-  const jump: PaletteItem[] = tasks.map((t) => ({ group: "Jump to", label: `${t.id}  ${t.title}`, icon: "ticket", run: () => go(t.id) }));
+  const jump: PaletteItem[] = tasks.map((t) => ({ group: "Jump to", label: linkedTicket(t) ? `${linkedTicket(t)}  ${t.id}  ${t.title}` : `${t.id}  ${t.title}`, icon: "ticket", run: () => go(t.id) }));
   return [...actions.filter((a) => hit(a.label)), ...jump.filter((j) => (q ? hit(j.label) : false) || (!q && jump.indexOf(j) < 5))];
 }
 
-interface Props { actions: PaletteItem[]; tasks: Pick<Task, "id" | "title">[]; go: (id: string) => void; onClose: () => void }
+interface Props { actions: PaletteItem[]; tasks: (Pick<Task, "id" | "title"> & { ticket?: string })[]; go: (id: string) => void; onClose: () => void }
 
 export function Palette({ actions, tasks, go, onClose }: Props) {
   const [q, setQ] = useState("");

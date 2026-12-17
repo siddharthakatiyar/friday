@@ -24,6 +24,10 @@ describe("her voice", () => {
   });
   it("words each status", () => {
     expect(railVoice(t({ status: "waiting" }))).toBe("needs a decision");
+    expect(railVoice(t({ status: "waiting", running: true, percent: 35 }))).toBe("35% in");
+    expect(railVoice(t({ status: "pr_open", conflict: true }))).toBe("merge conflicts");
+    expect(railVoice(t({ status: "pr_open", conflict: true, running: true }))).toBe("working on it");   // being worked on: not "merge conflicts"
+    expect(railVoice(t({ status: "pr_open", conflict: true, handed_off: true }))).toBe("merge conflicts");
     expect(railVoice(t({ status: "working", running: true, percent: 60 }))).toBe("60% in");
     expect(railVoice(t({ status: "queued" }))).toBe("next in line");
     expect(railVoice(t({ status: "pr_open", handed_off: true }))).toBe("handed off");
@@ -38,7 +42,7 @@ describe("what is on her desk", () => {
   it("splits calls, running work and what is out for review", () => {
     const d = deskOf(state([t({ id: "ABC-1", running: true, percent: 60, repo: "api" }), t({ id: "ABC-2", status: "waiting", needs: true, title: "CSV" }), t({ id: "ABC-3", status: "pr_open", prs: 1 }), t({ id: "ABC-4", status: "done" })],
       [{ task: "ABC-2", kind: "question", text: "Include archived?" }]));
-    expect(d.calls).toEqual([{ task: "ABC-2", title: "CSV", kind: "question", text: "Include archived?" }]);
+    expect(d.calls).toEqual([{ task: "ABC-2", ticket: "", title: "CSV", kind: "question", text: "Include archived?" }]);
     expect(d.running.map((r) => [r.task, r.percent])).toEqual([["ABC-1", 60]]);
     expect(d.review.map((r) => r.task)).toEqual(["ABC-3"]);
   });

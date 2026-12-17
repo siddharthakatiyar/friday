@@ -39,13 +39,33 @@ required_tests = [{ test_id = "unit", command = ["npm", "test"], timeout_seconds
 
 ## Which tasks go to Orchid
 
-A `work` turn goes to Orchid when **the task has a repository and that repository is under `[orchid.repos]`**. Everything else (no
+Friday answers quick questions in chat. For an incident or cross-service debugging, the teammate creates a
+read-only local investigation. A fresh, unthreaded production or staging alert in the supported error format
+can start one directly. Repeated identical alerts reuse the open investigation. Replies in its thread stay
+with that investigation. The main chat can also pass new evidence to it by task ID.
+
+- `/investigate DESCRIPTION` always starts local diagnosis. The investigator uses the local Claude executor,
+  ContextOS reads, file searches and a restricted set of Git reads. It cannot fetch, run arbitrary shell
+  commands, access live databases, deploy, edit or ship. If the configured executor lacks this gate, it stops.
+- A diagnosis alone ends at findings. A ready report offers **Implement** and **Fix locally**. Both start a
+  separate task linked to the investigation. Buttons are tied to the current report and cannot start a second fix.
+  For a later fix request in chat, give the investigation ID. The teammate can link separate changes across repos.
+- Asking Friday to diagnose **and fix** in chat permits an automatic linked implementation only after the
+  investigator reports a single local checkout, evidence, cause, proposed change and tests. Ambiguous or risky
+  work should be reported for a decision. Configured high-risk repositories cannot auto-start from these reports.
+- `/task --local DESCRIPTION` and `/work --local KEY` keep implementation on Friday even if the repository is
+  discovered later. Use `/route TASK local` before handoff for an existing task. An Orchid-owned job cannot be
+  taken over this way. An unavailable Orchid never causes automatic duplicate execution.
+- Ask Friday to test an idle Orchid task with one open PR to queue a linked local dev verification. Friday
+  records the result on the implementation. The original branch and PR remain with Orchid.
+
+For implementation work without a local override, a `work` turn goes to Orchid when **the task has a repository and that repository is under `[orchid.repos]`**. Everything else (no
 repo yet, another repo, `fix` and `ship` turns of a task Orchid never owned, the teammate) stays on the local executor exactly as
 before (with `[orchid.routing]`, rules decide instead of the bare allowlist). Once Orchid owns a task, its follow-up messages and its PR feedback go to Orchid (`revise`, see below) and `ship` is not run from here: Orchid owns the branch and
 draft PR. Without `[orchid.routing]` there is no ticket compiler: the contract is built from the task's title and description plus the repo's
 `[orchid.repos.<name>]` entry, and nothing about the repository is guessed.
 
-A task often starts with no repository yet (an ad-hoc chat request, a Slack mention): its first `work` turn runs locally, and its
+An implementation task often starts with no repository yet (an ad-hoc chat request, a Slack mention): its first `work` turn runs locally, and its
 very first step is to call `propose_plan` — which is where the repository becomes known. That step is the other routing point:
 when it proposes a **single** repository Orchid would own (under `[orchid.repos]`, or chosen by the `[orchid.routing]` rules), the
 local turn is stopped before it changes anything (no worktree, commit or push) and the task is handed to Orchid — with routing
@@ -73,7 +93,8 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
 * **Rules** (`friday/executors/orchid_routing.py`, pure). Inputs: repo, ticket labels, issue type, size estimate, and the owner's override
   (`/route TASK orchid|local|auto`, or Keep local on the card), which beats every rule. A verdict of `orchid` for a repo that is not under
   `[orchid.repos]` is downgraded to local (Orchid never gets a task F.R.I.D.A.Y. has no contract data for). More than one repo, or none, in the
-  triage verdict leaves the repo unknown, so the task stays local. No table = the allowlist alone; an empty table = nothing routes.
+  triage verdict leaves the repo unknown, so the task stays local. No table = the allowlist alone, except that `/route TASK local` still keeps that one task local (use it for a task already running
+  locally when its repo is added to `[orchid.repos]`); an empty table = nothing routes.
 * **Compiler** (`friday/executors/orchid_compile.py`, pure). Builds the `task_submission` and validates it (a mirror of Orchid's schema, checked against
   the real schema file in the tests; Orchid validates again on receipt). **Ticket text is data**: it only fills `objective`, `requirements`,
   `acceptance_criteria` and the commit subject, cleaned of control characters, capped, never interpreted. Repo URL, base, test commands, budget, risk
@@ -81,6 +102,17 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
   repo's configured `owned_files` and outside `prohibited_files` (plus the configured test paths); otherwise the configured default is used and the card
   says **"Scope not determined"**. Paths outside the owned set are ignored and listed. No acceptance criteria in the ticket is flagged too, and the base
   commit is left for Orchid to pick (`base_sha` is not guessed).
+* **Your rules and F.R.I.D.A.Y.'s lessons.** Orchid's workers have no ContextOS and never see F.R.I.D.A.Y.'s prompts, so the submission carries
+  what a local task of the same knowledge context gets (`Bot.task_notes`, frozen per task): each owner rule as a `requirements` item
+  `Owner rule: …`, then each lesson for `general` and the repo as `Lesson F.R.I.D.A.Y. recorded in an earlier task [<scope>] (background, not a
+  requirement; …): …` (lessons come from F.R.I.D.A.Y.'s own reflection on earlier transcripts, so they are never attributed to you). Both are
+  cleaned and capped like ticket text and used for nothing else (never scope). At most 50 items and 12,000 characters (a full rules file always
+  fits); beyond that the first items in that order are kept and one `…(N more owner rules and lessons omitted …)` item says so. The card counts
+  them. No rules or lessons: the submission is exactly as before.
+  Once made, the items never change for that revision: the confirmed card keeps its whole submission; without routing the items are recorded in
+  `orchid:submitting:<task>` before the first send of a revision (so a retry after a lost answer or a restart sends the same bytes, even if
+  learning was switched or the task closed and reopened meanwhile) and then kept verbatim in the binding, which a resubmit of the same revision
+  reuses. A binding from before items were attached resends its revision exactly as it was. A new revision takes the task's frozen block again.
 * **Card.** Start (the triage Start button, `/work`, or any work turn for a rule-routed task) posts the compiled summary instead of queueing it, in Slack
   (through `to_mrkdwn`) and the web UI, with **Start on Orchid**, **Edit scope** and **Keep local**:
   * *Start on Orchid* stores the confirmed contract and queues the task; the work turn then submits exactly that document (a new `revision` on a
@@ -106,8 +138,8 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
 
 | Orchid event | Task status | Thread message |
 |---|---|---|
-| `accepted` | `working` | accepted as `<id>` |
-| `state_changed` | `working` (RUNNING, SELF_TEST, REVIEW, INTEGRATION, RETRYABLE, PROVIDER_WAIT), `waiting` (BLOCKED, ESCALATED), `interrupted` (CANCELLED) | what Orchid is doing, with its reason |
+| `accepted` | `working` | accepted as `<id>`; Orchid checks the repository and the risk before it queues it. The recorded Orchid state is **not** changed (see *The accept step* below) |
+| `state_changed` | `working` (DRAFT, READY, RUNNING, SELF_TEST, REVIEW, INTEGRATION, RETRYABLE, PROVIDER_WAIT), `waiting` (BLOCKED, ESCALATED), `interrupted` (CANCELLED) | what Orchid is doing, with its reason; `DRAFT` → `READY` says *checks passed, queued in Orchid* |
 | `gate_result` | unchanged | `gate <name>: passed / failed / blocked / not run` |
 | `approval_required`, `question` | `waiting` | the summary or question and its options. **Answering from here is not wired yet** (see below) |
 | `artifact` | unchanged | kind, size, https link if any |
@@ -115,7 +147,10 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
 | `cost` | unchanged | none; added to the task's cost (treated as a **running total**, only an increase counts) |
 | `done` | `review` | Orchid's summary |
 | `state_changed` with the same state in and out and reason `revision requested …` | `working` | *Orchid queued the revision* |
-| `blocked` | `waiting` | the reason |
+| `state_changed` `BLOCKED` → `BLOCKED`, reason `retry requested …` / `retry refused …`, on a task held by the accept step | `working` / `waiting` | *Orchid queued the retry* / *Orchid did not apply the approval (retry)* with a fresh Approve (Retry) card. On any other block these read as before (*blocked: retry requested*) |
+| `blocked` with `reason_code` `high_risk_requires_human` | `waiting` | *Orchid needs your approval to run this high-risk task* with **Approve** and **Skip** (see below) |
+| `blocked` with `reason_code` `repository_check_failed` | `waiting` | the cause, with **Retry**, Reply and Done (see below) |
+| `blocked` (any other, or no `reason_code`) | `waiting` | the reason |
 | `failed` | `error` | the reason; Resume submits a new revision |
 
   A task you already marked done, skipped or discontinued is never reopened by a late event.
@@ -126,6 +161,29 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
   appear. An event that does not fit the contract (not an object, no `payload`, `sequence` below 1, wrong payload shape, a non-https URL) is
   skipped with a log line and the stream carries on; an event type this code does not know is skipped with **one** note in the task's log; events for
   tasks F.R.I.D.A.Y. did not submit are ignored. A whole page that is not an `event_page` is treated like an outage: nothing is handled and the cursor stays.
+* **The accept step** (Orchid since its PR #35, `docs/EXECUTION_API.md` *Accept*). A submitted task is `DRAFT` until Orchid's supervisor
+  checks it: then `state_changed` `DRAFT` → `READY`, or `blocked`. The binding records the state from the submit answer (`DRAFT`, or `READY`
+  from an older Orchid that queued at once) and from later state changes; `accepted` (the task's creation) no longer records `READY`.
+  * **High-risk approval.** A task whose `risk` is not `ordinary` is `BLOCKED` with `reason_code: "high_risk_requires_human"`. The thread
+    (Slack and the web UI alike: they render the same buttons) shows *Orchid needs your approval to run this high-risk task* with
+    **👍 Approve** and **⏭ Skip**. Approve sends Orchid's `retry` action; Skip cancels as usual. There is no Reply: Orchid refuses `revise`
+    on that block (`409`), so a message sent meanwhile is **not** passed on: the thread says to approve first and shows the button again
+    (after Approve, it says Orchid has not started yet). If the message races the block event, Orchid's `409` is explained the same way.
+  * **Repository check failed.** `reason_code: "repository_check_failed"` (`reason` `repository_check_failed: <cause>`): the thread shows
+    the cause with **🔁 Retry** (Orchid's `retry`; it runs its checks again first), Reply (a `revise`, which Orchid accepts here) and Done.
+  * **Idempotent.** The button carries the block event's sequence (`or:<task>:approve|retry:<seq>`) and the request key is
+    `friday-retry-<orchid task>-<seq>`: a double tap sends nothing more, a tap again after a lost answer is the same key (Orchid replays it),
+    and a new block is a new card and key. A card for a block that is over (the task moved on, was revised or cancelled), or whose
+    button does not fit the block (Retry on a high-risk hold, Approve on a repository check), sends nothing. If Orchid accepts the retry
+    as intake but its supervisor then refuses it (`retry refused: …`), Orchid's ledger answers that key with the refusal forever, so the
+    card comes back keyed by the refusal event's sequence. With the event bridge on, a hold card is never folded as a repeat (the same
+    cause twice is two blocks).
+  * **Plan children.** A plan node whose task is already `BLOCKED` `high_risk_requires_human` when F.R.I.D.A.Y. binds it (its block event
+    came before the binding) gets the Approve card at binding time, keyed by sequence `0`. If that block event reaches the follower
+    later, it is the same block: the hold, its key and an approval already sent are kept, and no second card is posted.
+    An Orchid that answers `501` for `retry` is said plainly (run `orchidctl retry <id>` there). Audited as `orchid_retry`.
+  * **Older Orchid.** A `blocked` without `reason_code` takes the generic path exactly as before (the reason, Reply and Done; a reply is a
+    `revise`).
 * **Cancel.** The existing `/stop` (and the teammate's stop tool) and Skip send the `cancel` action; the resulting `CANCELLED` event sets the
   task `interrupted`. If Orchid cannot be reached the thread says so and the task is not marked cancelled.
 
@@ -206,6 +264,76 @@ For a task Orchid owns, feedback is **never** turned into a local fix session. I
   event, which has the same state in and out, does not end it). Orchid cuts the new attempt from the task's frozen base, not from the previous candidate
   (Orchid's documented limitation).
 
+## Plans: an objective as a DAG of tasks, approved first
+
+Orchid's planner (Orchid `ee040e4`, its `docs/PLANNER.md`; the schema `contracts/plan.v1.json` is pinned in `tests/fixtures/orchid/`) breaks an
+objective into at most 12 small tasks with `depends_on` edges. **Nothing runs until you approve a specific revision.** F.R.I.D.A.Y.'s side is
+`friday/executors/orchid_plans.py`; it needs `[orchid] enabled = true` and plans only in repositories under `[orchid.repos]` (with Orchid off,
+the chat tool says so and the web UI shows no plan action).
+
+**Asking for a plan.**
+
+* In the chat: *"plan adding the /x endpoint in acme-api with Orchid"*. The teammate calls `plan_objective(repo, objective, notes?, task?)`.
+  `plan_status(plan_id?)` lists the plans (or shows one: revision, warnings, nodes with state and holds) and `plan_decide(plan_id, action,
+  revision, notes?)` approves, rejects or revises, only when you said so about that plan and only for the revision you saw.
+* In the web UI: **Plan with Orchid** on a task. The objective is the task's title and description; the repo is the task's own when Orchid may
+  plan there, the only one when there is one, otherwise you are asked; optional notes go to the planner as `owner_notes`.
+* `owner_notes` also carries your standing rules of the task's knowledge context (work for the chat), never F.R.I.D.A.Y.'s lessons: after your
+  notes, a head and one cleaned line per rule, within the contract's 20,000 characters (whole rules only, then a marker). They are recorded per
+  request (`orchid:plan_rules:<key>`) before the first send, so asking again sends the same document even if the rules changed meanwhile.
+* The request is a `plan_submission`: the task defaults every child task shares (risk, prohibited files, frozen interfaces, required tests,
+  budget, provider) come from `[orchid.repos.<name>]` exactly as for a single task; each node brings its own scope and acceptance criteria. Its
+  `correlation_id` (`friday-<task or chat>-<hash of repo, objective, notes and those rules>`) is the idempotency key: the same request again (a double
+  click, a retry) is the same plan, which Orchid replays. Asking again for a plan that was rejected, failed or is done says so: revise it with
+  notes, or ask with notes that say what is different (that is a new plan). A task that is itself a node of a plan cannot ask for a plan (`400`),
+  nor can a repo outside `[orchid.repos]` or an empty objective. When Orchid does not answer, nothing is known: asking again is safe.
+
+**Reviewing it.** Plans appear in the sidebar beside the tasks: **Needs you** while a draft waits for approval (and when it is blocked or its
+generation failed), **In progress** while Orchid writes or runs it, **Done** when it is done or rejected. The plan screen (`#/plan/<id>`) shows
+the objective, the planner's summary and warnings (two independent nodes sharing scope), and the nodes in dependency order with title,
+description, acceptance criteria, scope, `depends_on` and size. **Approve** and **Reject** ask first; **Revise** asks for notes (sent to the
+planner; a new revision follows). A plan being written can only be rejected; a failed or rejected one can be revised.
+
+**Only the revision you saw.** Every decision names the revision on screen, never "the current one". If the plan moved on meanwhile (revised from
+another tab or the chat), Orchid refuses it (`409`), F.R.I.D.A.Y. re-reads the plan and says *The plan changed since you looked: it is at
+revision N now. Nothing was approved*, and the screen shows the current revision. Each decision has one idempotency key
+(`friday-plan-<action>-<plan>-r<revision>-<hash of the notes>`), so a double click or a retry is decided once and replays the same receipt.
+Approving a plan with dependency edges for a project that integrates through pull requests is refused by Orchid; the reason is shown and nothing
+changes. A refusal Orchid gives for any other reason is shown with its reason; a key reused with a different request (`409
+idempotency_conflict`) likewise. When Orchid does not answer a decision, F.R.I.D.A.Y. says it doesn't know whether it was decided: retrying is
+safe (the same key). Approving a revision that was already approved elsewhere is accepted by Orchid as a no-op and said so.
+
+**After approval.** Orchid creates one task per node (`<plan id>-<node id>`, held until its dependencies are `DONE`). F.R.I.D.A.Y. creates one
+task of its own per node (`T-n`, status *triaged* ("not started" until Orchid starts it, never restored as a local work turn after a restart),
+the node's title, description, acceptance and scope as its description) bound to that Orchid task exactly like a hand-off, so the event follower above maps its events to status, thread messages, PRs and cost; `/stop` and **Skip** cancel
+it, a follow-up message is a `revise` once Orchid can take one. Such a task is **never submitted again from here** (a Start or Resume says it
+belongs to the plan, with or without `[orchid.routing]`, even before its binding is written). The chat lists such a task as open and *held
+in Orchid plan …*; asking it to start it, or messaging it before Orchid starts it, gets that answer instead of a queued turn (nothing is sent). The task id is stored with the plan before the task is written, and a task already
+bound to the node's Orchid task is adopted, so a crash midway never creates a second set of tasks. The plan screen links every node to its task, and the task links back to its plan; a task you asked for a plan from lists
+its plans. While it runs the screen shows each node's state, whether it is **held** and why (`dependency_blocked: …`,
+`dependency_not_integrated: …`), what it waits on, and the plan's counts (done, active, waiting, blocked).
+
+**Following it.** While any plan is live (generating, draft, approved, running or blocked) the follower reads `GET /v1/events?include=plans`
+(the same feed and cursor, plus every plan's `plan_status_changed` events) every `poll_seconds`. A plan event, an event of one of its tasks, or a
+live plan not read for a minute re-reads `GET /v1/plans/{id}`. You get one notice per change, in the thread of the task it came from (else the
+chat): *Plan ready for your approval* (with the number of tasks and warnings), *Plan blocked: <reason>*, *Plan running again*, *Plan done*, and
+*Orchid couldn't write the plan* (revise it to try again). An Orchid without the planner's feed refuses `include` (`400 invalid_query` naming
+`include`): F.R.I.D.A.Y. then follows the plain feed, refreshes plans by polling, and asks for the plan feed again an hour later; any other refusal
+is an outage. While the follower finds Orchid down no plan is re-read, and a plan whose re-read failed waits `retry_seconds` (at least a minute).
+If a plan event arrives while the plan cannot be read: for the revision on screen its status and counts are taken from the event; for a newer
+revision nothing is patched (its nodes are unknown), the plan is marked *unverified* and **Approve is hidden** (and refused) until a real read.
+A plan Orchid answers `404` for (its database was rebuilt) is marked **gone**: you are told once, it is no longer followed or decidable, and the
+sidebar shows it as settled. Plan texts are the planner's: the web UI shows them as plain text and chat notices pass
+them through the same neutralizer as event text.
+
+State is in kv: `orchid:plans` (ids, newest first, the last 50 plus every live one), `orchid:plan:<id>` (the stored plan, origin task, repo,
+children, `unverified`, `gone`), `orchid:plan_child:<task>` and `orchid:plan_try:<key>` (refusals per decision, removed with the plan). A settled
+plan stays in the sidebar for 30 days after its last change, like a settled task. Decisions and requests are audited (`orchid_plan_create`,
+`orchid_plan_approve|reject|revise`, `orchid_plan_gone`).
+
+Not done yet: a hand-written draft (`draft`), plan-level cancel (Orchid has none: cancel the tasks), and approving from a Slack button (the
+chat tool and the web UI do it).
+
 ## When Orchid is not available
 
 A routed task is **never** run locally because Orchid failed.
@@ -229,7 +357,7 @@ follow redirects. Contract documents are size-limited by Orchid (1 MiB bodies).
 
 * **Answering `approval_required` / `question` from Slack** (`POST /actions` `approve`): Orchid answers `501` for `approve` today and does not
   emit those events yet. The messages say to answer in Orchid.
-* `pause`, `resume` (Orchid implements them now; not wired here), `retry`, `continue_review` (`501` in Orchid), `GET /v1/capacity` in the availability model, SSE or signed webhooks
+* `pause`, `resume` (Orchid implements them now; not wired here), `retry` for blocks other than the accept step's two, `continue_review` (`501` in Orchid), `GET /v1/capacity` in the availability model, SSE or signed webhooks
   instead of polling, per-principal tokens and TLS (all Orchid-side first).
 * Compiler follow-ups: pinning `base_sha` (needs a git lookup), per-ticket test selection (ContextOS impact), scope suggestions from ContextOS
   rather than only from paths in the ticket, and answering the card from the portal.

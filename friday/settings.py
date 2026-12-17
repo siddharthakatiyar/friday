@@ -29,6 +29,7 @@ from friday.executors import KNOWN_EXECUTORS
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 HANDOFF_TARGETS = ("channel", "dm")
+VOICE_BACKENDS = ("faster-whisper",)
 DEFAULT_FILENAME = "friday.toml"
 
 
@@ -144,6 +145,7 @@ class Sessions:
     model call (uncached + cache-write + cache-read input tokens). 0 turns compaction off for that kind of session."""
     chat_compact_tokens: int = 128_000                    # the main chat (the teammate) and the scratch chat
     task_compact_tokens: int = 256_000                    # every task session
+    chat_idle_compact_minutes: int = 55                   # the main chat: compact this long after its last model call, while its 1h prompt cache is warm
 
 
 @dataclass(frozen=True)
@@ -159,6 +161,8 @@ class Jira:
     reviewer_id: str = ""
     close_on_done: bool = True                           # a task whose ticket reaches the Jira status category Done is marked done here
     backlog_jql: str = "assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, updated DESC"   # the web UI's Backlog
+    done_statuses: tuple[str, ...] = ()                  # extra statuses (names, case-insensitive, or ids) that count as done, for a
+                                                         # workflow that files a finished status (e.g. MERGED) outside the Done category
 
 
 @dataclass(frozen=True)
@@ -239,11 +243,27 @@ class Orchid:
 
 @dataclass(frozen=True)
 class ContextOS:
-    """`[contextos]`: optional ContextOS hooks (docs/CONTEXTOS.md). Off by default; nothing here runs unless `promote_on_merge` or `propose_lessons` is true."""
+    """`[contextos]`: optional ContextOS hooks (docs/CONTEXTOS.md). Off by default; nothing here runs unless `promote_on_merge` or `propose_lessons`
+    is true or a `work_project` / `personal_project` is named."""
     promote_on_merge: bool = False                        # run `contextos task promote <id> --merge-commit <sha> --yes` when a task's PR merges
     binary: str = "contextos"                             # the executable (a name on PATH or a path)
     timeout_seconds: int = 120
     propose_lessons: bool = False                         # also propose each recorded lesson as a ContextOS fact (`contextos remember --proposed`)
+    work_project: str = ""                                # the ContextOS project that holds work rules and lessons (e.g. "code"); "" = local notes only
+    personal_project: str = ""                            # the same for personal rules; "" = personal rules stay in the local notes only
+    work_group: str = ""                                  # the ContextOS group of the work repos (e.g. "acme"): an accepted work rule is promoted to it; "" = off
+
+
+@dataclass(frozen=True)
+class Voice:
+    """`[voice]`: voice notes from the web UI, transcribed on this machine (friday/voice.py). The audio never leaves the Mac: the model runs
+    locally and is only ever loaded from the local cache. Needs the optional `voice` extra and a one-time model download (README, "Voice notes")."""
+    enabled: bool = True                                  # false = the mic button says voice notes are off
+    backend: str = "faster-whisper"                       # the local speech-to-text engine (only faster-whisper today)
+    model: str = "small"                                  # a Whisper size (tiny, base, small, medium, ...), a Hugging Face repo id, or a local model dir
+    language: str = ""                                    # ISO code such as "en"; "" = detect it from the audio
+    max_seconds: int = 300                                # longer voice notes are refused, not cut
+    timeout_seconds: int = 120                            # a transcription that takes longer is stopped
 
 
 @dataclass(frozen=True)
@@ -260,6 +280,7 @@ class Settings:
     orchid: Orchid = field(default_factory=Orchid)
     contextos: ContextOS = field(default_factory=ContextOS)
     sessions: Sessions = field(default_factory=Sessions)
+    voice: Voice = field(default_factory=Voice)
     source: str = "environment"                           # "friday.toml: <path>" or "environment"
     config_dir: Path | None = None                        # directory of friday.toml, for relative paths
     notes: tuple[str, ...] = ()                           # deprecation notes, one per legacy variable in use
@@ -348,6 +369,7 @@ _FIELDS: tuple[_F, ...] = (
     _F(("jira", "reviewer_id"), "str", "WORKBOT_JIRA_REVIEWER_ID"),
     _F(("jira", "close_on_done"), "bool"),
     _F(("jira", "backlog_jql"), "str"),
+    _F(("jira", "done_statuses"), "strlist"),
     _F(("github", "accounts"), "strlist", "WORKBOT_GH_ACCOUNTS"),
     _F(("github", "alt_user"), "str", "WORKBOT_GH_ALT_USER"),
     _F(("github", "org"), "str", "WORKBOT_GH_ORG"),
@@ -375,8 +397,18 @@ _FIELDS: tuple[_F, ...] = (
     _F(("contextos", "propose_lessons"), "bool"),
     _F(("contextos", "binary"), "str"),
     _F(("contextos", "timeout_seconds"), "int", lo=5, hi=3600),
+    _F(("contextos", "work_project"), "str"),
+    _F(("contextos", "personal_project"), "str"),
+    _F(("contextos", "work_group"), "str"),
     _F(("sessions", "chat_compact_tokens"), "int", lo=0, hi=10_000_000),
     _F(("sessions", "task_compact_tokens"), "int", lo=0, hi=10_000_000),
+    _F(("sessions", "chat_idle_compact_minutes"), "int", lo=0, hi=24 * 60),
+    _F(("voice", "enabled"), "bool"),
+    _F(("voice", "backend"), "str", lower=True, choices=VOICE_BACKENDS),
+    _F(("voice", "model"), "str"),
+    _F(("voice", "language"), "str", lower=True),
+    _F(("voice", "max_seconds"), "int", lo=1, hi=1800),
+    _F(("voice", "timeout_seconds"), "int", lo=5, hi=1800),
 )
 
 # `dev.policy` is the one key that is not a scalar: an inline table with the dev policy's own schema (config.validate_dev_policy).
@@ -615,7 +647,7 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
     s = Settings(owner=build(Owner, ("owner",)), workspace=build(Workspace, ("workspace",)), dev=build(Dev, ("dev",)),
                  runtime=build(Runtime, ("runtime",)), security=build(Security, ("security",)), providers=build(Providers, ("providers",)), chat=chat,
                  jira=build(Jira, ("jira",)), github=build(Github, ("github",)), orchid=build(Orchid, ("orchid",)), contextos=build(ContextOS, ("contextos",)),
-                 sessions=build(Sessions, ("sessions",)),
+                 sessions=build(Sessions, ("sessions",)), voice=build(Voice, ("voice",)),
                  source=f"friday.toml: {path}" if path else "environment",
                  config_dir=path.parent if path else None, notes=tuple(notes))
     if path is not None:
@@ -739,6 +771,10 @@ def _orchid_routing(raw: Any) -> OrchidRouting:
     return OrchidRouting(tuple(rules), default, narrow)
 
 
+CONTEXTOS_PROJECT = re.compile(r"[A-Za-z0-9_~/][A-Za-z0-9._~/-]{0,199}")
+CONTEXTOS_GROUP = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}")
+
+
 def _cross_check(s: Settings, path: str) -> None:
     """Rules that span keys."""
     if s.orchid.routing is not None and not s.orchid.enabled:
@@ -762,6 +798,19 @@ def _cross_check(s: Settings, path: str) -> None:
     for key, v in (("chat_compact_tokens", s.sessions.chat_compact_tokens), ("task_compact_tokens", s.sessions.task_compact_tokens)):
         if 0 < v < MIN_COMPACT_TOKENS:
             raise SettingsError(f"{path}: sessions.{key} must be 0 (off) or at least {MIN_COMPACT_TOKENS}, got {v}")
+    if not s.voice.model:
+        raise SettingsError(f"{path}: voice.model must not be empty (default \"small\")")
+    if s.voice.language and not re.fullmatch(r"[a-z]{2,3}", s.voice.language):
+        raise SettingsError(f"{path}: voice.language must be an ISO language code such as \"en\", or \"\" to detect it, got {s.voice.language!r}")
+    for key, v in (("work_project", s.contextos.work_project), ("personal_project", s.contextos.personal_project)):
+        if v and not CONTEXTOS_PROJECT.fullmatch(v):
+            raise SettingsError(f"{path}: contextos.{key} must be a ContextOS project name, path or id, got {v!r}")
+    if s.contextos.work_project and s.contextos.work_project == s.contextos.personal_project:
+        raise SettingsError(f"{path}: contextos.work_project and contextos.personal_project must differ (work and personal rules never share a project)")
+    if s.contextos.work_group and not CONTEXTOS_GROUP.fullmatch(s.contextos.work_group):
+        raise SettingsError(f"{path}: contextos.work_group must be a ContextOS group name, got {s.contextos.work_group!r}")
+    if s.contextos.work_group and not s.contextos.work_project:
+        raise SettingsError(f"{path}: contextos.work_group needs contextos.work_project (work rules reach ContextOS only through that project)")
     if s.chat.archive_dir:
         p = Path(s.chat.archive_dir).expanduser()
         if not p.is_absolute():

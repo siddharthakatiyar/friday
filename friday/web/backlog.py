@@ -3,7 +3,8 @@
 Read-only. The list is fetched server-side with one `twg jira workitem query`, kept for TTL seconds, and refreshed when the sidebar asks
 (it asks every few minutes while it is open, and on the owner's refresh). A failing twg backs off (jira.Backoff) and the last good list
 is served with the error beside it; with no list at all the sidebar shows a quiet "Jira unavailable" line. Which tickets are shown is
-decided at answer time against the task store, so a ticket the owner just started leaves the Backlog at once.
+decided at answer time against the task store, so a ticket the owner just started leaves the Backlog at once. A ticket linked to a task here
+(Bot.link_ticket: an ad-hoc task the owner said is for that ticket) counts as that task's, so it is hidden while the link covers it.
 
 Starting a ticket from here goes through Bot.start_backlog_ticket: the triage's path (create the task, enqueue it; the Orchid card comes
 first when the rules route it there)."""
@@ -65,9 +66,12 @@ class Backlog:
             self.backoff.ok()
 
     def view(self, store: Any) -> dict:
-        """What the sidebar shows: the cached tickets minus those with an active task here."""
+        """What the sidebar shows: the cached tickets minus those with an active task here, its own or one linked to it."""
         out = []
+        linked = store.linked_map(REOFFER)
         for r in self.rows:
+            if r["key"] in linked:
+                continue                                    # a task here is linked to it (and not skipped/discontinued)
             row = store.get(r["key"])
             if row is not None and row["status"] not in REOFFER:
                 continue                                    # F.R.I.D.A.Y. has it (open, queued, triaged, or finished here)

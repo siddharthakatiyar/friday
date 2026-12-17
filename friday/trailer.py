@@ -6,6 +6,7 @@ import re
 STATES = ("review", "waiting", "blocked", "done", "deploy_wait", "job_wait")
 _LINE = re.compile(r"^[`*\s>]*WORKBOT:\s*(.*?)[`*\s]*$", re.M)
 _KV = re.compile(r'(\w+)=("[^"]*"|\S+)')
+_ACTIONS = re.compile(r"\bactions=([\w-]+(?:\s*,\s*[\w-]+)*)")
 _PR_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 
 
@@ -16,7 +17,8 @@ def parse_trailer(text: str) -> tuple[dict[str, str], str]:
     matches = list(_LINE.finditer(text or ""))
     if not matches:
         return {}, (text or "").strip()
-    for k, v in _KV.findall(matches[-1].group(1)):
+    line = _ACTIONS.sub(lambda m: "actions=" + re.sub(r"\s+", "", m.group(1)), matches[-1].group(1))   # "ship, tested" -> "ship,tested"
+    for k, v in _KV.findall(line):
         v = v.strip("`'\"<>,")
         if v and v not in ("-", "none", "None", "n/a", "unknown"):
             fields[k.lower()] = v

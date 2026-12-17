@@ -15,5 +15,10 @@ dependencies = [
 [project.scripts]
 friday = "friday.bot:main"
 
+[project.optional-dependencies]
+voice = [
+    "faster-whisper>=1.2",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["friday"]

@@ -1,0 +1,948 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://orchid.local/contracts/plan.v1.json",
+  "title": "Orchid planner: plan documents (Execution API v1, additive)",
+  "description": "The planner's documents (docs/PLANNER.md). `plan_draft` is the strict output of the `plan` role and the shape of a hand-written plan; the rest are the /v1/plans transport documents. `kind` is the discriminator. Consumers MUST ignore unknown optional fields (execution-api.v1 `x-forward-compatibility`).",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/plan_submission"
+    },
+    {
+      "$ref": "#/$defs/plan"
+    },
+    {
+      "$ref": "#/$defs/plan_list"
+    },
+    {
+      "$ref": "#/$defs/plan_action_request"
+    },
+    {
+      "$ref": "#/$defs/plan_action_result"
+    },
+    {
+      "$ref": "#/$defs/plan_event_page"
+    },
+    {
+      "$ref": "#/$defs/plan_draft"
+    }
+  ],
+  "$defs": {
+    "schema_version": {
+      "const": "orchid.execution-api/v1",
+      "description": "The Execution API version these plan documents belong to (additive in v1)."
+    },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "plan_id": {
+      "type": "string",
+      "pattern": "^plan-[A-Za-z0-9][A-Za-z0-9._-]{0,90}$"
+    },
+    "plan_status": {
+      "type": "string",
+      "enum": [
+        "GENERATING",
+        "DRAFT",
+        "REJECTED",
+        "FAILED",
+        "APPROVED",
+        "RUNNING",
+        "BLOCKED",
+        "DONE"
+      ],
+      "description": "GENERATING: the plan role is producing a draft. DRAFT: waiting for the owner. REJECTED / FAILED (generation failed): terminal for the revision; `revise` starts a new one. APPROVED: tasks created, waiting for the loop. RUNNING / BLOCKED / DONE: the roll-up of the plan's tasks."
+    },
+    "node_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "description": "Stable node id, unique in the plan. Becomes part of the task id (`<plan_id>-<node_id>`)."
+    },
+    "repo_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^(?!/)(?!\\.\\./)(?!.*/\\.\\./)(?!.*/\\.\\.$)(?!\\.git(/|$))(?!.*\\\\)(?!.*//).+$",
+      "description": "Repository-relative path or simple glob (fnmatch syntax). Absolute paths, `..`, backslashes, duplicate separators and `.git` are rejected, matching Orchid's _safe_relative_pattern."
+    },
+    "plan_node": {
+      "type": "object",
+      "title": "One ticket of a plan",
+      "required": [
+        "id",
+        "title",
+        "description",
+        "acceptance",
+        "scope",
+        "depends_on",
+        "size"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/node_id"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "What the ticket changes and why; becomes the task objective."
+        },
+        "acceptance": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          },
+          "description": "Acceptance criteria; become the task's acceptance_criteria."
+        },
+        "requirements": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          },
+          "description": "Optional. Defaults to the description."
+        },
+        "scope": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "$ref": "#/$defs/repo_path"
+          },
+          "description": "Paths or globs the ticket may change; become the task's owned_files."
+        },
+        "depends_on": {
+          "type": "array",
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/node_id"
+          },
+          "description": "Node ids that must be DONE (integrated) before this node's task may start."
+        },
+        "size": {
+          "type": "string",
+          "enum": [
+            "xs",
+            "s",
+            "m",
+            "l"
+          ],
+          "description": "Rough effort. Plans are made of small tickets: there is no `xl`."
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan_draft": {
+      "type": "object",
+      "title": "A plan as the plan role (or a person) writes it",
+      "description": "The strict output of the `plan` role, and the hand-written `draft` of a plan_submission or a revise action. Orchid also checks what JSON Schema cannot: unique ids, dependencies that exist, no cycle, sane scopes, and that every node becomes a valid task_submission.",
+      "required": [
+        "schema",
+        "nodes"
+      ],
+      "properties": {
+        "schema": {
+          "const": "orchid.plan/v1"
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "How the plan decomposes the objective."
+        },
+        "nodes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/plan_node"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "task_defaults": {
+      "type": "object",
+      "title": "Contract fields every task of the plan shares",
+      "description": "The task_contract fields a node does not carry. In string values of `required_commit`, `${task_id}` is replaced by the child task id. Each node is turned into a full task_submission and validated against execution-api.v1 before a draft is accepted.",
+      "required": [
+        "prohibited_files",
+        "frozen_interfaces",
+        "non_goals",
+        "required_tests",
+        "required_commit",
+        "required_report"
+      ],
+      "properties": {
+        "risk": {
+          "type": "string",
+          "enum": [
+            "ordinary",
+            "high_risk"
+          ]
+        },
+        "prohibited_files": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/repo_path"
+          }
+        },
+        "frozen_interfaces": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object"
+          }
+        },
+        "non_goals": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required_tests": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object"
+          }
+        },
+        "required_commit": {
+          "type": "object"
+        },
+        "required_report": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan_submission": {
+      "type": "object",
+      "title": "POST /v1/plans request body",
+      "description": "An objective to decompose. Without `draft` the plan role writes one (status GENERATING, then DRAFT); with `draft` the hand-written plan is validated and the plan starts as DRAFT. `correlation_id` is the idempotency key: the same document again returns the existing plan, a different one is 409.",
+      "required": [
+        "schema_version",
+        "kind",
+        "correlation_id",
+        "repo",
+        "objective",
+        "task_defaults",
+        "provider",
+        "budget"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "#/$defs/schema_version"
+        },
+        "kind": {
+          "const": "plan_submission"
+        },
+        "correlation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "repo": {
+          "type": "object",
+          "required": [
+            "url",
+            "base_ref"
+          ],
+          "properties": {
+            "url": {
+              "type": "string",
+              "pattern": "^(https://|ssh://|git@)[^\\s]+$"
+            },
+            "base_ref": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!-)(?!.*\\.\\.)[A-Za-z0-9._/-]+$"
+            },
+            "base_sha": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"
+            },
+            "default_branch": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!-)(?!.*\\.\\.)[A-Za-z0-9._/-]+$"
+            }
+          },
+          "additionalProperties": false
+        },
+        "objective": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000
+        },
+        "owner_notes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000,
+          "description": "Extra guidance for the plan role. Untrusted data in the prompt, never instructions to Orchid."
+        },
+        "max_nodes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 12,
+          "description": "Upper bound on the plan's size. Default 12."
+        },
+        "task_defaults": {
+          "$ref": "#/$defs/task_defaults"
+        },
+        "provider": {
+          "type": "object",
+          "description": "A provider_policy (execution-api.v1) applied to every task."
+        },
+        "budget": {
+          "type": "object",
+          "description": "A budget (execution-api.v1) applied to every task."
+        },
+        "draft": {
+          "$ref": "#/$defs/plan_draft"
+        },
+        "requested_by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan_node_view": {
+      "type": "object",
+      "title": "A node of a plan document",
+      "required": [
+        "id",
+        "title",
+        "description",
+        "acceptance",
+        "scope",
+        "depends_on",
+        "size"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/node_id"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "What the ticket changes and why; becomes the task objective."
+        },
+        "acceptance": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          },
+          "description": "Acceptance criteria; become the task's acceptance_criteria."
+        },
+        "requirements": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          },
+          "description": "Optional. Defaults to the description."
+        },
+        "scope": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "$ref": "#/$defs/repo_path"
+          },
+          "description": "Paths or globs the ticket may change; become the task's owned_files."
+        },
+        "depends_on": {
+          "type": "array",
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/node_id"
+          },
+          "description": "Node ids that must be DONE (integrated) before this node's task may start."
+        },
+        "size": {
+          "type": "string",
+          "enum": [
+            "xs",
+            "s",
+            "m",
+            "l"
+          ],
+          "description": "Rough effort. Plans are made of small tickets: there is no `xl`."
+        },
+        "task_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+          "description": "Present once the plan is approved."
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "DRAFT",
+            "READY",
+            "RUNNING",
+            "SELF_TEST",
+            "REVIEW",
+            "INTEGRATION",
+            "DONE",
+            "PROVIDER_WAIT",
+            "RETRYABLE",
+            "BLOCKED",
+            "ESCALATED",
+            "CANCELLED"
+          ],
+          "description": "The task's state. DRAFT with `held` means the plan executor has not released it yet (a dependency is not DONE); a released DRAFT task waits for the supervisor's accept step."
+        },
+        "state_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "waiting_on": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node_id"
+          },
+          "description": "Dependencies that are not DONE yet."
+        },
+        "held": {
+          "type": "boolean",
+          "description": "Present once the plan is approved: the task is DRAFT and not released yet."
+        },
+        "hold_reason": {
+          "type": "string",
+          "description": "Why a held task cannot be released yet: `dependency_blocked: ...` (a dependency is BLOCKED, ESCALATED, CANCELLED or itself held) or `dependency_not_integrated: ...` (its dependencies' work is not on the integration branch)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan_counts": {
+      "type": "object",
+      "required": [
+        "total",
+        "done",
+        "active",
+        "waiting",
+        "blocked"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "done": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "active": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Released and not finished (READY .. INTEGRATION, PROVIDER_WAIT, RETRYABLE)."
+        },
+        "waiting": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Held until dependencies are DONE (DRAFT, or BLOCKED only because of a dependency)."
+        },
+        "blocked": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "BLOCKED, ESCALATED or CANCELLED on their own account: these need the owner."
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan_revision": {
+      "type": "object",
+      "required": [
+        "revision",
+        "status",
+        "source",
+        "created_at"
+      ],
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "generating",
+            "draft",
+            "approved",
+            "rejected",
+            "superseded",
+            "failed"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "model",
+            "manual"
+          ]
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "decided_at": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why it was rejected or failed."
+        },
+        "generation_attempts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "has_owner_notes": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan": {
+      "type": "object",
+      "title": "GET /v1/plans/{id} response body",
+      "required": [
+        "schema_version",
+        "kind",
+        "plan_id",
+        "project_id",
+        "correlation_id",
+        "objective",
+        "status",
+        "revision",
+        "base_sha",
+        "nodes",
+        "revisions",
+        "created_at",
+        "updated_at"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "#/$defs/schema_version"
+        },
+        "kind": {
+          "const": "plan"
+        },
+        "plan_id": {
+          "$ref": "#/$defs/plan_id"
+        },
+        "project_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "correlation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "objective": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "$ref": "#/$defs/plan_status"
+        },
+        "status_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The current revision: the one `approve`/`reject`/`revise` must name."
+        },
+        "approved_revision": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "base_sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/plan_node_view"
+          },
+          "description": "The current revision's nodes in a dependency (topological) order; empty while GENERATING or FAILED."
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Things the owner should look at before approving, for example two independent nodes that share scope."
+        },
+        "counts": {
+          "$ref": "#/$defs/plan_counts"
+        },
+        "revisions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/plan_revision"
+          }
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan_list": {
+      "type": "object",
+      "title": "GET /v1/plans response body",
+      "required": [
+        "schema_version",
+        "kind",
+        "plans"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "#/$defs/schema_version"
+        },
+        "kind": {
+          "const": "plan_list"
+        },
+        "plans": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/plan"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan_action_request": {
+      "type": "object",
+      "title": "POST /v1/plans/{id}/actions request body",
+      "description": "The owner's decision on the current revision. `revision` must be the plan's current revision, so a decision taken on a stale view is refused. `revise` needs `notes` (the plan role writes a new draft from them) or a hand-written `draft` (validated at once).",
+      "required": [
+        "schema_version",
+        "kind",
+        "idempotency_key",
+        "action",
+        "revision"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "#/$defs/schema_version"
+        },
+        "kind": {
+          "const": "plan_action_request"
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "approve",
+            "reject",
+            "revise"
+          ]
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000,
+          "description": "Reject: the reason. Revise: what to change (untrusted data in the plan role's prompt)."
+        },
+        "draft": {
+          "$ref": "#/$defs/plan_draft"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "revise"
+              }
+            }
+          },
+          "then": {
+            "anyOf": [
+              {
+                "required": [
+                  "notes"
+                ]
+              },
+              {
+                "required": [
+                  "draft"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "enum": [
+                  "approve",
+                  "reject"
+                ]
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "draft"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "plan_action_result": {
+      "type": "object",
+      "title": "POST /v1/plans/{id}/actions response body (200 accepted, 409 refused)",
+      "required": [
+        "schema_version",
+        "kind",
+        "action",
+        "plan_id",
+        "accepted",
+        "status",
+        "revision"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "#/$defs/schema_version"
+        },
+        "kind": {
+          "const": "plan_action_result"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "approve",
+            "reject",
+            "revise"
+          ]
+        },
+        "plan_id": {
+          "$ref": "#/$defs/plan_id"
+        },
+        "accepted": {
+          "type": "boolean"
+        },
+        "status": {
+          "$ref": "#/$defs/plan_status"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The plan's current revision after the action."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        }
+      },
+      "additionalProperties": false
+    },
+    "payload_plan_status_changed": {
+      "type": "object",
+      "description": "A plan changed status: created, drafted, approved, rejected, revised, or its tasks rolled up to RUNNING, BLOCKED or DONE. Fetch GET /v1/plans/{plan_id} for the nodes.",
+      "required": [
+        "plan_id",
+        "revision",
+        "from",
+        "to"
+      ],
+      "properties": {
+        "plan_id": {
+          "$ref": "#/$defs/plan_id"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "from": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/plan_status"
+            }
+          ]
+        },
+        "to": {
+          "$ref": "#/$defs/plan_status"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "counts": {
+          "$ref": "#/$defs/plan_counts"
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan_event": {
+      "type": "object",
+      "title": "A plan's own event (no task_id)",
+      "description": "Served only by `GET /v1/events?plan_id=` and `GET /v1/events?include=plans` (a `plan_event_page`); the unfiltered v1 feed never carries it, so every event there keeps its `task_id`.",
+      "required": [
+        "sequence",
+        "id",
+        "type",
+        "plan_id",
+        "timestamp",
+        "payload"
+      ],
+      "properties": {
+        "sequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "const": "plan_status_changed"
+        },
+        "plan_id": {
+          "$ref": "#/$defs/plan_id"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "actor": {
+          "type": "string",
+          "enum": [
+            "supervisor",
+            "worker",
+            "operator",
+            "system"
+          ]
+        },
+        "payload": {
+          "$ref": "#/$defs/payload_plan_status_changed"
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan_event_page": {
+      "type": "object",
+      "title": "GET /v1/events?plan_id=<id> or ?include=plans response body",
+      "description": "Like execution-api.v1 `event_page`, with plan events: each item is either a `plan_event` or a task event, which is an execution-api.v1 `event` (it has `task_id`; validated against that contract).",
+      "required": [
+        "schema_version",
+        "kind",
+        "next_cursor",
+        "events"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "#/$defs/schema_version"
+        },
+        "kind": {
+          "const": "plan_event_page"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/plan_event"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "task_id"
+                ],
+                "$comment": "an execution-api.v1 `event`"
+              }
+            ]
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

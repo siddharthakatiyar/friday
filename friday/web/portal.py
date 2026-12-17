@@ -7,6 +7,8 @@ Plain asyncio streams with a tiny HTTP/1.1 handler: no dependencies, loopback on
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import datetime as dt
 import json
 import logging
@@ -19,13 +21,14 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from friday import attach
 from friday import claudetrace as trace
-from friday import config
+from friday import config, voice
 from friday.config import PORTAL_PORT, short
 from friday.db import CLOSED
 
 log = logging.getLogger("workbot")
 
 MAX_BODY = 64 * 1024
+REQUEST_START: contextvars.ContextVar[float] = contextvars.ContextVar("portal_request_start")   # monotonic time the current request began
 REQ_TIMEOUT = 10.0
 UPLOAD_TIMEOUT = 120.0          # a whole file upload (loopback, so this is generous)
 STOP_IDLE = 0.5                 # on stop, after the event streams are gone: how long other connections get before they are cut
@@ -96,6 +99,12 @@ def steps_of(st: Any, row: Any, running: bool, limit: int = 12) -> list[dict]:
     return steps[-limit:]
 
 
+def task_running(bot: Any, row: Any) -> bool:
+    # A remote worker never occupies a local slot. A binding alone can also
+    # mean blocked, waiting for approval or closed by the owner.
+    return row["id"] in bot.slots or (row["status"] == "working" and bot.orchid_running(row["id"]))
+
+
 def task_view(bot: Any, row: Any, now: dt.datetime, events: int = 15) -> dict:
     st = bot.store
     tid = row["id"]
@@ -113,7 +122,7 @@ def task_view(bot: Any, row: Any, now: dt.datetime, events: int = 15) -> dict:
                               + _PR_URL.findall(row["summary"] or "") + _PR_URL.findall(ev_text)))
     return {
         "id": tid, "title": row["title"] or "", "source": row["source"], "status": row["status"],
-        "running": sess is not None, "percent": pct_shown, "done": prog.get("done") or [], "left": prog.get("left") or [],
+        "running": task_running(bot, row), "percent": pct_shown, "done": prog.get("done") or [], "left": prog.get("left") or [],
         "note": (f"⏳ waiting on {jw.get('job')}, next check {dt.datetime.fromtimestamp(jw['check_at']):%H:%M}"
                  if row["status"] == "job_wait" and (jw := st.kv_json(f"job_wait:{tid}", {}) or {}).get("check_at")
                  else prog.get("note") or ""), "progress_at": prog.get("at"),
@@ -125,7 +134,7 @@ def task_view(bot: Any, row: Any, now: dt.datetime, events: int = 15) -> dict:
         "provider": row["provider"] if "provider" in row.keys() else None,
         "model": row["model"] if "model" in row.keys() else None,
         "steps": steps_of(st, row, sess is not None and sess.turn is not None),
-        "handed_off": ((st.kv_json(f"handoff:{tid}", None) or {}).get("steps", {}).get("slack", {}).get("status") in ("done", "already done")),
+        "handed_off": bot.handed_off(tid),
         "events": [{"ts": e["ts"], "kind": e["kind"], "text": short(e["text"], 300)} for e in st.recent_events(tid, events)][::-1],
     }
 
@@ -215,6 +224,7 @@ class Portal:
             writer.close()
 
     async def _serve(self, reader: asyncio.StreamReader) -> bytes:
+        REQUEST_START.set(time.monotonic())             # the same clock UPLOAD_TIMEOUT runs on (handlers with their own deadline read it)
         try:
             line = await asyncio.wait_for(reader.readline(), REQ_TIMEOUT)
             parts = line.decode("latin-1").split()
@@ -238,15 +248,40 @@ class Portal:
                 early = self.webui.precheck(method, urlsplit(target).path, headers)
                 if early:
                     return early
-            limit = config.MAX_DOC_BYTES if big else MAX_BODY
+            audio = big and urlsplit(target).path.endswith("/audio")
+            limit = (voice.max_bytes(config.VOICE, config.MAX_DOC_BYTES) if audio else config.MAX_DOC_BYTES) if big else MAX_BODY
             if n > limit or n < 0:
                 if big and 0 < n <= 8 * limit:
                     await self._drain(reader, n)      # let the browser finish sending, so it reads our 413 instead of a reset
+                if audio:
+                    return self._json(413, {"error": f"that voice note is too big (limit {limit / 1048576:.1f} MB, about {config.VOICE.max_seconds} s)"})
                 return self._json(413, {"error": "body too large"})
             body = await self._read_body(reader, n)
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError, UnicodeDecodeError):
             return self._json(400, {"error": "bad request"})
+        if big:
+            return await self._unless_gone(reader, self.route(method, target, headers, body))
         return await self.route(method, target, headers, body)
+
+    @staticmethod
+    async def _unless_gone(reader: asyncio.StreamReader, work: Any) -> Any:
+        """Run an upload's handler, but stop it if the client hangs up first (the UI's cancel aborts the fetch): a voice note being
+        transcribed for a task is then cancelled, which kills its worker and deletes its audio. The browser sends nothing after the body,
+        so the only thing the read can see is the end of the stream."""
+        job = asyncio.ensure_future(work)
+        gone = asyncio.ensure_future(reader.read(1))
+        try:
+            await asyncio.wait({job, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if not job.done() and gone.done() and not gone.cancelled() and gone.exception() is None and gone.result() == b"":
+                job.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await job
+                return b""                                # nobody is listening any more
+            return await job
+        finally:
+            gone.cancel()
+            if not job.done():
+                job.cancel()
 
     @property
     def webui_uploads(self) -> tuple[str, ...]:
@@ -311,12 +346,13 @@ class Portal:
         row = self.bot.store.resolve(raw)
         return row["id"] if row else None
 
-    ACTIONS = ("start", "stop", "done", "discontinue", "reopen", "skip", "handoff", "unreview", "pause", "unpause")
+    ACTIONS = ("start", "stop", "done", "discontinue", "reopen", "skip", "handoff", "unreview", "pause", "unpause", "test", "testing_off", "testing_on")
 
     async def act(self, data: dict) -> dict:
         """Dashboard buttons. start = queue or resume work; stop = interrupt the running turn; done / discontinue close the task (a running
         local session is stopped first, a task running in Orchid is left running there; never a Jira write: bot.settle_task); reopen / skip
-        change the task's status; handoff = the Jira + PRs ready + Slack step (same as the chat button); pause / unpause = the whole bot."""
+        change the task's status; handoff = the Jira + PRs ready + Slack step (same as the chat button); pause / unpause = the whole bot;
+        testing_off / testing_on = the task's "skip testing" choice (nothing runs); test = the 🧪 Test button (testing on + deploy and smoke-test)."""
         action = str(data.get("action") or "")
         bot = self.bot
         if action not in self.ACTIONS:
@@ -344,6 +380,15 @@ class Portal:
                 return {"ok": False, "message": f"{tid} is running: stop it first"}
             await bot.skip_task(tid)
             return {"ok": True, "message": f"{tid} skipped"}
+        if action in ("testing_off", "testing_on"):
+            if running or row["status"] == "queued":
+                return {"ok": False, "message": f"{tid} is {'running' if running else 'queued'}: change it once this step ends"}
+            why = await bot.set_testing(tid, action == "testing_on", via="web-ui")
+            return {"ok": not why, "message": why or (f"testing is on for {tid}" if action == "testing_on"
+                                                       else f"testing is off for {tid}: it implements only until you tap Test")}
+        if action == "test":
+            r = await bot.start_test(tid)
+            return {"ok": r == "queued", "message": f"{tid}: deploying to dev and smoke-testing" if r == "queued" else r}
         if action == "handoff":
             r = bot.start_handoff(tid)
             return {"ok": r == "started", "message": "hand-off started: the result comes in the chat" if r == "started" else r}
@@ -358,7 +403,8 @@ class Portal:
             if row["status"] in CLOSED:
                 return {"ok": False, "message": f"it is {row['status']}: reopen it first"}
             if row["status"] == "triaged" and not (row["session_id"] or row["started_at"]):
-                await bot.enqueue(tid)
+                if why := await bot.enqueue(tid):
+                    return {"ok": False, "message": why}
             else:
                 await bot.resume_task(tid)
             return {"ok": True, "message": f"{tid} queued"}

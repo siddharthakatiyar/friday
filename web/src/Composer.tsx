@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
 import { size } from "./format";
+import { api } from "./api";
 import { Icon } from "./icons";
 import { setListening } from "./listening";
+import { useShell } from "./shellctx";
 import { useNotify } from "./ui";
+import type { VoiceInfo } from "./types";
 import { useVoice, voiceSupported } from "./useVoice";
 
 function Thumb({ file }: { file: File }) {
@@ -38,6 +41,9 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
   const picker = useRef<HTMLInputElement>(null);
   const voice = useVoice();
   const notify = useNotify();
+  const shellVoice = useShell().voice;
+  const [rechecked, setRechecked] = useState<VoiceInfo | null>(null);   // set up since the page loaded? asked again on a tap
+  const stt = rechecked ?? shellVoice;
   const me = useRef(`composer-${++uid}`);
   const [focused, setFocused] = useState(false);
 
@@ -80,8 +86,19 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
       if (blob && onVoice) { setBusy(true); try { await onVoice(blob); } catch (e) { notify(e instanceof Error ? e.message : String(e), "error"); } finally { setBusy(false); } }
       return;
     }
+    if (stt && !stt.ready) {
+      const now = await api.me().then((m) => m.voice ?? null).catch(() => null);
+      if (now) setRechecked(now);
+      if (!now?.ready) { notify((now ?? stt).hint || "Voice notes aren’t set up on this Mac.", "error"); return; }
+    }
     try { await voice.start(); } catch { notify("The browser didn’t give me the microphone.", "error"); }
   }
+
+  // a note is never longer than the server takes: at the limit it stops and goes, as if the owner had tapped stop
+  const limit = stt?.max_seconds ?? 0;
+  const auto = useRef(toggleRecording);
+  auto.current = toggleRecording;
+  useEffect(() => { if (voice.recording && limit > 0 && voice.seconds >= limit - 1) void auto.current(); }, [voice.recording, voice.seconds, limit]);
 
   const mm = `${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, "0")}`;
   const canSend = !busy && (!!text.trim() || files.length > 0);
@@ -105,7 +122,7 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
           </ul>
         )}
         {voice.recording ? (
-          <div className="rec" role="status"><span className="tmr">Recording {mm}</span><span className="lbl">Say it the way you’d say it to me.</span></div>
+          <div className="rec" role="status"><span className="tmr">Recording {mm}</span><span className="lbl">{limit > 0 && voice.seconds >= limit - 15 ? `Stops at ${Math.floor(limit / 60)}:${String(limit % 60).padStart(2, "0")}.` : "Say it the way you’d say it to me."}</span></div>
         ) : (
           <textarea ref={area} value={text} onChange={(e) => setText(e.target.value)} onKeyDown={key} onPaste={paste} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} rows={1} placeholder={placeholder} aria-label={placeholder} />
         )}
@@ -119,7 +136,7 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
           {onVoice && voiceSupported() && (
             <>
               {voice.recording && <button type="button" className="ibtn" onClick={voice.cancel} title="Discard the recording" aria-label="Discard the recording"><Icon name="close" size={16} /></button>}
-              <button type="button" className={`ibtn ${voice.recording ? "on" : ""}`} onClick={() => void toggleRecording()} disabled={busy && !voice.recording} title={voice.recording ? "Stop and send the voice note" : "Record a voice note"} aria-label={voice.recording ? "Stop and send the voice note" : "Record a voice note"}><Icon name={voice.recording ? "stop" : "mic"} size={17} /></button>
+              <button type="button" className={`ibtn ${voice.recording ? "on" : ""}`} onClick={() => void toggleRecording()} disabled={busy && !voice.recording} title={voice.recording ? "Stop and send the voice note" : stt && !stt.ready ? "Voice notes aren’t set up on this Mac" : "Record a voice note"} aria-label={voice.recording ? "Stop and send the voice note" : "Record a voice note"}><Icon name={voice.recording ? "stop" : "mic"} size={17} /></button>
             </>
           )}
           <span className="sp" />

@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { matches } from "./tasks";
 import type { BacklogState, BacklogTicket, Task } from "./types";
+import type { ConfirmSpec } from "./ui";
 import { errText } from "./ui";
 
 export const BACKLOG_EVERY = 5 * 60 * 1000;
@@ -42,11 +43,11 @@ export function useBacklog(): BacklogApi {
   return { data, failed, busy, refresh };
 }
 
-/** The tickets to list: filtered like the tasks (every word in the key or summary), and never one that has an active task in `tasks`
- * (the server already leaves those out; this covers the moments between a Start and the next refresh). */
-export function backlogRows(data: BacklogState | null, tasks: Pick<Task, "id" | "status">[], query = ""): BacklogTicket[] {
+/** The tickets to list: filtered like the tasks (every word in the key or summary), and never one that has an active task in `tasks`, its
+ * own or one linked to it (the server already leaves those out; this covers the moments between a Start or a link and the next refresh). */
+export function backlogRows(data: BacklogState | null, tasks: (Pick<Task, "id" | "status"> & { ticket?: string })[], query = ""): BacklogTicket[] {
   if (!data) return [];
-  const active = new Set(tasks.filter((t) => t.status !== "skipped" && t.status !== "discontinued").map((t) => t.id));
+  const active = new Set(tasks.filter((t) => t.status !== "skipped" && t.status !== "discontinued").flatMap((t) => (t.ticket ? [t.id, t.ticket] : [t.id])));
   return data.tickets.filter((b) => !active.has(b.key) && matches({ id: b.key, title: b.summary }, query));
 }
 
@@ -60,5 +61,16 @@ export function backlogNote(data: BacklogState | null, failed: string, rows: num
   return empty;
 }
 
-export const startConfirm = (t: Pick<BacklogTicket, "key" | "summary">): string =>
-  `Start ${t.key}${t.summary ? ` (${t.summary})` : ""}? I’ll queue it like a triaged ticket. If it routes to Orchid you’ll get the confirmation card first; nothing is sent there before you tap Start on it.`;
+/** The "Skip testing" box of a start step: implement only; the task's 🧪 Test button deploys to dev and smoke-tests it later. */
+export const skipTestingOption = (onChange: (checked: boolean) => void) => ({
+  label: "Skip testing",
+  hint: "Implement only: no dev deploy or smoke test. Tap 🧪 Test when development is done.",
+  onChange,
+});
+
+export const startConfirm = (t: Pick<BacklogTicket, "key" | "summary">, onSkipTesting?: (checked: boolean) => void): ConfirmSpec => ({
+  title: `Start ${t.key}${t.summary ? ` (${t.summary})` : ""}?`,
+  body: "I’ll queue it like a triaged ticket. If it routes to Orchid you’ll get the confirmation card first; nothing is sent there before you tap Start on it.",
+  ok: "Start",
+  ...(onSkipTesting ? { option: skipTestingOption(onSkipTesting) } : {}),
+});

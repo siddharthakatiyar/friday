@@ -23,10 +23,23 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
 - **Tasks.** Jira tickets (read through the Atlassian `twg` CLI) and `/task` ad-hoc tasks live in a SQLite DB. Each task has its
   own Claude session, resumed across days. Any number of tasks run at once (`WORKBOT_PARALLEL` caps it), never two in the same
   repo or on the same deploy target.
+- **Linked tickets.** An ad-hoc task (T-25) can be linked to the Jira ticket it is for (JSV-1666) without being renamed: the agent calls
+  `link_ticket(key)` when you tell it the ticket, or you use **Link ticket** in the web UI's task view. The hand-off then comments on and moves that
+  ticket, the task closes when the ticket is done, the ticket leaves the Backlog, and the triage never starts it as a second task (a never-started
+  task for it is closed quietly). A ticket already linked to another open task, or already being worked on as its own task, is refused, and so is
+  any link while Jira can't confirm the ticket exists. A finished linked task still covers its ticket; `/work KEY` starts a follow-up explicitly.
 - **Plan first.** A new task must call `propose_plan(repos, summary)` before editing. It is approved at once; a multi-repo plan
   sends you a notice (say stop to hold it).
 - **Build, deploy to dev, verify.** Backend: calls the changed endpoints on the dev host. Frontend: starts `next dev` on the
   frontend's fixed port and sends you a screenshot. What counts as "dev" comes from your [dev policy file](#dev-policy-file).
+- **Skip testing, test later.** Start a task with testing off ("start ABC-2 without testing", `/task --no-test <desc>`,
+  `/work KEY --no-test`, or the **Skip testing** box in the web UI's Backlog Start step and task view) and it implements only: it still
+  builds, lints/typechecks and runs the repo's unit tests locally, commits and pushes, but never deploys to dev or runs smoke/e2e tests
+  (`claim_deploy`, the Stop hook's deploy guard and the tool gate refuse dev deploys, dev API calls and smoke tests while testing is off;
+  turning it off frees the task's deploy slot). `--no-test` counts only as a leading option. It doesn't apply to tasks Orchid runs (they test
+  themselves), and it can't change while the task is queued or running. Its reports say **Not tested** and offer 🧪 Test once
+  development is done: that turns testing on and queues a turn that deploys the branch to dev and smoke-tests it, then reports as usual.
+  🚀 Ship stays allowed on an untested task; the confirmation and the PR body say it was not tested. The web UI shows a *testing off* badge.
 - **Ship.** 🚀 Ship (or "ship" / "raise PRs" to the teammate) pushes and opens DRAFT PRs, one per changed repo. A PR watcher then
   reports CI failures, review comments, green checks, conflicts and merges, with 🔧 Fix / 🙈 Ignore.
 - **Hand-off.** On your tap: the PR links go on the Jira ticket as one comment and draft PRs are marked ready. Optional: a
@@ -62,7 +75,7 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
     Event Subscriptions → Subscribe to bot events**, add both (the manifest has them, with `channels:history` and `groups:history`, which are
     already listed), then **reinstall the app**. Slack delivers untagged public-channel follow-ups through `message.channels` and private-channel follow-ups through `message.groups`. Without the corresponding event, tag the bot for each message.
 - **Housekeeping.** Evening digest, 09:00 Jira triage, `git fetch` of workspace repos, stale-worktree cleanup, leftover `next dev`
-  servers (asks first), lessons learned per repo (`state/notes`).
+  servers (asks first), lessons learned per repo and rules you state in chat, kept apart for work and personal use (`state/notes/work`, `state/notes/personal`).
 - **Always on.** 24x7 by default; usage-aware pausing (pauses at the Claude usage limit, resumes at the reset); a 07:00 wake-up
   ping; keeps the Mac awake with the lid closed while useful and safe (`friday/power.py`).
 
@@ -76,7 +89,7 @@ Web UI (browser) or Slack (Socket Mode) -> friday/bot.py (`python -m friday`)
    |-- friday/llmapi.py          small direct Anthropic / DeepSeek API calls, prompt-cache breakpoints, per-call token accounting
    |-- friday/executors/        Executor protocol; LocalClaudeExecutor, optional T3Executor (chosen once, `providers.executor`), optional OrchidExecutor (routed per repo, `[orchid]`)
    |-- scheduler                 slots; each running task = one Session = one asyncio task owning its executor run
-   |-- friday/safety/            gate.py, devpolicy.py, repoguard.py, targets.py, termguard.py, deploy_guard.py
+   |-- friday/safety/            gate.py, dataguard.py, dataaccess.py, devpolicy.py, repoguard.py, targets.py, termguard.py, deploy_guard.py
    |-- friday/prs.py             gh reads (the only write is `gh pr ready` during a hand-off you tapped)
    |-- friday/jira.py            twg reads (writes only the hand-off comment / optional move)
    |-- friday/handoff.py         hand-off flow + Slack Web API transport
@@ -154,13 +167,13 @@ the bot at startup with the key named, and it never falls back to something loos
 | `[runtime]` | `always_on`, `quit_hour`, `start_hour`, `parallel`, `portal_port`, `learn` | `WORKBOT_ALWAYS_ON`, `_QUIT_HOUR`, `_START_HOUR`, `_PARALLEL`, `_PORTAL_PORT`, `_LEARN` |
 | `[security]` | `audit_retention_days` (90), `audit_keep_text` (false), `outbox_dir` (state/outbox) | none. The audit log and the file outbox, see [docs/SECURITY_CONTROLS.md](docs/SECURITY_CONTROLS.md) |
 | `[providers]`, `[providers.t3]` | `executor` (`local_claude`, or the optional `t3`, see [docs/T3.md](docs/T3.md)), `model`, `effort`; `api_calls`, `api_provider`, `api_anthropic_model`, `api_deepseek_model`, `api_cache_ttl`; `t3`: `instance`, `project_id`, `routine_approvals` | `WORKBOT_EXECUTOR`; model and effort were constants. Pinned on a task when it starts. The `api_*` keys are the small direct API calls below (off by default) |
-| `[orchid]`, `[orchid.repos.<name>]` | optional, off by default ([docs/ORCHID.md](docs/ORCHID.md)): `enabled`, `url`, `token_file` (a path), `poll_seconds`, `retry_seconds`, `attempts`, `wall_clock_seconds`, `usd`; one table per repository allowed to go to Orchid | none. The token stays in a file, never in friday.toml |
-| `[contextos]` | optional, off by default ([docs/CONTEXTOS.md](docs/CONTEXTOS.md)): `promote_on_merge`, `propose_lessons`, `binary`, `timeout_seconds` | off. Runs `contextos task promote` after a merge and proposes recorded lessons with `contextos remember --proposed`, best effort |
+| `[orchid]`, `[orchid.repos.<name>]` | optional, off by default ([docs/ORCHID.md](docs/ORCHID.md)): `enabled`, `url`, `token_file` (a path), `poll_seconds`, `retry_seconds`, `attempts`, `wall_clock_seconds`, `usd`; one table per repository allowed to go to Orchid; the same repos can be planned by Orchid's planner (an objective as an approved DAG of tasks, [docs/ORCHID.md#plans-an-objective-as-a-dag-of-tasks-approved-first](docs/ORCHID.md#plans-an-objective-as-a-dag-of-tasks-approved-first)) | none. The token stays in a file, never in friday.toml |
+| `[contextos]` | optional, off by default ([docs/CONTEXTOS.md](docs/CONTEXTOS.md)): `promote_on_merge`, `propose_lessons`, `work_project`, `personal_project`, `binary`, `timeout_seconds` | off. Runs `contextos task promote` after a merge, proposes recorded lessons with `contextos remember --proposed`, and saves the owner's chat rules to the context's project (accepted), best effort |
 | `[chat]` | `adapter` (`web` or `slack`); `archive` (default true) and `archive_dir` (default `~/.friday/chat-archive`): a daily Markdown file of the main chat, see [docs/CONTEXTOS.md](docs/CONTEXTOS.md#3-daily-chat-archive-implemented) | `WORKBOT_CHAT` (adapter only) |
-| `[sessions]` | `chat_compact_tokens` (128000) and `task_compact_tokens` (256000): a Claude session whose context is over the limit gets `/compact` as its own turn, between turns (0 = off, otherwise at least 20000); see `friday/compaction.py` | none |
+| `[sessions]` | `chat_compact_tokens` (128000) and `task_compact_tokens` (256000): a Claude session whose context is over the limit gets `/compact` as its own turn, between turns (0 = off, otherwise at least 20000); `chat_idle_compact_minutes` (55): the main chat, idle this long since its last model call and over half its limit, compacts while its 1-hour prompt cache is still warm (0 = off); see `friday/compaction.py` | none |
 | `[chat.slack]` | `enabled`, `owner_id`, `owner_name`, `reviewer_id`, `reviewer_name`, `bot_name`, `custom_name`, `handoff_channel`, `handoff_target`, `pr_post`, `test_notes`, `mention_poll_seconds`, `mention_backfill_hours`, `engage_minutes` | `WORKBOT_SLACK_*`, `WORKBOT_MENTION_*` |
 | `[chat.web]` | `attachment_retention_days` (default 90, 0 = keep) | `WORKBOT_WEB_ATTACHMENT_DAYS` |
-| `[jira]` | `project`, `jql`, `board_jql`, `site`, `board_column`, `poll_seconds`, `review_move`, `review_status`, `reviewer_id`, `close_on_done` (default true: a ticket in Jira's Done status category closes its task), `backlog_jql` (the web UI's Backlog; default `assignee = currentUser() AND statusCategory != Done ...`) | `WORKBOT_JQL`, `WORKBOT_JIRA_*` |
+| `[jira]` | `project`, `jql`, `board_jql`, `site`, `board_column`, `poll_seconds`, `review_move`, `review_status`, `reviewer_id`, `close_on_done` (default true: a ticket in Jira's Done status category closes its task), `backlog_jql` (the web UI's Backlog; default `assignee = currentUser() AND statusCategory != Done ...`), `done_statuses` (statuses such as `MERGED` that mean done although the workflow files them outside the Done category) | `WORKBOT_JQL`, `WORKBOT_JIRA_*` |
 | `[github]` | `accounts`, `alt_user`, `org` | `WORKBOT_GH_*` |
 
 `workspace.allowed_repos` (repo directory names) limits what `propose_plan` will approve. `workspace.allowed_paths` no longer
@@ -261,9 +274,9 @@ deploy guard refuse every deploy; it is never read as a looser policy. Without `
 
 ## Commands
 
-You do not need them: just talk to the bot. `/task <desc>` new ad-hoc task · `/tasks` · `/focus ID` · `/resume ID [extra]` ·
+You do not need them: just talk to the bot. `/task [--no-test] <desc>` new ad-hoc task (`--no-test`: testing off, see Skip testing above) · `/tasks` · `/focus ID` · `/resume ID [extra]` ·
 `/done ID` · `/log ID` · `/trace ID [n]` (the last steps, plus a link to the task in the web UI) · `/progress [ID]` · `/live on|off` · `/attach ID <session-uuid>` (bind an existing
-Claude Code session) · `/status` · `/digest` · `/overnight` · `/triage` · `/work KEY [context]` · `/skip KEY` · `/queue` ·
+Claude Code session) · `/status` · `/digest` · `/overnight` · `/triage` · `/work KEY [--no-test] [context]` · `/skip KEY` · `/queue` ·
 `/release TARGET` (free a deploy slot) · `/stop [ID]` · `/pause`, `/resume` · `/notes`, `/learn ID` · `/mentions` · `/new` (start
 the teammate chat over) · `/quit`.
 
@@ -285,21 +298,24 @@ tasks as *Needs you*, *In progress*, *Queued*, *Backlog* and *Settled* (the last
 the ticket drawer, which (like the row's play button) offers **Start** after a confirm, through the same path as the triage's Start (a ticket that routes
 to Orchid shows the Orchid card first). The list is read server-side, cached two minutes, refreshed every five and on the refresh button; when twg
 is unavailable it says so quietly;
-filter by key or title with `/`, arrow keys move through the rows), a **main pane**, and an **On my desk** rail (what waits on you, what she is
+a task linked to a Jira ticket shows that key first with its own id beside it; filter by key, linked key or title with `/`, arrow keys move through the rows), a **main pane**, and an **On my desk** rail (what waits on you, what she is
 running, what is out for review; hide it with the button in the top bar). `Ctrl/Cmd-K` opens the command palette, `N` starts a new ticket, `T`
 toggles the theme, `Esc` closes whatever is open.
 
 - **Chat.** Markdown (safe: text is never rendered as HTML), Enter sends, Shift+Enter is a new line, confirmation cards and other buttons are
   clickable, a "thinking…" indicator while it works, reply to any message (a reply to a task's message goes to that task), drop, paste or pick
   files (images and documents take the same path as Slack attachments, size cap `FRIDAY_MAX_DOC_MB`), and a microphone button that records a
-  voice note in the browser (MediaRecorder). **Voice caveat:** the bot has no transcription path yet (its `on_message` still answers
-  "Voice notes aren't supported"), so a voice note is uploaded, stored and handed to the bot as a `voice` update; it starts to
-  work in the UI the moment `on_message` learns to transcribe it.
-- **Task view.** Key, title, status, repo and branch, PR with CI and review state, progress; actions (start, stop, **Mark done**, **Discontinue**, reopen, skip, hand
+  voice note in the browser (MediaRecorder). The note shows *Transcribing…* while the bot's Mac turns it into text, then reads as what was
+  heard (the recording stays playable), and the text is handled exactly as if you had typed it. See [Voice notes](#voice-notes).
+- **Task view.** Key (the linked ticket first, with **Link ticket** / *unlink* for an ad-hoc task: an in-app prompt asks for the key), title, status, repo and branch, PR with CI and review state, progress; actions (start, stop, **Mark done**, **Discontinue**, reopen, skip, hand
   off; pause or resume the whole bot). Mark done and Discontinue ask first, work on a running task too (its local agent session is stopped; a run
   in Orchid is left alone and the thread says so), never write to Jira, and are audited; a discontinued task is settled but shown as
   *discontinued*, not done. A task also closes by itself when its Jira ticket reaches the Done status category (`[jira] close_on_done`); a timeline merging the task's events, the bot's messages about it and the redacted transcript of what the
-  agent is doing (filters for agent steps, tool output, thinking, prompts); a reply box that sends to that task.
+  agent is doing (filters for agent steps, tool output, thinking, prompts); a reply box that sends to that task, by text or by voice note
+  (transcribed the same way, then shown in the timeline as your reply).
+- **Orchid plans.** With Orchid on, **Plan with Orchid** on a task (or asking in the chat) has Orchid break the work into small tasks with
+  dependencies; the plan sits under *Needs you* until you **Approve**, **Revise** (notes) or **Reject** the revision on screen, then its tasks
+  appear here and link back to it. See [docs/ORCHID.md](docs/ORCHID.md#plans-an-objective-as-a-dag-of-tasks-approved-first).
 - **Jira tickets.** Every ticket key in the chat, a task, the desk or the rail offers **View ticket** (an in-app drawer: status, priority,
   assignee, description, acceptance criteria, linked PRs and branches, comments, read through `twg`) and **Open in Jira** (a new tab; the site
   comes from `[jira] site`, nothing is hardcoded, and the link is simply absent when it is not set). **New ticket** (the rail, `N`, the task
@@ -343,6 +359,38 @@ served back only as inline images or as downloads under `CSP: sandbox`. Staged f
 are deleted `[chat.web] attachment_retention_days` (default 90, `0` = keep) after their message; the text stays. The page itself runs under a
 strict CSP (no inline script, no CDN, nothing external). An old `state/portal.token` file is no longer read or written; delete it if you like.
 
+### Voice notes
+
+Voice notes are transcribed **on this Mac**: no cloud speech API, no API spend, and the audio never leaves the machine. The engine is
+[faster-whisper](https://github.com/SYSTRAN/faster-whisper) (Whisper on CTranslate2, int8 on the CPU), an optional dependency that the rest of
+the bot does not need. Setup, once, in the checkout the bot runs from:
+
+```bash
+brew install ffmpeg                       # decodes what the browser recorded (webm/opus, ogg, mp4/aac)
+uv sync --frozen --extra voice            # installs faster-whisper (about 150 MB)
+uv run --frozen python -m friday.voice --setup     # downloads the model once (small: about 460 MB, into ~/.cache/huggingface)
+uv run --frozen python -m friday.voice             # prints "voice notes: ready" or what is still missing
+```
+
+Restart the bot afterwards. A later plain `uv sync` removes the extra again; re-run it with `--extra voice` (`uv run` alone leaves it in place).
+Until it is set up, the mic button says what to run instead of recording.
+
+How it runs: each note is checked by its magic bytes (webm, ogg, mp4, wav, mp3; anything else is refused), decoded by ffmpeg with only that
+container's demuxer and only local file access (`-protocol_whitelist file`, `-format_whitelist`, `-f`) into 16 kHz mono (capped at
+`[voice] max_seconds`, default 300; the browser stops recording at that length, and the upload is capped to match before a byte is read) and
+transcribed by a short-lived worker process (`python -m friday.voice --worker`), so the bot's event loop never waits on it; one note at a time,
+killed at `[voice] timeout_seconds` (default 120). Messages keep their order: anything you send while a note is still being transcribed waits
+for it (slash commands don't). A note that fails for any reason, or that a restart interrupted, is marked as not transcribed and she says so;
+none stays at *Transcribing…*. In a task's reply box the request has one deadline (the portal's 120 s upload limit): if another note holds
+the transcriber for too long you get "another voice note is being transcribed, try again", and a shortened timeout is named in the error.
+**Cancel** next to *Transcribing your voice note…* aborts it; the server sees the hang-up, kills the worker and keeps nothing. Voice notes
+are a web-chat feature: on Slack an audio message still gets "Voice notes aren't supported" and is never downloaded. The worker sees
+only the environment it needs (no tokens) and runs with `HF_HUB_OFFLINE=1`, so it only ever loads the model from the local cache. The temporary
+copy of the audio is deleted as soon as the note is transcribed; a chat note keeps its recording (playable) under the attachment retention above,
+a note sent from a task's reply box is not kept at all. `[voice] model` picks the size (`base` is faster and less accurate, `medium` slower
+and better; `.en` variants are English-only) and `language` pins the language (`""` detects it). On an M-series Mac a 5-second note takes about
+2 seconds with `small`. `[voice] enabled = false` turns voice notes off.
+
 **Develop it.** The source is in `web/` (React, Vite, TypeScript, exact-pinned dependencies, `package-lock.json` committed). The build output in
 `friday/web/static/` **is committed**, so the bot runs without node:
 
@@ -366,6 +414,21 @@ Be clear about what this does and does not protect against:
   non-draft `gh pr create` outside a ship turn, `gh pr merge` / `gh pr close`, and anything that posts as you
   (`gh pr comment|review`, `gh issue create|comment|close|edit`, `twg` Jira writes, Slack/Atlassian/GitHub/Linear/Notion MCP write
   tools). Merging is never automatic. Cards time out (deny) after 2 h.
+- **No data deletion, ever** (`friday/safety/dataguard.py`, checked first in the same PreToolUse hook): agents may not delete data from any
+  database, cache, queue or data store, dev included. A `DELETE`/`TRUNCATE`/`DROP` sent through a DB client, driver or script, Redis key and
+  queue-entry removal (`DEL`, `LREM`, `LPOP`, `FLUSHALL`, ...), Mongo deletes, HTTP `DELETE` calls (any host), data-store CLI deletes
+  (`aws s3 rm`, `gsutil rm`, `dropdb`, ...), volume removal (`docker compose down -v`, `kubectl delete pvc`) and delete-type database MCP
+  tools are denied outright: no card, no Ship pre-approval, no dev allow-list. Test data stays; if something really must go, the agent
+  says so and you remove it by hand. Code and scripts the command runs are read too (a merged script is not an approved one).
+  Pattern based (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 5.1a for what it cannot catch).
+- **The dev databases and Redis only through deploy-scripts** (`friday/safety/dataaccess.py`, same place in the hook): SQL goes through
+  `deploy-scripts/db.sh <db> "SQL"` and Redis through `deploy-scripts/redis.sh <target> <command>`, both guarded by deploy-scripts' own
+  `lib/guard.py`. `ssh pgsql-dev` / `ssh redis`, psql as the `dev` / `postgres` role on a remote host, redis-cli against a remote host,
+  `docker exec ... psql|redis-cli` on the dev hosts and ssh tunnels to them are denied, and so are agent changes to that guard (`db.sh`, `redis.sh`, `lib/`,
+  `config/db.json`, `config/redis.json`). Local test databases are never blocked: psql / createdb / redis-cli on this machine (socket or
+  localhost, any role), or inside the repo's own local docker compose, are fine
+  (the exact line: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 5.1b).
+  Both checks work as a plain Claude Code hook: `python3 <checkout>/friday/safety/dataguard.py` as a `PreToolUse` command.
 - **The dev allow-list cannot deny.** `friday/safety/devpolicy.py` only decides what is pre-approved as a dev command so it never pages you;
   under bypass mode, commands not on the list still run. "No prod access" is an instruction to the agent plus the absence of prod
   from the allow-list, not a sandbox. Keep prod credentials off the machine.

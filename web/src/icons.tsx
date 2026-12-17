@@ -27,6 +27,7 @@ const P: Record<string, ReactNode> = {
   desk: <><rect x="4" y="5" width="16" height="14" rx="2" /><path d="M15 5v14" /></>,
   file: <><path d="M7 3h7l4 4v14H7z" /><path d="M14 3v4h4" /></>,
   alert: <path d="M12 4 3 19.5h18zM12 10v4.5M12 17v.01" />,
+  book: <><path d="M5 5.5A1.5 1.5 0 0 1 6.5 4H18v13H6.5A1.5 1.5 0 0 0 5 18.5z" /><path d="M5 18.5A1.5 1.5 0 0 0 6.5 20H18v-3" /></>,
   user: <><circle cx="12" cy="8.5" r="3.5" /><path d="M5 20c.8-3.6 3.6-5.5 7-5.5s6.2 1.9 7 5.5" /></>,
 };
 

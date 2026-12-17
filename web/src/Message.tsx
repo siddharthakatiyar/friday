@@ -61,6 +61,15 @@ function FileAttachment({ m, name, bytes }: { m: ChatMessage; name: string; byte
   return <button type="button" className="mini att-file" onClick={() => void save()}><Icon name="file" size={12} />{name}<em>{size(bytes)}</em></button>;
 }
 
+/** Above a voice note: "transcribing…" while the bot's Mac turns it into text; then the text itself is the message (what was heard). */
+export function Heard({ m }: { m: ChatMessage }) {
+  const s = m.attach?.stt;
+  if (s === "pending") return <div className="stt" role="status"><Icon name="mic" size={12} />Transcribing…</div>;
+  if (s === "failed" && !m.text) return <div className="stt off"><Icon name="mic" size={12} />Not transcribed</div>;
+  if (s === "done" && m.text) return <div className="stt"><Icon name="mic" size={12} />Heard</div>;
+  return null;
+}
+
 export function Attachment({ m }: { m: ChatMessage }) {
   const a = m.attach;
   if (!a) return null;
@@ -106,6 +115,7 @@ export function Message({ m, byId, onReply, onClick }: { m: ChatMessage; byId: M
           </div>
         ) : (
           <>
+            {!bot && m.attach?.kind === "audio" && <Heard m={m} />}
             {m.text && <div className={bot ? "say" : "me"}><Markdown text={m.text} /></div>}
             <Attachment m={m} />
             {m.buttons && (

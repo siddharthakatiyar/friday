@@ -11,13 +11,23 @@
   POST /api/web/send {text, reply_to?} | /reply {task, text} | /click {message_id, data} | /act {task, action}
                                 (action done | discontinue closes the task, stopping a local session, leaving an Orchid run alone; no Jira write)
   GET  /api/web/backlog?refresh=1   the sidebar's Backlog: open Jira tickets assigned to the owner with no active task here (backlog.py)
-  POST /api/web/backlog-start {key, confirm: true}   start one of them through the triage's path (Bot.start_backlog_ticket)
+  POST /api/web/backlog-start {key, confirm: true, skip_testing?}   start one of them through the triage's path (Bot.start_backlog_ticket)
+  POST /api/web/link-ticket {task, key} | {task, unlink: true}   link a Jira ticket to a task, or remove the link (Bot.link_ticket / unlink_ticket)
   GET  /api/web/ticket?key=ABC-1   one Jira ticket (read-only): fields, description, comments, its Jira url, and the local task's PR/branch links
   POST /api/web/draft-ticket {task?, message_id?, hint?}   a draft of ALL ticket fields from a task or the recent chat (model when available, else the context); sends nothing
   POST /api/web/create-ticket {confirm: true, fields, task?}   create the reviewed ticket in Jira (explicit confirm, audited, serialized, no double-clicks)
+  GET  /api/web/lessons?refresh=1   the lessons F.R.I.D.A.Y. proposed to ContextOS that wait for review: {available, message, error, lessons}
+                                (friday/contextos.py list_lessons; cached briefly; ContextOS missing or failing is a calm `message` / `error`, never a 5xx)
+  POST /api/web/lesson {id, verdict: accept | reject, confirm: true}   accept or reject one of them (`contextos review accept|reject <id>`), audited
+  GET  /api/web/plan?id=plan-…   one Orchid plan F.R.I.D.A.Y. follows (re-read from Orchid; the stored copy with `stale` when Orchid is away)
+  POST /api/web/plan-start {task?, repo?, objective?, notes?, confirm: true}   ask Orchid for a plan (friday/executors/orchid_plans.py)
+  POST /api/web/plan-action {plan, action: approve | reject | revise, revision, notes?, confirm: true}   decide on the revision shown;
+                                409 with `stale` and the current plan when it moved on, or with Orchid's reason when it refused
   GET  /api/web/audit?n=&kind=&since=   the audit log (friday/audit.py): newest n (default 100, max 1000), one kind (message | file |
                                         file_refused | action), records at or after an ISO time; 400 on a bad n, kind or since
-  POST /api/web/upload?name=&mime=&caption=&reply_to=   raw body = the file;  /api/web/audio?mime=   raw body = a voice note
+  POST /api/web/upload?name=&mime=&caption=&reply_to=   raw body = the file;  /api/web/audio?mime=&reply_to=   raw body = a voice note for
+                                the chat (the bot transcribes it locally, friday/voice.py);  /api/web/audio?task=X   a voice note for task X:
+                                transcribed here, routed like /reply, the transcript returned
 
 THERE IS NO LOGIN. This is the single-user build: the listener is bound to 127.0.0.1 and any process on this Mac can reach it, so anything that
 can open a socket here can message the bot as the owner, create Jira tickets and upload files. Sign-in comes back with multi-user support
@@ -52,16 +62,19 @@ import logging
 import mimetypes
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
 from friday import audit
 from friday import claudetrace as trace
-from friday import config
-from friday import jira
+from friday import config, harden
+from friday import contextos
+from friday import jira, learn, prompts
+from friday import voice
 from friday.config import short
-from friday.db import CLOSED
+from friday.db import CLOSED, LINK_RELEASED, ticket_key_of
 from friday.web import portal, ticketdraft
 from friday.web.backlog import Backlog
 from friday.web.hub import hub_of
@@ -70,6 +83,7 @@ log = logging.getLogger("workbot")
 
 STATIC = Path(__file__).resolve().parent / "static"
 UPLOAD_PATHS = ("/api/web/upload", "/api/web/audio")
+TASK_VOICE_MARGIN = 10.0            # seconds a task voice note leaves of the portal's UPLOAD_TIMEOUT for routing and the answer
 STOP_GRACE = 1.0                  # on shutdown, how long open streams get to say goodbye before their connections are cut
 STOP_CUT_WAIT = 0.5                 # ... and how long stop() then waits for the cut connections to report closed
 STOP_POLL = 0.02
@@ -84,6 +98,7 @@ SETTLED_DAYS = 30
 SETTLED_MAX = 80
 DUP_WINDOW = 10.0                   # an identical (project, summary) create within this many seconds is a double-click: refused with 409
 DRAFT_TIMEOUT = 75.0
+LESSONS_TTL = 30.0                  # seconds a /lessons answer is reused (each one runs the ContextOS CLI); refresh=1 and every review skip it
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; "
        "media-src 'self' blob:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 UI_HEADER = "x-friday"               # the custom request header every POST and the event stream must carry (value "1")
@@ -117,6 +132,22 @@ def _needs(bot: Any) -> list[dict]:
     for cid, (tid, kind, text) in bot.card_info.items():
         if cid in bot.pending and not bot.pending[cid].done():
             out.append({"task": tid, "kind": kind or "card", "text": short(trace.redact(text or ""), 200)})
+    for tid, urls in _stuck(bot).items():             # PRs whose merge conflicts I gave up on wait on the owner too
+        for u in urls:
+            out.append({"task": tid, "kind": "conflict", "text": short(trace.redact(f"Merge conflicts on {u} need a look from you."), 200)})
+    return out
+
+
+def _stuck(bot: Any) -> dict[str, list[str]]:
+    """{open task id: PRs whose merge conflicts I gave up on} (Bot.stuck_conflicts), read once per state build."""
+    fn = getattr(bot, "stuck_conflicts", None)
+    if fn is None:
+        return {}
+    out = {}
+    for row in bot.store.open_tasks():
+        urls = fn(row["id"])
+        if urls:
+            out[row["id"]] = urls
     return out
 
 
@@ -139,7 +170,7 @@ def pr_header(row: Any, urls: list[str]) -> dict | None:
             "failing": list(fp.get("failing") or [])[:8], "review": review}
 
 
-def light_task(bot: Any, row: Any, needs: set[str]) -> dict:
+def light_task(bot: Any, row: Any, needs: set[str], stuck: set[str] | None = None) -> dict:
     st, tid = bot.store, row["id"]
     prog = st.kv_json(f"progress:{tid}", None) or {}
     sess = bot.slots.get(tid)
@@ -151,11 +182,11 @@ def light_task(bot: Any, row: Any, needs: set[str]) -> dict:
         except OSError:
             rev = 0
     return {"id": tid, "title": row["title"] or d.get("summary") or "", "status": row["status"], "source": row["source"],
-            "running": sess is not None, "needs": tid in needs or (row["status"] == "triaged" and bool(d.get("question")) and not d.get("ready")),
+            "context": learn.context_of(row), "ticket": ticket_key_of(row), "running": portal.task_running(bot, row), "conflict": tid in (stuck or ()), "needs": tid in needs or (row["status"] == "triaged" and bool(d.get("question")) and not d.get("ready")),
             "ready": bool(d.get("ready")) if row["status"] == "triaged" else None,
             "percent": prog.get("percent") if isinstance(prog.get("percent"), int) else None, "repo": row["repo"] or "", "branch": row["branch"] or "",
-            "updated": row["updated_at"] or "", "prs": len(st.pr_urls(tid)), "rev": rev,
-            "handed_off": ((st.kv_json(f"handoff:{tid}", None) or {}).get("steps", {}).get("slack", {}).get("status") in ("done", "already done"))}
+            "updated": row["updated_at"] or "", "prs": len(st.pr_urls(tid)), "rev": rev, "testing": not row["skip_testing"],
+            "handed_off": bot.handed_off(tid)}
 
 
 def _api_cache_today(st: Any) -> list[dict]:
@@ -178,7 +209,8 @@ def web_state(bot: Any) -> dict:
     rows = list(st.open_tasks()) + list(st.by_status("triaged")) + st.db.execute(
         "SELECT * FROM tasks WHERE status IN ('done','skipped','discontinued') AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?", (cutoff, SETTLED_MAX)).fetchall()
     day_tok = st.day_tokens()
-    return {"tasks": [light_task(bot, r, nset) for r in rows], "needs": needs,
+    stuck = {n["task"] for n in needs if n["kind"] == "conflict"}
+    return {"tasks": [light_task(bot, r, nset, stuck) for r in rows], "needs": needs, "plans": plan_rows(bot),
             "bot": {"state": portal.bot_state_label(bot), "paused": bool(bot.paused), "spend_today": round(bot.cost_today, 2),
                     "tokens_today": day_tok["total"],
                     "cache_hit_today": round(day_tok["cache_hit"], 4) if day_tok["cache_hit"] is not None else None,
@@ -186,10 +218,39 @@ def web_state(bot: Any) -> dict:
                     "slots_used": len(bot.slots), "slots_total": bot.parallel if bot.parallel < 1000 else None, "teammate": "thinking" if bot.team.turn_active else "idle"}}
 
 
-def actions_for(row: Any, running: bool, has_pr: bool, handed_off: bool = False) -> list[str]:
+def _plans(bot: Any) -> Any | None:
+    """The PlanManager (friday/executors/orchid_plans.py), or None when Orchid is off."""
+    return getattr(getattr(bot, "orchid", None), "plans", None)
+
+
+def plan_rows(bot: Any) -> list[dict]:
+    """The sidebar's plans: every live one, and a settled (or gone) one for SETTLED_DAYS after its last change, like settled tasks."""
+    m = _plans(bot)
+    if m is None:
+        return []
+    cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=SETTLED_DAYS)).strftime("%Y-%m-%dT%H:%M:%S")
+    return [r for r in m.rows() if (m.is_live(r["id"])) or str(r.get("updated") or "")[:19] >= cutoff]
+
+
+def plan_links(bot: Any, tid: str) -> dict:
+    """The plan a task belongs to (a node's task) and the plans asked for from it, for the task header."""
+    m = _plans(bot)
+    if m is None:
+        return {}
+    out: dict = {}
+    if (c := m.child_of(tid)) and (e := m.entry(c["plan"])):
+        out["plan"] = {"id": c["plan"], "node": c.get("node") or "", "title": short(e["doc"].get("objective") or "", 120), "status": e["doc"]["status"]}
+    if started := m.started_from(tid):
+        out["plans"] = started
+    return out
+
+
+def actions_for(row: Any, running: bool, has_pr: bool, handed_off: bool = False, orchid: bool = False) -> list[str]:
     if row["status"] in CLOSED:
         return ["reopen"]
     out = ["stop", "done", "discontinue"] if running else ["start", "done", "skip", "discontinue"]
+    if prompts.testing_off(row) and not orchid and not running and row["status"] in ("review", "pr_open", "waiting") and (row["session_id"] or row["started_at"]):
+        out.insert(0, "test")                               # built with testing off: the 🧪 Test button (bot.start_test)
     if has_pr and not running:
         out.append("handoff")
     # "Back to in progress" is for a task that is actually out for review: a PR open (pr_open) or handed off. A work turn
@@ -218,11 +279,12 @@ def task_detail(bot: Any, row: Any) -> dict:
     ev = st.db.execute("SELECT ts, kind, text FROM events WHERE task_id = ? ORDER BY id DESC LIMIT 200", (tid,)).fetchall()[::-1]
     msgs = [{**m, "t": _epoch(m["ts"]), "text": trace.redact(m["text"])} for m in st.chat_for_task(tid)]
     return {"id": tid, "title": row["title"] or "", "status": row["status"], "running": view["running"], "source": row["source"],
-            "repo": row["repo"] or "", "branch": row["branch"] or "", "pr": pr_header(row, urls), "prs": urls,
+            "context": learn.context_of(row), "ticket": ticket_key_of(row), "repo": row["repo"] or "", "branch": row["branch"] or "", "pr": pr_header(row, urls), "prs": urls,
             "percent": view["percent"], "note": view["note"], "why_waiting": view["why_waiting"], "spent": view["spent"], "cost": view["cost"],
             "summary": trace.redact(view["summary"]), "steps": view["steps"], "handed_off": view["handed_off"],
-            "actions": actions_for(row, view["running"], bool(urls), view["handed_off"]), "events": clean_events(ev), "messages": msgs,
-            "session": bool(row["session_id"]), "tokens": task_tokens(bot, tid)}
+            "actions": actions_for(row, view["running"], bool(urls), view["handed_off"], bot.orchid_bound(tid)), "events": clean_events(ev), "messages": msgs,
+            "session": bool(row["session_id"]), "tokens": task_tokens(bot, tid), "testing": not row["skip_testing"],
+            "orchid": bot.orchid_bound(tid), **plan_links(bot, tid)}
 
 
 def task_tokens(bot: Any, tid: str) -> dict:
@@ -359,6 +421,8 @@ class WebUI:
         self._create_lock = asyncio.Lock()
         self._recent_creates: dict[tuple[str, str], float] = {}
         self.backlog = Backlog()
+        self._lessons_lock = asyncio.Lock()               # one ContextOS review command at a time
+        self._lessons: tuple[float, dict] | None = None    # (monotonic time, the last /lessons answer)
 
     # ── who the caller is, and whether this request may be served at all ──
     def authenticate(self, headers: dict[str, str]) -> dict | None:
@@ -471,8 +535,11 @@ class WebUI:
         bot = self.bot
         if path == "/api/web/me":
             chat = self.chat
+            ready, hint = voice.status(config.VOICE)
             return self._json(200, {"user": sess["user"], "chat": chat is not None, "max_upload": config.MAX_DOC_BYTES,
-                                    "owner": config.OWNER_NAME, "adapter": config.CHAT, "jira_site": config.JIRA_SITE or ""})
+                                    "owner": config.OWNER_NAME, "adapter": config.CHAT, "jira_site": config.JIRA_SITE or "",
+                                    "voice": {"ready": ready, "hint": hint, "max_seconds": config.VOICE.max_seconds},
+                                    "orchid_plans": {"enabled": _plans(bot) is not None, "repos": _plans(bot).plannable() if _plans(bot) else []}})
         if path == "/api/web/state":
             return self._json(200, web_state(bot))
         if path == "/api/web/task":
@@ -484,6 +551,10 @@ class WebUI:
             return self._json(200, self.portal.trace_api(q))
         if path == "/api/web/audit":
             return self._audit_read(q)
+        if path == "/api/web/lessons":
+            return self._json(200, await self.lessons(force=arg("refresh") == "1"))
+        if path == "/api/web/plan":
+            return await self._plan(arg("id"))
         if path == "/api/web/backlog":
             await self.backlog.refresh(force=arg("refresh") == "1")
             return self._json(200, self.backlog.view(bot.store))
@@ -546,8 +617,16 @@ class WebUI:
             key = str(data.get("key") or "").strip().upper()
             if not jira.valid_key(key):
                 return self._json(400, {"error": "bad ticket key (expected like ABC-101)"})
-            why = await bot.start_backlog_ticket(key, ticketdraft.norm_line(data.get("summary"), 255))
+            why = await bot.start_backlog_ticket(key, ticketdraft.norm_line(data.get("summary"), 255), skip_testing=data.get("skip_testing") is True)
             return self._json(200 if not why else 409, {"ok": not why, "message": why or f"{key} started", "task": key})
+        if path == "/api/web/link-ticket":
+            return await self._link_ticket(data)
+        if path == "/api/web/lesson":
+            return await self._review_lesson(data)
+        if path == "/api/web/plan-start":
+            return await self._plan_start(data)
+        if path == "/api/web/plan-action":
+            return await self._plan_action(data)
         chat = self.chat
         if chat is None:
             return self._json(409, {"error": "the chat is not served here: set chat.adapter = \"web\" in friday.toml"})
@@ -563,6 +642,137 @@ class WebUI:
             ok = isinstance(mid, int) and isinstance(d, str) and chat.feed_click(mid, d)
             return self._json(200 if ok else 400, {"ok": ok})
         return self._json(404, {"error": "not found"})
+
+    async def _link_ticket(self, data: dict) -> bytes:
+        """POST /api/web/link-ticket: the owner links a Jira ticket to a task ({task, key}) or removes the link ({task, unlink: true}).
+        Nothing is written to Jira; the bot's checks (Bot.link_ticket) decide: a refusal is a 409 with the reason, a Jira that can't confirm
+        the ticket (twg failing) a 503."""
+        tid = self.portal.resolve(str(data.get("task") or ""))
+        if not tid:
+            return self._json(404, {"error": "no task matches"})
+        if data.get("unlink") is True:
+            ok, msg = await self.bot.unlink_ticket(tid, actor="owner", via="web-ui")
+        else:
+            key = str(data.get("key") or "").strip().upper()
+            if not jira.valid_key(key):
+                return self._json(400, {"error": "bad ticket key (expected like ABC-101)"})
+            ok, msg = await self.bot.link_ticket(tid, key, actor="owner", via="web-ui")
+            msg = msg.split("\n", 1)[0]                     # the ticket block is for the agent, not the toast
+            if not ok and msg == jira.UNREACHABLE:
+                return self._json(503, {"ok": False, "message": msg, "error": msg, "task": tid, "ticket": self.bot.store.ticket_key(tid)})
+        return self._json(200 if ok else 409, {"ok": ok, "message": msg, "task": tid, "ticket": self.bot.store.ticket_key(tid), **({} if ok else {"error": msg})})
+
+    # ── Orchid plans: ask for one, show one, decide on its revision ──
+    async def _plan(self, pid: str) -> bytes:
+        m = _plans(self.bot)
+        if m is None:
+            return self._json(404, {"error": "Orchid is off: set [orchid] enabled = true (docs/ORCHID.md)"})
+        e = m.entry(pid.strip())
+        if e is None:
+            return self._json(404, {"error": "I don't know that plan"})
+        view = None if self.bot.orchid.down else await m.refresh(pid.strip())
+        e = m.entry(pid.strip()) or e
+        from friday.executors.orchid_plans import unverified as unverified_of
+        u = unverified_of(e)
+        return self._json(200, {"plan": e["doc"], "stale": view is None, "repo": e.get("repo") or "", "task": e.get("task") or "",
+                                "children": e.get("children") or {}, "gone": bool(e.get("gone")), "unverified": u})
+
+    async def _plan_start(self, data: dict) -> bytes:
+        """POST /api/web/plan-start: the owner asks Orchid to plan a task's work (its title and description are the objective) or a
+        typed objective. Nothing runs until a revision is approved; a repeat of the same request is the same plan."""
+        if data.get("confirm") is not True:
+            return self._json(400, {"error": "confirm required"})
+        m = _plans(self.bot)
+        if m is None:
+            return self._json(409, {"error": "Orchid is off, so it can't plan: set [orchid] enabled = true (docs/ORCHID.md)"})
+        tid, objective = "", str(data.get("objective") or "").strip()
+        if data.get("task"):
+            tid = self.portal.resolve(str(data.get("task") or "")) or ""
+            if not tid:
+                return self._json(404, {"error": "no task matches"})
+            row = self.bot.store.get(tid)
+            if not objective:
+                desc = str(self.bot.store.details(tid).get("description") or "").strip()
+                title = str(row["title"] or tid)
+                objective = desc if desc.startswith(title) else f"{title}\n\n{desc}".strip()
+        repo = str(data.get("repo") or "").strip()
+        if not repo and tid:
+            repo = Path(str(self.bot.store.get(tid)["repo"] or "")).name
+        if not repo and len(m.plannable()) == 1:
+            repo = m.plannable()[0]
+        code, msg, pid = await m.start(repo, objective, str(data.get("notes") or ""), task=tid, via="web-ui")
+        ok = code == 200
+        return self._json(code, {"ok": ok, "message": msg, "plan": pid, **({} if ok else {"error": msg})})
+
+    async def _plan_action(self, data: dict) -> bytes:
+        """POST /api/web/plan-action: approve, reject or revise the revision the page showed (never "whatever is current")."""
+        if data.get("confirm") is not True:
+            return self._json(400, {"error": "confirm required"})
+        m = _plans(self.bot)
+        if m is None:
+            return self._json(409, {"error": "Orchid is off"})
+        r = await m.decide(str(data.get("plan") or "").strip(), str(data.get("action") or ""), data.get("revision"),
+                           str(data.get("notes") or ""), via="web-ui")
+        body = {"ok": r["ok"], "message": r["message"], "stale": r["stale"], "plan": r["plan"], **({} if r["ok"] else {"error": r["message"]})}
+        return self._json(r["status"], body)
+
+    # ── ContextOS lessons: list the proposed ones, accept or reject one ──
+    async def lessons(self, force: bool = False) -> dict:
+        """GET /api/web/lessons. Never raises: ContextOS missing or failing is a `message` / `error` the UI shows quietly."""
+        why = contextos.review_unavailable(self.bot)
+        if why:
+            return {"available": False, "message": why, "error": "", "lessons": []}
+        async with self._lessons_lock:
+            hit = self._lessons
+            if hit and not force and time.monotonic() - hit[0] < LESSONS_TTL:
+                return hit[1]
+            try:
+                res = {"available": True, "message": "", "error": "", "lessons": await contextos.list_lessons(self.bot)}
+            except contextos.ReviewError as e:
+                return {"available": True, "message": "", "error": str(e), "lessons": []}
+            except Exception as e:  # noqa: BLE001
+                log.warning("web lessons: %s", type(e).__name__)
+                return {"available": True, "message": "", "error": f"Lessons couldn't be read ({type(e).__name__}).", "lessons": []}
+            self._lessons = (time.monotonic(), res)
+            return res
+
+    async def _review_lesson(self, data: dict) -> bytes:
+        """POST /api/web/lesson {id, verdict, confirm: true}: the owner accepts or rejects one proposed lesson. Only an id that is a ContextOS fact
+        id AND is in the current list of F.R.I.D.A.Y.'s proposed lessons is acted on. Audited either way (the fact id, never its text)."""
+        if data.get("confirm") is not True:
+            return self._json(400, {"error": "confirm required"})
+        verdict = data.get("verdict")
+        if verdict not in ("accept", "reject"):
+            return self._json(400, {"error": "verdict must be accept or reject"})
+        fid = contextos.valid_fact_id(data.get("id"))
+        if not fid:
+            return self._json(400, {"error": "bad lesson id"})
+        if (why := contextos.review_unavailable(self.bot)):
+            return self._json(503, {"error": why})
+        what = f"contextos_lesson_{verdict}"
+        async with self._lessons_lock:
+            self._lessons = None                          # whatever happens, the next list is fresh
+            try:
+                lesson = await contextos.review_lesson(self.bot, fid, verdict)
+            except contextos.ReviewError as e:
+                if e.status != 404:                       # "not waiting any more" is not an action that was tried
+                    audit.action(what, task=None, actor="owner", source="web-ui", fact=fid, ok=False, error=short(str(e), 200))
+                return self._json(e.status, {"ok": False, "error": str(e)})
+            except Exception as e:  # noqa: BLE001
+                log.warning("web lesson %s %s: %s", verdict, fid[:8], type(e).__name__)
+                audit.action(what, task=None, actor="owner", source="web-ui", fact=fid, ok=False, error=type(e).__name__)
+                return self._json(502, {"ok": False, "error": f"ContextOS couldn't {verdict} it ({type(e).__name__})."})
+        late = bool(lesson.get("after_timeout"))
+        promoted = lesson.get("promoted")
+        audit.action(what, task=lesson["task"] or None, actor="owner", source="web-ui", fact=fid, repo=lesson["repo"], ok=True,
+                     **({"confirmed": "after_timeout"} if late else {}),
+                     **({} if promoted is None else {"group": contextos.work_group(), "promoted": promoted}))
+        msg = "Accepted. ContextOS will use it from now on." if verdict == "accept" else "Rejected. ContextOS dropped it."
+        if promoted is not None:
+            msg = f"Accepted{contextos.group_note(promoted, lesson.get('why') or '')}. ContextOS will use it from now on."
+        if late:
+            msg = f"Applied: ContextOS was slow to answer, but the lesson is no longer waiting. {msg.split('. ', 1)[1]}"
+        return self._json(200, {"ok": True, "message": msg, "id": fid, "task": lesson["task"]})
 
     # ── Jira tickets: read one, draft one, create one (the only write, confirmed by the owner) ──
     @staticmethod
@@ -587,6 +797,8 @@ class WebUI:
         t["comments"] = [{**c, "text_text": c["text"], "text": c.get("text_md") or c["text"]} for c in t["comments"]]
         links: list[dict] = []
         row = self.bot.store.resolve(key)
+        if (lo := self.bot.store.linked_owner(key, LINK_RELEASED)) and (row is None or row["status"] in CLOSED):
+            row = self.bot.store.get(lo)                    # the ticket's work happens in the task linked to it
         if row is not None:
             links = [{"kind": "pr", "label": self._pr_label(u), "url": u} for u in self.bot.store.pr_urls(row["id"])]
             if row["branch"]:
@@ -700,6 +912,13 @@ class WebUI:
         return self._json(200, out)
 
     async def _upload(self, path: str, q: dict, body: bytes) -> bytes:
+        if path.endswith("/audio"):
+            cap = voice.max_bytes(config.VOICE, config.MAX_DOC_BYTES)
+            if len(body) > cap:
+                return self._json(413, {"error": f"that voice note is too big (limit {cap / 1048576:.1f} MB, about {config.VOICE.max_seconds} s)"})
+            task = (q.get("task") or [""])[0]
+            if task:
+                return await self._task_voice(task, body)
         chat = self.chat
         if chat is None:
             return self._json(409, {"error": "the chat is not served here: set chat.adapter = \"web\" in friday.toml"})
@@ -712,9 +931,41 @@ class WebUI:
             return (q.get(k) or [""])[0]
         token = await asyncio.to_thread(chat.stage_upload, body)
         rt = int(arg("reply_to")) if arg("reply_to").isdigit() else None
-        voice = path.endswith("/audio")
-        mid = chat.feed_file(token, arg("name"), arg("mime") or "application/octet-stream", arg("caption")[:4000], rt, voice=voice)
+        mid = chat.feed_file(token, arg("name"), arg("mime") or "application/octet-stream", arg("caption")[:4000], rt, voice=path.endswith("/audio"))
         return self._json(200 if mid else 400, {"ok": bool(mid), "id": mid})
+
+    async def _task_voice(self, task: str, body: bytes) -> bytes:
+        """POST /api/web/audio?task=X: a voice note recorded in a task's reply box. Transcribed here on this Mac (friday/voice.py, a worker
+        process, so the loop never waits on it), then routed exactly like the same words typed in that box. The audio is kept only for the
+        transcription: a private temp file, deleted at once. Returns the transcript so the box can show what was heard."""
+        from friday.chat.webchat import sniff_audio
+        started = portal.REQUEST_START.get(None) or time.monotonic()      # the deadline runs from when the portal took the request
+        tid = self.portal.resolve(task)
+        if not tid:
+            return self._json(404, {"error": "no task matches"})
+        if not body:
+            return self._json(400, {"error": "empty recording"})
+        if sniff_audio(body[:16]) is None:
+            return self._json(400, {"error": "that is not an audio recording"})
+        ready, hint = voice.status(config.VOICE)
+        if not ready:
+            return self._json(503, {"error": hint})
+        # One deadline for the whole request: it must answer inside the portal's UPLOAD_TIMEOUT (else the owner gets a bare 500 and the note
+        # is lost), so queueing for the transcriber and the transcription itself share what is left; no lock in time = a clear 503 "busy".
+        budget = portal.UPLOAD_TIMEOUT - TASK_VOICE_MARGIN - (time.monotonic() - started)
+        inbox = self.bot.inbox_dir
+        harden.ensure_dir(inbox, inbox)
+        tmp = inbox / f"voice-task-{uuid.uuid4().hex}.audio"
+        try:
+            await voice.write_private(tmp, body)
+            res = await voice.transcribe(tmp, config.VOICE, budget=budget)
+        finally:
+            tmp.unlink(missing_ok=True)                 # a cancel mid-write is handled by write_private (the thread may still be writing)
+        if not res.ok:
+            return self._json(503 if res.error in ("off", "missing", "busy") else 422, {"error": voice.explain(res)})
+        # once transcribed, the words go to the task in full even if the tab hangs up now (a cancel must not cut routing half-way)
+        routed = await asyncio.shield(self.bot.queue_chat(tid, res.text, answer_open=True))
+        return self._json(200, {"ok": True, "text": res.text, "routed": f"task {tid}", "how": routed})
 
     # ── live task changes: one server-side check for all tabs, pushed as `tasks` events ──
     def ensure_watcher(self) -> None:

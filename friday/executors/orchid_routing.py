@@ -77,10 +77,22 @@ def decide(routing: OrchidRouting | None, allowlist: Iterable[str], inp: RouteIn
     return Decision("local", "no routing rule matched")
 
 
+def linked_details(details: Mapping[str, Any] | None) -> dict:
+    """A task's details with its linked ticket's fields (details["jira"], Bot.link_ticket) filled in where the task has none of its own:
+    an ad-hoc task linked to a ticket is routed and compiled from that ticket's labels, type, size and description."""
+    d = dict(details or {})
+    j = d.get("jira")
+    if d.get("jira_key") and isinstance(j, dict):
+        for k in ("labels", "type", "size", "description", "summary"):
+            if not d.get(k) and j.get(k):
+                d[k] = j[k]
+    return d
+
+
 def route_input(task: Mapping[str, Any] | Any, details: Mapping[str, Any], *, repo: str = "", override: str = "") -> RouteInput:
     """Build the rule inputs from a task's stored details (Jira fields + triage verdict). `repo` wins over the verdict's list; a
     verdict naming more than one repository, or none, leaves the repo unknown (such a task stays local)."""
-    d = details or {}
+    d = linked_details(details)
     if not repo:
         repos = [Path(str(r).strip()).name for r in (d.get("repos") or []) if isinstance(r, str) and r.strip()]
         repo = repos[0] if len(repos) == 1 else ""

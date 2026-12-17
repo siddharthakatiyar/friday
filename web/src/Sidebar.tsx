@@ -5,12 +5,15 @@ import { tokens } from "./format";
 import { Icon } from "./icons";
 import { Ring, stateColour, stateWord } from "./Presence";
 import { presenceLine, type PresenceState } from "./presenceState";
-import { GROUPS, groupOf, groupTasks, isSettled, type Group } from "./tasks";
+import { GROUPS, groupOf, groupTasks, isSettled, taskLabel, type Group } from "./tasks";
 import { TicketActions, useTickets } from "./TicketCtx";
-import type { BacklogTicket, BotInfo, Route, Task } from "./types";
+import { countsLine, groupPlans, planGroupOf, planStatusLabel } from "./plans";
+import type { BacklogTicket, BotInfo, PlanRow, Route, Task } from "./types";
 
 interface Props {
   tasks: Task[];
+  /** Orchid plans (absent or empty: none, or Orchid is off). */
+  plans?: PlanRow[];
   route: Route;
   go: (r: Route) => void;
   unread: number;
@@ -25,6 +28,8 @@ interface Props {
   working: number;
   backlog: BacklogApi;
   onStart: (key: string) => void;
+  /** Lessons waiting for review in ContextOS (0: none, or unknown). */
+  lessons?: number;
 }
 
 const DEFAULT_OPEN: Record<Group, boolean> = { needs: true, progress: true, queued: true, backlog: false, settled: false };
@@ -38,7 +43,8 @@ function Indicator({ t }: { t: Task }) {
   if (t.status === "error") return <svg className="ind err" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" /><path d="M9 5.6v4.2M9 12v.01" strokeLinecap="round" /></svg>;
   if (g === "progress" && t.running) return <svg className="ind work" viewBox="0 0 18 18" aria-hidden><circle className="tr" cx="9" cy="9" r="6.5" /><path className="arc" d="M9 2.5A6.5 6.5 0 0 1 15.5 9" strokeLinecap="round" /><circle className="pulse" cx="9" cy="9" r="1.6" /></svg>;
   if (g === "needs") return <svg className="ind need" viewBox="0 0 18 18" aria-hidden><circle className="rip" cx="9" cy="9" r="6.5" /><circle className="pulse" cx="9" cy="9" r="3" /></svg>;
-  if (g === "progress" && t.prs > 0) return <svg className="ind pr" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" /><path d="m6 9.2 2.2 2.2L12.2 7" strokeLinecap="round" strokeLinejoin="round" /></svg>;
+  // in review / PR open: an eye, "your turn to look", never a tick (a tick reads as done)
+  if (g === "progress" && (t.prs > 0 || t.status === "review" || t.status === "pr_open")) return <svg className="ind pr" viewBox="0 0 18 18" aria-hidden><path d="M2.5 9s2.4-4.2 6.5-4.2S15.5 9 15.5 9s-2.4 4.2-6.5 4.2S2.5 9 2.5 9z" strokeLinejoin="round" /><circle cx="9" cy="9" r="1.8" /></svg>;
   if (g === "progress") return <svg className="ind queued" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" /><path d="M9 5.5V9l2.4 1.4" strokeLinecap="round" /></svg>;
   if (t.status === "discontinued") return <svg className="ind off" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" opacity=".35" /><path d="m4.6 13.4 8.8-8.8" strokeLinecap="round" /></svg>;
   if (g === "queued") return <svg className="ind queued" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" strokeDasharray="2.2 2.6" /></svg>;
@@ -67,12 +73,30 @@ function BacklogRow({ b, onStart }: { b: BacklogTicket; onStart: (key: string) =
   );
 }
 
-export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleTheme, onPause, onNewTicket, presence, needs, working, backlog, onStart }: Props) {
+/** A plan in the rail: its status in words, the objective, and how far its tasks are. Opens the plan. */
+function PlanRowView({ p, sel, go }: { p: PlanRow; sel: boolean; go: (r: Route) => void }) {
+  const g = planGroupOf(p);
+  return (
+    <div className={`row plan ${g} ${sel ? "sel" : ""}`}>
+      <button data-row type="button" className="row-main" onClick={() => go({ kind: "plan", id: p.id })} aria-current={sel ? "page" : undefined} title={p.id}>
+        <svg className={`ind ${g === "needs" ? "need" : g === "settled" ? "done" : "queued"}`} viewBox="0 0 18 18" aria-hidden><rect x="3" y="3" width="5" height="5" rx="1" /><rect x="10" y="10" width="5" height="5" rx="1" /><path d="M8 5.5h2.5a1.5 1.5 0 0 1 1.5 1.5v3" strokeLinecap="round" /></svg>
+        <span className="rbody">
+          <span className="r1"><span className="key">Plan<span className="ksub">r{p.revision}</span></span><span className={`sw ${g === "needs" ? "need" : g === "progress" ? "work" : ""}`}>{planStatusLabel(p.status, p.gone)}</span></span>
+          <span className="rt">{p.title || p.id}</span>
+          {(p.counts || p.repo) && <span className="rm">{[p.repo, countsLine(p.counts)].filter(Boolean).join(" · ")}</span>}
+        </span>
+      </button>
+    </div>
+  );
+}
+
+export function Sidebar({ tasks, plans = [], route, go, unread, bot, live, theme, toggleTheme, onPause, onNewTicket, presence, needs, working, backlog, onStart, lessons = 0 }: Props) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(load);
   const nav = useRef<HTMLElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const groups = useMemo(() => groupTasks(tasks, query), [tasks, query]);
+  const planGroups = useMemo(() => groupPlans(plans, query), [plans, query]);
   const filtering = query.trim() !== "";
   const blRows = useMemo(() => backlogRows(backlog.data, tasks, query), [backlog.data, tasks, query]);
 
@@ -96,6 +120,7 @@ export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleThem
   }
 
   const sel = route.kind === "task" ? route.id : "";
+  const selPlan = route.kind === "plan" ? route.id : "";
   const line = presenceLine(presence, { needs, working, offline: !live });
   return (
     <aside className="sidebar rail">
@@ -117,6 +142,10 @@ export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleThem
           </label>
         </div>
         <button type="button" className="newbtn" onClick={onNewTicket}><Icon name="plus" size={15} /><span>New ticket</span><kbd>N</kbd></button>
+        <button type="button" className={`navbtn ${route.kind === "lessons" ? "sel" : ""}`} onClick={() => go({ kind: "lessons" })} aria-current={route.kind === "lessons" ? "page" : undefined}
+          title={lessons ? `${lessons} lesson${lessons === 1 ? "" : "s"} for ContextOS wait for your review` : "Lessons I proposed to ContextOS"}>
+          <Icon name="book" size={14} /><span>Lessons</span>{lessons > 0 && <b className="nbadge" aria-label={`${lessons} waiting`}>{lessons}</b>}
+        </button>
         <div className="tasks groups">
           {GROUPS.map((g) => {
             if (g.id === "backlog") {
@@ -139,32 +168,34 @@ export function Sidebar({ tasks, route, go, unread, bot, live, theme, toggleThem
               );
             }
             const rows = groups[g.id];
-            if (!rows.length) return filtering ? null : <div key={g.id} className={`gh static g-${g.id}`}><span>{g.label}</span><b>0</b></div>;
+            const prow = planGroups[g.id];
+            if (!rows.length && !prow.length) return filtering ? null : <div key={g.id} className={`gh static g-${g.id}`}><span>{g.label}</span><b>0</b></div>;
             const expanded = filtering || open[g.id];
             return (
               <div key={g.id} className={`group g-${g.id}`}>
                 <button type="button" className={`gh ${g.id === "needs" ? "need" : ""} ${expanded ? "open" : ""}`} onClick={() => setOpen({ ...open, [g.id]: !open[g.id] })} aria-expanded={expanded}>
-                  <Icon name="chev" size={11} /><span>{g.label}</span><b>{rows.length}</b>
+                  <Icon name="chev" size={11} /><span>{g.label}</span><b>{rows.length + prow.length}</b>
                 </button>
-                {expanded && rows.map((t) => (
+                {expanded && prow.map((p) => <PlanRowView key={p.id} p={p} sel={selPlan === p.id} go={go} />)}
+                {expanded && rows.map((t) => { const lab = taskLabel(t); return (
                   <div key={t.id} className={`row ${groupOf(t)} ${sel === t.id ? "sel" : ""}`}>
                     <button data-row type="button" className="row-main" onClick={() => go({ kind: "task", id: t.id })} aria-current={sel === t.id ? "page" : undefined}>
                       <Indicator t={t} />
                       <span className="rbody">
-                        <span className="r1"><span className="key">{t.id}</span><span className={`sw ${t.needs || t.status === "error" ? "need" : t.running ? "work" : ""}`}>{railVoice(t)}</span></span>
+                        <span className="r1"><span className="key" title={lab.sub ? `${lab.key}, task ${lab.sub}` : undefined}>{lab.key}{lab.sub && <span className="ksub">{lab.sub}</span>}</span><span className={`sw ${t.needs || t.status === "error" ? "need" : t.running ? "work" : ""}`}>{railVoice(t)}</span></span>
                         <span className="rt">{t.title || "(untitled)"}</span>
                         {t.running && t.repo && <span className="rm">{t.repo}{t.branch ? ` · ${t.branch}` : ""}</span>}
                         {t.percent != null && t.percent < 100 && !isSettled(t.status) && <span className="pbar"><i style={{ width: `${t.percent}%` }} /></span>}
                       </span>
                     </button>
-                    <TicketActions id={t.id} className="rowact" />
+                    <TicketActions id={lab.sub ? lab.key : t.id} className="rowact" />
                   </div>
-                ))}
+                ); })}
               </div>
             );
           })}
-          {filtering && GROUPS.every((g) => !groups[g.id].length) && !blRows.length && <p className="empty">Nothing matches “{query}”. Try the ticket key.</p>}
-          {!filtering && tasks.length === 0 && <p className="empty">{EMPTY.tasks}</p>}
+          {filtering && GROUPS.every((g) => !groups[g.id].length && !planGroups[g.id].length) && !blRows.length && <p className="empty">Nothing matches “{query}”. Try the ticket key.</p>}
+          {!filtering && tasks.length === 0 && plans.length === 0 && <p className="empty">{EMPTY.tasks}</p>}
         </div>
       </nav>
       <footer className="railfoot">

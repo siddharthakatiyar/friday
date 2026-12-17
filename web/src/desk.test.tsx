@@ -9,7 +9,8 @@ const noop = () => undefined;
 const desk: Desk = {
   calls: [],
   running: [],
-  review: [{ task: "ABC-1", title: "Fix the thing", prs: 1, handedOff: false }],
+  review: [{ task: "ABC-1", ticket: "", title: "Fix the thing", prs: 1, handedOff: false },
+    { task: "T-25", ticket: "JSV-1666", title: "Export fix", prs: 1, handedOff: false }],
 };
 
 const render = (onUnreview?: (id: string) => void) => renderToStaticMarkup(
@@ -23,6 +24,9 @@ describe("the out-for-review desk rail", () => {
     const html = render(noop);
     expect(html).toContain('aria-label="Move ABC-1 back to in progress"');
     expect(html).toContain('title="Move back to in progress"');
+  });
+  it("shows a linked task's ticket first, with its id beside it", () => {
+    expect(render()).toContain("JSV-1666 · T-25");
   });
   it("omits the button when no handler is wired", () => {
     expect(render()).not.toContain("back to in progress");

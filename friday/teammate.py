@@ -31,6 +31,8 @@ from claude_agent_sdk import (
 from friday import attach as attach_mod
 from friday import audit, compaction, config, layers
 from friday import prs
+from friday.db import ticket_key_of
+from friday.executors.orchid_plan_tools import held_label, node_notice, plan_child, team_tools as plan_tools
 from friday.chat import archive
 from friday.config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
 from friday.prompts import team_rules
@@ -43,6 +45,7 @@ log = logging.getLogger("workbot")
 TEAM_ID = "TEAM"
 SESSION_KV = "team_session_id"
 IDLE_SECONDS = 1800          # disconnect the CLI process after this long without a message (resumed on the next one)
+PROMPT_CACHE_TTL = 3600      # the main chat's prompt cache lives 1 hour (ephemeral_1h writes): an idle compaction later than this saves nothing
 TURN_TIMEOUT = 900
 RL_POLL = 5.0                # how often a held message re-checks whether the usage limit has lifted
 TYPING_EVERY = 4.0           # typing indicator refresh interval (Slack keeps a status until the app replies; the web UI fades)
@@ -59,10 +62,12 @@ _FYI = re.compile(
 )
 UNANSWERED = "😕 I read that but didn't come up with an answer. Please send it again or rephrase it."
 SNAPSHOT_MAX = 7000
+RULE_WAIT = 30                       # seconds remember_rule waits for ContextOS before answering (it keeps going in the background)
 TEAM_TOOLS = (
     "list_tasks", "task_detail", "start_task", "create_task", "message_task", "answer_question", "decide_card",
-    "ship", "mark_tested", "mark_done", "skip", "stop", "pause", "resume", "set_overnight", "triage_now", "digest",
-    "attach", "release_lock", "focus", "resume_task", "fix_pr", "send_anyway", "handoff_task",
+    "ship", "test_task", "set_testing", "mark_tested", "mark_done", "skip", "stop", "pause", "resume", "set_overnight", "triage_now", "digest",
+    "attach", "release_lock", "focus", "resume_task", "fix_pr", "send_anyway", "handoff_task", "remember_rule", "pending_rules",
+    "plan_objective", "plan_status", "plan_decide",
 )
 
 # ───────────────────────────── guard: what the teammate may run ─────────────────────────────
@@ -224,8 +229,18 @@ def _first_line(text: str | None, n: int = 110) -> str:
 
 def task_line(bot: Any, t: Any, with_last: bool = True) -> str:
     live = bot.slots.get(t["id"])
-    bits = [f"{t['id']} {t['status']}" + (f" (RUNNING {live.kind} now)" if live and (live.turn or live.busy) else
+    linked = ticket_key_of(t)
+    bits = [f"{t['id']}" + (f" (Jira {linked})" if linked and linked != t["id"] else "") + f" {t['status']}" + (f" (RUNNING {live.kind} now)" if live and (live.turn or live.busy) else
                                           " (waiting on background jobs)" if live and live.bg_waiting else "")]
+    details = bot.store.details(t["id"])
+    if details.get("mode") in ("investigate", "diagnose_fix"):
+        bits.append("[local investigation" + (" + authorized fix" if details["mode"] == "diagnose_fix" else "") + "]")
+    if details.get("parent"):
+        bits.append(f"[from {details['parent']}]")
+    if details.get("verification"):
+        bits.append(f"[verification {details['verification']}]")
+    if details.get("implementations"):
+        bits.append("[implementations " + ", ".join(details["implementations"]) + "]")
     if t["title"]:
         bits.append(f"\"{short(t['title'], 70)}\"")
     repos = bot.repos_of(t["id"])
@@ -293,11 +308,14 @@ def render_snapshot(bot: Any, now: dt.datetime | None = None) -> str:
         L.append("Cards waiting for his tap (decide_card id):")
         for cid, (tid, kind, text) in cards:
             L.append(f"  id={cid} from {tid} [{kind}]: {short(text, 220)}")
-    openish = [t for t in st.open_tasks()][:15]
+    tri = st.by_status("triaged")
+    held = [t for t in tri if plan_child(st, t["id"])]
+    tri = [t for t in tri if not plan_child(st, t["id"])]
+    openish = (list(st.open_tasks()) + held)[:15]
     L.append(f"Open tasks ({len(openish)}):" + ("" if openish else " none"))
     for t in openish:
-        L.append("  " + task_line(bot, t))
-    tri = st.by_status("triaged")
+        c = plan_child(st, t["id"]) if t["status"] == "triaged" else None
+        L.append("  " + task_line(bot, t) + (f" - {held_label(c)}" if c else ""))
     if tri:
         L.append(f"Triaged tickets not started ({len(tri)}):")
         for t in tri[:8]:
@@ -392,6 +410,10 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         desc = d.get("description") or d.get("summary") or d.get("plan") or ""
         if desc:
             L.append("description: " + short(desc, 700))
+        if d.get("jira_key") and row["source"] != "jira":
+            j = d.get("jira") or {}
+            L.append(f"linked Jira ticket: {d['jira_key']}" + (f" \"{short(j.get('summary') or '', 120)}\"" if j.get("summary") else "")
+                     + (f" ({j['status']})" if j.get("status") else ""))
         if d.get("extra_context"):
             L.append("extra context: " + short(d["extra_context"], 500))
         if row["summary"]:
@@ -411,15 +433,42 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
             return f"error: {key or 'that'} is not a task or a Jira key. For new work use create_task."
         if row and row["status"] in ("queued", "working", "shipping"):
             return f"{key} is already {row['status']}."
-        await bot.enqueue(key, (a.get("notes") or "").strip())
-        return f"queued {key}." + wait_note(key)
+        if row and (c := plan_child(st, key)):
+            return node_notice(key, c)
+        skip = a.get("skip_testing")
+        why = await bot.enqueue(key, (a.get("notes") or "").strip(), local=a.get("local") is True, skip_testing=bool(skip) if isinstance(skip, bool) else None)
+        if why:
+            return f"not started: {why}"
+        return f"queued {key}." + testing_note(key, skip is True) + wait_note(key)
 
     async def create_task(a: dict) -> str:
         desc = (a.get("description") or "").strip()
         if not desc:
             return "error: give me a description of the work"
-        tid = await bot.new_adhoc_task(desc, (a.get("repo_hint") or "").strip())
-        return f"created and queued {tid}." + wait_note(tid)
+        mode = a.get("mode") or ""
+        if mode not in ("", "implement", "investigate", "diagnose_fix"):
+            return "error: choose implement, investigate or diagnose_fix"
+        parent = (a.get("parent") or "").strip().upper()
+        repo = (a.get("repo_hint") or "").strip()
+        if parent:
+            if not bot.investigating(parent) or st.get(parent)["status"] != "review" or mode != "implement":
+                return "error: link implementation to a reviewed investigation"
+            for child in st.details(parent).get("implementations", []):
+                row = st.get(child)
+                if row and (not repo or not row["repo"] or Path(row["repo"]).name == Path(repo).name):
+                    return f"Already linked to {child}. Check task_detail before starting more work."
+            desc += "\n\nFindings from " + parent + ":\n" + (st.kv_get(f"lastreport:{parent}") or "")[:8000]
+        tid = await bot.new_adhoc_task(desc, repo, skip_testing=a.get("skip_testing") is True,
+                                       mode=mode, local=a.get("local") is True, parent=parent)
+        return f"created and queued {tid}." + testing_note(tid, a.get("skip_testing") is True) + wait_note(tid)
+
+    def testing_note(tid: str, asked: bool) -> str:
+        if st.testing_off(tid):
+            return " Testing is off: it implements only (no dev deploy or smoke test) until he taps 🧪 Test."
+        if asked:
+            return (" Testing could NOT be turned off: Orchid runs this task with its own checks, so skipping testing doesn't apply."
+                    if bot.orchid_bound(tid) else " Testing could not be turned off (see the task's messages).")
+        return ""
 
     def _norm(t: str) -> str:
         return " ".join(re.sub(r"^\(chat\)\s*", "", t or "", flags=re.I).lower().split())
@@ -451,8 +500,11 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                     f"answers. If he is MOVING or COMBINING the work into {tid}: call stop with id={dup} first, then message_task again "
                     f"with force=true, and word the text as 'build on {dup}'s result' instead of repeating the question. If he really "
                     f"wants both to run, call again with force=true.")
+        if row["status"] == "triaged" and (c := plan_child(st, tid)):
+            return node_notice(tid, c)
         if row["status"] == "triaged" and not (row["session_id"] or row["started_at"]):
-            await bot.enqueue(tid, text)
+            if why := await bot.enqueue(tid, text):
+                return f"not started: {why}"
             return f"{tid} had not started yet, so I queued it to start with that note." + wait_note(tid)
         how = await bot.queue_chat(tid, text, parallel=bool(a.get("parallel")))
         if how == "steered":
@@ -498,6 +550,26 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         r = bot.start_handoff(tid)
         return ("hand-off started (Jira comment, PRs ready, Slack ping); the summary arrives as its own message." if r == "started"
                 else f"error: {r}")
+
+    async def test_task(a: dict) -> str:
+        tid = _tid(a)
+        _, err = need(tid)
+        if err:
+            return err
+        r = await bot.start_test(tid)
+        return "testing is on; queued a turn that deploys the branch to dev and smoke-tests it." if r == "queued" else f"error: {r}"
+
+    async def set_testing(a: dict) -> str:
+        tid = _tid(a)
+        _, err = need(tid)
+        if err:
+            return err
+        on = a.get("on") is not False
+        why = await bot.set_testing(tid, on, via="chat")
+        if why:
+            return f"error: {why}"
+        return (f"testing is on for {tid} (from its next step; nothing is queued: use test_task to deploy and test now)." if on
+                else f"testing is off for {tid}: from its next step it implements only, no dev deploy or smoke test.")
 
     async def mark_tested(a: dict) -> str:
         tid = _tid(a)
@@ -609,6 +681,36 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         r = await bot.start_fix(tid)
         return "queued a fix for the PR feedback." if r == "queued" else f"error: {r}"
 
+    async def remember_rule(a: dict) -> str:
+        from friday import learn
+        ctx = learn.norm_context(a.get("context"))
+        if not ctx:
+            return "error: context must be work or personal. If it is unclear which, ask him in one short question."
+        r = await bot.learner.save_rule(str(a.get("text") or ""), ctx, via="chat", owner_said=True, wait=RULE_WAIT,
+                                        on_conflict=str(a.get("on_conflict") or ""))
+        out = r["outcome"]
+        if out == "conflicts":
+            return (f"not saved yet: it may conflict with his existing {ctx} rule \"{r['previous']}\". Ask him in one short question whether "
+                    "the new rule replaces it or both should stay, then call again with on_conflict=replace or on_conflict=keep_both.")
+        if out == "short":
+            return "error: that rule is too short to save; ask him to say it in a few more words."
+        if out == "full":
+            return f"error: the {ctx} rules file is full ({learn.MAX_RULES} rules); nothing was saved. Tell him to tidy it."
+        line = {"added": f"saved as a new {ctx} rule", "updated": f"updated an existing {ctx} rule (it said: {r['previous']})",
+                "unchanged": f"already saved as a {ctx} rule; nothing changed"}[out]
+        cos = r["contextos"]
+        return line + (f". ContextOS: {cos}." if cos and cos != "local only" else ". Kept in the local notes only (no ContextOS project for this context).")
+
+    async def pending_rules(a: dict) -> str:
+        action = str(a.get("action") or "list")
+        items = bot.learner.waiting_rules()
+        if action == "list":
+            return "\n".join(f"id={x['id']} [{x['context']}] from {x.get('task') or '?'}: {x['text']}" for x in items) or "no suggested rules are waiting"
+        hit = next((x for x in items if x["id"] == str(a.get("id") or "").strip()), None)
+        if hit is None:
+            return "error: no waiting rule with that id; call pending_rules with action=list"
+        return await bot.learner.review_pending(hit["context"], hit["id"], action == "accept")
+
     idp = {"id": {**S, "description": f"task id, e.g. T-3 or {config.example_ticket()}"}}
     return {
         "list_tasks": ("List the open tasks (id, status, title, repo@branch, PR and CI state, last summary line). "
@@ -616,11 +718,17 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "task_detail": ("Everything about one task: status, repo/branch, PR state, what it is doing now, locks, pending "
                         "question, description, last summary, recent events, and its last steps from its transcript (use these to say "
                         "what it is actually doing; notes alone undercount progress).", _obj(idp, ("id",)), task_detail),
-        "start_task": ("Start (queue) a Jira ticket or an existing task. notes = extra context from him (e.g. 'keep it small').",
-                       _obj({**idp, "notes": S}, ("id",)), start_task),
-        "create_task": ("Create a new ad-hoc task for code work and queue it. description must be self-contained (what he "
-                        "wants in his words, what done looks like); repo_hint = the repo directory if known.",
-                        _obj({"description": S, "repo_hint": S}, ("description",)), create_task),
+        "start_task": ("Start (queue) a Jira ticket or an existing task. local=true to keep work on Friday. notes = extra context from him (e.g. 'keep it small'). "
+                       "skip_testing=true when he says without testing / no testing / don't test: the task implements only (no dev deploy, "
+                       "no smoke test) until he taps 🧪 Test; omit it otherwise.",
+                       _obj({**idp, "notes": S, "local": Bo, "skip_testing": Bo}, ("id",)), start_task),
+        "create_task": ("Queue a task. mode=investigate for incidents, debugging and root cause (read-only); "
+                        "diagnose_fix only if also asked to fix; implement for scoped work. local=true keeps implementation "
+                        "on Friday. parent=reviewed investigation ID for a subsequent fix. description must be self-contained (what he "
+                        "wants in his words, what done looks like); repo_hint = the repo directory if known. skip_testing=true when he "
+                        "says without testing (as for start_task).",
+                        _obj({"description": S, "repo_hint": S, "skip_testing": Bo, "local": Bo, "parent": S,
+                              "mode": {"type": "string", "enum": ["investigate", "diagnose_fix", "implement"]}}, ("description",)), create_task),
         "message_task": ("Send an instruction or answer to one task's agent (queued as its next step; resumes it if idle). "
                          "Same as him replying to that task's message. NOT for answering a pending question (use answer_question). "
                          "force=true skips the check that refuses a question another running task already got. parallel=true while the task is busy runs it NOW in a fork of the task's session, alongside the running "
@@ -638,6 +746,11 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "handoff_task": ("Hand the task's PRs over for review: comments the PR links on the Jira ticket, marks draft PRs ready, pings "
                          "the reviewer on Slack (each step skips what is already done). External writes: ONLY when he clearly "
                          "asked for a hand-off / to send it for review.", _obj(idp, ("id",)), handoff_task),
+        "test_task": ("Explicitly requested dev verification of an Orchid PR (linked local task) or a local task built with testing off (the 🧪 Test button): turns testing on and queues a turn "
+                      "that deploys its branch to dev and smoke-tests it. Only once development is done (review / pr_open / waiting).",
+                      _obj(idp, ("id",)), test_task),
+        "set_testing": ("Turn testing on or off for a task without running anything (on=false: implement only, no dev deploy or smoke test, "
+                        "from its next step). To test now, use test_task instead.", _obj({**idp, "on": Bo}, ("id", "on")), set_testing),
         "mark_tested": ("He tested it on dev: release the task's deploy slot(s) so a waiting task can deploy.",
                         _obj(idp, ("id",)), mark_tested),
         "mark_done": ("Close a task as done (also releases its deploy slots).", _obj(idp, ("id",)), mark_done),
@@ -664,6 +777,17 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "send_anyway": ("He said 'send it anyway': override the hold on a task whose session is open in a terminal and run the "
                         "held message now (may fork the session).", _obj(idp, ("id",)), send_anyway),
         "fix_pr": ("Queue a fix for the CI failure / review feedback on a task's open PR.", _obj(idp, ("id",)), fix_pr),
+        "remember_rule": ("Save a durable rule, preference or correction he stated about how work should be done (e.g. 'no more comments on "
+                          "new code'), so every new task of that context follows it. text = the rule as one self-contained imperative line "
+                          "in his words. context = work (his job: the repos, tickets, PRs) or personal (his own life and laptop). Saves to "
+                          "that context's notes and its ContextOS project; a near-identical saved rule is reworded, not duplicated. If it "
+                          "answers that it conflicts with an existing rule, ask him, then call again with on_conflict = replace or keep_both.",
+                          _obj({"text": S, "context": {"type": "string", "enum": ["work", "personal"]},
+                                "on_conflict": {"type": "string", "enum": ["replace", "keep_both"]}}, ("text", "context")), remember_rule),
+        "pending_rules": ("Rules task agents suggested that wait for his OK (each task posts them with Accept/Dismiss buttons). action=list "
+                          "shows them with ids; accept (only when he clearly said so) makes one his rule; dismiss drops one.",
+                          _obj({"action": {"type": "string", "enum": ["list", "accept", "dismiss"]}, "id": S}, ("action",)), pending_rules),
+        **plan_tools(bot),
     }
 
 
@@ -770,6 +894,10 @@ class Teammate:
         self.typing_pings = 0
         self.last_prompt = ""
         self.last_snap: str | None = None       # the snapshot the model last saw in this conversation (None: send the full one)
+        self.idle_compact_at: float | None = None   # monotonic time to compact the idle chat (_idle_compact); None: no turn since the last compaction
+        self.idle_armed_wall = 0.0                  # wall time of that last model call: the cache expires on the wall clock (monotonic stops in sleep)
+        self.idle_armed_epoch = 0                   # the Claude login it ran on
+        self.idle_resumed = False                   # the client was resumed for an idle compaction and kept for a message: its first turn is "resumed"
         self.cur_snap = ""
         self.origins: list[dict] = []           # triggering Slack messages, including distinct reactions in the same thread
         self.batch: list[dict] = []
@@ -1031,6 +1159,7 @@ class Teammate:
 
     async def _drop(self) -> None:
         self.last_snap = None                     # the next conversation starts with the full snapshot
+        self.idle_resumed = False
         await self.bot.close_session(self.sess)
 
     async def _wait_rate_limit(self) -> None:
@@ -1047,12 +1176,16 @@ class Teammate:
         if sess.client and sess.epoch != bot.account_epoch:
             await self._drop()                    # the Claude login was switched: reconnect on the new one
         mode = await self.ensure_client()
+        if mode == "reuse" and self.idle_resumed:
+            mode = "resumed"                      # resumed by _idle_compact, not yet used: probe and retry fresh as a resume does
+        self.idle_resumed = False
         compactions_before = sess.cli_compactions
         # over the chat limit before this turn (the oversized session on its first resume, or a post-turn compaction that was skipped because
         # messages were waiting): compact first, in this same session (friday/compaction.py). A crashed compaction closed the client: reconnect.
         if await compaction.maybe_compact(bot, sess, bot.store.kv_get(SESSION_KV) if self.private_session else None,
                                           probe=mode == "resumed", when="before"):
             self.last_snap = None                 # the summary does not hold the exact last snapshot: a diff against it would not apply
+            self.idle_compact_at = None
         if sess.client is None:
             mode = await self.ensure_client()
         note = ("(Your earlier conversation could not be restored, so you start fresh: rely on the state block and your memory.)"
@@ -1079,9 +1212,62 @@ class Teammate:
         # the model has seen this snapshot only if the turn really ran; otherwise the next turn sends the full one again
         self.last_snap = (self.cur_snap if out.result is not None and not out.result.is_error and not bot.is_empty(out)
                           and sess.cli_compactions == compactions_before else None)   # a mid-turn CLI compaction summarised it away
+        if out.result is not None:
+            self._arm_idle_compact()
         if out.result is None and not out.saw_output:
             await self._drop()                    # the CLI died: reconnect on the next message
         return out
+
+    def _arm_idle_compact(self) -> None:
+        """A model call just ended: its prompt cache lives until about then + PROMPT_CACHE_TTL. The wait uses the monotonic clock; whether the
+        cache can still be warm is decided on the wall clock (`idle_armed_wall`), which keeps running while the Mac sleeps."""
+        mins = config.CHAT_IDLE_COMPACT_MINUTES
+        self.idle_compact_at = time.monotonic() + mins * 60 if mins > 0 and config.CHAT_COMPACT_TOKENS > 0 else None
+        self.idle_armed_wall, self.idle_armed_epoch = time.time(), self.bot.account_epoch
+
+    async def _idle_compact(self) -> None:
+        """Compact the idle main chat just before its 1-hour prompt cache expires (friday/compaction.py): on the warm cache the summary costs
+        ~$0.1, while the first message after the break would re-read the whole history uncached, cross the limit and compact anyway. Runs in
+        the main loop, so a message arriving meanwhile waits for it as it does for an after-turn compaction; nothing pending is ever delayed by
+        starting one. A client the 30-minute idle drop already closed is resumed for it and closed again."""
+        bot, sess = self.bot, self.sess
+        self.idle_compact_at = None               # one try per idle stretch: only a new turn arms it again
+        if time.time() - self.idle_armed_wall >= PROMPT_CACHE_TTL or self.idle_armed_epoch != bot.account_epoch:
+            return                                # slept past the cache (it is cold: nothing to save), or another Claude login since
+        sid = bot.store.kv_get(SESSION_KV) if self.private_session else None
+        before = compaction.idle_due(bot, sess, sid)
+        if not before or self._idle_blocked():
+            return
+        reopened = sess.client is None
+        if reopened:
+            if not sid:
+                return                            # a non-private conversation is not kept across a drop: nothing to resume
+            try:
+                await self._connect(resume=sid)
+            except Exception as e:  # noqa: BLE001  (the next message resumes, or starts fresh, as usual)
+                log.info("idle compaction: resume failed (%s)", type(e).__name__)
+                await bot.close_session(sess)
+                return
+            if self._idle_blocked():
+                return await self._idle_release()  # a message, a reset or a stop came in while reconnecting
+        ok = await compaction.compact(bot, sess, sid, before, compaction.limit_for(sess.tid), "idle")
+        if self.private_session and getattr(sess, "compact_sid", None):
+            bot.store.kv_set(SESSION_KV, sess.compact_sid)
+        if ok:
+            self.last_snap = None                 # the next message carries the full state block again (see attempt)
+        if reopened:
+            await self._idle_release()
+
+    def _idle_blocked(self) -> bool:
+        bot = self.bot
+        return bool(self.pending) or self.reset_requested or bot.stop_event.is_set() or bot.rl_paused()
+
+    async def _idle_release(self) -> None:
+        """Leave a client opened for an idle compaction: kept for a waiting message (its turn counts as a resume, see attempt), else closed."""
+        if self.sess.client is not None and self.pending and not self.reset_requested and not self.bot.stop_event.is_set():
+            self.idle_resumed = True
+        else:
+            await self._drop()                    # stay idle, as before the compaction
 
     async def _query(self, prompt: str):
         try:
@@ -1183,6 +1369,7 @@ class Teammate:
             while not bot.stop_event.is_set():
                 if self.reset_requested:
                     self.reset_requested = False
+                    self.idle_compact_at = None
                     await self._drop()
                     bot.store.kv_set(SESSION_KV, None)
                 if time.monotonic() >= next_delivery:
@@ -1190,13 +1377,21 @@ class Teammate:
                     next_delivery = time.monotonic() + DELIVERY_RETRY
                 if not self.pending:
                     self.wake.clear()
+                    idle_at = self.idle_compact_at
                     try:
                         timeout = max(0, next_delivery - time.monotonic()) if any(
                             "reply" in e for e in self._pend_load()
                         ) else IDLE_SECONDS
+                        if idle_at is not None:
+                            timeout = max(0, min(timeout, idle_at - time.monotonic()))
                         await asyncio.wait_for(self.wake.wait(), timeout)
                     except asyncio.TimeoutError:
-                        if timeout == IDLE_SECONDS and self.sess.client:
+                        if idle_at is not None and time.monotonic() >= idle_at:
+                            try:
+                                await self._idle_compact()   # the prompt cache is about to expire: compact on it while it is warm
+                            except Exception:
+                                log.exception("idle compaction crashed")
+                        elif timeout == IDLE_SECONDS and self.sess.client:
                             await self._drop()       # idle: free the CLI process (resumed on the next message)
                     continue
                 await self.run_turn(self._take_batch())
@@ -1206,5 +1401,6 @@ class Teammate:
                     if await compaction.maybe_compact(bot, self.sess, bot.store.kv_get(SESSION_KV) if self.private_session else None,
                                                       when="after"):
                         self.last_snap = None     # the next message carries the full state block again (see attempt)
+                        self.idle_compact_at = None
         finally:
             await bot.close_session(self.sess)
