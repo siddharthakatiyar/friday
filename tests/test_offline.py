@@ -2285,6 +2285,41 @@ async def test_triage_cards():
 
 
 @test
+async def test_triage_suggests_existing_task_and_requires_confirmation():
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-28", "adhoc", "Retry writer failures", {"description": "23503 backoff"}, status="working")
+        b.store.create_task("T-29", "adhoc", "Closed", {}, status="done")
+        b.store.create_task("T-30", "adhoc", "Taken", {"jira_key": "ABC-4"}, status="review")
+
+        async def tickets():
+            return [{"key": f"ABC-{i}"} for i in range(1, 4)]
+
+        async def details(keys):
+            return {k: {"key": k, "summary": "Add backoff for writes with 23503"} for k in keys}
+
+        async def query(prompt, options):
+            tasks = json.loads(prompt.removeprefix(botmod.TRIAGE_PROMPT))["open_tasks"]
+            assert list(tasks) == ["T-28"] and "23503" in tasks["T-28"]["description"]
+            yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
+                                session_id="s", total_cost_usd=0.0, result="", structured_output={"tickets": [
+                                    {"key": f"ABC-{i}", "ready": i != 1, "reason": "test", "existing_task": match}
+                                    for i, match in enumerate(("T-28", "T-28", "T-29"), 1)]})
+
+        with patch.object(botmod, "list_open_tickets", tickets), patch.object(botmod, "ticket_details", details), patch.object(botmod, "query", query):
+            await b.triage()
+            links = [m[2][0][0][1] for m in b.tg.sent if m[2] and "Link to" in m[2][0][0][0]]
+            assert links == ["t:ABC-1:link:T-28", "t:ABC-2:link:T-28"]
+            assert not b.store.ticket_key("T-28") and not b.turns
+            for action in ["t:ABC-1:link:T-29", *links]:
+                await b.on_callback({"id": "c", "data": action, "message": {"message_id": 1, "text": "link"}})
+            assert b.store.ticket_key("T-28") == "ABC-1" and b.store.get("ABC-1")["status"] == "skipped"
+            assert b.store.get("ABC-2")["status"] == "triaged" and not b.turns
+
+
+@test
 async def test_morning_housekeeping():
     import subprocess
     from friday import morning
