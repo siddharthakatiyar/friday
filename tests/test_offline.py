@@ -4253,6 +4253,28 @@ async def test_cost_baseline_per_session_survives_resume_and_probe_numbers():
 
 
 @test
+async def test_status_includes_orchid_and_all_open_tasks():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-28", "adhoc", "Retry writes", {"jira_key": "ABC-1675"}, status="working")
+        binding = {"task_id": "T-28-r1", "revision": 1, "state": "REVIEW", "ended": False}
+        b.store.kv_set_json("orchid:task:T-28", binding)
+        b.store.create_task("ABC-1", "jira", "Incoming", {}, status="triaged")
+        b.store.create_task("T-9", "adhoc", "Finished", {}, status="done")
+        for i in range(15):
+            b.store.create_task(f"T-{100+i}", "adhoc", "Pending", {}, status="waiting")
+        await b.on_command("/status")
+        text = b.tg.last()
+        assert "Orchid (1)" in text and "T-28 (ABC-1675) · REVIEW" in text and text.count("T-28") == 1
+        assert "Local workers running (0" in text and "ABC-1 · triaged" in text and "T-9" not in text
+        assert all(f"T-{100+i} · waiting" in text for i in range(15))
+        b.store.kv_set_json("orchid:task:T-28", {**binding, "ended": True})
+        b.store.set_status("T-28", "review")
+        await b.on_command("/status")
+        assert "Orchid (" not in b.tg.last() and "T-28 (ABC-1675) · review" in b.tg.last()
+
+
+@test
 async def test_running_marker_status_and_always_on_wording():
     from friday import digest as dg
     with tempfile.TemporaryDirectory() as d:
