@@ -364,3 +364,15 @@ follow redirects. Contract documents are size-limited by Orchid (1 MiB bodies).
 * The event bridge is verified against the fake Orchid and a fake Jira only; the Jira status names are yours to configure and have not been tried on a real board. Slack thread messages are not edited in place (one new message per milestone), and held-back progress is summarized, not replayed.
 * `cost` events are assumed to carry a running total; check this when Orchid starts emitting them.
 * A live run against a real `orchidctl serve`: this change is verified against a fake server built from Orchid's contract examples only.
+
+### Worker settings in the web UI
+
+Open **Settings** in the sidebar or use the command palette. Friday asks Orchid for the T3 models
+available to this installation. Change the implementation and revision model, independent reviewer order,
+planning model (when configured), timeout or automatic chat settlement. **Save changes** applies to
+future dispatches without restarting either service. **Restore defaults** stages the server defaults for
+inspection before saving. Refreshing reloads the last saved settings.
+
+The same-origin web routes GET and POST /api/web/orchid-settings use Friday's existing Orchid client.
+The browser never needs the Orchid or T3 credentials. If another window saved first, refresh before
+retrying. A project can still refuse a provider under its standing policy.

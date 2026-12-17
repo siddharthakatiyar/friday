@@ -240,6 +240,10 @@ class OrchidClient:
         doc, _ = await self._request("POST", self._plan_path(plan_id) + "/actions", body=body, expect="plan_action_result", ok=(200, 409))
         return doc
 
+    async def worker_settings(self, change: dict | None = None) -> dict:
+        method = "GET" if change is None else "POST"
+        return (await self._request(method, "/v1/worker-settings", body=change, expect="worker_settings"))[0]
+
     async def capacity(self) -> dict:
         return (await self._request("GET", "/v1/capacity", expect="capacity"))[0]
 

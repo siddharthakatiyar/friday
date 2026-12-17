@@ -142,6 +142,9 @@ export function Sidebar({ tasks, plans = [], route, go, unread, bot, live, theme
           </label>
         </div>
         <button type="button" className="newbtn" onClick={onNewTicket}><Icon name="plus" size={15} /><span>New ticket</span><kbd>N</kbd></button>
+        <button type="button" className={`navbtn ${route.kind === "settings" ? "sel" : ""}`} onClick={() => go({ kind: "settings" })} aria-current={route.kind === "settings" ? "page" : undefined}>
+          <Icon name="settings" size={14} /><span>Settings</span>
+        </button>
         <button type="button" className={`navbtn ${route.kind === "lessons" ? "sel" : ""}`} onClick={() => go({ kind: "lessons" })} aria-current={route.kind === "lessons" ? "page" : undefined}
           title={lessons ? `${lessons} lesson${lessons === 1 ? "" : "s"} for ContextOS wait for your review` : "Lessons I proposed to ContextOS"}>
           <Icon name="book" size={14} /><span>Lessons</span>{lessons > 0 && <b className="nbadge" aria-label={`${lessons} waiting`}>{lessons}</b>}

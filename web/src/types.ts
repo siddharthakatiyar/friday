@@ -70,7 +70,15 @@ export interface VoiceInfo { ready: boolean; hint: string; max_seconds: number }
 /** Whether the owner can ask Orchid for plans here (Orchid on), and the repos it may plan for. */
 export interface PlansInfo { enabled: boolean; repos: string[] }
 export interface Me { user: string; chat: boolean; max_upload: number; owner: string; adapter: string; jira_site?: string; voice?: VoiceInfo; orchid_plans?: PlansInfo }
-export type Route = { kind: "chat" } | { kind: "task"; id: string } | { kind: "lessons" } | { kind: "plan"; id: string };
+export interface ModelChoice { instance: string; model: string }
+export interface WorkerSettings {
+  implementation: ModelChoice; reviewers: ModelChoice[]; plan: ModelChoice | null; timeout: number; settle: boolean;
+}
+export interface SettingsData {
+  settings: WorkerSettings; defaults: WorkerSettings; choices: (ModelChoice & { family: string })[];
+  ranked: boolean; last_resort: boolean;
+}
+export type Route = { kind: "settings" } | { kind: "chat" } | { kind: "task"; id: string } | { kind: "lessons" } | { kind: "plan"; id: string };
 /** A lesson F.R.I.D.A.Y. proposed to ContextOS that waits for the owner's review (friday/contextos.py list_lessons). `created` is epoch seconds
  * (0: unknown); `task_known` is false when the task is not in this bot's database. */
 export interface Lesson { id: string; text: string; task: string; task_title: string; task_known: boolean; repo: string; created: number; author?: string }

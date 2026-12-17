@@ -551,6 +551,8 @@ class WebUI:
             return self._json(200, self.portal.trace_api(q))
         if path == "/api/web/audit":
             return self._audit_read(q)
+        if path == "/api/web/orchid-settings":
+            return await self._worker_settings()
         if path == "/api/web/lessons":
             return self._json(200, await self.lessons(force=arg("refresh") == "1"))
         if path == "/api/web/plan":
@@ -603,6 +605,10 @@ class WebUI:
         data = self._data(body)
         if data is None:
             return self._json(400, {"error": "bad json"})
+        if path == "/api/web/orchid-settings":
+            if set(data) != {"previous", "settings"}:
+                return self._json(400, {"error": "Expected previous and new worker settings"})
+            return await self._worker_settings(data)
         if path == "/api/web/act":
             return self._json(200, await self.portal.act(data))
         if path == "/api/web/reply":                                  # a reply box on a task: routes to that task like /api/text
@@ -642,6 +648,21 @@ class WebUI:
             ok = isinstance(mid, int) and isinstance(d, str) and chat.feed_click(mid, d)
             return self._json(200 if ok else 400, {"ok": ok})
         return self._json(404, {"error": "not found"})
+
+    async def _worker_settings(self, change: dict | None = None) -> bytes:
+        from friday.executors.orchid import OrchidError, OrchidAPIError
+        bridge = getattr(self.bot, "orchid", None)
+        if not bridge:
+            return self._json(503, {"error": "Orchid is disabled."})
+        try:
+            doc = await bridge.ex.client.worker_settings(change)
+        except OrchidAPIError as exc:
+            if exc.status == 409:
+                return self._json(409, {"error": "Settings changed or a model is unavailable. Refresh and try again."})
+            return self._json(503, {"error": "This Orchid server does not support worker settings."})
+        except OrchidError:
+            return self._json(503, {"error": "Could not reach Orchid or T3 Code. Check the connection and retry."})
+        return self._json(200, {k: doc[k] for k in ("settings", "choices", "defaults", "ranked", "last_resort")})
 
     async def _link_ticket(self, data: dict) -> bytes:
         """POST /api/web/link-ticket: the owner links a Jira ticket to a task ({task, key}) or removes the link ({task, unlink: true}).

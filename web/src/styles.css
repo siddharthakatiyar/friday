@@ -704,3 +704,27 @@ body { font-size: 13px; }
 .tact .tskip { gap: 6px; cursor: pointer; }
 .tact .tskip input { margin: 0; }
 .tkey .st.notest { margin-left: 6px; }
+
+.orchid-settings { overflow: auto; padding: 0 5% 48px; }
+.orchid-settings > div { width: min(100%, 760px); margin: 0 auto; }
+.orchid-settings .lhead { padding: 28px 0 20px; }
+.orchid-settings fieldset { min-width: 0; border: 0; padding: 0; margin: 24px 0; }
+.orchid-settings legend, .orchid-settings h2 { font: 500 14px var(--sans); padding: 0; }
+.orchid-settings h2 { border-top: 1px solid var(--line); margin: 24px 0 8px; padding-top: 20px; }
+.orchid-settings p { margin: 6px 0 14px; color: var(--text-2); }
+.orchid-settings [role=alert] { color: var(--attn); margin-top: 16px; }
+.model-row, .review-row, .settle-row, .settings-actions { display: flex; align-items: center; gap: 10px; }
+.model-row { flex: 1; min-width: 0; margin: 8px 0; }
+.model-row span { width: 180px; flex: none; }
+.model-row select, .model-row input { min-width: 0; padding: 9px; font: 12px var(--sans); color: var(--text); background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 6px; }
+.model-row select { flex: 1; width: 100%; }
+.model-row input { width: 96px; }
+.settle-row { margin-top: 18px; cursor: pointer; }
+.settle-row input { accent-color: var(--work); }
+.settings-actions { flex-wrap: wrap; padding-top: 16px; border-top: 1px solid var(--line); }
+.settings-actions .ghost { margin-right: auto; }
+@media(max-width: 780px) {
+  .model-row { flex-direction: column; align-items: stretch; gap: 5px; }
+  .review-row { align-items: end; }
+  .review-row button { margin-bottom: 14px; }
+}
