@@ -39,13 +39,33 @@ required_tests = [{ test_id = "unit", command = ["npm", "test"], timeout_seconds
 
 ## Which tasks go to Orchid
 
-A `work` turn goes to Orchid when **the task has a repository and that repository is under `[orchid.repos]`**. Everything else (no
+Friday answers quick questions in chat. For an incident or cross-service debugging, the teammate creates a
+read-only local investigation. A fresh, unthreaded production or staging alert in the supported error format
+can start one directly. Repeated identical alerts reuse the open investigation. Replies in its thread stay
+with that investigation. The main chat can also pass new evidence to it by task ID.
+
+- `/investigate DESCRIPTION` always starts local diagnosis. The investigator uses the local Claude executor,
+  ContextOS reads, file searches and a restricted set of Git reads. It cannot fetch, run arbitrary shell
+  commands, access live databases, deploy, edit or ship. If the configured executor lacks this gate, it stops.
+- A diagnosis alone ends at findings. A ready report offers **Implement** and **Fix locally**. Both start a
+  separate task linked to the investigation. Buttons are tied to the current report and cannot start a second fix.
+  For a later fix request in chat, give the investigation ID. The teammate can link separate changes across repos.
+- Asking Friday to diagnose **and fix** in chat permits an automatic linked implementation only after the
+  investigator reports a single local checkout, evidence, cause, proposed change and tests. Ambiguous or risky
+  work should be reported for a decision. Configured high-risk repositories cannot auto-start from these reports.
+- `/task --local DESCRIPTION` and `/work --local KEY` keep implementation on Friday even if the repository is
+  discovered later. Use `/route TASK local` before handoff for an existing task. An Orchid-owned job cannot be
+  taken over this way. An unavailable Orchid never causes automatic duplicate execution.
+- Ask Friday to test an idle Orchid task with one open PR to queue a linked local dev verification. Friday
+  records the result on the implementation. The original branch and PR remain with Orchid.
+
+For implementation work without a local override, a `work` turn goes to Orchid when **the task has a repository and that repository is under `[orchid.repos]`**. Everything else (no
 repo yet, another repo, `fix` and `ship` turns of a task Orchid never owned, the teammate) stays on the local executor exactly as
 before (with `[orchid.routing]`, rules decide instead of the bare allowlist). Once Orchid owns a task, its follow-up messages and its PR feedback go to Orchid (`revise`, see below) and `ship` is not run from here: Orchid owns the branch and
 draft PR. Without `[orchid.routing]` there is no ticket compiler: the contract is built from the task's title and description plus the repo's
 `[orchid.repos.<name>]` entry, and nothing about the repository is guessed.
 
-A task often starts with no repository yet (an ad-hoc chat request, a Slack mention): its first `work` turn runs locally, and its
+An implementation task often starts with no repository yet (an ad-hoc chat request, a Slack mention): its first `work` turn runs locally, and its
 very first step is to call `propose_plan` — which is where the repository becomes known. That step is the other routing point:
 when it proposes a **single** repository Orchid would own (under `[orchid.repos]`, or chosen by the `[orchid.routing]` rules), the
 local turn is stopped before it changes anything (no worktree, commit or push) and the task is handed to Orchid — with routing

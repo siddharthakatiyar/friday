@@ -232,6 +232,15 @@ def task_line(bot: Any, t: Any, with_last: bool = True) -> str:
     linked = ticket_key_of(t)
     bits = [f"{t['id']}" + (f" (Jira {linked})" if linked and linked != t["id"] else "") + f" {t['status']}" + (f" (RUNNING {live.kind} now)" if live and (live.turn or live.busy) else
                                           " (waiting on background jobs)" if live and live.bg_waiting else "")]
+    details = bot.store.details(t["id"])
+    if details.get("mode") in ("investigate", "diagnose_fix"):
+        bits.append("[local investigation" + (" + authorized fix" if details["mode"] == "diagnose_fix" else "") + "]")
+    if details.get("parent"):
+        bits.append(f"[from {details['parent']}]")
+    if details.get("verification"):
+        bits.append(f"[verification {details['verification']}]")
+    if details.get("implementations"):
+        bits.append("[implementations " + ", ".join(details["implementations"]) + "]")
     if t["title"]:
         bits.append(f"\"{short(t['title'], 70)}\"")
     repos = bot.repos_of(t["id"])
@@ -427,7 +436,7 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         if row and (c := plan_child(st, key)):
             return node_notice(key, c)
         skip = a.get("skip_testing")
-        why = await bot.enqueue(key, (a.get("notes") or "").strip(), skip_testing=bool(skip) if isinstance(skip, bool) else None)
+        why = await bot.enqueue(key, (a.get("notes") or "").strip(), local=a.get("local") is True, skip_testing=bool(skip) if isinstance(skip, bool) else None)
         if why:
             return f"not started: {why}"
         return f"queued {key}." + testing_note(key, skip is True) + wait_note(key)
@@ -436,7 +445,21 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         desc = (a.get("description") or "").strip()
         if not desc:
             return "error: give me a description of the work"
-        tid = await bot.new_adhoc_task(desc, (a.get("repo_hint") or "").strip(), skip_testing=a.get("skip_testing") is True)
+        mode = a.get("mode") or ""
+        if mode not in ("", "implement", "investigate", "diagnose_fix"):
+            return "error: choose implement, investigate or diagnose_fix"
+        parent = (a.get("parent") or "").strip().upper()
+        repo = (a.get("repo_hint") or "").strip()
+        if parent:
+            if not bot.investigating(parent) or st.get(parent)["status"] != "review" or mode != "implement":
+                return "error: link implementation to a reviewed investigation"
+            for child in st.details(parent).get("implementations", []):
+                row = st.get(child)
+                if row and (not repo or not row["repo"] or Path(row["repo"]).name == Path(repo).name):
+                    return f"Already linked to {child}. Check task_detail before starting more work."
+            desc += "\n\nFindings from " + parent + ":\n" + (st.kv_get(f"lastreport:{parent}") or "")[:8000]
+        tid = await bot.new_adhoc_task(desc, repo, skip_testing=a.get("skip_testing") is True,
+                                       mode=mode, local=a.get("local") is True, parent=parent)
         return f"created and queued {tid}." + testing_note(tid, a.get("skip_testing") is True) + wait_note(tid)
 
     def testing_note(tid: str, asked: bool) -> str:
@@ -695,14 +718,17 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "task_detail": ("Everything about one task: status, repo/branch, PR state, what it is doing now, locks, pending "
                         "question, description, last summary, recent events, and its last steps from its transcript (use these to say "
                         "what it is actually doing; notes alone undercount progress).", _obj(idp, ("id",)), task_detail),
-        "start_task": ("Start (queue) a Jira ticket or an existing task. notes = extra context from him (e.g. 'keep it small'). "
+        "start_task": ("Start (queue) a Jira ticket or an existing task. local=true to keep work on Friday. notes = extra context from him (e.g. 'keep it small'). "
                        "skip_testing=true when he says without testing / no testing / don't test: the task implements only (no dev deploy, "
                        "no smoke test) until he taps 🧪 Test; omit it otherwise.",
-                       _obj({**idp, "notes": S, "skip_testing": Bo}, ("id",)), start_task),
-        "create_task": ("Create a new ad-hoc task for code work and queue it. description must be self-contained (what he "
+                       _obj({**idp, "notes": S, "local": Bo, "skip_testing": Bo}, ("id",)), start_task),
+        "create_task": ("Queue a task. mode=investigate for incidents, debugging and root cause (read-only); "
+                        "diagnose_fix only if also asked to fix; implement for scoped work. local=true keeps implementation "
+                        "on Friday. parent=reviewed investigation ID for a subsequent fix. description must be self-contained (what he "
                         "wants in his words, what done looks like); repo_hint = the repo directory if known. skip_testing=true when he "
                         "says without testing (as for start_task).",
-                        _obj({"description": S, "repo_hint": S, "skip_testing": Bo}, ("description",)), create_task),
+                        _obj({"description": S, "repo_hint": S, "skip_testing": Bo, "local": Bo, "parent": S,
+                              "mode": {"type": "string", "enum": ["investigate", "diagnose_fix", "implement"]}}, ("description",)), create_task),
         "message_task": ("Send an instruction or answer to one task's agent (queued as its next step; resumes it if idle). "
                          "Same as him replying to that task's message. NOT for answering a pending question (use answer_question). "
                          "force=true skips the check that refuses a question another running task already got. parallel=true while the task is busy runs it NOW in a fork of the task's session, alongside the running "
@@ -720,7 +746,7 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         "handoff_task": ("Hand the task's PRs over for review: comments the PR links on the Jira ticket, marks draft PRs ready, pings "
                          "the reviewer on Slack (each step skips what is already done). External writes: ONLY when he clearly "
                          "asked for a hand-off / to send it for review.", _obj(idp, ("id",)), handoff_task),
-        "test_task": ("He wants a task that was built with testing off tested now (the 🧪 Test button): turns testing on and queues a turn "
+        "test_task": ("Explicitly requested dev verification of an Orchid PR (linked local task) or a local task built with testing off (the 🧪 Test button): turns testing on and queues a turn "
                       "that deploys its branch to dev and smoke-tests it. Only once development is done (review / pr_open / waiting).",
                       _obj(idp, ("id",)), test_task),
         "set_testing": ("Turn testing on or off for a task without running anything (on=false: implement only, no dev deploy or smoke test, "

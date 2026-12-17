@@ -20018,6 +20018,156 @@ async def test_orchid_plan_feed_fallback_is_narrow_and_retried_and_old_plans_are
             fake.stop()
 
 
+INVESTIGATION_REPORT = """Evidence: trace
+Cause: missing mapping
+Change: validate input
+Tests: replay event
+WORKBOT: state=review ready=yes repo=acme-api"""
+
+
+@orchid_test
+async def test_investigation_production_alert_and_unready_jira():
+    with tempfile.TemporaryDirectory() as d:
+        fake, _, b, _ = orchid_setup(d)
+        try:
+            alert = "one issue is coming in prod us-east-1 org: postgres-writer message moved to dlq: ERROR: constraint"
+            await b.on_message({"text": alert})
+            await b.on_message({"text": alert})
+            assert b.investigating("T-1") and len(b.turns) == 1 and not b.team.pending
+            await b.on_message({"text": "Explain what a prod DLQ alert means"})
+            assert len(b.team.pending) == 1
+            b.store.create_task("OPS-1", "jira", "Something broke", {"ready": False}, status="triaged")
+            b.store.update("OPS-1", repo="acme-api")
+            await b.enqueue("OPS-1")
+            assert b.investigating("OPS-1") and not b.orchid_bound("OPS-1")
+            local = await b.new_adhoc_task("Deploy to dev", "acme-api")
+            assert not b.orchid_bound(local)
+            assert not fake.tasks
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_investigation_review_buttons_are_current_and_single_use():
+    with tempfile.TemporaryDirectory() as d:
+        fake, _, b, _ = orchid_setup(d)
+        try:
+            b.work_dir = Path(d)
+            (b.work_dir / "acme-api" / ".git").mkdir(parents=True)
+            tid = await b.new_adhoc_task("Investigate the failure", "acme-api")
+            turn = b.turns.pop()
+            await b.record_outcome(b.make_session(tid), turn, b.store.get(tid), "working",
+                                   botmod.Outcome(result(), INVESTIGATION_REPORT, True))
+            assert not b.turns
+            label, callback = b.task_buttons(tid, "review")[0][1]
+            assert label == "Fix locally"
+            digest = callback.partition("localfix-")[2]
+            assert not await b._implement_findings(tid, "stale", local=False)
+            child = await b._implement_findings(tid, digest, local=True)
+            assert child and not b.orchid_bound(child)
+            assert not await b._implement_findings(tid, digest, local=False)
+            assert len(b.turns) == 1 and not fake.tasks
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_investigation_read_only_at_intake_resume_and_plan():
+    with tempfile.TemporaryDirectory() as d:
+        fake, _, b, _ = orchid_setup(d)
+        try:
+            await b.team.tools["create_task"]({"mode": "investigate", "description": "Production DLQ alert", "repo_hint": "acme-api"})
+            tid = "T-1"
+            b.restore_queue()
+            row = b.store.get(tid)
+            sess = b.make_session(tid)
+            turn = b.turns.pop()
+            assert b.investigating(tid) and not b.orchid_bound(tid)
+            assert "Production DLQ alert" in b.default_prompt(row, turn)
+            assert "read-only incident" in b.work_options(sess).system_prompt["append"]
+            assert "stay local" in b.orchid.set_override(tid, "orchid")
+            assert not await b.orchid.route(sess, turn, row)
+            assert not await b.orchid_after_plan(sess, ["acme-api"])
+            for name, cmd in [("Write", ""), ("Agent", ""), ("mcp__workbot__propose_plan", ""),
+                              ("Bash", "git log --output=foo"), ("Bash", "git show HEAD; touch x"),
+                              ("Bash", "git grep --open-files-in-pager=x foo"), ("Bash", "git show HEAD:.env"),
+                              ("Bash", "git push"), ("Bash", "python3 demo.py")]:
+                hook = await b.gate_hook(sess, {"tool_name": name, "tool_input": {"command": cmd}}, None, None)
+                assert hook["hookSpecificOutput"]["permissionDecision"] == "deny", (name, cmd)
+            for cmd in ["git -C acme-api show origin/main:src/file.py", "git log -n3 --oneline"]:
+                assert not await b.gate_hook(sess, {"tool_name": "Bash", "tool_input": {"command": cmd}}, None, None)
+            await b.record_outcome(sess, turn, row, "queued", botmod.Outcome(result(), INVESTIGATION_REPORT, True))
+            assert not b.turns and not fake.tasks
+            assert "read-only" in await b.start_ship(tid)
+            assert "read-only" in await b.start_test(tid)
+            assert "Ship" not in str(b.task_buttons(tid, "review", "ship,test"))
+            args = {"description": "Fix the consumer", "mode": "implement", "parent": tid, "repo_hint": "acme-api", "local": True}
+            assert "T-2" in await b.team.tools["create_task"](args)
+            assert "Already linked" in await b.team.tools["create_task"](args)
+            assert not b.orchid_bound("T-2") and "Evidence:" in b.store.details("T-2")["description"]
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_investigation_only_ready_authorized_fix_goes_to_orchid_once():
+    with tempfile.TemporaryDirectory() as d:
+        fake, _, b, _ = orchid_setup(d)
+        try:
+            b.work_dir = Path(d)
+            (b.work_dir / "acme-api" / ".git").mkdir(parents=True)
+            tid = await b.new_adhoc_task("Diagnose and fix the consumer", mode="diagnose_fix")
+            turn = b.turns.pop()
+            sess = b.make_session(tid)
+            async def finish(report):
+                await b.record_outcome(sess, turn, b.store.get(tid), "working", botmod.Outcome(result(), report, True))
+            await finish(INVESTIGATION_REPORT.replace("Tests:", "Missing:"))
+            assert "Fix locally" not in str(b.task_buttons(tid, "review"))
+            await finish(INVESTIGATION_REPORT.replace("state=review", "state=waiting"))
+            assert not b.turns
+            await finish(INVESTIGATION_REPORT)
+            await finish(INVESTIGATION_REPORT)
+            assert len(b.turns) == 1
+            child = b.turns.pop()
+            assert b.store.details(tid)["implementations"] == [child.task_id]
+            assert b.store.details(child.task_id)["parent"] == tid
+            assert await b.orchid.route(b.make_session(child.task_id), child, b.store.get(child.task_id))
+            posts = [r[2] for r in fake.requests if r[:2] == ("POST", "/v1/tasks")]
+            assert len(posts) == 1 and "Cause: missing mapping" in posts[0]["task"]["objective"], posts
+            assert b.store.get(tid)["status"] == "review"
+            assert not b.orchid_bound(tid)
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_investigation_local_commands_and_verification():
+    with tempfile.TemporaryDirectory() as d:
+        fake, _, b, _ = orchid_setup(d)
+        try:
+            await b.on_command("/investigate trace this error")
+            assert b.investigating("T-1")
+            await b.on_command("/task --local implement in acme-api")
+            b.store.update("T-2", repo="acme-api")
+            assert not await b.orchid_after_plan(b.make_session("T-2"), ["acme-api"])
+            await b.on_command(f"/work --local {OTID}")
+            assert not b.orchid_bound(OTID)
+            b.turns.clear()
+            b.store.set_status(OTID, "triaged")
+            b.orchid.set_override(OTID, "auto")
+            assert await orchid_handoff(b)
+            b.store.set_status(OTID, "pr_open")
+            b.add_prs(OTID, ["https://github.com/acme/acme-api/pull/12"])
+            assert await b.start_test(OTID) == "queued"
+            assert "already exists" in await b.start_test(OTID)
+            v = b.store.details(OTID)["verification"]
+            assert not b.orchid_bound(v) and b.orchid_bound(OTID)
+            assert "pull/12" in b.default_prompt(b.store.get(v), b.turns[-1])
+            assert "already belongs" in await b.enqueue(OTID, local=True)
+        finally:
+            fake.stop()
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)
