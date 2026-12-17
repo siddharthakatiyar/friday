@@ -1,0 +1,94 @@
+import { useEffect, useState } from "react";
+import { api } from "./api";
+import type { ModelChoice, SettingsData, WorkerSettings } from "./types";
+import { errText, useNotify } from "./ui";
+
+const key = (m: ModelChoice) => m.instance + "/" + m.model;
+const title = (m: ModelChoice) => m.instance + " · " + m.model;
+
+export function SettingsView() {
+  const [data, setData] = useState<SettingsData>();
+  const [draft, setDraft] = useState<WorkerSettings>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const notify = useNotify();
+  async function request(save = false) {
+    setBusy(true);
+    setError("");
+    try {
+      const result = save && draft && data ? await api.saveSettings(data.settings, draft) : await api.settings();
+      setData(result);
+      setDraft(result.settings);
+      if (save) notify("Orchid settings saved for future runs.");
+    } catch (e) { setError(errText(e)); } finally { setBusy(false); }
+  }
+  useEffect(() => { void request(); }, []);
+
+  function form(d: SettingsData, s: WorkerSettings) {
+    const choices = d.choices;
+    const selected = [s.implementation, ...s.reviewers, ...(s.plan ? [s.plan] : [])];
+    const family = (model: ModelChoice) => choices.find(c => key(c) === key(model))?.family;
+    const issue = d.ranked ? "This server manages ranked implementation models in its host configuration."
+      : selected.some(m => !family(m)) ? "A selected model is unavailable. Choose another model or refresh."
+      : s.reviewers.some(r => family(r) === family(s.implementation)) ? "Choose reviewers from a different provider family than the implementation model."
+      : new Set(s.reviewers.map(r => r.instance)).size !== s.reviewers.length ? "Use each reviewer provider only once."
+      : s.timeout < 60 || s.timeout > 7200 ? "Choose a timeout between 1 and 120 minutes." : "";
+    const dirty = JSON.stringify(s) !== JSON.stringify(d.settings);
+    function picker(label: string, value: ModelChoice, change: (m: ModelChoice) => void) {
+      return <label className="model-row"><span>{label}</span>
+        <select value={key(value)} onChange={e => {
+          const next = choices.find(m => key(m) === e.target.value);
+          if (next) change({ instance: next.instance, model: next.model });
+        }}>
+          {!family(value) && <option disabled value={key(value)}>{title(value)} (unavailable)</option>}
+          {choices.map(c => <option key={key(c)} value={key(c)}>{title(c)}</option>)}
+        </select>
+      </label>;
+    }
+    const next = choices.find(c => family(s.implementation) !== c.family && !s.reviewers.some(r => r.instance === c.instance));
+    return <form onSubmit={e => { e.preventDefault(); if (!issue && dirty) void request(true); }}>
+      <fieldset disabled={busy || d.ranked}>
+        <legend>Model routing</legend>
+        <p>Models are available in T3 Code and permitted by this Orchid server.</p>
+        {picker("Implementation & revisions", s.implementation, m => setDraft({ ...s, implementation: m }))}
+        {s.plan && picker("Planning", s.plan, m => setDraft({ ...s, plan: m }))}
+        <h2>Review order</h2>
+        <p>Orchid tries the next reviewer when the previous one is unavailable.</p>
+        {s.reviewers.map((reviewer, i) => <div key={i} className="review-row">
+          {picker(i ? "Fallback " + i : "Primary reviewer", reviewer, m =>
+            setDraft({ ...s, reviewers: s.reviewers.map((r, j) => j === i ? m : r) }))}
+          {i > 0 && <button type="button" className="btn sm" aria-label={"Move reviewer " + (i + 1) + " up"} onClick={() => {
+            const reviewers = [...s.reviewers];
+            [reviewers[i - 1], reviewers[i]] = [reviewers[i], reviewers[i - 1]];
+            setDraft({ ...s, reviewers });
+          }}>↑</button>}
+          {s.reviewers.length > 1 && <button type="button" className="btn sm" aria-label={"Remove reviewer " + (i + 1)}
+            onClick={() => setDraft({ ...s, reviewers: s.reviewers.filter((_, j) => j !== i) })}>Remove</button>}
+        </div>)}
+        {next && <button type="button" className="btn sm" onClick={() => setDraft({ ...s,
+          reviewers: [...s.reviewers, { instance: next.instance, model: next.model }] })}>+ Add reviewer</button>}
+        {d.last_resort && <p>Host policy allows the implementation model to review in a separate chat as a last resort.</p>}
+        <h2>Worker behavior</h2>
+        <label className="model-row"><span>Timeout in minutes</span>
+          <input type="number" min="1" max="120" required step="any" value={s.timeout / 60 || ""}
+            onChange={e => setDraft({ ...s, timeout: Number(e.target.value) * 60 })} />
+        </label>
+        <label className="settle-row"><input type="checkbox" checked={s.settle} onChange={e => setDraft({ ...s, settle: e.target.checked })} />
+          Settle finished worker chats in T3 Code</label>
+        <p>Settled chats keep their history. Active chats stay open.</p>
+      </fieldset>
+      {issue && <p role="alert">{issue}</p>}
+      <div className="settings-actions">
+        <button type="button" className="ghost" disabled={busy} onClick={() => setDraft(d.defaults)}>Restore defaults</button>
+        <button type="button" className="btn" disabled={!dirty || busy} onClick={() => setDraft(d.settings)}>Discard</button>
+        <button className="btn pri" disabled={!dirty || busy || !!issue}>Save changes</button>
+      </div>
+    </form>;
+  }
+  return <section className="pane orchid-settings"><div>
+    <header className="lhead"><div><h1>Orchid settings</h1><p>Changes apply to future runs. Current workers keep their settings.</p></div>
+      <button className="btn" disabled={busy} onClick={() => void request()}>{busy ? "Connecting…" : "Refresh models"}</button></header>
+    {error && <p role="alert">{error}</p>}
+    {data && draft && form(data, draft)}
+  </div></section>;
+}

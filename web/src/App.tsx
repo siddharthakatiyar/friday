@@ -3,6 +3,7 @@ import { api } from "./api";
 import { ChatLog } from "./chatlog";
 import { ChatView } from "./ChatView";
 import { HistorySync } from "./historysync";
+import { SettingsView } from "./SettingsView";
 import { LessonsView } from "./LessonsView";
 import { PlanView } from "./PlanView";
 import { startStream } from "./sse";
@@ -12,6 +13,7 @@ import type { ChatMessage, Me, Route, State } from "./types";
 import { ConfirmHost, errText, NotifyCtx, Toasts } from "./ui";
 
 const parseRoute = (): Route => {
+  if (location.hash === "#/settings") return { kind: "settings" };
   if (location.hash === "#/lessons") return { kind: "lessons" };
   const plan = /^#\/plan\/([\w.-]+)$/.exec(location.hash);
   if (plan) return { kind: "plan", id: decodeURIComponent(plan[1]) };
@@ -19,7 +21,7 @@ const parseRoute = (): Route => {
   return m ? { kind: "task", id: decodeURIComponent(m[1]) } : { kind: "chat" };
 };
 const hashOf = (r: Route): string =>
-  r.kind === "chat" ? "#/chat" : r.kind === "lessons" ? "#/lessons" : r.kind === "plan" ? `#/plan/${encodeURIComponent(r.id)}` : `#/task/${encodeURIComponent(r.id)}`;
+  r.kind === "chat" ? "#/chat" : r.kind === "settings" ? "#/settings" : r.kind === "lessons" ? "#/lessons" : r.kind === "plan" ? `#/plan/${encodeURIComponent(r.id)}` : `#/task/${encodeURIComponent(r.id)}`;
 
 const THINK_MS = 7000;
 
@@ -150,7 +152,7 @@ export function App() {
     <NotifyCtx.Provider value={notify}>
       <ConfirmHost>
       <Shell me={me} state={state} route={route} go={go} unread={unread} live={live} thinking={thinking} theme={effTheme} toggleTheme={toggleTheme} notify={notify} onPause={() => void pause()}>
-        {route.kind === "lessons" ? (
+        {route.kind === "settings" ? <SettingsView /> : route.kind === "lessons" ? (
           <LessonsView />
         ) : route.kind === "plan" ? (
           <PlanView key={route.id} id={route.id} rowKey={planKey} go={go} />

@@ -18426,6 +18426,33 @@ async def test_handoff_comments_and_moves_the_linked_ticket():
 
 
 @test
+async def test_web_worker_settings_guard_and_proxy():
+    from unittest.mock import AsyncMock
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            path = "/api/web/orchid-settings"
+            origin = f"http://127.0.0.1:{p.port}"
+            assert (await whttp(p.port, "GET", path))[0] == 503
+            reply = dict(settings={"settle": True}, defaults={}, choices=[], ranked=False, last_resort=False)
+            client = types.SimpleNamespace(worker_settings=AsyncMock(return_value={**reply, "private": "hidden"}))
+            b.orchid = types.SimpleNamespace(ex=types.SimpleNamespace(client=client))
+            change = {"previous": reply["settings"], "settings": {"settle": False}}
+            assert (await whttp(p.port, "POST", path, origin=origin, body=change, ui=False))[0] == 403
+            assert (await whttp(p.port, "POST", path, origin="https://other.test", body=change))[0] == 403
+            assert (await whttp(p.port, "POST", path, origin=origin, body={"bogus": 1}))[0] == 400
+            client.worker_settings.assert_not_awaited()
+            code, _, body = await whttp(p.port, "GET", path)
+            assert code == 200 and json.loads(body) == reply
+            assert (await whttp(p.port, "POST", path, origin=origin, body=change))[0] == 200
+            client.worker_settings.assert_awaited_with(change)
+        finally:
+            await p.stop()
+
+
+@test
 async def test_web_ui_link_ticket_endpoint_links_unlinks_and_is_guarded():
     with tempfile.TemporaryDirectory() as d:
         b = web_bot(Path(d))

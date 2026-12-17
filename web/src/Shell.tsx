@@ -122,6 +122,7 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
   const actions: PaletteItem[] = [
     { group: "Actions", label: "New ticket", icon: "ticket", hint: "N", run: () => setModal(route.kind === "task" ? { task: route.id } : {}) },
     { group: "Actions", label: "Open the conversation", icon: "chat", run: () => go({ kind: "chat" }) },
+    { group: "Actions", label: "Settings · Orchid models", icon: "settings", run: () => go({ kind: "settings" }) },
     { group: "Actions", label: lessonCount ? `Review lessons (${lessonCount})` : "Review lessons", icon: "book", run: () => go({ kind: "lessons" }) },
     { group: "Actions", label: desk ? "Hide the desk" : "Show the desk", icon: "desk", run: () => setDesk((d) => !d) },
     { group: "Actions", label: "Toggle light or dark theme", icon: "sun", hint: "T", run: toggleTheme },
@@ -131,8 +132,8 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
 
   const crumb = route.kind === "plan"
     ? <><button type="button" className="crumb-a" onClick={() => go({ kind: "chat" })}>Conversation</button><span>/</span><span>Plans</span><span>/</span><span className="cur">{route.id}</span></>
-    : route.kind === "lessons"
-    ? <><button type="button" className="crumb-a" onClick={() => go({ kind: "chat" })}>Conversation</button><span>/</span><span className="cur">Lessons</span></>
+    : route.kind === "settings" || route.kind === "lessons"
+    ? <><button type="button" className="crumb-a" onClick={() => go({ kind: "chat" })}>Conversation</button><span>/</span><span className="cur">{route.kind === "settings" ? "Settings" : "Lessons"}</span></>
     : route.kind === "task"
     ? <><button type="button" className="crumb-a" onClick={() => go({ kind: "chat" })}>Conversation</button><span>/</span><span>Tasks</span><span>/</span><span className="cur">{route.id}</span></>
     : <><span className="cur">Conversation</span><span>/</span><span>Today</span></>;
