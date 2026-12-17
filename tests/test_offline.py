@@ -9607,7 +9607,7 @@ async def test_orchid_events_orchid_does_not_emit_yet_are_handled_when_they_arri
             fake.push("artifact", tid, {"kind": "test_report", "sha256": "9f2c1b7d4e6a8c0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a4c6e8b", "bytes": 120,
                                         "url": "https://example.com/report.html"})
             fake.push("blocked", tid, {"reason": "review requested a narrower change"})
-            fake.push("failed", tid, {"reason": "attempt budget exhausted", "retryable": True})
+            fake.push("failed", tid, {"reason": "attempt budget exhausted", "retryable": False})
             await b.orchid.poll_once()
             t = "\n".join(texts(b))
             assert "Orchid asks: Which token store?" in t and "redis, sql" in t and "https://example.com/report.html" in t
@@ -9624,7 +9624,7 @@ async def test_orchid_a_failed_task_retried_in_orchid_reopens_and_is_followed_to
         try:
             await orchid_handoff(b)
             tid = f"{OTID}-r1"
-            fake.push("failed", tid, {"reason": "review provider out of usage", "retryable": True})
+            fake.push("failed", tid, {"reason": "review provider out of usage", "retryable": False})
             await b.orchid.poll_once()
             assert b.store.get(OTID)["status"] == "error" and b.store.kv_json("orchid:active") == []
             # the owner runs `orchidctl retry` in Orchid: the intake (BLOCKED -> BLOCKED) is recorded but changes nothing yet ...
@@ -9691,12 +9691,12 @@ async def test_orchid_a_failed_task_that_later_finishes_or_fails_again_keeps_the
             await orchid_handoff(b)
             tid = f"{OTID}-r1"
             for _ in range(2):                                   # failure -> retry -> failure -> retry: both reopen
-                fake.push("failed", tid, {"reason": "budget", "retryable": True})
+                fake.push("failed", tid, {"reason": "budget", "retryable": False})
                 fake.push("state_changed", tid, {"from": "BLOCKED", "to": "READY", "reason": "retry applied"})
                 await b.orchid.poll_once()
                 bound = orchidmod.load_binding(b.store, OTID)
                 assert bound["ended"] is False and "failed_end" not in bound and b.store.kv_json("orchid:active") == [OTID]
-            fake.push("failed", tid, {"reason": "budget", "retryable": True})
+            fake.push("failed", tid, {"reason": "budget", "retryable": False})
             fake.push("done", tid, {"summary": "finished after all"})           # a terminal state clears the flag ...
             fake.push("state_changed", tid, {"from": "DONE", "to": "READY", "reason": "unexpected"})
             await b.orchid.poll_once()
@@ -9713,7 +9713,7 @@ async def test_orchid_a_failed_task_the_owner_closed_is_not_reopened_by_a_retry(
         try:
             await orchid_handoff(b)
             tid = f"{OTID}-r1"
-            fake.push("failed", tid, {"reason": "budget", "retryable": True})
+            fake.push("failed", tid, {"reason": "budget", "retryable": False})
             await b.orchid.poll_once()
             b.store.set_status(OTID, "done", priority=0)
             fake.push("state_changed", tid, {"from": "BLOCKED", "to": "READY", "reason": "retry applied"})
@@ -9731,7 +9731,7 @@ async def test_orchid_follower_still_polls_slowly_with_no_active_task():
         try:
             await orchid_handoff(b)
             tid = f"{OTID}-r1"
-            fake.push("failed", tid, {"reason": "budget", "retryable": True})
+            fake.push("failed", tid, {"reason": "budget", "retryable": False})
             await b.orchid.poll_once()
             assert b.store.kv_json("orchid:active") == []
             fake.push("state_changed", tid, {"from": "BLOCKED", "to": "READY", "reason": "retry requested"})
@@ -20164,6 +20164,37 @@ async def test_investigation_local_commands_and_verification():
             assert not b.orchid_bound(v) and b.orchid_bound(OTID)
             assert "pull/12" in b.default_prompt(b.store.get(v), b.turns[-1])
             assert "already belongs" in await b.enqueue(OTID, local=True)
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_remote_activity_and_automatic_retry_in_web():
+    from friday.web import webui
+    from friday.executors.orchid_bridge import milestone
+    with tempfile.TemporaryDirectory() as d:
+        fake, _, b, _ = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            tid = f"{OTID}-r1"
+            def running(expected):
+                row = b.store.get(OTID)
+                assert OTID not in b.slots
+                assert webui.light_task(b, row, set())["running"] is expected
+                assert webui.task_detail(b, row)["running"] is expected
+            running(True)
+            payload = {"reason": "deterministic_verification_failed", "retryable": True}
+            fake.push("failed", tid, payload)
+            await b.orchid.poll_once()
+            running(True)
+            assert milestone("failed", payload, None) is None
+            assert b.store.get(OTID)["status"] == "working"
+            assert orchidmod.load_binding(b.store, OTID)["state"] == "RETRYABLE"
+            assert "Resume" not in texts(b)[-1] and "retry automatically" in texts(b)[-1]
+            fake.push("blocked", tid, {"reason": "attempt budget exhausted"})
+            await b.orchid.poll_once()
+            running(False)
+            assert b.store.get(OTID)["status"] == "waiting"
         finally:
             fake.stop()
 

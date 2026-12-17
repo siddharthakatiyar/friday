@@ -474,7 +474,10 @@ def map_event(ev: Mapping[str, Any]) -> Update:
             until = f" (retry at {_s(p['retry_at'], 40)})" if p.get("retry_at") else ""
             return Update(status="waiting", needs_human=True, state="BLOCKED", text=f"⛔ Orchid is blocked: {_s(p['reason'], 600)}{until}")
         if typ == "failed":
-            again = "Tap Resume to submit it again as a new revision." if p.get("retryable") else "Orchid will not retry it."
+            if p.get("retryable") is True:
+                return Update(status="working", state="RETRYABLE",
+                              text=f"🔁 Orchid will retry automatically. Last attempt: {_s(p['reason'], 600)}")
+            again = "Orchid will not retry it."
             return Update(status="error", state="FAILED", ended=True,       # over unless Orchid retries the same id (apply() reopens it then)
                           text=f"❌ Orchid failed: {_s(p['reason'], 600)}. {again}")
     except (KeyError, TypeError, ValueError):

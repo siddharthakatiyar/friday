@@ -182,7 +182,7 @@ def light_task(bot: Any, row: Any, needs: set[str], stuck: set[str] | None = Non
         except OSError:
             rev = 0
     return {"id": tid, "title": row["title"] or d.get("summary") or "", "status": row["status"], "source": row["source"],
-            "context": learn.context_of(row), "ticket": ticket_key_of(row), "running": sess is not None, "conflict": tid in (stuck or ()), "needs": tid in needs or (row["status"] == "triaged" and bool(d.get("question")) and not d.get("ready")),
+            "context": learn.context_of(row), "ticket": ticket_key_of(row), "running": portal.task_running(bot, row), "conflict": tid in (stuck or ()), "needs": tid in needs or (row["status"] == "triaged" and bool(d.get("question")) and not d.get("ready")),
             "ready": bool(d.get("ready")) if row["status"] == "triaged" else None,
             "percent": prog.get("percent") if isinstance(prog.get("percent"), int) else None, "repo": row["repo"] or "", "branch": row["branch"] or "",
             "updated": row["updated_at"] or "", "prs": len(st.pr_urls(tid)), "rev": rev, "testing": not row["skip_testing"],

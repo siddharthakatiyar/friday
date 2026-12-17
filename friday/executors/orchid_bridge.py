@@ -55,7 +55,7 @@ def milestone(typ: str, p: dict, up: Any) -> str | None:
         return "pr"
     if typ in ("blocked", "approval_required", "question") or (typ == "state_changed" and p.get("to") in BLOCKING_STATES):
         return "blocked"
-    if typ == "failed":
+    if typ == "failed" and p.get("retryable") is not True:
         return "failed"
     if typ == "done":
         return "done"
