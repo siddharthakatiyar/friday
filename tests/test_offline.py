@@ -508,7 +508,7 @@ async def test_ship_button_and_prompt():
         assert (t.kind, t.priority) == ("ship", 100) and b.store.get("ABC-5")["status"] == "shipping"
         for needle in ("Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>",
                        "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
-                       "gh auth switch --user alex-work", "NEVER merge"):
+                       "gh auth token --hostname github.com --user alex-work", "NEVER merge"):
             assert needle in t.prompt, needle
         assert (await b.start_ship("ABC-5")).startswith("can't ship")  # already shipping
         # worker ordering: ship beats a normal queued task and a chat turn
@@ -3191,14 +3191,14 @@ def test_team_guard_read_only_bash_and_secret_files():
     alias = sorted(targets.dev_ssh_aliases())[0]
     ok = ["git status", "git -C /x log --oneline -5", "git diff main...HEAD --stat | head -50", "git branch --list 'feature/*'",
           "git show HEAD:README.md", "gh pr view 64 --repo acme-org/acme-frontend", "gh pr diff 64 | head -100", "gh pr checks 64",
-          "gh run list --limit 5", "gh api repos/acme-org/x/pulls/64", "gh auth switch --user alex-work",
+          "gh run list --limit 5", "gh api repos/acme-org/x/pulls/64",
           "cat README.md", "ls -la ~/code", "grep -rn foo . | wc -l", "find . -name '*.py' -newer x",
           f'ssh {alias} "docker compose logs --tail 200 alice | grep -i error"', f"curl -s https://{host}/health" if targets.dev_api_hosts() else "ls",
           "git status 2>&1", "cd /tmp && ls"]
     bad = ["git push origin main", "git checkout -b x", "git commit -am x", "git branch -D x", "git branch newname", "git reset --hard",
            "git diff --output=/tmp/x", "git stash", "git config user.name x", "rm -rf x", "echo hi > f", "cat a >> b", "ls $(whoami)", "ls `id`",
            "cat f | tee g", "gh pr merge 1", "gh pr comment 1 --body hi", "gh pr create", "gh api -X POST repos/x/y/issues",
-           "gh api repos/x/y/issues -f title=t", "gh auth switch --user someoneelse", "python3 -c 'print(1)'", "npm install", "sed -i s/a/b/ f",
+           "gh api repos/x/y/issues -f title=t", "gh auth switch --user alex-work", "gh auth switch --user someoneelse", "python3 -c 'print(1)'", "npm install", "sed -i s/a/b/ f",
            "find . -delete", "find . -exec rm {} ;", "./deploy.sh dev1 alice", "open https://example.com", "FOO=1 ls",
            "cat .env", f"cat {botmod.HOME}/.env", "grep -r token ~/.ssh", "cat ~/.claude.json", "head -5 /x/state/workbot.db",
            f'ssh {alias} "docker compose restart alice"', f'ssh {alias} "docker compose exec alice sh"', "ssh evil.example ls",
@@ -7086,7 +7086,7 @@ def test_unset_jira_reviewer_skips_the_handoff_move():
 def test_gh_accounts_match_case_insensitively():
     from friday import teammate
     assert prs.ACCOUNTS_LC == {"alex-work", "alex-personal"}
-    assert teammate._gh_ok(["gh", "auth", "switch", "--user", "Alex-Work"])
+    assert not teammate._gh_ok(["gh", "auth", "switch", "--user", "Alex-Work"])
     assert not teammate._gh_ok(["gh", "auth", "switch", "--user", "someone-else"])
     out = _py("from friday import prs; print(sorted(prs.ACCOUNTS_LC))", {"WORKBOT_GH_ACCOUNTS": "Alex-Work, ALEX-personal"})
     assert out.stdout.split() == ["['alex-personal',", "'alex-work']"], (out.stdout, out.stderr)
