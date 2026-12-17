@@ -66,7 +66,7 @@ export function planRepoChoice(repos: string[], taskRepo: string): string {
 export const approveConfirm = (revision: number, nodes: number): ConfirmSpec => ({
   title: `Approve revision ${revision} of this plan?`,
   body: `Orchid creates ${nodes} task${nodes === 1 ? "" : "s"} and starts the ones that depend on nothing; each still passes its own checks. ` +
-    "Approval is final: to change the work later, retry or revise single tasks.",
+    "Approval allows branch pushes and PR creation or updates for each reviewed task.",
   ok: "Approve",
 });
 export const rejectConfirm = (revision: number): ConfirmSpec => ({

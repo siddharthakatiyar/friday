@@ -3488,13 +3488,15 @@ class Bot:
             return f"it is {row['status']}"
         if self.orchid_bound(tid):
             urls = self.store.pr_urls(tid)
-            if row["status"] != "pr_open" or len(urls) != 1 or self.busy_task(tid):
-                return "Orchid verification needs one open PR and an idle task."
+            if row["status"] not in ("review", "pr_open") or not urls or self.busy_task(tid) or (row["status"] == "review" and self.orchid_running(tid)):
+                return "Orchid verification needs an open PR and an idle task."
             existing = self.store.details(tid).get("verification")
+            head = self.store.kv_json(f"orchid:head:{tid}", {}) or {}
+            targets = sorted(f"{url} at {head[url]}" if url in head else url for url in urls)
             if existing and (v := self.store.get(existing)) and v["status"] not in CLOSED:
                 return f"Verification already exists as {existing}. Follow up there."
             await self.new_adhoc_task(
-                f"Verify {tid} on dev: {urls[0]}\nCheck the exact PR head and report its SHA. Use the approved dev "
+                f"Verify {tid} on dev: {', '.join(targets)}\nCheck every PR is open and verify its head against any listed SHA before deployment. Stop on mismatch. Report each tested SHA. Use the approved dev "
                 "deployment and smoke-test workflow. Never edit the branch, push, open a PR or merge. "
                 "Report evidence of failures for the implementation owner.",
                 Path(row["repo"] or "").name, mode="verify", local=True, parent=tid)
@@ -4218,7 +4220,7 @@ class Bot:
                 "/focus ID – note which task you mean by \"it\"\n/attach ID <session-uuid> – bind an existing Claude Code session to a task\n/resume ID [extra] – continue a task's session\n"
                 "/done ID – close a task\n/log ID – last events\n/audit [n] – the last n audit records (messages, files, actions)\n"
                 "/status – all open tasks, Orchid phases, local workers, locks and usage limit\n/digest – summary now\n/overnight – keep working past sign-off until the queue drains\n"
-                "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work [--local] KEY [context] – queue a ticket\n/investigate DESCRIPTION – read-only local diagnosis\n/task --local DESCRIPTION – keep work here\n/route KEY orchid|local|auto – where a ticket runs (without [orchid.routing] only local|auto matter)\n/skip KEY – drop a ticket\n"
+                "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work [--local] KEY [context] – queue a ticket\n/investigate DESCRIPTION – read-only local diagnosis\n/task --local DESCRIPTION – keep work here\n/task --orchid REPO DESCRIPTION – review the scope and PR permission before starting\n/task --orchid-check REPO DESCRIPTION – stop after review without publishing\n/route KEY orchid|local|auto – choose local work or request an Orchid confirmation card\n/skip KEY – drop a ticket\n"
                 "/queue – show queue\n"
                 "/progress [ID] – last steps of a task (default: all running)\n/live on|off – the self-updating \"working\" message per turn\n"
                 "/mentions – check Slack for mentions of you now\n/notes – lessons I wrote down from earlier tasks; /learn ID – write them for a task now\n/trace ID [n] – what Claude is really doing on a task (its own transcript, plus a link to the task in the web UI)\n/stop [ID] – interrupt a running task (default: all)\n/pause, /resume (no ID) – stop/start picking up work\n/new – start our chat over (tasks are untouched)\n/quit – shut down\n\n"
@@ -4274,6 +4276,15 @@ class Bot:
             arg, no_test = split_no_test(arg)
             if not arg:
                 await self.tg.send("usage: /task [--no-test] <description>")
+                return
+            if arg.split(maxsplit=1)[0] in ("--orchid", "--orchid-check"):
+                parts = arg.split(maxsplit=2)
+                if (cmd != "/task" or no_test or len(parts) != 3 or not self.orchid or not self.orchid.cfg.routing
+                        or not self.orchid.cfg.repo(parts[1])):
+                    await self.reply("Use /task --orchid REPO DESCRIPTION for an enabled repository. Investigations and --no-test work stay local.")
+                    return
+                await self.new_adhoc_task(parts[2], parts[1], mode="implement", request_orchid=True,
+                                          review_only=parts[0] == "--orchid-check")
                 return
             local = arg.startswith("--local ")
             if local:
@@ -4363,6 +4374,9 @@ class Bot:
         elif cmd == "/route" and arg:
             key, _, val = arg.partition(" ")
             await self.reply(self.orchid.set_override(key.upper(), val) if self.orchid is not None else "Orchid is off (see docs/ORCHID.md).")
+            if (self.orchid and val.strip().lower() == "orchid" and not self.busy_task(key.upper())
+                    and self.orchid.awaiting(key.upper())):
+                await self.orchid.offer(key.upper())
         elif cmd == "/skip" and arg:
             key = arg.split()[0].upper()
             await self.skip_task(key)
@@ -4420,7 +4434,8 @@ class Bot:
                                          mode="implement", local=local, parent=tid)
 
     async def new_adhoc_task(self, desc: str, repo_hint: str = "", skip_testing: bool = False, *,
-                             mode: str = "", local: bool = False, parent: str = "") -> str:
+                             mode: str = "", local: bool = False, parent: str = "", request_orchid: bool = False,
+                             review_only: bool = False) -> str:
         """Persist intent and routing before queueing. A diagnosis never changes executors in place."""
         mode = mode or investigation.infer_mode(desc)
         if mode == "implement" and re.match(r"(?i)^\s*(?:deploy|smoke[- ]?test|verify on dev)\b", desc):
@@ -4460,6 +4475,15 @@ class Bot:
         # repo is under [orchid.repos]); a hint that isn't a known repo is left to the plan step to resolve.
         if hint and self.orchid is not None and self.orchid.cfg.repo(hint) is not None:
             self.store.update(tid, repo=hint)
+        if request_orchid:
+            if review_only:
+                self.store.merge_details(tid, orchid_review_only=True)
+            if self.orchid and not local and not skip_testing:
+                self.orchid.set_override(tid, "orchid")
+                if await self.orchid.offer(tid):
+                    return tid
+            await self.say(tid, "Orchid cannot take this request. Nothing has started. Choose local work or edit the task.", kind="status")
+            return tid
         t = self.enqueue_turn(tid, "work", None, PRIO_NORMAL)
         label = "Read-only investigation queued" if self.investigating(tid) else "Local task queued" if local or skip_testing else "Got it, I've queued this"
         await self.say(tid, f"📥 {label} (number {self.position(t)} in line): {short(trace.redact(desc), 120)}", kind="status")

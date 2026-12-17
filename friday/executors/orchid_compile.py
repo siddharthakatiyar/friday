@@ -241,8 +241,12 @@ class Compiled:
         return not self.blockers and not self.errors
 
 
+def forbids_publication(text: str) -> bool:
+    return bool(re.search(r"(?i)\b(?:no|never|without|do not|don.t|skip|avoid|hold off on)\s+(?:(?:open|create|raise|publish|submit|push)(?:ing)?\s+)?(?:(?:a|any|the|draft)\s+)*(?:pr|pull request|publication|push)\b", text))
+
+
 def digest_of(sub: Mapping[str, Any]) -> str:
-    body = json.dumps({"repo": sub.get("repo"), "task": sub.get("task")}, sort_keys=True, separators=(",", ":"))
+    body = json.dumps({"repo": sub.get("repo"), "task": sub.get("task"), "publication": sub.get("publication"), "budget": sub.get("budget")}, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(body.encode()).hexdigest()[:10]
 
 
@@ -300,12 +304,22 @@ def compile_ticket(tid: str, title: str, details: Mapping[str, Any], repo: Orchi
     own = owner_items(notes)
     task["requirements"] = [*(reqs or task["requirements"]), *own.items]
     crit = section_items(desc, ("acceptance criteria", "acceptance", "definition of done", "done when"))
-    if not crit:
+    if not crit and not amend.criteria:
         warnings.append("No acceptance criteria in the ticket: only 'every required test passes' applies. Reply `criteria: ...` to add some.")
     allc = [*crit, *amend.criteria]
     if DEFAULT_CRITERION not in allc:
         allc.append(DEFAULT_CRITERION)
     task["acceptance_criteria"] = allc
+    sub["publication"] = "none" if details.get("orchid_review_only") else "pull_request"
+    if sub["publication"] == "pull_request" and forbids_publication(task["objective"]):
+        sub["publication"] = "none"
+        blockers.append("Publication is restricted. Choose Keep local for work without a PR.")
+    if any(path in {"**", "**/*", "*"} for path in owned):
+        blockers.append("Choose specific files or directories with allow: before starting.")
+    if require_narrow and not any(item.strip() and item != DEFAULT_CRITERION for item in (*crit, *amend.criteria)):
+        blockers.append("Add a behavior to verify with criteria: before starting.")
+    if re.search(r"(?i)\bjsmon-configs\b", task["objective"]) and repo.name != "jsmon-configs":
+        blockers.append("This also references jsmon-configs. Keep local or split the configuration work first.")
     errs = validate_submission(sub)
     size = str(d.get("size") or "").strip().upper()
     return Compiled(sub, tuple(blockers), tuple(warnings), source, size if size in ("S", "M", "L") else "", digest_of(sub), tuple(errs), own)
@@ -331,7 +345,9 @@ def validate_submission(doc: Any) -> list[str]:
     e: list[str] = []
     if not isinstance(doc, dict):
         return ["not an object"]
-    allowed = {"schema_version", "kind", "correlation_id", "revision", "repo", "task", "provider", "budget", "priority", "requested_by"}
+    allowed = {"schema_version", "kind", "correlation_id", "revision", "repo", "task", "provider", "budget", "priority", "requested_by", "publication"}
+    if doc.get("publication", "none") not in ("none", "pull_request"):
+        e.append("publication")
     e += [f"unknown field {k}" for k in sorted(set(doc) - allowed)]
     if doc.get("schema_version") != SCHEMA_VERSION:
         e.append("schema_version")
@@ -433,6 +449,10 @@ def card_text(tid: str, c: Compiled, *, reason: str = "") -> str:
                      + (f", {o.omitted} more left out (size limit)" if o.omitted else ""))
     b = s["budget"]
     lines.append(f"**Budget:** {b['attempts']} attempts, {b.get('wall_clock_seconds', 0) // 60} min" + (f", ${b['usd']:g}" if b.get("usd") else ""))
+    if s.get("publication") == "pull_request":
+        lines.append("Starting authorizes Orchid to push this branch and open or update a PR after review. Check any companion configuration changes first.")
+    else:
+        lines.append("Review only. Orchid stops after review without pushing or opening a PR.")
     if c.errors:
         lines += ["", "🛑 **The compiled contract does not match Orchid's schema, so it can't be sent:**"] + [f"- {clean(x, 120)}" for x in c.errors[:5]]
     if c.blockers:
@@ -448,6 +468,7 @@ def card_text(tid: str, c: Compiled, *, reason: str = "") -> str:
 def card_buttons(tid: str, c: Compiled) -> list[list[tuple[str, str]]]:
     rows: list[list[tuple[str, str]]] = []
     if c.startable:
-        rows.append([("▶️ Start on Orchid", f"o:{tid}:start:{c.digest}")])
+        label = "▶️ Start on Orchid + allow PR" if c.submission.get("publication") == "pull_request" else "▶️ Run without publishing"
+        rows.append([(label, f"o:{tid}:start:{c.digest}")])
     rows.append([("✏️ Edit scope", f"o:{tid}:scope:{c.digest}"), ("🏠 Keep local", f"o:{tid}:local:{c.digest}")])
     return rows

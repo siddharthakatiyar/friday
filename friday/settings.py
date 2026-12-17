@@ -197,7 +197,7 @@ class OrchidRule:
 
 @dataclass(frozen=True)
 class OrchidRouting:
-    """`[orchid.routing]`: which tasks go to Orchid. Absent (`Orchid.routing is None`) = the plain `[orchid.repos]` allowlist, as before.
+    """`[orchid.routing]`: which tasks go to Orchid. Enabled configurations default to local with explicit handoff.
     Present = these rules decide, a task goes to Orchid only after a rule says so AND its repo is under `[orchid.repos]` AND the owner
     taps Start on the confirmation card."""
     rules: tuple[OrchidRule, ...] = ()
@@ -237,7 +237,7 @@ class Orchid:
     wall_clock_seconds: int = 7200
     usd: float = 0.0                                      # 0 = no dollar budget on the task
     repos: tuple[OrchidRepo, ...] = ()                    # the routing allowlist; empty = nothing goes to Orchid
-    routing: OrchidRouting | None = None                  # None = the allowlist alone routes; a table = rules + a confirmation card
+    routing: OrchidRouting | None = None                  # enabled instances load rules and a confirmation card
     bridge: OrchidBridgeCfg = field(default_factory=OrchidBridgeCfg)
 
 
@@ -656,6 +656,8 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
         if tf:                                            # relative to friday.toml, like dev.policy_file
             p = Path(tf).expanduser()
             s = replace(s, orchid=replace(s.orchid, token_file=str(p if p.is_absolute() else path.parent / p)))
+    if s.orchid.enabled and s.orchid.routing is None:
+        s = replace(s, orchid=replace(s.orchid, routing=OrchidRouting(require_narrow_scope=True)))
     return s
 
 

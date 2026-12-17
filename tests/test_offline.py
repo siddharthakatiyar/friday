@@ -508,7 +508,7 @@ async def test_ship_button_and_prompt():
         assert (t.kind, t.priority) == ("ship", 100) and b.store.get("ABC-5")["status"] == "shipping"
         for needle in ("Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>",
                        "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
-                       "gh auth switch --user alex-work", "NEVER merge"):
+                       "gh auth token --hostname github.com --user alex-work", "NEVER merge"):
             assert needle in t.prompt, needle
         assert (await b.start_ship("ABC-5")).startswith("can't ship")  # already shipping
         # worker ordering: ship beats a normal queued task and a chat turn
@@ -3191,14 +3191,14 @@ def test_team_guard_read_only_bash_and_secret_files():
     alias = sorted(targets.dev_ssh_aliases())[0]
     ok = ["git status", "git -C /x log --oneline -5", "git diff main...HEAD --stat | head -50", "git branch --list 'feature/*'",
           "git show HEAD:README.md", "gh pr view 64 --repo acme-org/acme-frontend", "gh pr diff 64 | head -100", "gh pr checks 64",
-          "gh run list --limit 5", "gh api repos/acme-org/x/pulls/64", "gh auth switch --user alex-work",
+          "gh run list --limit 5", "gh api repos/acme-org/x/pulls/64",
           "cat README.md", "ls -la ~/code", "grep -rn foo . | wc -l", "find . -name '*.py' -newer x",
           f'ssh {alias} "docker compose logs --tail 200 alice | grep -i error"', f"curl -s https://{host}/health" if targets.dev_api_hosts() else "ls",
           "git status 2>&1", "cd /tmp && ls"]
     bad = ["git push origin main", "git checkout -b x", "git commit -am x", "git branch -D x", "git branch newname", "git reset --hard",
            "git diff --output=/tmp/x", "git stash", "git config user.name x", "rm -rf x", "echo hi > f", "cat a >> b", "ls $(whoami)", "ls `id`",
            "cat f | tee g", "gh pr merge 1", "gh pr comment 1 --body hi", "gh pr create", "gh api -X POST repos/x/y/issues",
-           "gh api repos/x/y/issues -f title=t", "gh auth switch --user someoneelse", "python3 -c 'print(1)'", "npm install", "sed -i s/a/b/ f",
+           "gh api repos/x/y/issues -f title=t", "gh auth switch --user alex-work", "gh auth switch --user someoneelse", "python3 -c 'print(1)'", "npm install", "sed -i s/a/b/ f",
            "find . -delete", "find . -exec rm {} ;", "./deploy.sh dev1 alice", "open https://example.com", "FOO=1 ls",
            "cat .env", f"cat {botmod.HOME}/.env", "grep -r token ~/.ssh", "cat ~/.claude.json", "head -5 /x/state/workbot.db",
            f'ssh {alias} "docker compose restart alice"', f'ssh {alias} "docker compose exec alice sh"', "ssh evil.example ls",
@@ -7086,7 +7086,7 @@ def test_unset_jira_reviewer_skips_the_handoff_move():
 def test_gh_accounts_match_case_insensitively():
     from friday import teammate
     assert prs.ACCOUNTS_LC == {"alex-work", "alex-personal"}
-    assert teammate._gh_ok(["gh", "auth", "switch", "--user", "Alex-Work"])
+    assert not teammate._gh_ok(["gh", "auth", "switch", "--user", "Alex-Work"])
     assert not teammate._gh_ok(["gh", "auth", "switch", "--user", "someone-else"])
     out = _py("from friday import prs; print(sorted(prs.ACCOUNTS_LC))", {"WORKBOT_GH_ACCOUNTS": "Alex-Work, ALEX-personal"})
     assert out.stdout.split() == ["['alex-personal',", "'alex-work']"], (out.stdout, out.stderr)
@@ -9563,7 +9563,7 @@ async def test_orchid_events_map_to_status_and_thread_messages_and_replay_after_
             assert any("needs a decision on gate independent_review" in m and "not wired yet" in m for m in msgs)
             assert b.store.get(OTID)["status"] == "waiting"                    # approval_required: the owner is needed
             assert b.store.kv_get("orchid:cursor") == "9043" and b.store.kv_get("orchid:seq") == "9043"     # Orchid's cursor is the last sequence
-            # more events: a gate, a PR, cost (running total), the end
+            # more events: a gate, a PR, cost per invocation, the end
             fake.push("gate_result", f"{OTID}-r1", {"gate": "required_tests", "status": "passed"})
             fake.push("pr_opened", f"{OTID}-r1", {"url": "https://github.com/acme/api/pull/812", "number": 812, "branch": "task/FRIDAY-1421/a2",
                                                   "head_sha": "7a1b2c3d4e5f60718293a4b5c6d7e8f901234567", "draft": True})
@@ -9574,7 +9574,8 @@ async def test_orchid_events_map_to_status_and_thread_messages_and_replay_after_
             msgs = texts(b)
             assert any("gate required_tests: passed" in m for m in msgs) and any("opened a draft PR: https://github.com/acme/api/pull/812" in m for m in msgs)
             assert b.store.kv_json(f"prs:{OTID}") == ["https://github.com/acme/api/pull/812"]
-            assert abs(b.store.get(OTID)["cost_usd"] - 1.0) < 1e-9             # a running total: 0.42, then +0.58
+            assert abs(b.store.get(OTID)["cost_usd"] - 1.42) < 1e-9
+            assert b.store.kv_get(f"orchid:tokens:{OTID}") == "15"
             assert b.store.get(OTID)["status"] == "review" and any("Orchid finished" in m for m in msgs)
             n1 = len(b.tg.sent)
             # a restart: a new process (new bridge, same db) resumes from the persisted cursor and repeats nothing
@@ -9591,6 +9592,7 @@ async def test_orchid_events_map_to_status_and_thread_messages_and_replay_after_
             n2 = len(b.tg.sent)
             fake.since_seen.clear()
             assert await b2.poll_once() == 0 and len(b.tg.sent) == n2 and fake.since_seen[0] is None
+            assert abs(b.store.get(OTID)["cost_usd"] - 1.42) < 1e-9
         finally:
             fake.stop()
 
@@ -10852,6 +10854,7 @@ def test_orchid_routing_settings_parse_validate_and_default_off():
     assert _load(None).orchid.routing is None
     tf = _toml("")
     base = "[orchid]\nenabled = true\ntoken_file = 't'\n"
+    assert _load(base).orchid.routing == OrchidRouting(require_narrow_scope=True)
     s = _load(base + """
 [orchid.routing]
 default = "local"
@@ -10911,7 +10914,7 @@ def test_ticket_compiler_marks_what_it_cannot_determine_instead_of_guessing_broa
     # with require_narrow_scope the card cannot be started until the owner narrows it
     n = compiled(desc="Rotate refresh tokens.\n", require_narrow=True)
     assert not n.startable and any("narrow it first" in b for b in n.blockers)
-    assert compiled(desc="Rotate.\n", require_narrow=True, amend=occ.Amend(allow=("src/auth/refresh.py",))).startable
+    assert compiled(desc="Rotate.\n", require_narrow=True, amend=occ.Amend(allow=("src/auth/refresh.py",), criteria=("Expired refresh tokens fail",))).startable
     # paths the ticket names outside the owned set or inside the prohibited set are ignored and reported, not added
     c = compiled(desc="Change src/auth/refresh.py, src/auth/secrets.py, .github/workflows/ci.yml and src/billing/x.py.\n")
     assert c.submission["task"]["owned_files"][0] == "src/auth/refresh.py" and "src/billing/x.py" not in c.submission["task"]["owned_files"]
@@ -10992,7 +10995,7 @@ def test_confirmation_card_text_renders_in_slack_mrkdwn_and_has_the_three_button
     assert "For you to check" in md and "No acceptance criteria" in md
     rows = occ.card_buttons(OTID, c)
     labels = [lbl for row in rows for lbl, _ in row]
-    assert labels == ["▶️ Start on Orchid", "✏️ Edit scope", "🏠 Keep local"] and all(d.startswith(f"o:{OTID}:") and len(d) < 64 for row in rows for _, d in row)
+    assert labels == ["▶️ Start on Orchid + allow PR", "✏️ Edit scope", "🏠 Keep local"] and all(d.startswith(f"o:{OTID}:") and len(d) < 64 for row in rows for _, d in row)
     n = compiled(desc="Rotate.\n", require_narrow=True)                                   # blocked: no Start button, and the card says why
     assert [lbl for row in occ.card_buttons(OTID, n) for lbl, _ in row] == ["✏️ Edit scope", "🏠 Keep local"]
     assert "Needs you before Start" in occ.card_text(OTID, n) and "Nothing goes to Orchid yet" in occ.card_text(OTID, n)
@@ -11030,7 +11033,7 @@ async def test_orchid_card_is_shown_and_nothing_is_submitted_until_start():
             assert await orchid_handoff(b) is True
             assert posts(fake) == [] and fake.tasks == {} and b.store.get(OTID)["status"] == "triaged"
             text, buttons = last_card(b)
-            assert "Acceptance criteria" in text and [lbl for row in buttons for lbl, _ in row] == ["▶️ Start on Orchid", "✏️ Edit scope", "🏠 Keep local"]
+            assert "Acceptance criteria" in text and [lbl for row in buttons for lbl, _ in row] == ["▶️ Start on Orchid + allow PR", "✏️ Edit scope", "🏠 Keep local"]
             # Edit scope alone, and a restart of the same turn, still send nothing
             await tap(b, buttons[1][0][1])
             assert await orchid_handoff(b) is True and posts(fake) == []
@@ -20240,12 +20243,19 @@ async def test_investigation_local_commands_and_verification():
             b.store.set_status(OTID, "triaged")
             b.orchid.set_override(OTID, "auto")
             assert await orchid_handoff(b)
-            b.store.set_status(OTID, "pr_open")
-            b.add_prs(OTID, ["https://github.com/acme/acme-api/pull/12"])
+            remote = f"{OTID}-r1"
+            fake.push("pr_opened", remote, {"url": "https://github.com/acme/acme-api/pull/12", "number": 12,
+                                          "branch": "task/t", "head_sha": "a" * 40, "draft": True})
+            fake.push("done", remote, {"summary": "Published."})
+            await b.orchid.poll_once()
+            assert b.store.get(OTID)["status"] == "review"
+            from friday.web import webui
+            assert "test" in webui.task_detail(b, b.store.get(OTID))["actions"]
             assert await b.start_test(OTID) == "queued"
             assert "already exists" in await b.start_test(OTID)
             v = b.store.details(OTID)["verification"]
             assert not b.orchid_bound(v) and b.orchid_bound(OTID)
+            assert "a" * 40 in b.default_prompt(b.store.get(v), b.turns[-1])
             assert "pull/12" in b.default_prompt(b.store.get(v), b.turns[-1])
             assert "already belongs" in await b.enqueue(OTID, local=True)
         finally:
@@ -20285,6 +20295,60 @@ async def test_orchid_remote_activity_and_automatic_retry_in_web():
             await b.orchid.poll_once()
             running(False)
             assert b.store.get(OTID)["status"] == "waiting"
+        finally:
+            fake.stop()
+
+
+@test
+def test_orchid_publication_denial_is_not_overridden_by_card():
+    for text_ in ("No PR yet", "without a pull request", "don't open a draft PR"):
+        c = compiled(desc=TICKET + "\n" + text_)
+        assert not c.startable and c.submission["publication"] == "none"
+        assert all(":start:" not in data for row in occ.card_buttons(OTID, c) for _, data in row)
+    assert not compiled(desc=TICKET + "\nAlso edit jsmon-configs.").startable
+    assert not compiled(amend=occ.Amend(allow=("**",))).startable
+
+
+@orchid_test
+async def test_private_orchid_command_never_authorizes_publication():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = routed_setup(d)
+        try:
+            await b.on_command("/task --orchid-check acme-api Adjust src/auth/refresh.py, no PR\nAcceptance criteria:\n- Reject stale tokens")
+            assert "without publishing" in last_card(b)[1][0][0][0]
+            await tap(b, last_card(b)[1][0][0][1])
+            await b.orchid.route(b.make_session("T-1"), b.turns.pop(), b.store.get("T-1"))
+            assert posts(fake)[0][2]["publication"] == "none"
+            fake.push("blocked", "T-1-r1", {"reason": "review_complete_without_publication"})
+            await b.orchid.poll_once()
+            assert b.store.get("T-1")["status"] == "review"
+            assert not b.store.pr_urls("T-1")
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_explicit_orchid_command_waits_for_consent_and_cancelled_takeover_is_local():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = routed_setup(d)
+        try:
+            await b.on_command("/task --orchid acme-api Adjust src/auth/refresh.py\nAcceptance criteria:\n- Reject stale tokens")
+            assert not posts(fake) and not b.turns
+            assert b.orchid.compile("T-1")[0].submission["publication"] == "pull_request"
+            assert "allow PR" in last_card(b)[1][0][0][0]
+            await tap(b, last_card(b)[1][0][0][1])
+            turn = b.turns.pop()
+            await b.orchid.route(b.make_session("T-1"), turn, b.store.get("T-1"))
+            assert orchidmod.load_binding(b.store, "T-1")
+            assert "already belongs" in b.orchid.set_override("T-1", "local")
+            fake.push("state_changed", "T-1-r1", {"from": "READY", "to": "CANCELLED"})
+            await b.orchid.poll_once()
+            assert "released" in b.orchid.set_override("T-1", "local")
+            assert not b.orchid_bound("T-1") and b.orchid.repo_for(b.store.get("T-1")) is None
+            before = b.store.get("T-1")["status"]
+            fake.push("state_changed", "T-1-r1", {"from": "READY", "to": "RUNNING"})
+            await b.orchid.poll_once()
+            assert b.store.get("T-1")["status"] == before
         finally:
             fake.stop()
 

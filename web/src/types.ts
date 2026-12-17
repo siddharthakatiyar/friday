@@ -60,6 +60,10 @@ export interface TaskDetail {
   testing?: boolean;
   /** Orchid runs (or would run) this task: the testing choice does not apply to it. */
   orchid?: boolean;
+  orchid_state?: string;
+  orchid_snapshot?: { task_id: string; used: number; limit: number; sha?: string } | null;
+  orchid_tokens?: number | null;
+  cost_known?: boolean;
   /** The Orchid plan this task is a node of, and the plans asked for from it. */
   plan?: { id: string; node: string; title: string; status: PlanStatus }; plans?: { id: string; status: PlanStatus; title: string }[];
 }

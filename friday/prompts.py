@@ -101,7 +101,7 @@ def _not_found_rule() -> str:
     """Ship step 4: what to do when gh cannot see the repo with the active account."""
     if config.GH_ALT_USER:
         org = f" for a {config.GH_ORG} repo" if config.GH_ORG else ""
-        return f'If gh says "Repository not found"{org}, run `gh auth switch --user {config.GH_ALT_USER}` and retry.'
+        return f'If gh says "Repository not found"{org}, retry only that command with `GH_TOKEN="$(gh auth token --hostname github.com --user {config.GH_ALT_USER})" gh ...`. Never print the token or switch the global account.'
     return 'If gh says "Repository not found", stop and say so in your summary (the active gh account cannot see the repo).'
 
 

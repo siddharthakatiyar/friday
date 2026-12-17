@@ -239,13 +239,18 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
             <button type="button" className="btn sm icon-only" onClick={() => void act(paused ? "unpause" : "pause")} title={paused ? "Resume everything" : "Pause everything (nothing new starts)"} aria-label={paused ? "Resume the whole bot" : "Pause the whole bot"}><Icon name={paused ? "play" : "pause"} size={13} /></button>
           </div>
         </div>
+        {d?.orchid_state && <div className="sub">Orchid · {d.orchid_state}
+          {d.orchid_snapshot && <> · {d.orchid_snapshot.task_id} · {d.orchid_snapshot.used} attempts (automatic limit {d.orchid_snapshot.limit})
+            {d.orchid_snapshot.sha && <> · candidate <code title={d.orchid_snapshot.sha}>{d.orchid_snapshot.sha.slice(0, 12)}</code></>}</>}
+          {d.orchid_state === "BLOCKED" && " · Check the latest finding below. Stop Orchid before taking over locally."}
+          {d.orchid_state === "Reviewed privately" && " · No branch pushed. No PR opened."}</div>}
         <div className="meta">
           <div className="cell w2"><label>Repo · branch</label><div className="v mono"><Icon name="branch" size={14} />{d?.repo || task.repo || "—"}</div><div className="sub">{d?.branch || task.branch || "no branch yet"}</div></div>
           <div className="cell"><label>Progress</label><div className="v mono">{percent != null ? `${percent}%` : "—"}</div>{percent != null && <div className="segs">{segs(24, Math.round((percent / 100) * 24))}</div>}</div>
           <div className="cell narrow"><label>Active</label><div className="v mono">{d?.spent && d.spent !== "—" ? d.spent : "—"}</div></div>
-          <div className="cell narrow"><label>Cost</label><div className="v mono">{d ? `$${d.cost.toFixed(2)}` : "—"}</div></div>
+          <div className="cell narrow"><label>Cost</label><div className="v mono">{d && d.cost_known !== false ? `$${d.cost.toFixed(2)}` : "—"}</div></div>
           {activity && <div className="cell narrow"><label>Activity</label><div className="v"><Spark values={activity.values} label={`${all.length} things recorded`} /></div></div>}
-          <div className="cell"><TokensCell t={d?.tokens} /></div>
+          <div className="cell">{d?.orchid ? <><label>Orchid tokens</label><div className="v mono">{d.orchid_tokens?.toLocaleString() || "—"}</div></> : <TokensCell t={d?.tokens} />}</div>
           <div className="cell w2"><label>{prCellLabel(d?.prs ?? [])}</label>{d?.pr ? <PrCell pr={d.pr} prs={d.prs} /> : <div className="v none">No PR yet. Not before it’s ready.</div>}</div>
         </div>
         {(d?.plan || (d?.plans?.length ?? 0) > 0) && (
