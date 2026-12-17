@@ -552,6 +552,8 @@ class OrchidExecutor:
     async def submit_task(self, bot: Any, tid: str, extra: str = "") -> tuple[OrchidRun, bool]:
         """Submit (or idempotently resubmit) the task. Records the binding in kv. Raises the OrchidError family."""
         task = bot.store.get(tid)
+        if bot.investigating(tid) or bot.store.details(tid).get("mode") == "verify" or bot.store.kv_get(f"orchid:route:{tid}") == "local":
+            raise OrchidRefused(f"{tid} stays local")
         conf = load_confirmed(bot.store, tid)
         repo = self.cfg.repo(conf["repo"] if conf else repo_name(task)) if task is not None else None
         if task is None or repo is None:
@@ -724,7 +726,7 @@ class OrchidBridge:
         """The routing rule. Without `[orchid.routing]`: a task goes to Orchid only when it has a repo, that repo is under
         `[orchid.repos]` and the owner has not kept the task local (`/route TASK local`). With it: a task the owner confirmed stays with Orchid, otherwise the rules decide (routing.decide).
         Everything else stays local."""
-        if task is None:
+        if task is None or self.bot.investigating(task["id"]) or self.bot.store.details(task["id"]).get("mode") == "verify":
             return None
         if self.cfg.routing is None:
             if self.bot.store.kv_get(f"orchid:route:{task['id']}") == "local":
@@ -910,6 +912,10 @@ class OrchidBridge:
             return "Usage: /route TASK orchid|local|auto"
         if load_binding(store, tid) is not None:
             return f"{tid} already belongs to Orchid; use /stop or Skip to cancel it."
+        if store.details(tid).get("mode") == "verify":
+            return "PR verification always stays local."
+        if self.bot.investigating(tid) and v == "orchid":
+            return "Investigations stay local. Send a linked implementation to Orchid instead."
         store.kv_set(f"orchid:route:{tid}", None if v == "auto" else v)
         if v != "local":
             store.kv_set(f"orchid:confirmed:{tid}", None)       # a changed route needs a fresh confirmation

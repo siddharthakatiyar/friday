@@ -66,6 +66,8 @@ class LocalClaudeExecutor:
     def session_options(self, bot: Any, sess: Any, *, resume: str | None = None,
                         session_id: str | None = None, resume_at: str | None = None,
                         fork: bool = False) -> ClaudeAgentOptions:
+        from friday import investigation
+        investigating = bot.investigating(sess.tid)
         bypass = bot.permission_mode == "bypassPermissions"
         return ClaudeAgentOptions(
             env={"WORKBOT_TASK": sess.tid, "WORKBOT_DB": str(bot.store.path),
@@ -78,9 +80,10 @@ class LocalClaudeExecutor:
             can_use_tool=None if bypass else sess.can_use_tool,
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[sess.gate_hook],
                                               timeout=PERM_TIMEOUT + 120, on_failure="block")]},
+            tools=["Read", "Grep", "Glob", "Bash"] if investigating else None,
             mcp_servers={"workbot": sess.mcp},
             allowed_tools=[] if bypass else list(bot.TASK_MCP_TOOLS),
-            system_prompt={"type": "preset", "preset": "claude_code", "append": bot.rules},
+            system_prompt={"type": "preset", "preset": "claude_code", "append": investigation.RULES if investigating else bot.rules},
             model=MODEL,
             effort=bot.effort,
             resume=resume,
