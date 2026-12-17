@@ -4995,8 +4995,17 @@ class Bot:
                 self.wake.set()
 
     async def recover(self) -> None:
-        """Startup: working/shipping leftovers -> interrupted (+ Resume button); restore the persisted queue."""
+        """Only local turns are interrupted by this process exiting. Orchid keeps running."""
+        for t in self.store.by_status("interrupted"):
+            tid = t["id"]
+            if (self.store.kv_get(f"interrupted_from:{tid}") == "working" and self.orchid_running(tid)
+                    and self.store.kv_json(f"orchid:task:{tid}", {}).get("state") in
+                    {"RUNNING", "READY", "SELF_TEST", "RETRYABLE", "REVIEW", "INTEGRATION", "PROVIDER_WAIT"}):
+                self.store.set_status(tid, "working")
+                self.store.kv_set(f"interrupted_from:{tid}", None)
         for t in self.store.by_status("working", "shipping"):
+            if self.orchid_running(t["id"]):
+                continue
             if t["source"] in ("review", "logs"):      # leftovers of removed features (PR pre-reviews, investigations)
                 self.store.set_status(t["id"], "done")
                 continue
@@ -5018,7 +5027,7 @@ class Bot:
                 jobs = []
             self.store.kv_set(r["k"], None)
             row = self.store.get(tid)
-            if not jobs or row is None or row["status"] in CLOSED:
+            if not jobs or row is None or row["status"] in CLOSED or self.orchid_running(tid):
                 continue
             desc = "; ".join(f"{j.get('type')} {j.get('desc')}" for j in jobs)[:600]
             self.store.add_event(tid, "error", f"background job(s) cut off by a restart: {desc}")
@@ -5075,6 +5084,8 @@ class Bot:
             except Exception as e:  # noqa: BLE001
                 log.warning("lid awake off: %s", type(e).__name__)
         for t in self.store.by_status("working", "shipping"):  # cut off mid-turn by shutdown
+            if self.orchid_running(t["id"]):
+                continue
             self.store.kv_set(f"interrupted_from:{t['id']}", t["status"])
             self.store.set_status(t["id"], "interrupted")
 

@@ -20183,6 +20183,12 @@ async def test_orchid_remote_activity_and_automatic_retry_in_web():
                 assert webui.light_task(b, row, set())["running"] is expected
                 assert webui.task_detail(b, row)["running"] is expected
             running(True)
+            await b.recover()
+            assert b.store.get(OTID)["status"] == "working" and not b.turns
+            b.store.set_status(OTID, "interrupted")
+            b.store.kv_set(f"interrupted_from:{OTID}", "working")
+            await b.recover()
+            assert b.store.get(OTID)["status"] == "working" and not b.turns
             payload = {"reason": "deterministic_verification_failed", "retryable": True}
             fake.push("failed", tid, payload)
             await b.orchid.poll_once()
