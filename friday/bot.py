@@ -4217,7 +4217,7 @@ class Bot:
                 "/task <desc> – new ad-hoc task (queued right away)\n/tasks – open tasks + buttons\n"
                 "/focus ID – note which task you mean by \"it\"\n/attach ID <session-uuid> – bind an existing Claude Code session to a task\n/resume ID [extra] – continue a task's session\n"
                 "/done ID – close a task\n/log ID – last events\n/audit [n] – the last n audit records (messages, files, actions)\n"
-                "/status – what's running, queued, locked, usage limit\n/digest – summary now\n/overnight – keep working past sign-off until the queue drains\n"
+                "/status – all open tasks, Orchid phases, local workers, locks and usage limit\n/digest – summary now\n/overnight – keep working past sign-off until the queue drains\n"
                 "/release TARGET – free a deploy slot (no arg: list locks)\n/triage – re-check Jira\n/work [--local] KEY [context] – queue a ticket\n/investigate DESCRIPTION – read-only local diagnosis\n/task --local DESCRIPTION – keep work here\n/route KEY orchid|local|auto – where a ticket runs (without [orchid.routing] only local|auto matter)\n/skip KEY – drop a ticket\n"
                 "/queue – show queue\n"
                 "/progress [ID] – last steps of a task (default: all running)\n/live on|off – the self-updating \"working\" message per turn\n"
@@ -4225,20 +4225,40 @@ class Bot:
                 "I never post anywhere for you. Progress for all tasks: the web UI (/ui/ on the local portal; `friday ui --open` opens it)."
             )
         elif cmd == "/status":
+            from friday.executors.orchid import load_binding
+
+            remote, other = [], []
             counts: dict[str, int] = {}
-            for r in self.store.db.execute("SELECT status, COUNT(*) c FROM tasks GROUP BY status"):
-                counts[r["status"]] = r["c"]
+            for row in self.store.open_tasks() + self.store.by_status("triaged"):
+                counts[row["status"]] = counts.get(row["status"], 0) + 1
+                tid = row["id"]
+                ticket = ticket_key_of(row)
+                label = tid + (f" ({ticket})" if ticket and ticket != tid else "")
+                binding = load_binding(self.store, tid)
+                if binding and not binding.get("ended"):
+                    phase = binding.get("state") or "pending"
+                    remote.append(f"  {label} · {phase} · {short(row['title'], 60)}")
+                elif tid not in self.slots:
+                    other.append(f"  {label} · {row['status']} · {short(row['title'], 60)}")
+            sections = []
+            if remote:
+                sections.append(f"Orchid ({len(remote)}):\n" + "\n".join(remote))
+            if other:
+                sections.append(f"Other open tasks ({len(other)}):\n" + "\n".join(other))
             run_lines = []
             for o in self.slots.values():
                 ago = f"{int(time.time() - o.last_activity_at)}s ago" if o.last_activity_at else "-"
                 bgn = f" · waiting on {len(o.blocking_bg())} background job(s)" if o.blocking_bg() else ""
-                run_lines.append(f"  {o.tid} ({o.kind}{'' if o.busy else ', idle'}) · {o.last_activity or '-'} ({ago}){bgn}")
+                ticket = self.store.ticket_key(o.tid)
+                linked = f" · {ticket}" if ticket and ticket != o.tid else ""
+                run_lines.append(f"  {o.tid} ({o.kind}{'' if o.busy else ', idle'}){linked} · {o.last_activity or '-'} ({ago}){bgn}")
             await self.tg.send(
-                f"running ({len(self.slots)}" + (f"/{self.parallel}" if self.parallel < 1000 else "") + " tasks):\n" + ("\n".join(run_lines) or "  idle") + "\n"
+                f"tasks: {', '.join(f'{k} {v}' for k, v in sorted(counts.items())) or 'none open'}\n"
+                + ("\n".join(sections) + "\n" if sections else "")
+                + f"Local workers running ({len(self.slots)}" + (f"/{self.parallel}" if self.parallel < 1000 else "") + " tasks):\n" + ("\n".join(run_lines) or "  idle") + "\n"
                 f"focus: {self.focus or '-'}\n"
                 + (f"held (session open in a terminal): {', '.join(self.term_hold)}\n" if self.term_hold else "")
                 + f"queue: {', '.join(f'{t.task_id}({t.kind})' for t in self.ordered_turns()) or 'empty'}\n"
-                f"tasks: {', '.join(f'{k} {v}' for k, v in sorted(counts.items()) if k not in CLOSED) or 'none open'}\n"
                 f"locks: {self.lock_summary().replace(chr(10), '; ') or 'none'}\n"
                 f"open questions: {len(self.ask_order)} · teammate: {'thinking' if self.team.turn_active else 'idle'}"
                 f"{f' ({len(self.team.pending)} waiting)' if self.team.pending else ''}\n"
