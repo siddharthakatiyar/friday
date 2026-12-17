@@ -99,6 +99,12 @@ def steps_of(st: Any, row: Any, running: bool, limit: int = 12) -> list[dict]:
     return steps[-limit:]
 
 
+def task_running(bot: Any, row: Any) -> bool:
+    # A remote worker never occupies a local slot. A binding alone can also
+    # mean blocked, waiting for approval or closed by the owner.
+    return row["id"] in bot.slots or (row["status"] == "working" and bot.orchid_running(row["id"]))
+
+
 def task_view(bot: Any, row: Any, now: dt.datetime, events: int = 15) -> dict:
     st = bot.store
     tid = row["id"]
@@ -116,7 +122,7 @@ def task_view(bot: Any, row: Any, now: dt.datetime, events: int = 15) -> dict:
                               + _PR_URL.findall(row["summary"] or "") + _PR_URL.findall(ev_text)))
     return {
         "id": tid, "title": row["title"] or "", "source": row["source"], "status": row["status"],
-        "running": sess is not None, "percent": pct_shown, "done": prog.get("done") or [], "left": prog.get("left") or [],
+        "running": task_running(bot, row), "percent": pct_shown, "done": prog.get("done") or [], "left": prog.get("left") or [],
         "note": (f"⏳ waiting on {jw.get('job')}, next check {dt.datetime.fromtimestamp(jw['check_at']):%H:%M}"
                  if row["status"] == "job_wait" and (jw := st.kv_json(f"job_wait:{tid}", {}) or {}).get("check_at")
                  else prog.get("note") or ""), "progress_at": prog.get("at"),
