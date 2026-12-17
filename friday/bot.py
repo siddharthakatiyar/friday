@@ -3127,10 +3127,19 @@ class Bot:
             return
         await self.tg.send(f"☀️ Looking at {len(fresh)} new ticket(s) now…")
         details = await ticket_details(fresh)
+        candidates = {}
+        for task in self.store.open_tasks():
+            tid = task["id"]
+            if ticket_key_of(task) or not re.fullmatch(r"T-\d+", tid):
+                continue
+            candidates[tid] = {"title": short(task["title"] or "", 180), "repo": task["repo"],
+                               "description": short(self.store.details(tid).get("description") or "", 1200)}
+            if len(candidates) >= 30:
+                break
         result = None
         try:
             async for m in query(
-                prompt=TRIAGE_PROMPT + json.dumps(list(details.values()), indent=1),
+                prompt=TRIAGE_PROMPT + json.dumps({"open_tasks": candidates, "tickets": list(details.values())}, indent=1),
                 options=ClaudeAgentOptions(
                     cwd=str(STATE_DIR), setting_sources=[], tools=[], model=MODEL, effort=EFFORT,
                     output_format={"type": "json_schema", "schema": TRIAGE_SCHEMA},
@@ -3151,6 +3160,8 @@ class Bot:
             return
         blocked = []
         for v in verdicts:
+            if v.get("key") not in fresh:
+                continue
             if v.get("key") in linked or self.store.linked_owner(v.get("key") or "", LINK_RELEASED):   # linked while triage ran
                 continue
             d = details.get(v["key"], {})
@@ -3161,6 +3172,17 @@ class Bot:
                 self.store.merge_details(v["key"], **{**d, **v})
                 self.store.update(v["key"], title=d.get("summary", row["title"]))
             title = f"{v['key']} · {short(d.get('summary', ''), 70)}"
+            key, match = v["key"], v.get("existing_task")
+            target = self.store.get(match) if isinstance(match, str) and match in candidates else None
+            if (target is not None and target["status"] not in CLOSED and not ticket_key_of(target)
+                    and not self._own_task_started(key)):
+                start = "▶️ Start separately" if v["ready"] else "▶️ Start anyway"
+                await self.say(key, f"🔗 {title} looks like work already tracked in {match} · {short(target['title'], 100)}.\n\n"
+                               f"Link {key} to {match} and keep one task?",
+                               [[(f"🔗 Link to {match}", f"t:{key}:link:{match}")],
+                                [(start, f"t:{key}:go"), ("⏭ Skip", f"t:{key}:skip")],
+                                [("🔗 I'm already on it", f"t:{key}:mine")]], kind="triage")
+                continue
             if v["ready"]:
                 await self.say(
                     v["key"],
@@ -4045,6 +4067,14 @@ class Bot:
             if action == "go":
                 why = await self.enqueue(key)            # an old card for a ticket that's covered or active now: say why, leave the card
                 await mark(short(why, 120) if why else "▶️ queued", edit=not why)
+            elif action.startswith("link:"):
+                tid = action.removeprefix("link:")
+                row = self.store.get(key)
+                if not row or row["status"] not in ("triaged", "error") or self.store.details(key).get("existing_task") != tid:
+                    await mark("This suggestion is out of date.", edit=False)
+                    return
+                ok, message = await self.link_ticket(tid, key, via="triage")
+                await mark(f"🔗 linked to {tid}" if ok else short(message, 120), edit=ok)
             elif action == "mine":
                 await self.offer_sessions(key)
             else:
