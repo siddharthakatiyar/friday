@@ -51,6 +51,8 @@ def milestone(typ: str, p: dict, up: Any) -> str | None:
     """The Jira milestone an event is, or None: started | pr | blocked | failed | done."""
     if typ == "state_changed" and p.get("to") == "RUNNING" and p.get("from") != "RUNNING":
         return "started"
+    if typ == "blocked" and p.get("reason") == "review_complete_without_publication":
+        return None
     if typ == "pr_opened":
         return "pr"
     if typ in ("blocked", "approval_required", "question") or (typ == "state_changed" and p.get("to") in BLOCKING_STATES):
@@ -112,8 +114,8 @@ class EventBridge:
             gate = _s(p["gate"], 60)                                   # the stored key is the truncated one: look that up
             if gate in v["gates"] or len(v["gates"]) < GATES_MAX:
                 v["gates"][gate] = _s(p.get("status", "?"), 20)
-        if up.cost_usd is not None and up.cost_usd > float(v.get("cost") or 0):
-            v["cost"] = up.cost_usd
+        if up.cost_usd is not None:
+            v["cost"] = float(self.store.kv_get(f"orchid:cost:{tid}", "0") or 0)
         if up.prs:
             v["pr"] = up.prs[0]
         v["public"] = ({k: v.get(k) for k in ("orchid_task", "revision", "key", "state", "gates", "cost", "pr", "updated")}

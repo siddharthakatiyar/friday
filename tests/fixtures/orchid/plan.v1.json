@@ -318,6 +318,7 @@
         "draft": {
           "$ref": "#/$defs/plan_draft"
         },
+        "publication": {"enum": ["none", "pull_request"], "description": "Publication ceiling. A PR also requires project authorization."},
         "requested_by": {
           "type": "string",
           "minLength": 1,

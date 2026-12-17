@@ -66,7 +66,7 @@ def validate_plan_submission(doc: Any) -> list[str]:
     if not isinstance(doc, dict):
         return ["not an object"]
     allowed = {"schema_version", "kind", "correlation_id", "repo", "objective", "owner_notes", "max_nodes", "task_defaults", "provider",
-               "budget", "requested_by"}
+               "budget", "requested_by", "publication"}
     e = [f"unknown field {k}" for k in sorted(set(doc) - allowed)]
     e += [f"{k} missing" for k in ("schema_version", "kind", "correlation_id", "repo", "objective", "task_defaults", "provider", "budget")
           if k not in doc]
@@ -185,6 +185,9 @@ def plan_owner_notes(notes: str, rules: str) -> str:
 def build_plan_submission(correlation_id: str, repo: Any, cfg: Any, objective: str, notes: str = "") -> dict:
     """The `plan_submission`. The task defaults every child task shares come from `[orchid.repos.<name>]`, as for a single task;
     each node brings its own scope (owned files) and acceptance criteria."""
+    from friday.executors.orchid_compile import forbids_publication
+    if forbids_publication(objective + " " + notes):
+        raise OrchidAPIError(400, "publication_restricted", "Keep work without publication local.")
     concrete = [p for p in repo.prohibited_files if not GLOB_CHARS.search(p)]
     frozen = [dict(f) for f in repo.frozen_interfaces] or ([
         {"interface_id": "prohibited-files", "rule": "These files must not change.", "locations": concrete}] if concrete else [])
@@ -212,6 +215,7 @@ def build_plan_submission(correlation_id: str, repo: Any, cfg: Any, objective: s
         "provider": {"constraints": {"allow_switch": False}},
         "budget": budget,
         "requested_by": "friday",
+        "publication": "pull_request",
     }
     if notes:
         doc["owner_notes"] = notes

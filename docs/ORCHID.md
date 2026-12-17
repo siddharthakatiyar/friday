@@ -55,26 +55,21 @@ with that investigation. The main chat can also pass new evidence to it by task 
   work should be reported for a decision. Configured high-risk repositories cannot auto-start from these reports.
 - `/task --local DESCRIPTION` and `/work --local KEY` keep implementation on Friday even if the repository is
   discovered later. Use `/route TASK local` before handoff for an existing task. An Orchid-owned job cannot be
-  taken over this way. An unavailable Orchid never causes automatic duplicate execution.
-- Ask Friday to test an idle Orchid task with one open PR to queue a linked local dev verification. Friday
-  records the result on the implementation. The original branch and PR remain with Orchid.
+  released with `/route TASK local` once `/stop TASK` has produced a confirmed CANCELLED event.
+  Marking a task done in Friday leaves any remote execution alone.
+- Test on an idle Orchid task verifies its linked PRs locally, including a task already in review.
+  Friday passes the published SHA to the verification task and refuses a second active verification.
 
-For implementation work without a local override, a `work` turn goes to Orchid when **the task has a repository and that repository is under `[orchid.repos]`**. Everything else (no
-repo yet, another repo, `fix` and `ship` turns of a task Orchid never owned, the teammate) stays on the local executor exactly as
-before (with `[orchid.routing]`, rules decide instead of the bare allowlist). Once Orchid owns a task, its follow-up messages and its PR feedback go to Orchid (`revise`, see below) and `ship` is not run from here: Orchid owns the branch and
-draft PR. Without `[orchid.routing]` there is no ticket compiler: the contract is built from the task's title and description plus the repo's
-`[orchid.repos.<name>]` entry, and nothing about the repository is guessed.
+Without a routing table, implementation stays local. Use `/task --orchid REPO DESCRIPTION` for new work
+or `/route TASK orchid` for a ticket. Use `/task --orchid-check REPO DESCRIPTION` for a private
+candidate that stops at the end of review. The remote task remains held to prevent publication. Name files and include an Acceptance criteria section or reply to
+the card with `allow:` and `criteria:`. Starting authorizes branch pushes and PR publication for this task.
+Keep work local if publication is restricted or companion repositories are needed. Orchid checks the
+project's integration mode and behavioral test commands before dispatch and again before publication.
 
-An implementation task often starts with no repository yet (an ad-hoc chat request, a Slack mention): its first `work` turn runs locally, and its
-very first step is to call `propose_plan` — which is where the repository becomes known. That step is the other routing point:
-when it proposes a **single** repository Orchid would own (under `[orchid.repos]`, or chosen by the `[orchid.routing]` rules), the
-local turn is stopped before it changes anything (no worktree, commit or push) and the task is handed to Orchid — with routing
-rules on, the confirmation card is shown instead. A repository named up front in the request (the teammate's `repo_hint` that
-matches a `[orchid.repos]` entry) is set on the task at creation, so its first turn routes without a local plan step at all.
+## Routing rules and the confirmation card
 
-## Routing rules, the ticket compiler and the confirmation card (optional, off by default)
-
-Add `[orchid.routing]` (needs `orchid.enabled = true`) to decide per task instead of per repository, and to put the owner's tap in front of every submission:
+Add an optional `[orchid.routing]` table to offer the card automatically for matching work.
 
 ```toml
 [orchid.routing]
@@ -144,7 +139,7 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
 | `approval_required`, `question` | `waiting` | the summary or question and its options. **Answering from here is not wired yet** (see below) |
 | `artifact` | unchanged | kind, size, https link if any |
 | `pr_opened`, `pr_updated` | `pr_open` | the PR link; added to the task's PR list |
-| `cost` | unchanged | none; added to the task's cost (treated as a **running total**, only an increase counts) |
+| `cost` | unchanged | none; added to the task's cost (each invocation counted once by sequence) |
 | `done` | `review` | Orchid's summary |
 | `state_changed` with the same state in and out and reason `revision requested …` | `working` | *Orchid queued the revision* |
 | `state_changed` `BLOCKED` → `BLOCKED`, reason `retry requested …` / `retry refused …`, on a task held by the accept step | `working` / `waiting` | *Orchid queued the retry* / *Orchid did not apply the approval (retry)* with a fresh Approve (Retry) card. On any other block these read as before (*blocked: retry requested*) |
@@ -216,7 +211,7 @@ done_status = ""               # "Orchid done" means the PR is ready for review,
 | `blocked`, `approval_required`, `question`, state `BLOCKED`/`ESCALATED` | milestone | **blocked / needs the owner**: one comment per block, optional `blocked_status` | state |
 | `failed` | milestone | comment, optional `blocked_status` | state |
 | `done` | milestone | **done**: comment with summary, gates and cost, optional `done_status` | state |
-| `cost` | none | none | cost (running total) |
+| `cost` | none | none | total reported invocation cost |
 
 * **Thread messages.** Progress is shown at most once per `min_interval_seconds` per task; what is held back is counted and the next message that gets
   through says so (*+N earlier updates on the dashboard*). Milestones (PR opened, blocked, needs the owner, failed, done) are never held back. The
@@ -362,7 +357,6 @@ follow redirects. Contract documents are size-limited by Orchid (1 MiB bodies).
 * Compiler follow-ups: pinning `base_sha` (needs a git lookup), per-ticket test selection (ContextOS impact), scope suggestions from ContextOS
   rather than only from paths in the ticket, and answering the card from the portal.
 * The event bridge is verified against the fake Orchid and a fake Jira only; the Jira status names are yours to configure and have not been tried on a real board. Slack thread messages are not edited in place (one new message per milestone), and held-back progress is summarized, not replayed.
-* `cost` events are assumed to carry a running total; check this when Orchid starts emitting them.
 * A live run against a real `orchidctl serve`: this change is verified against a fake server built from Orchid's contract examples only.
 
 ### Worker settings in the web UI

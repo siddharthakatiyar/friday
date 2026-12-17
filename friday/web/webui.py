@@ -251,6 +251,8 @@ def actions_for(row: Any, running: bool, has_pr: bool, handed_off: bool = False,
     out = ["stop", "done", "discontinue"] if running else ["start", "done", "skip", "discontinue"]
     if prompts.testing_off(row) and not orchid and not running and row["status"] in ("review", "pr_open", "waiting") and (row["session_id"] or row["started_at"]):
         out.insert(0, "test")                               # built with testing off: the 🧪 Test button (bot.start_test)
+    if orchid and has_pr and not running and row["status"] in ("review", "pr_open"):
+        out.insert(0, "test")
     if has_pr and not running:
         out.append("handoff")
     # "Back to in progress" is for a task that is actually out for review: a PR open (pr_open) or handed off. A work turn
@@ -262,7 +264,20 @@ def actions_for(row: Any, running: bool, has_pr: bool, handed_off: bool = False,
 
 
 def clean_events(rows: list[Any]) -> list[dict]:
-    return [{"t": _epoch(r["ts"]), "kind": r["kind"], "text": trace.redact(short(r["text"], 600))} for r in rows]
+    def text(row):
+        raw = row["text"]
+        if row["kind"] == "orchid":
+            try:
+                event = json.loads(raw)
+            except (ValueError, TypeError):
+                return raw
+            if isinstance(event, dict) and isinstance(event.get("type"), str):
+                fields = [event["type"].replace("_", " ")]
+                fields.extend(str(event[k]) for k in ("gate", "to", "status", "reason", "head_sha") if event.get(k))
+                return " · ".join(fields)
+        return raw
+
+    return [{"t": _epoch(r["ts"]), "kind": r["kind"], "text": trace.redact(short(text(r), 600))} for r in rows]
 
 
 def _epoch(ts: str | None) -> int:
@@ -276,6 +291,7 @@ def task_detail(bot: Any, row: Any) -> dict:
     st, tid = bot.store, row["id"]
     view = portal.task_view(bot, row, dt.datetime.now(), events=0)
     urls = view["prs"]
+    binding = st.kv_json(f"orchid:task:{tid}", {}) or {}
     ev = st.db.execute("SELECT ts, kind, text FROM events WHERE task_id = ? ORDER BY id DESC LIMIT 200", (tid,)).fetchall()[::-1]
     msgs = [{**m, "t": _epoch(m["ts"]), "text": trace.redact(m["text"])} for m in st.chat_for_task(tid)]
     return {"id": tid, "title": row["title"] or "", "status": row["status"], "running": view["running"], "source": row["source"],
@@ -284,7 +300,10 @@ def task_detail(bot: Any, row: Any) -> dict:
             "summary": trace.redact(view["summary"]), "steps": view["steps"], "handed_off": view["handed_off"],
             "actions": actions_for(row, view["running"], bool(urls), view["handed_off"], bot.orchid_bound(tid)), "events": clean_events(ev), "messages": msgs,
             "session": bool(row["session_id"]), "tokens": task_tokens(bot, tid), "testing": not row["skip_testing"],
-            "orchid": bot.orchid_bound(tid), **plan_links(bot, tid)}
+            "orchid": bot.orchid_bound(tid), "orchid_state": "Reviewed privately" if binding.get("private_review") else binding.get("state"),
+            "orchid_snapshot": st.kv_json(f"orchid:snapshot:{tid}", None) if bot.orchid_bound(tid) else None,
+            "orchid_tokens": int(st.kv_get(f"orchid:tokens:{tid}", "0") or 0) or None,
+            "cost_known": not bot.orchid_bound(tid) or bool(st.kv_get(f"orchid:usage:{tid}")) or bool(view["cost"]), **plan_links(bot, tid)}
 
 
 def task_tokens(bot: Any, tid: str) -> dict:
