@@ -2,7 +2,7 @@
 
 [Owner guide](GUIDE.md) · [Engineering record](IMPLEMENTATION.md) · [Checklist](BACKLOG.md) · [Original workday cases](VALIDATION.md#release-scenarios-for-a-real-workday)
 
-**20 December 2026 · Release candidates.** The original audit used Friday `6a913b0` and Orchid `2663b92`. [Friday #79](https://github.com/siddharthakatiyar/friday/pull/79) pairs with [Orchid #45](https://github.com/siddharthakatiyar/orchid/pull/45) at `1997e05a5d4fb6292dbe2a3e1aec1670709145a1`. The release unit includes Friday's browser bundle, contract pins and tested Orchid source. Capture both final revisions and repeat the pair check before releasing. No production state or service was switched.
+**20 December 2026 · Release candidates.** The original audit used Friday `6a913b0` and Orchid `2663b92`. [Friday #79](https://github.com/siddharthakatiyar/friday/pull/79) pairs with [Orchid #45](https://github.com/siddharthakatiyar/orchid/pull/45) at `8860c314783c1f46bb8cc2470ac25e81733778c8`. The release unit includes Friday's browser bundle, contract pins and tested Orchid source. Capture both final revisions and repeat the pair check before releasing. No production state or service was switched.
 
 ## What has been exercised
 
