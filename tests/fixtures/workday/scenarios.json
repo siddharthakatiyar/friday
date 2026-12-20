@@ -131,6 +131,10 @@
     "test_reminder_lost_second_slack_part_reports_the_items_and_count_without_another_send",
     "test_reminder_explicit_zone_and_offset_survive_corrections_and_a_clock_change",
     "test_reminder_does_not_silently_truncate_bad_times_or_unknown_time_zones",
+    "test_reminder_elapsed_hours_minutes_and_trailing_day_use_full_request",
+    "test_reminder_unparsed_calendar_and_duration_fragments_never_schedule_partial_times",
+    "test_reminder_resolves_trailing_zone_against_its_own_calendar_day",
+    "test_reminder_preserves_weekday_names_in_ticket_keys_and_pr_urls",
     "test_an_old_reminder_reply_cannot_move_a_newer_or_unrelated_promise"
   ],
   "Day boundary": [

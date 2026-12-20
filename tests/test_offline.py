@@ -25134,6 +25134,78 @@ async def test_orchid_reconfirmation_preserves_a_no_publication_instruction_once
             b.store.close()
 
 
+@test
+async def test_reminder_elapsed_hours_minutes_and_trailing_day_use_full_request():
+    from friday import workchat, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = wi.instant("2026-12-21T09:00", "Asia/Kolkata")
+        with patched((wi, "zone_name", lambda: "Asia/Kolkata")):
+            assert await workchat.handle(b, "Remind me to send the deck in 1 hour and 30 minutes", source="deck", now=now)
+            saved = wi.get(b.store, "W1")
+            assert saved["due"] == now + 5400 and saved["title"] == "send the deck", saved
+            assert await workchat.handle(b, "Move W1 in 2 hrs 15 min", source="later", now=now)
+            assert wi.get(b.store, "W1")["due"] == now + 8100
+            assert await workchat.handle(b, "Remind me to call at 3 tomorrow UTC-05:00", source="call", now=now)
+            call = wi.get(b.store, "W2")
+            assert call["title"] == "call" and call["zone"] == "-0500" and not call["reference"], call
+            assert call["due"] == wi.instant("2026-12-21T15:00", "-0500")
+        b.store.close()
+
+
+@test
+async def test_reminder_unparsed_calendar_and_duration_fragments_never_schedule_partial_times():
+    from friday import workchat, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = wi.instant("2026-12-21T10:00", "Asia/Kolkata")
+        with patched((wi, "zone_name", lambda: "Asia/Kolkata")):
+            for index, phrase in enumerate(("on Dec 26 at 3pm", "26th December at 4", "on December 26th at 2",
+                                            "next week at 10",
+                                            "on 26/12 at 3", "the day after tomorrow at 2", "at 11 or noon",
+                                            "in 1 hour and a half", "in 2 hours or 30 minutes", "in 2 days and 3 hours",
+                                            "in 1 hour and 20 seconds", "in 1 hour 45 min and 30 seconds")):
+                assert await workchat.handle(b, "Remind me to send the report " + phrase, source=f"due-{index}", now=now)
+                assert not wi.listing(b.store), phrase
+            assert await workchat.handle(b, "Remind me to send the report on 2026-12-26 at 3pm", source="iso", now=now)
+            assert wi.get(b.store, "W1")["due"] == wi.instant("2026-12-26T15:00", "Asia/Kolkata")
+            assert wi.get(b.store, "W1")["title"] == "send the report"
+        b.store.close()
+
+
+@test
+def test_reminder_resolves_trailing_zone_against_its_own_calendar_day():
+    from friday import workchat, workitems as wi
+    start = wi.instant("2026-12-21T09:00", "Asia/Kolkata")
+    for words in ("at 3 tomorrow America/New_York", "at 3 America/New_York tomorrow",
+                  "tomorrow at 3 America/New_York"):
+        assert workchat.parse_when(words, start, "Asia/Kolkata") == wi.instant("2026-12-21T15:00", "America/New_York"), words
+    # An elapsed hour plus minutes crosses the spring-forward gap in real time.
+    now = wi.instant("2026-03-08T01:15", "America/New_York")
+    assert workchat.parse_when("in 1 hr 30 mins", now, "America/New_York") == now + 5400
+
+
+@test
+async def test_reminder_preserves_weekday_names_in_ticket_keys_and_pr_urls():
+    from friday import workchat, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = wi.instant("2026-12-21T09:00", "Asia/Kolkata")  # Monday
+        pr = "https://github.com/acme/friday/pull/42"
+        b.store.create_task("FRIDAY-42", "jira", "Review", status="pr_open")
+        b.store.update("FRIDAY-42", pr_url=pr)
+        with patched((wi, "zone_name", lambda: "Asia/Kolkata")):
+            for n, ref in enumerate((pr, "FRIDAY-42"), 1):
+                words = f"Remind me to check {ref} at 3"
+                assert await workchat.handle(b, words, source=f"source-{n}", now=now)
+                item = wi.get(b.store, f"W{n}")
+                assert item["due"] == wi.instant("2026-12-21T15:00", "Asia/Kolkata"), item
+                assert item["title"] == "check " + ref and item["task"] == "FRIDAY-42"
+            assert await workchat.handle(b, f"Remind me to check {pr} on Friday at 9", source="weekday", now=now)
+            assert wi.get(b.store, "W3")["due"] == wi.instant("2026-12-25T09:00", "Asia/Kolkata")
+        b.store.close()
+
+
 if __name__ == "__main__":
     ran = set(PASSED + FAILED)
     if not SCENARIOS or any(not group for group in SCENARIOS.values()) or WORKDAY_NAMES - ran:

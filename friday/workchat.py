@@ -9,9 +9,20 @@ from friday import inbox, reminders, workday, workitems as wi
 
 TICKET = re.compile(r"\b[A-Z][A-Z0-9_]*-\d+\b", re.I)
 ITEM = re.compile(r"\bW[1-9]\d*\b", re.I)
-DAY = r"(?:today|tomorrow|next workday|next working day|\d{4}-\d{2}-\d{2}|(?:next )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))"
+# A weekday in a PR URL or a ticket key such as FRIDAY-42 is part of the reference.
+DAY = (r"(?<![/.-])(?:today|tomorrow|next workday|next working day|\d{4}-\d{2}-\d{2}|"
+       r"(?:next )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))(?![/.-]\w)")
 CLOCK = re.compile(rf"\b(?:({DAY})\s+)?(?:at\s+|by\s+)(\d{{1,2}})(?::(\d{{2}}))?(?:\s*(am|pm))?\b", re.I)
-SPAN = re.compile(r"\bin\s+(\d{1,4})\s*(minutes?|mins?|hours?|hrs?|days?)\b", re.I)
+SPAN = re.compile(
+    r"\bin\s+(\d{1,4})\s*(minutes?|mins?|hours?|hrs?|days?)\b"
+    r"(?:\s+(?:and\s+)?(\d{1,2})\s*(?:minutes?|mins?)\b)?", re.I)
+_MORE_TIME = re.compile(
+    r"^\s*,?\s*(?:(?:and|or|to)\s+)?(?:a half\b|half\b|\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\b)", re.I)
+_MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+          r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
+_UNSUPPORTED_DATE = re.compile(
+    rf"\b(?:{_MONTH}\.?\s+\d{{1,2}}(?:st|nd|rd|th)?|\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTH}|"
+    r"\d{1,2}/\d{1,2}(?:/\d{2,4})?|(?:next|this)\s+(?:week|weekend|month|year)|day after tomorrow|yesterday)\b", re.I)
 REMIND = re.compile(r"^(?:please\s+)?(?:remind me\b|/remind\b|(?:i owe|i(?:'m| am) waiting (?:on|for))\b)", re.I)
 REVIEW = re.compile(r"\b(?:nobody|no one|no-one|not|no|hasn['’]?t been|unreviewed)\b.*?\breview(?:s|ed)?\b|\bunreviewed\b", re.I)
 
@@ -23,15 +34,21 @@ def parse_when(words, now, name, *, off=()):
 _ZONE = re.compile(
     r"\s+(?P<value>(?:(?:UTC|GMT)\s*)?[+-]\d{1,2}(?::?\d{2})?"
     r"|[A-Za-z_]+(?:/[\w+-]+)+|UTC|GMT|(?:[ECMP][DS]?|IS|BS|CE[S]?|AE[DS]|JS|SG|HK)T)\b", re.I)
-_RANGE = re.compile(r"^(?:[:./]\d|[+-]\d|\s*(?:[-–—]|or\b|to\b|and\b)\s*(?:at\s+)?\d)", re.I)
+_RANGE = re.compile(r"^(?:[:./]\d|[+-]\d|\s*(?:[-–—]|or\b|to\b|and\b)\s*(?:at\s+)?(?:\d|noon\b|midnight\b))", re.I)
 
 
 def _schedule(words, now, name, *, off=()):
     """Return the instant, source zone and wording without its zone suffix."""
     abbreviation = ""
     clock = CLOCK.search(words) or re.search(r"\bafter lunch\b", words, re.I)
+    if _UNSUPPORTED_DATE.search(words):
+        raise wi.Invalid("Use YYYY-MM-DD with an exact time, or a phrase such as tomorrow at 15:00.")
     if clock:
-        suffix = words[clock.end():]
+        # In “at 3 tomorrow UTC” the zone applies to the date as well as the clock.
+        end = clock.end()
+        if trailing := re.match(rf"\s+(?:on\s+)?{DAY}\b", words[end:], re.I):
+            end += trailing.end()
+        suffix = words[end:]
         if match := _ZONE.match(suffix):
             value = match["value"]
             if value.upper() in ("UTC", "GMT"):
@@ -43,7 +60,7 @@ def _schedule(words, now, name, *, off=()):
             else:
                 abbreviation = value.upper()
             suffix = suffix[match.end():]
-            words = words[:clock.end()] + suffix
+            words = words[:end] + suffix
         if _RANGE.match(suffix) or _ZONE.match(suffix) or re.match(r"\s*(?:UTC|GMT)[+-]", suffix, re.I):
             raise wi.Invalid("Use one exact time and zone, for example at 15:30 UTC.")
     when = _parse_when(words, now, name, off=off)
@@ -59,13 +76,15 @@ def _parse_when(words, now, name, *, off=()):
     if windows > 1 or len(days) > 1 or (days and SPAN.search(words)):
         raise wi.Invalid("I found multiple times. Give one date and time for this reminder.")
     if match := SPAN.search(words):
-        count, unit = match.groups()
+        count, unit, minutes = match.groups()
+        if _MORE_TIME.match(words[match.end():]) or (minutes and (not unit.lower().startswith("h") or int(minutes) >= 60)):
+            raise wi.Invalid("Give one duration, such as in 90 minutes or in 1 hour and 30 minutes.")
         if int(count) < 1:
             raise wi.Invalid("Choose a reminder time in the future.")
         if unit.lower().startswith("d"):
             wall = here.replace(tzinfo=None) + dt.timedelta(days=int(count))
             return wi.instant(wall.isoformat(), name)
-        return now + int(count) * (60 if unit.lower().startswith("m") else 3600)
+        return now + int(count) * (60 if unit.lower().startswith("m") else 3600) + int(minutes or 0) * 60
     if match := CLOCK.search(words):
         day, hour, minute, ampm = match.groups()
         hour, minute = int(hour), int(minute or 0)
@@ -145,7 +164,7 @@ async def _capture(bot, words, request, task, now):
     if when is None:
         raise wi.Invalid("What date and time should I check? Include the request and a time such as tomorrow at 15:00.")
     urls = list(dict.fromkeys(wi.PR_URL.findall(words)))
-    tickets = list(dict.fromkeys(s.upper() for s in TICKET.findall(wi.PR_URL.sub("", words))))
+    tickets = list(dict.fromkeys(s.upper() for s in TICKET.findall(wi.PR_URL.sub("", normalized))))
     if len(urls) > 1 or len(tickets) > 1:
         raise wi.Invalid("Please name one exact task or PR per reminder.")
     url, reference = (urls or [""])[0], (tickets or [""])[0]
@@ -168,8 +187,9 @@ async def _capture(bot, words, request, task, now):
         url = targets[0]
     waiting = re.match(r"i(?:'m| am) waiting (?:for|on)\s+(.+?)(?:\s+(?:by|at|to|for|today|tomorrow)\b|[.,]|$)", words, re.I)
     title = re.sub(r"^(?:please\s+)?(?:remind me|/remind)\s*(?:to\s+)?", "", normalized, flags=re.I)
-    title = SPAN.sub("", CLOCK.sub("", title)).replace("after lunch", "").strip(" ,.")
-    title = re.sub(r"^to\s+", "", title, flags=re.I) or "Follow up"
+    title = re.sub(rf"\b(?:on\s+)?{DAY}\b", "", title, flags=re.I)
+    title = re.sub(r"\bafter lunch\b", "", SPAN.sub("", CLOCK.sub("", title)), flags=re.I).strip(" ,.")
+    title = re.sub(r"^to\s+", "", " ".join(title.split()), flags=re.I) or "Follow up"
     data = {"op": "promise", "request_id": request, "task": task, "reference": reference,
             "pr": url, "condition": "unreviewed" if conditional else "", "zone": name, "due": when,
             "title": title, "original": words, "direction": "waiting" if conditional or waiting else "owe",

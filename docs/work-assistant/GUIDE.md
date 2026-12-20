@@ -19,7 +19,7 @@ The morning summary uses local evidence after a five-second wait. If Jira or mai
 
 | In private chat | Expected behavior |
 |---|---|
-| `Remind me to send the report in 30 minutes` | Saves a private follow-up with a W number, time and zone. |
+| `Remind me to send the report in 1 hour and 30 minutes` | Saves a private follow-up 90 minutes from now, with a W number, time and zone. |
 | `Remind me to send the deck tomorrow at 09:30 America/New_York` | Resolves both the date and the time in New York. UTC and numeric offsets such as `UTC+05:30` also work. |
 | `I'm waiting for Sam by 16:00` | Tracks the other side of a promise. No message goes to Sam. |
 | `If nobody has reviewed this by 3, remind me` | In a thread with one PR, checks the PR before notifying. With several possible targets, specify a link. |
@@ -34,7 +34,7 @@ Check the date and zone in the confirmation. Unqualified “at 3” means 15:00.
 
 Use **Save follow-up** on an owner message to preserve its source, or **New follow-up** to enter one directly. A promise can outlive the task or PR. A review condition retires on a qualifying human review, merge or closure. When a fresh check fails, Friday reports the delay and retries. A suggested follow-up remains a private draft.
 
-Friday treats unqualified 1–7 as afternoon and “after lunch” as 14:00. Confirm the echoed zone and time. Use a 24-hour clock for precision. “In 1 day” uses a calendar day, “in 24 hours” uses elapsed time. “Next workday” skips weekends and your selected days off. Ambiguous local times need clarification. Focus time and days off defer ordinary reminders. An explicitly urgent reminder can interrupt. Automatic briefs skip selected days off. A private lookup or Stop remains available.
+Friday treats unqualified 1–7 as afternoon and “after lunch” as 14:00. Confirm the echoed zone and time. For a specific date, use `YYYY-MM-DD at HH:MM` with a 24-hour clock. Friday asks for clarification on common ambiguous formats like `26/12` or `next week`. “In 1 day” uses a calendar day, “in 24 hours” uses elapsed time. “Next workday” skips weekends and your selected days off. Ambiguous local times need clarification. Focus time and days off defer ordinary reminders. An explicitly urgent reminder can interrupt. Automatic briefs skip selected days off. A private lookup or Stop remains available.
 
 ## Choose the work Friday may do
 
