@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS task_turns (
     generation INTEGER NOT NULL,
     kind TEXT NOT NULL,
     prompt TEXT,
+    owner_text TEXT NOT NULL DEFAULT '',
     priority INTEGER NOT NULL,
     actor TEXT NOT NULL,
     created REAL NOT NULL,
@@ -132,9 +133,9 @@ class Inbox:
         rid = current.get()
         with self.store._tx():
             cur = self.db.execute(
-                "INSERT INTO task_turns(request_id,task,generation,kind,prompt,priority,actor,created,not_before,disposition) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)", (rid or None, turn.task_id, turn.generation, turn.kind, turn.prompt,
-                                                 turn.priority, turn.by, turn.queued_at, turn.not_before, state))
+                "INSERT INTO task_turns(request_id,task,generation,kind,prompt,owner_text,priority,actor,created,not_before,disposition) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)", (rid or None, turn.task_id, turn.generation, turn.kind, turn.prompt,
+                                                  turn.owner_text, turn.priority, turn.by, turn.queued_at, turn.not_before, state))
             self.delivered(f"task/{turn.task_id}/turn/{cur.lastrowid}")
             return int(cur.lastrowid)
 

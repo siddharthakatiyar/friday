@@ -248,6 +248,7 @@ class Turn:
     by: str = field(default_factory=audit.current_actor)     # who queued it (owner | model | schedule | system), for the audit log
     generation: int = 0
     turn_id: int = 0
+    owner_text: str = ""  # Exact work or resume instruction, separate from the local continuation prompt.
 
 
 @dataclass
@@ -1638,7 +1639,7 @@ class Bot:
             return
         self.enqueue_turn(tid, turn.kind, turn.prompt or continue_prompt(tid, "your last step was cut off by a login "
                           "error; check what state it left and carry on"), turn.priority,
-                          not_before=time.time() + delay if delay else 0.0)
+                          not_before=time.time() + delay if delay else 0.0, owner_text=turn.owner_text)
 
     @staticmethod
     def is_rate_limited(out: "Outcome") -> bool:
@@ -2451,7 +2452,7 @@ class Bot:
             self.store.set_status(tid, "interrupted")
             self.store.add_event(tid, "note", f"interrupted by a network failure ({what}); re-queued"
                                               f"{' until the network is back' if decision == 'wait' else f' (attempt {n + 2})'}")
-        self.enqueue_turn(tid, turn.kind, turn.prompt, turn.priority, not_before=not_before)
+        self.enqueue_turn(tid, turn.kind, turn.prompt, turn.priority, not_before=not_before, owner_text=turn.owner_text)
         return True
 
     def start_net_watch(self) -> None:
@@ -2485,7 +2486,7 @@ class Bot:
             if tid != "chat":
                 self.store.set_status(tid, "interrupted")
                 self.store.add_event(tid, "note", "hit the usage limit on the old Claude account; retrying on the new one")
-            self.enqueue_turn(tid, turn.kind, turn.prompt, turn.priority)
+            self.enqueue_turn(tid, turn.kind, turn.prompt, turn.priority, owner_text=turn.owner_text)
             return
         until = self.park_for_limit()
         self.rl_notified = self.rl_until
@@ -2493,7 +2494,7 @@ class Bot:
         if tid != "chat":
             self.store.set_status(tid, "interrupted")
             self.store.add_event(tid, "note", f"interrupted by a rate limit; re-queued for after {when}")
-        self.enqueue_turn(tid, turn.kind, turn.prompt, turn.priority, not_before=until)
+        self.enqueue_turn(tid, turn.kind, turn.prompt, turn.priority, not_before=until, owner_text=turn.owner_text)
         await self.say(tid, f"⏳ I've hit my usage limit, so I've parked this and will carry on after {when}.", kind="status")
 
     def closed_status(self, tid: str) -> str | None:
@@ -2716,13 +2717,15 @@ class Bot:
         return "\n\n" + head + "\n" + "\n".join(f"- [{prs.pr_label(u)}]({u})" for u in urls)
 
     # ── queue + scheduler ──
-    def enqueue_turn(self, tid: str, kind: str, prompt: str | None, priority: int, not_before: float = 0.0) -> Turn:
+    def enqueue_turn(self, tid: str, kind: str, prompt: str | None, priority: int, not_before: float = 0.0,
+                     *, owner_text: str = "") -> Turn:
         with self.store._tx():
             if self.closed_status(tid):
                 raise ValueError(f"Reopen {tid} before queuing work")
             if held := self.change_hold(tid):
                 raise ValueError(held)
-            t = Turn(tid, kind, prompt, priority, next(self.seq), not_before, generation=self.store.turn_generation(tid))
+            t = Turn(tid, kind, prompt, priority, next(self.seq), not_before, generation=self.store.turn_generation(tid),
+                     owner_text=owner_text)
             self._persist_turn(t)
             t.turn_id = self.store.inbox.save_turn(t)
         self.turns.append(t)
@@ -2752,7 +2755,7 @@ class Bot:
         for rec in entries:
             tid = rec["task"]
             t = Turn(tid, rec["kind"], rec["prompt"], rec["priority"], next(self.seq), rec["not_before"],
-                     rec["created"], rec["actor"], rec["generation"], rec["id"])
+                     rec["created"], rec["actor"], rec["generation"], rec["id"], rec["owner_text"])
             child = t.kind == "work" and self.store.kv_get(f"orchid:plan_child:{tid}")
             if not self.turn_current(t) or child:
                 self.store.inbox.turn_state(t.turn_id, "cancelled")
@@ -2838,6 +2841,12 @@ class Bot:
             return False
         if self.paused:
             return False
+        # A follow-up must not win the original submission's receipt or run
+        # locally while the remote answer is unknown. The original retry can run.
+        if t.kind in ("chat", "ship", "fix") or t.owner_text:
+            dispatch = self.store.kv_json(f"orchid:dispatch:{t.task_id}", {})
+            if dispatch.get("phase") == "sent" and dispatch.get("retry") != t.turn_id:
+                return False
         if t.kind == "chat":
             return True
         if not self.home_ok():
@@ -3571,7 +3580,7 @@ class Bot:
         if self.orchid is not None and await self.orchid.gate(key, context):      # routed to Orchid by the rules: the card comes first, nothing is queued
             return ""
         prompt = continue_prompt(key, context) if (row["session_id"] or row["started_at"]) else None
-        t = self.enqueue_turn(key, "work", prompt, PRIO_NORMAL)
+        t = self.enqueue_turn(key, "work", prompt, PRIO_NORMAL, owner_text=context)
         await self.say(key, f"📥 Queued: number {self.position(t)} in line.", kind="status")
         return ""
 
@@ -3588,7 +3597,7 @@ class Bot:
         elif row["status"] in ("queued", "working", "shipping"):
             await self.say(tid, f"This one is already {row['status']}.", kind="status")
         else:
-            t = self.enqueue_turn(tid, "work", continue_prompt(tid, extra), PRIO_NORMAL)
+            t = self.enqueue_turn(tid, "work", continue_prompt(tid, extra), PRIO_NORMAL, owner_text=extra)
             await self.say(tid, f"▶️ Picking this back up: number {self.position(t)} in line.", kind="status")
 
     async def show_trace(self, arg: str) -> None:

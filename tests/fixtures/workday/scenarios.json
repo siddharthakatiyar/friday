@@ -46,7 +46,8 @@
     "test_quoted_web_intake_preserves_the_destination_across_awaits_and_review",
     "test_teammate_cannot_claim_success_or_repeat_a_change_after_losing_the_result",
     "test_teammate_partial_private_slack_reply_restores_confirmed_ids_after_exit",
-    "test_teammate_multi_task_review_names_only_the_relevant_work_tasks"
+    "test_teammate_multi_task_review_names_only_the_relevant_work_tasks",
+    "test_orchid_new_chat_waits_for_the_lost_submission_receipt_then_revises_once"
   ],
   "Diagnosis and implementation": [
     "test_owner_observation_constrains_teammate_tools_even_after_a_lossy_paraphrase",
@@ -62,7 +63,9 @@
     "test_private_implementation_link_preserves_repo_choice_and_requires_publication_none",
     "test_unavailable_requested_or_bound_executor_never_falls_back_to_local",
     "test_requested_remote_command_survives_unconfigured_orchid_without_local_turn",
-    "test_workday_holds_are_not_resume_requests_or_automatic_work"
+    "test_workday_holds_are_not_resume_requests_or_automatic_work",
+    "test_orchid_preflight_cannot_submit_an_incomplete_owner_correction",
+    "test_orchid_reconfirmation_preserves_a_no_publication_instruction_once"
   ],
   "Stop and resume": [
     "test_closed_task_cannot_recover_a_parked_ship",
@@ -84,7 +87,9 @@
     "test_settle_stops_a_running_local_session_and_the_turn_end_keeps_it_closed",
     "test_cleanup_click_uses_the_shown_worktrees_once_and_expires_on_change",
     "test_cleanup_stop_rechecks_the_server_instance_and_busy_owners",
-    "test_cleanup_worktree_stamp_tracks_dirty_content_and_untracked_or_ignored_files"
+    "test_cleanup_worktree_stamp_tracks_dirty_content_and_untracked_or_ignored_files",
+    "test_orchid_correction_survives_interruption_before_preparation",
+    "test_orchid_resume_instructions_reach_the_next_submission_after_restart"
   ],
   "PR and review": [
     "test_orchid_delayed_or_lost_submission_replays_pr_and_done_even_after_global_poll",
@@ -102,7 +107,8 @@
     "test_orchid_producer_feed_to_review_head_movement_merge_and_open_work_promise",
     "test_local_pr_feedback_private_choices_and_fresh_fix_receipt",
     "test_configured_pr_checks_are_exact_and_queued_green_alerts_require_a_current_result",
-    "test_jira_handoff_needs_a_complete_recognized_comment_collection"
+    "test_jira_handoff_needs_a_complete_recognized_comment_collection",
+    "test_orchid_reconciliation_removes_only_the_acknowledged_correction"
   ],
   "Work without code": [
     "test_focus_actions_bind_to_the_displayed_commitment_and_new_dates_override_prior_snoozes",
@@ -151,6 +157,7 @@
   "Restore and rollback": [
     "test_orchid_projection_is_atomic_across_crash_points_with_and_without_jira",
     "test_orchid_delivery_unknown_does_not_blindly_retry_after_restart",
-    "test_workday_migration_power_cut_restore_and_receipts"
+    "test_workday_migration_power_cut_restore_and_receipts",
+    "test_owner_text_migration_keeps_legacy_turns_without_guessing_local_prompt_content"
   ]
 }

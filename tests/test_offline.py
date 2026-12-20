@@ -24965,6 +24965,175 @@ async def test_cli_deadline_reaps_and_drains_the_child_even_if_it_exits_during_c
         await exercise(raced)
 
 
+@orchid_test
+async def test_orchid_correction_survives_interruption_before_preparation():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d)
+        try:
+            b.orchid.stash_extra(OTID, "Keep the API stable")
+            async def interrupted(task):
+                raise asyncio.CancelledError()
+            with patched((b, "ensure_details", interrupted)):
+                try:
+                    await orchid_handoff(b)
+                except asyncio.CancelledError:
+                    pass
+            assert not posts(fake)
+            b.store.close()
+            b = new_bot(Path(d))
+            b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+            await orchid_handoff(b)
+            assert "Keep the API stable" in json.dumps(posts(fake)[0][2])
+            assert not b.store.kv_get(f"orchid:extra:{OTID}")
+        finally:
+            fake.stop()
+            b.store.close()
+
+
+@orchid_test
+async def test_orchid_reconciliation_removes_only_the_acknowledged_correction():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d)
+        try:
+            b.orchid.stash_extra(OTID, "Keep the API stable")
+            client = b.orchid.ex.client
+            submit = client.submit
+            async def lost(doc):
+                await submit(doc)
+                raise orchidmod.OrchidUnreachable("lost response")
+            with patched((client, "submit", lost)):
+                await orchid_handoff(b)
+            assert "Keep the API stable" in json.dumps(posts(fake)[0][2])
+            b.orchid.stash_extra(OTID, "Add a migration note")
+            b.store.close()
+            b = new_bot(Path(d))
+            b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+            await b.orchid.poll_once()
+            await b.orchid.poll_once()
+            assert b.store.kv_get(f"orchid:extra:{OTID}") == "Add a migration note"
+            assert len(posts(fake)) == 1
+        finally:
+            fake.stop()
+            b.store.close()
+
+
+@orchid_test
+async def test_orchid_resume_instructions_reach_the_next_submission_after_restart():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d, status="interrupted")
+        try:
+            await b.resume_task(OTID, "Preserve the CSV column order")
+            b.store.close()
+            b = new_bot(Path(d))
+            b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+            b.restore_queue()
+            turn, = b.turns
+            await b.orchid.route(b.make_session(OTID), turn, b.store.get(OTID))
+            assert "Preserve the CSV column order" in json.dumps(posts(fake)[0][2])
+            assert "check the worktree" not in json.dumps(posts(fake)[0][2])
+        finally:
+            fake.stop()
+            b.store.close()
+
+
+@orchid_test
+async def test_orchid_new_chat_waits_for_the_lost_submission_receipt_then_revises_once():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d)
+        try:
+            client = b.orchid.ex.client
+            submit = client.submit
+            async def lost(doc):
+                await submit(doc)
+                raise orchidmod.OrchidUnreachable("lost response")
+            with patched((client, "submit", lost)):
+                await orchid_handoff(b)
+            chat = b.enqueue_turn(OTID, "chat", "Check the CSV order too", 1000)
+            assert not b.turn_allowed(chat)
+            await b.orchid.poll_once()
+            assert b.turn_allowed(chat) and b.turns == [chat]
+            b.turns.remove(chat)
+            await b.execute(b.make_session(OTID), chat)
+            assert len(posts(fake)) == 1 and len(revise_acts(fake)) == 1
+            assert "Check the CSV order too" in json.dumps(revise_acts(fake)[0])
+            assert not b.store.kv_get(f"orchid:extra:{OTID}")
+        finally:
+            fake.stop()
+            b.store.close()
+
+
+@test
+def test_owner_text_migration_keeps_legacy_turns_without_guessing_local_prompt_content():
+    from contextlib import closing
+    from friday import inbox
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        with closing(sqlite3.connect(root / "t.db")) as old:
+            old.executescript(inbox.SCHEMA.replace("    owner_text TEXT NOT NULL DEFAULT '',\n", ""))
+            assert "owner_text" not in {r[1] for r in old.execute("PRAGMA table_info(task_turns)")}
+            old.execute("INSERT INTO task_turns(task,generation,kind,prompt,priority,actor,created,not_before,disposition) "
+                        "VALUES ('T-8',0,'work','Generated prompt',1,'owner',5,0,'queued')")
+            old.commit()
+        for attempt in range(2):
+            b = new_bot(root)
+            if not attempt:
+                b.store.create_task("T-8", "adhoc", "Check the board", status="queued")
+            b.restore_queue()
+            turn, = b.turns
+            assert turn.prompt == "Generated prompt" and turn.owner_text == ""
+            assert b.store.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            b.store.close()
+
+
+@orchid_test
+async def test_orchid_preflight_cannot_submit_an_incomplete_owner_correction():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d)
+        try:
+            b.orchid.stash_extra(OTID, "Use the CSV file")
+            client = b.orchid.ex.client
+            preflight = client.preflight
+            async def additional(doc):
+                result = await preflight(doc)
+                b.orchid.stash_extra(OTID, "Check the order")
+                return result
+            with patched((client, "preflight", additional)):
+                assert await orchid_handoff(b)
+            assert not posts(fake)
+            retry, = b.turns
+            b.turns.remove(retry)
+            await b.orchid.route(b.make_session(OTID), retry, b.store.get(OTID))
+            post, = posts(fake)
+            objective = post[2]["task"]["objective"]
+            assert objective.endswith("Use the CSV file\n\nCheck the order")
+            assert objective.count("Use the CSV file") == 1
+            assert not b.store.kv_get(f"orchid:extra:{OTID}")
+        finally:
+            fake.stop()
+            b.store.close()
+
+
+@orchid_test
+async def test_orchid_reconfirmation_preserves_a_no_publication_instruction_once():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = routed_setup(d)
+        try:
+            assert await orchid_handoff(b)
+            start = last_card(b)[1][0][0][1]
+            await tap(b, start)
+            b.orchid.stash_extra(OTID, "Do not open a PR")
+            assert await orchid_handoff(b)
+            assert not posts(fake) and not orchidmod.load_confirmed(b.store, OTID)
+            assert not b.store.kv_get(f"orchid:extra:{OTID}")
+            assert b.store.details(OTID)["extra_context"].count("Do not open a PR") == 1
+            assert not b.orchid.compile(OTID)[0].startable
+            await tap(b, start)
+            assert not posts(fake) and not orchidmod.load_confirmed(b.store, OTID)
+        finally:
+            fake.stop()
+            b.store.close()
+
+
 if __name__ == "__main__":
     ran = set(PASSED + FAILED)
     if not SCENARIOS or any(not group for group in SCENARIOS.values()) or WORKDAY_NAMES - ran:

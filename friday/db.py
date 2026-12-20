@@ -245,6 +245,8 @@ class Store:
     def _migrate(self) -> None:
         """Add provider/model pinning to a database created before it existed. Idempotent; no row is rewritten
         once the columns are there, and a second open does not change session rows (INSERT OR IGNORE)."""
+        if not any(row["name"] == "owner_text" for row in self.db.execute("PRAGMA table_info(task_turns)")):
+            self.db.execute("ALTER TABLE task_turns ADD COLUMN owner_text TEXT NOT NULL DEFAULT ''")
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(tasks)")}
         added = False
         if "provider" not in cols:

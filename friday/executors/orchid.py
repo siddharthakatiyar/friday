@@ -725,7 +725,8 @@ class OrchidExecutor:
                 raise OrchidRefused("A different request is still being checked. Keep the correction for the next revision.")
         if not receipt or receipt.get("phase") != "sent":
             receipt = {"submission": sub, "revision": revision, "cursor": bot.store.kv_get("orchid:cursor"),
-                       "owner": owner, "generation": generation, "phase": "prepared", "at": time.time()}
+                       "owner": owner, "generation": generation, "phase": "prepared", "at": time.time(),
+                       "owner_extra": extra if bot.store.kv_get(f"orchid:extra:{tid}") == extra else ""}
             bot.store.kv_set_json(key, receipt)
 
         def guard() -> None:
@@ -735,6 +736,8 @@ class OrchidExecutor:
                 raise OrchidRefused("This handoff is no longer current.")
             if bot.paused:
                 raise OrchidUnreachable("Friday is paused")
+            if receipt["phase"] == "prepared" and (bot.store.kv_get(f"orchid:extra:{tid}") or "") != receipt["owner_extra"]:
+                raise OrchidUnreachable("The owner updated the instructions during preparation")
             receipt["phase"] = "sent"
             bot.store.kv_set_json(key, receipt)
 
@@ -777,6 +780,8 @@ class OrchidExecutor:
                 store.kv_set_json(f"orchid:replay:{tid}", {"task_id": got, "cursor": receipt["cursor"], "snapshot": doc})
                 store.kv_set(f"orchid:dispatch:{tid}", None)
                 store.kv_set_json(f"orchid:request:{tid}", receipt)
+                if receipt["generation"] == store.turn_generation(tid):
+                    _consume_extra(store, tid, receipt.get("owner_extra", ""))
                 stop = store.kv_json(f"stop:{tid}", {})
                 if stop.get("generation", -1) > receipt["generation"] and bot.orchid:
                     bot.orchid.request_stop(tid)
@@ -876,6 +881,18 @@ def repo_name(task: Any) -> str:
     except (KeyError, IndexError):
         r = ""
     return Path(str(r)).name if r else ""
+
+
+def _consume_extra(store: Any, tid: str, accepted: str) -> None:
+    """Acknowledge the exact prefix handed off. Keep later messages, even identical ones."""
+    if not accepted:
+        return
+    key = f"orchid:extra:{tid}"
+    current = store.kv_get(key) or ""
+    if current == accepted:
+        store.kv_set(key, None)
+    elif current.startswith(accepted + "\n\n"):
+        store.kv_set(key, current[len(accepted) + 2:])
 
 
 def load_confirmed(store: Any, tid: str) -> dict | None:
@@ -1013,6 +1030,8 @@ class OrchidBridge:
         if store.kv_get(f"change_hold:{tid}"):
             return True
         bound = load_binding(store, tid)
+        if turn.kind == "work" and turn.owner_text:
+            extra = "\n\n".join(x for x in (turn.owner_text, extra) if x)
         child = self.plans.child_of(tid)
         if child is not None and turn.kind != "ship" and not (bound is not None and revisable(bound) and turn.kind in ("chat", "fix")):
             if (row := store.get(tid)) is not None and row["status"] == "queued":
@@ -1035,12 +1054,14 @@ class OrchidBridge:
             store.set_status(tid, "review", priority=0)
             await self.bot.say(tid, "Orchid owns this task's branch and draft PR, so I'm not shipping it from here.", kind="status")
             return True
-        if bound is not None and not bound.get("ended") and bound.get("hold") == HIGH_RISK and turn.kind in ("chat", "fix"):
+        correcting = turn.kind in ("chat", "fix") or (
+            turn.kind == "work" and bool(extra) and bound is not None and not bound.get("ended"))
+        if bound is not None and not bound.get("ended") and bound.get("hold") == HIGH_RISK and correcting:
             await self.approval_first(tid, bound)               # Orchid refuses `revise` here (409); say why instead of sending it
             return True
-        if bound is not None and revisable(bound) and turn.kind in ("chat", "fix"):
-            fb = (turn.prompt or "")
-            await self.revise(tid, bound, f"{fb}\n\n{extra}".strip() if extra else fb,
+        if bound is not None and revisable(bound) and correcting:
+            fb = turn.prompt if turn.kind in ("chat", "fix") else ""
+            await self.revise(tid, bound, "\n\n".join(x for x in (fb, extra) if x),
                               origin=f"turn/{turn.turn_id}" if getattr(turn, "turn_id", 0) else "")
             return True
         await self.handoff(turn, task, extra)
@@ -1086,7 +1107,7 @@ class OrchidBridge:
             c = replace(c, digest=hashlib.sha256(f"{generation}:{c.digest}".encode()).hexdigest()[:10])
         return c, dec
 
-    async def offer(self, tid: str, *, note: str = "", notice: str = "") -> bool:
+    async def offer(self, tid: str, *, note: str = "", notice: str = "", from_stash: bool = False) -> bool:
         """Post the compiled submission as a card (Start / Edit scope / Keep local). Submits nothing. False: it does not route to Orchid."""
         store = self.bot.store
         task = store.get(tid)
@@ -1096,9 +1117,12 @@ class OrchidBridge:
             return True
         offered_generation = store.turn_generation(tid)
         if note.strip():
-            prior = store.details(tid).get("extra_context") or ""
-            note = oc.clean_block(note, None)
-            store.merge_details(tid, extra_context="\n\n".join(x for x in (prior, note if prior != note else "") if x))
+            with store._tx():
+                prior = store.details(tid).get("extra_context") or ""
+                clean = oc.clean_block(note, None)
+                store.merge_details(tid, extra_context="\n\n".join(x for x in (prior, clean if prior != clean else "") if x))
+                if from_stash:
+                    _consume_extra(store, tid, note)
         await self.bot.ensure_details(task)
         if self.covered(tid) or store.turn_generation(tid) != offered_generation:
             return True
@@ -1261,11 +1285,13 @@ class OrchidBridge:
 
     async def handoff(self, turn: Any, task: Any, extra: str = "") -> None:
         tid, store = turn.task_id, self.bot.store
-        mine = extra or (turn.prompt if turn.kind == "chat" and turn.prompt else "")
-        extra = "\n\n".join(x for x in (self.take_extra(tid), mine.strip()) if x)
+        # Keep the instruction committed from before the first await until the
+        # matching submission binds or an editable card adopts the same text.
+        mine = turn.prompt if turn.kind == "chat" else ""
+        self.stash_extra(tid, "\n\n".join(x for x in (mine, extra) if x))
         if tid in self._submitting:
-            self.stash_extra(tid, extra)
             return
+        extra = store.kv_get(f"orchid:extra:{tid}") or ""
         generation = store.turn_generation(tid)
         try:
             self._submitting.add(tid)
@@ -1276,7 +1302,6 @@ class OrchidBridge:
         except (OrchidUnreachable, OrchidAuthError, OrchidProtocolError) as e:
             if generation != store.turn_generation(tid):
                 return
-            self.stash_extra(tid, extra)                     # the retry after the hold must still carry it
             await self.hold(turn, str(e))
             return
         except OrchidRefused as e:
@@ -1285,15 +1310,13 @@ class OrchidBridge:
             store.kv_set(f"orchid:confirmed:{tid}", None)
             store.set_status(tid, "triaged", priority=0)
             if extra and self.cfg.routing and not load_binding(store, tid):
-                if await self.offer(tid, note=extra, notice=f"Orchid handoff stopped. {_s(e, 240)}"):
+                if await self.offer(tid, note=extra, notice=f"Orchid handoff stopped. {_s(e, 240)}", from_stash=True):
                     return
-            self.stash_extra(tid, extra)
             await self.bot.say(tid, f"Orchid handoff stopped. {_s(e, 240)}", kind="status")
             return
         except OrchidAPIError as e:
             if generation != store.turn_generation(tid):
                 return
-            self.stash_extra(tid, extra)
             self.bot.store.set_status(tid, "error", priority=0)
             store.kv_set(f"orchid:held:{tid}", None)
             detail = ("\n" + "\n".join(f"• {d}" for d in e.details)) if e.details else ""
@@ -1695,6 +1718,8 @@ class OrchidBridge:
                             store.repin_provider(tid, self.ex.provider, self.ex.model)
                             store.set_status(tid, "working", priority=0)
                             store.kv_set(f"orchid:held:{tid}", None)
+                            store.update(tid, session_id=None)
+                            self.bot.wake.set()
                 except OrchidError as exc:
                     self.note_once(f"dispatch:{tid}", f"Cannot reconcile {tid} yet ({type(exc).__name__})")
             for key in store.kv_keys("orchid:replay:"):

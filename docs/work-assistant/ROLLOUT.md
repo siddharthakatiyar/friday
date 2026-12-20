@@ -6,7 +6,7 @@
 
 ## What has been exercised
 
-The [replay manifest](../../tests/fixtures/workday/scenarios.json) names 136 distinct tests in nine scenarios. All 136 passed separately and also run in the broad suite. The workday command fails if a name is missing, a group is empty or a case fails. It uses test clocks, generated data and simulated dependencies. The full Friday run also checks the ordinary tasks, queue and browser API. The separate web suite checks the client interactions.
+The [replay manifest](../../tests/fixtures/workday/scenarios.json) names 143 distinct tests in nine scenarios. Each also runs in the broad suite. The workday command fails if a name is missing, a group is empty or a case fails. It uses test clocks, generated data and simulated dependencies. The full Friday run also checks the ordinary tasks, queue and browser API. The separate web suite checks the client interactions.
 
 Run from a disposable Friday checkout with test dependencies installed, a temporary home and no production configuration. For the pair exercise, place the matching Orchid checkout alongside it and use the same Python minor version in both development environments.
 
@@ -27,7 +27,7 @@ python3 -B tools/check_junit.py pytest-report.xml
 
 | Check | Local evidence | Boundary |
 |---|---|---|
-| Friday | 698 tests passed on macOS with a synthetic home, local Git metadata, fixture configuration and generated state | The isolated runner excludes one environment example test and omits environment files in its repository text check. The default CI variant was not run here. |
+| Friday | 698 original checks and seven additional review cases on macOS with a synthetic home, local Git metadata, fixture configuration and generated state | The isolated runner excludes one environment example test and omits environment files in its repository text check. The default CI variant was not run here. |
 | Browser | Type check, 202 tests across 27 files and a production build | DOM simulation emits canvas notices. Physical microphone, real Slack client, screen reader and real phone layout need owner checks. |
 | Paired run | HTTP client and loopback server, local SQLite, generated Git history, staged approval, revision, withdrawal, replay and PR evidence | Worker, provider and GitHub responses use fixtures. The [record](../../tests/fixtures/orchid/producer.json) binds selected source files and schemas. |
 | Orchid | The full macOS suite on Python 3.13 passed 2,606 cases with 555 skips. On 3.11 and 3.14 the portable selection passed 2,606 with 22 skips and 533 deselections each. All three JUnit checks passed with identical sets of executed tests. | 533 need the qualified Linux host, 21 need pinned native fixtures and one needs a loopback alias absent here. |
