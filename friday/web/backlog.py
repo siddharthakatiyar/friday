@@ -1,6 +1,6 @@
 """The web UI's Backlog: open Jira tickets assigned to the owner (`[jira] backlog_jql`) that F.R.I.D.A.Y. has no active task for.
 
-Read-only. The list is fetched server-side with one `twg jira workitem query`, kept for TTL seconds, and refreshed when the sidebar asks
+Read-only. The list is fetched server-side with a bounded paged query, kept for TTL seconds, and refreshed when the sidebar asks
 (it asks every few minutes while it is open, and on the owner's refresh). A failing twg backs off (jira.Backoff) and the last good list
 is served with the error beside it; with no list at all the sidebar shows a quiet "Jira unavailable" line. Which tickets are shown is
 decided at answer time against the task store, so a ticket the owner just started leaves the Backlog at once. A ticket linked to a task here
@@ -31,6 +31,7 @@ class Backlog:
         self.fetch = fetch or (lambda: jira.backlog_tickets(config.JIRA_BACKLOG_JQL))
         self.clock = clock
         self.rows: list[dict] = []
+        self.meta: dict = {}
         self.fetched = 0.0                  # clock() of the last good fetch (0: never)
         self.fetched_at = ""                # its wall time, for the UI
         self.tried = 0.0                    # clock() of the last attempt, good or not
@@ -61,6 +62,7 @@ class Backlog:
                 self.error = redact(short(str(e) or type(e).__name__, 200))
                 self.backoff.fail(self.error)
                 return
+            self.meta = getattr(rows, "meta", {})
             self.rows, self.error = rows, ""
             self.fetched, self.fetched_at = self.clock(), dt.datetime.now().isoformat(timespec="seconds")
             self.backoff.ok()
@@ -76,5 +78,5 @@ class Backlog:
             if row is not None and row["status"] not in REOFFER:
                 continue                                    # F.R.I.D.A.Y. has it (open, queued, triaged, or finished here)
             out.append({**r, "summary": redact(r.get("summary") or ""), "friday": row["status"] if row is not None else ""})
-        return {"tickets": out, "fetched_at": self.fetched_at, "error": self.error, "loaded": bool(self.fetched),
+        return {**self.meta, "tickets": out, "fetched_at": self.fetched_at, "error": self.error, "loaded": bool(self.fetched),
                 "configured": bool(config.JIRA_BACKLOG_JQL.strip())}

@@ -15,6 +15,11 @@ Slack posts) is behind an approval card. Read the [safety model](#safety-model) 
 
 ## Features
 
+For a private workday, open **Desk** at `/ui/#/desk` or say “Where do we stand?”. Capture a promise from a message,
+ask “Remind me to follow up after lunch”, or select tasks for a private meeting or stand-up draft. **Sources** shows
+stale reads, unsent voice notes and uncertain delivery receipts. The [owner guide](docs/work-assistant/GUIDE.md)
+covers corrections and recovery. See [the work assistant plan](PLAN.md) for rollout gates and verification.
+
 - **A teammate you just talk to.** Plain text, no commands needed (English, Hindi or Hinglish): "what are you working on?",
   "answer the pending question: use Go", "start ABC-2, keep it small", "pause everything". Every unthreaded message goes to one
   persistent, read-only agent session (the *teammate*, `friday/teammate.py`). It sees a fresh snapshot of tasks, running work, queue,
@@ -167,14 +172,14 @@ the bot at startup with the key named, and it never falls back to something loos
 | `[runtime]` | `always_on`, `quit_hour`, `start_hour`, `parallel`, `portal_port`, `learn` | `WORKBOT_ALWAYS_ON`, `_QUIT_HOUR`, `_START_HOUR`, `_PARALLEL`, `_PORTAL_PORT`, `_LEARN` |
 | `[security]` | `audit_retention_days` (90), `audit_keep_text` (false), `outbox_dir` (state/outbox) | none. The audit log and the file outbox, see [docs/SECURITY_CONTROLS.md](docs/SECURITY_CONTROLS.md) |
 | `[providers]`, `[providers.t3]` | `executor` (`local_claude`, or the optional `t3`, see [docs/T3.md](docs/T3.md)), `model`, `effort`; `api_calls`, `api_provider`, `api_anthropic_model`, `api_deepseek_model`, `api_cache_ttl`; `t3`: `instance`, `project_id`, `routine_approvals` | `WORKBOT_EXECUTOR`; model and effort were constants. Pinned on a task when it starts. The `api_*` keys are the small direct API calls below (off by default) |
-| `[orchid]`, `[orchid.repos.<name>]` | optional, off by default ([docs/ORCHID.md](docs/ORCHID.md)): `enabled`, `url`, `token_file` (a path), `poll_seconds`, `retry_seconds`, `attempts`, `wall_clock_seconds`, `usd`; one table per repository allowed to go to Orchid; the same repos can be planned by Orchid's planner (an objective as an approved DAG of tasks, [docs/ORCHID.md#plans-an-objective-as-a-dag-of-tasks-approved-first](docs/ORCHID.md#plans-an-objective-as-a-dag-of-tasks-approved-first)) | none. The token stays in a file, never in friday.toml |
+| `[orchid]`, `[orchid.repos.<name>]` | optional, off by default ([docs/ORCHID.md](docs/ORCHID.md)): `enabled`, `url`, `token_file` (a path), `poll_seconds`, `retry_seconds`, `attempts`, `wall_clock_seconds`, `max_paid_usd`, `plan_total_usd`. Use one table per repository allowed to go to Orchid; the same repos can be planned by Orchid's planner (an objective as an approved DAG of tasks, [docs/ORCHID.md#plans-an-objective-as-a-dag-of-tasks-approved-first](docs/ORCHID.md#plans-an-objective-as-a-dag-of-tasks-approved-first)) | none. The token stays in a file, never in friday.toml |
 | `[contextos]` | optional, off by default ([docs/CONTEXTOS.md](docs/CONTEXTOS.md)): `promote_on_merge`, `propose_lessons`, `work_project`, `personal_project`, `binary`, `timeout_seconds` | off. Runs `contextos task promote` after a merge, proposes recorded lessons with `contextos remember --proposed`, and saves the owner's chat rules to the context's project (accepted), best effort |
 | `[chat]` | `adapter` (`web` or `slack`); `archive` (default true) and `archive_dir` (default `~/.friday/chat-archive`): a daily Markdown file of the main chat, see [docs/CONTEXTOS.md](docs/CONTEXTOS.md#3-daily-chat-archive-implemented) | `WORKBOT_CHAT` (adapter only) |
 | `[sessions]` | `chat_compact_tokens` (128000) and `task_compact_tokens` (256000): a Claude session whose context is over the limit gets `/compact` as its own turn, between turns (0 = off, otherwise at least 20000); `chat_idle_compact_minutes` (55): the main chat, idle this long since its last model call and over half its limit, compacts while its 1-hour prompt cache is still warm (0 = off); see `friday/compaction.py` | none |
 | `[chat.slack]` | `enabled`, `owner_id`, `owner_name`, `reviewer_id`, `reviewer_name`, `bot_name`, `custom_name`, `handoff_channel`, `handoff_target`, `pr_post`, `test_notes`, `mention_poll_seconds`, `mention_backfill_hours`, `engage_minutes` | `WORKBOT_SLACK_*`, `WORKBOT_MENTION_*` |
 | `[chat.web]` | `attachment_retention_days` (default 90, 0 = keep) | `WORKBOT_WEB_ATTACHMENT_DAYS` |
 | `[jira]` | `project`, `jql`, `board_jql`, `site`, `board_column`, `poll_seconds`, `review_move`, `review_status`, `reviewer_id`, `close_on_done` (default true: a ticket in Jira's Done status category closes its task), `backlog_jql` (the web UI's Backlog; default `assignee = currentUser() AND statusCategory != Done ...`), `done_statuses` (statuses such as `MERGED` that mean done although the workflow files them outside the Done category) | `WORKBOT_JQL`, `WORKBOT_JIRA_*` |
-| `[github]` | `accounts`, `alt_user`, `org` | `WORKBOT_GH_*` |
+| `[github]` | `accounts`, `alt_user`, `org`, optional `required_checks` by owner/repository and base branch | `WORKBOT_GH_*` |
 
 `workspace.allowed_repos` (repo directory names) limits what `propose_plan` will approve. `workspace.allowed_paths` no longer
 widens what can be sent: `send_photo` / `send_file` only read from the outbox (`security.outbox_dir`, default `state/outbox`) and the bot's inbox.
@@ -274,6 +279,10 @@ deploy guard refuse every deploy; it is never read as a looser policy. Without `
 
 ## Commands
 
+For private work, try `/brief`, `/remind Follow up in 30 minutes`, `/investigate DESCRIPTION`, `/task --local DESCRIPTION`
+or `/task --orchid-check REPO DESCRIPTION`. An investigation is read-only. A private candidate requires the corresponding
+Orchid policy and owner confirmation. Use `/stop TASK` to request a stop and review its receipt.
+
 You do not need them: just talk to the bot. `/task [--no-test] <desc>` new ad-hoc task (`--no-test`: testing off, see Skip testing above) · `/tasks` · `/focus ID` · `/resume ID [extra]` ·
 `/done ID` · `/log ID` · `/trace ID [n]` (the last steps, plus a link to the task in the web UI) · `/progress [ID]` · `/live on|off` · `/attach ID <session-uuid>` (bind an existing
 Claude Code session) · `/status` · `/digest` · `/overnight` · `/triage` · `/work KEY [--no-test] [context]` · `/skip KEY` · `/queue` ·
@@ -305,8 +314,8 @@ toggles the theme, `Esc` closes whatever is open.
 - **Chat.** Markdown (safe: text is never rendered as HTML), Enter sends, Shift+Enter is a new line, confirmation cards and other buttons are
   clickable, a "thinking…" indicator while it works, reply to any message (a reply to a task's message goes to that task), drop, paste or pick
   files (images and documents take the same path as Slack attachments, size cap `FRIDAY_MAX_DOC_MB`), and a microphone button that records a
-  voice note in the browser (MediaRecorder). The note shows *Transcribing…* while the bot's Mac turns it into text, then reads as what was
-  heard (the recording stays playable), and the text is handled exactly as if you had typed it. See [Voice notes](#voice-notes).
+  voice note in the browser (MediaRecorder). Review and correct the transcript before sending. A file batch sends one
+  instruction with all its attachments. A retry keeps the same request ID and uploads only missing files. See [Voice notes](#voice-notes).
 - **Task view.** Key (the linked ticket first, with **Link ticket** / *unlink* for an ad-hoc task: an in-app prompt asks for the key), title, status, repo and branch, PR with CI and review state, progress; actions (start, stop, **Mark done**, **Discontinue**, reopen, skip, hand
   off; pause or resume the whole bot). Mark done and Discontinue ask first, work on a running task too (its local agent session is stopped; a run
   in Orchid is left alone and the thread says so), never write to Jira, and are audited; a discontinued task is settled but shown as
@@ -379,15 +388,13 @@ How it runs: each note is checked by its magic bytes (webm, ogg, mp4, wav, mp3; 
 container's demuxer and only local file access (`-protocol_whitelist file`, `-format_whitelist`, `-f`) into 16 kHz mono (capped at
 `[voice] max_seconds`, default 300; the browser stops recording at that length, and the upload is capped to match before a byte is read) and
 transcribed by a short-lived worker process (`python -m friday.voice --worker`), so the bot's event loop never waits on it; one note at a time,
-killed at `[voice] timeout_seconds` (default 120). Messages keep their order: anything you send while a note is still being transcribed waits
-for it (slash commands don't). A note that fails for any reason, or that a restart interrupted, is marked as not transcribed and she says so;
-none stays at *Transcribing…*. In a task's reply box the request has one deadline (the portal's 120 s upload limit): if another note holds
-the transcriber for too long you get "another voice note is being transcribed, try again", and a shortened timeout is named in the error.
-**Cancel** next to *Transcribing your voice note…* aborts it; the server sees the hang-up, kills the worker and keeps nothing. Voice notes
-are a web-chat feature: on Slack an audio message still gets "Voice notes aren't supported" and is never downloaded. The worker sees
-only the environment it needs (no tokens) and runs with `HF_HUB_OFFLINE=1`, so it only ever loads the model from the local cache. The temporary
-copy of the audio is deleted as soon as the note is transcribed; a chat note keeps its recording (playable) under the attachment retention above,
-a note sent from a task's reply box is not kept at all. `[voice] model` picks the size (`base` is faster and less accurate, `medium` slower
+killed at `[voice] timeout_seconds` (default 120). New browser recordings are temporary. Chat and task replies use
+the same review step. **Cancel transcription** or **Discard recording** competes with acceptance under one request ID.
+After confirmation, check the receipt before trying another message. **Stop** controls a running task separately. A tab
+can reopen an unsent transcript from Desk. A changed reply destination expires the request. The temporary audio is
+removed after transcription, cancellation or an error. Older chat attachments keep their original retention policy.
+Slack audio is unsupported and is never downloaded. Transcription uses the cached model with `HF_HUB_OFFLINE=1`.
+`[voice] model` picks the size (`base` is faster and less accurate, `medium` slower
 and better; `.en` variants are English-only) and `language` pins the language (`""` detects it). On an M-series Mac a 5-second note takes about
 2 seconds with `small`. `[voice] enabled = false` turns voice notes off.
 
@@ -449,9 +456,13 @@ Security reports: see [SECURITY.md](SECURITY.md).
 
 ## Tests
 
-- `uv run --frozen python tests/test_offline.py`: offline (no network, no agent sessions, a temp workspace and config; it never
-  reads your `.env`): DB, routing, gate and dev allow-list tables, PR fingerprints, scheduler, rate limits, plan/repo rules,
-  housekeeping, Slack, portal, docs. Passes at any time of day; CI runs it on Linux and macOS.
+- `uv run --frozen python tests/test_offline.py --isolated` uses a temporary home, workspace and configuration.
+  It excludes the environment example test and environment files in the repository text check.
+  Use a disposable development checkout. Tests include local Git operations and loopback services.
+- `uv run --frozen python tests/test_offline.py --workday` replays the [nine workday scenarios](docs/work-assistant/ROLLOUT.md).
+- `uv run --frozen python tests/test_offline.py` runs the default CI suite. It also checks the environment
+  example and, if present, compares sensitive configuration values against documentation. Run this variant
+  in a clean checkout without private configuration.
 - `uv run python -m friday --selftest`: live end-to-end with REAL agent turns (about $0.5), a fake chat that auto-answers, and
   throwaway git repos in a temp dir. Covers plan, edit, trailer, the gate, parallel tasks.
 - `uv run python -m friday --selftest-team`: a REAL teammate session (about $0.1) with fake tasks and natural messages.

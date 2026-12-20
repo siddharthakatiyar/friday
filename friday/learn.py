@@ -17,7 +17,7 @@ from typing import Any, Awaitable, Callable
 
 from friday import audit
 from friday import claudetrace as trace
-from friday import config
+from friday import config, knowledge
 from friday.db import CONTEXTS
 
 log = logging.getLogger("workbot.learn")
@@ -124,7 +124,7 @@ def add_note(scope: str, note: str, tid: str, root: Path | None = None) -> bool:
     if any(similar(note, ln[2:]) for ln in lines):
         return False
     lines.append(f"- {note} ({tid}, {dt.date.today().isoformat()})")
-    p.write_text("\n".join(lines[-MAX_LINES:]) + "\n")
+    _write_atomic(p, "\n".join(lines[-MAX_LINES:]) + "\n")
     return True
 
 
@@ -238,6 +238,22 @@ def rule_key(rule: str) -> str:
     return audit.sha(_norm(bare(rule)))[:16]
 
 
+def rule_scopes(root: Path) -> dict[str, str]:
+    path = root / "_rule_scopes.json"
+    if not path.exists():
+        return {}
+    result = json.loads(path.read_text())
+    if not isinstance(result, dict):
+        raise ValueError("invalid rule scopes")
+    return result
+
+
+def applicable_rules(root: Path, repos: list[str] | None) -> list[str]:
+    selected = set(repos or [])
+    limits = rule_scopes(root)
+    return [r for r in read_rules(root) if not (repo := limits.get(rule_key(r))) or repo in selected]
+
+
 def rule_fact_kv(ctx: str, rule: str) -> str:
     return f"contextos:rule:{ctx}:{rule_key(rule)}"
 
@@ -342,7 +358,7 @@ def notes_block(repos: list[str] | None = None, root: Path | None = None, ctx: s
     a new lesson only appends to its own scope. Over a budget the newest lines are the ones kept (the oldest are left out), and they still
     print in that same order. The caller freezes the result at task start (Bot.task_notes)."""
     parts = []
-    rules = _newest_fit([f"- {_fence(r)}" for r in read_rules(root)], MAX_RULES_CHARS)
+    rules = _newest_fit([f"- {_fence(r)}" for r in applicable_rules(root or NOTES_DIR, repos)], MAX_RULES_CHARS)
     if rules:
         parts.append(rules_head(ctx) + "\n<owner_rules>\n" + "\n".join(rules) + "\n</owner_rules>")
     scoped: list[str] = []
@@ -539,33 +555,69 @@ class Learner:
         from friday import attach
         path = attach.session_file(self.bot.work_dir, row["session_id"], self.bot.projects_root)
         events = await asyncio.to_thread(trace.read_events, path)
+        ctx, session = context_of(row), row["session_id"]
+        previous = self.store.kv_json(f"learned_source:{tid}")
         since = int(self.store.kv_get(f"learned:{tid}", "-1") or -1)
-        if events and since >= events[-1]["n"]:
-            since = -1 if force else since
-        new = [e for e in events if e["n"] > since and e["kind"] != "think"]     # what material_of keeps; thinking alone isn't news
-        if len(new) < (3 if force else min_new):
+        if previous and previous != [ctx, session]:
+            if previous[1] == session:
+                return 0  # the session belongs to a different context
+            since = -1
+        attempts = [job for job in knowledge.records(self.store, tid) if job["kind"] == "reflection"
+                    and job["evidence"]["session"] == session]
+        if any(job["evidence"]["context"] != ctx for job in attempts):
             return 0
-        self.store.kv_set(f"learned:{tid}", str(events[-1]["n"]))      # set first: a crash must not loop on the same slice
-        repos = self.repos_of(row)
-        ctx = context_of(row)
-        root = self.dir_for(ctx)
-        known = "\n".join([f"[rule] {r}" for r in read_rules(root)]
-                          + [f"[{sc}] {n}" for sc in ["general"] + repos for n in read_notes(sc, root)]) or "(none)"
-        got = await self.reflect_llm(tid, row["title"] or "", known, material_of(events, since))
-        added = 0
-        for it in got[:MAX_NEW]:
-            sc = slug(it.get("scope", "general"))
-            if sc != "general" and repos and sc not in {slug(r) for r in repos}:
-                sc = "general" if not any(slug(r) in sc or sc in slug(r) for r in repos) else sc
-            if any(similar(clean(it.get("note", "")), bare(r)) for r in read_rules(root)):
-                continue
-            if add_note(sc, it.get("note", ""), tid, root):
-                added += 1
-                self.store.add_event(tid, "note", f"learned [{ctx}/{sc}]: {clean(it.get('note', ''))[:200]}")
+        receipt = next((job for job in attempts if job["state"] not in knowledge.FINAL), None)
+        if not receipt:
+            if events and since >= events[-1]["n"] and force:
+                since = -1
+            new = [e for e in events if e["n"] > since and e["kind"] != "think"]
+            if len(new) < (3 if force else min_new):
+                return 0
+            receipt = knowledge.stage(self.store, tid, "reflection", {
+                "session": session, "context": ctx, "start": since + 1, "end": events[-1]["n"],
+                "repos": self.repos_of(row), "input": knowledge.digest(material_of(events, since))})
+        ev = receipt["evidence"]
+        with knowledge.attempt(self.store, receipt) as claimed:
+            if not claimed:
+                return 0
+            root = self.dir_for(ctx)
+            repos = ev["repos"]
+            if "lessons" not in receipt:
+                interval = [e for e in events if e["n"] <= ev["end"]]
+                material = material_of(interval, ev["start"] - 1)
+                if not interval or interval[-1]["n"] != ev["end"] or knowledge.digest(material) != ev["input"]:
+                    raise RuntimeError("transcript evidence changed")
+                known = "\n".join([f"[rule] {r}" for r in read_rules(root)]
+                                  + [f"[{sc}] {n}" for sc in ["general"] + repos for n in read_notes(sc, root)]) or "(none)"
+                got = await self.reflect_llm(tid, row["title"] or "", known, material)
+                if not isinstance(got, list) or any(not isinstance(it, dict) or not isinstance(it.get("note"), str) for it in got):
+                    raise ValueError("incomplete lesson response")
+                lessons = []
+                for it in got[:MAX_NEW]:
+                    sc, text = slug(it.get("scope", "general")), clean(it["note"])
+                    if sc != "general" and repos and sc not in {slug(r) for r in repos}:
+                        sc = "general"
+                    if len(text) >= 15 and not any(similar(text, bare(r)) for r in read_rules(root)):
+                        lessons.append({"scope": sc, "text": text})
+                knowledge.save(self.store, receipt, lessons=lessons)
+            if not knowledge.matches(self.store, receipt):
+                raise RuntimeError("task context changed during reflection")
+            added = 0
+            for it in receipt["lessons"]:
+                sc, text = it["scope"], it["text"]
+                if add_note(sc, text, tid, root):
+                    added += 1
+                    self.store.add_event(tid, "note", f"learned [{ctx}/{sc}]: {text[:200]}")
+                elif not any(line.startswith(f"{text} ({tid}, ") for line in read_notes(sc, root)):
+                    continue
                 from friday import contextos
-                contextos.propose_lesson(self.bot, tid, clean(it.get("note", "")))      # additive and best effort (off by default)
-        log.info("learn %s: %d new lesson(s)", tid, added)
-        return added
+                contextos.propose_lesson(self.bot, tid, text)
+            with self.store._tx():
+                knowledge.save(self.store, receipt, state="succeeded" if receipt["lessons"] else "skipped")
+                self.store.kv_set(f"learned:{tid}", str(ev["end"]))
+                self.store.kv_set_json(f"learned_source:{tid}", [ctx, session])
+            log.info("learn %s: %d new lesson(s)", tid, added)
+            return added
 
     async def _reflect_llm(self, tid: str, title: str, known: str, material: str) -> list[dict]:
         """Lessons for one task. With `[providers] api_calls` on (and a key, and the provider free) this is one small direct API

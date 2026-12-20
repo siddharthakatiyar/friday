@@ -67,7 +67,7 @@ except config.DevPolicyError as _e:
     sys.exit(f"workbot: refusing to start: {_e}")
 
 from friday import attach
-from friday import audit, harden, outbox
+from friday import audit, harden, health, inbox, outbox
 from friday import compaction
 from friday import contextos
 from friday import claudetrace as trace
@@ -75,7 +75,7 @@ from friday import availability
 from friday import layers, llmapi
 from friday import handoff
 from friday import learn
-from friday import morning
+from friday import execution, morning, prwatch, routines
 from friday import netcheck
 from friday import power
 from friday import prs
@@ -246,6 +246,8 @@ class Turn:
     not_before: float = 0.0     # epoch seconds: don't start before (rate-limit re-queue)
     queued_at: float = field(default_factory=time.time)
     by: str = field(default_factory=audit.current_actor)     # who queued it (owner | model | schedule | system), for the audit log
+    generation: int = 0
+    turn_id: int = 0
 
 
 @dataclass
@@ -269,12 +271,12 @@ def compute_quit_at(now: dt.datetime) -> dt.datetime:
 
 def morning_due(now: dt.datetime, done_date: str | None) -> bool:
     """Weekday, within [START_HOUR, QUIT_HOUR), not yet run today."""
-    return now.weekday() < 5 and START_HOUR <= now.hour < QUIT_HOUR and done_date != now.date().isoformat()
+    return now.weekday() < 5 and START_HOUR <= now.hour < QUIT_HOUR and (done_date or "") < now.date().isoformat()
 
 
 def digest_due(now: dt.datetime, done_date: str | None) -> bool:
-    """Always-on mode: the evening digest goes out once on weekdays, in the hour starting at QUIT_HOUR (without quitting)."""
-    return now.weekday() < 5 and now.hour == QUIT_HOUR and done_date != now.date().isoformat()
+    """A missed quit hour is caught on wake. Earlier dates are folded into one brief."""
+    return now.weekday() < 5 and now.hour >= QUIT_HOUR and (done_date or "") < now.date().isoformat()
 
 
 class Session:
@@ -284,6 +286,9 @@ class Session:
 
     def __init__(self, bot: "Bot", tid: str, mcp: Any = None):
         self.bot, self.tid = bot, tid
+        # A CLI may produce a background completion between prompts, after sess.turn
+        # has already been cleared. Carry the original authority until disconnect.
+        self.generation = bot.store.turn_generation(tid)
         self.side = False                        # a parallel side job (run_side), not the task's main step
         self.kind = "work"                       # kind of the turn currently running
         self.turn: Turn | None = None
@@ -347,6 +352,9 @@ class Bot:
                  work_dir: Path | str | None = None, setting_sources: list[str] | None = None,
                  effort: str | None = None, executor: Any = None) -> None:
         self.store = store or Store(DB_PATH, model=MODEL)   # before the chat adapter: the web adapter reads the chat log at build time
+        self.health = health.LoopHealth(self)
+        self._triage_lock = asyncio.Lock()
+        self.routines = routines.DailyJobs(self)
         self.tg = tg or chat_registry.build(config.CHAT, self)
         self.executor = executor if executor is not None else build_executor()
         self.orchid = None                       # OrchidBridge, only when [orchid] enabled = true (docs/ORCHID.md)
@@ -368,11 +376,12 @@ class Bot:
         self.side_tasks: set[asyncio.Task] = set()
         self.attach_waits: set[str] = set()         # task ids waiting for him to close a session before /attach binds it
         self.handing_off: set[str] = set()          # task ids with a hand-off in flight (double-tap guard)
+        self.side_sessions: set[Session] = set()
         self.sides: dict[str, int] = {}             # task id -> parallel side jobs running on a fork of its session
         self.slots: dict[str, Session] = {}         # task id -> running session (at most self.parallel)
         self.seq = itertools.count(1)
         self.wake = asyncio.Event()
-        self.ids = itertools.count(1)
+        self.store.expire_decisions(time.time())
         self.pending: dict[str, asyncio.Future] = {}
         self.ask_msgs: dict[int, str] = {}          # chat message_id -> ask id
         self.ask_order: list[str] = []              # open ask ids, oldest first
@@ -381,7 +390,7 @@ class Bot:
         self.side_asks: set[str] = set()            # open ask ids raised by a side job (run_side): no plain-message answers
         self.chat_session_id: str | None = None     # scratch chat session (resumed turn to turn; /new clears)
         self.chat_repos: set[str] = set()
-        self.paused = False
+        self._pause = self.store.kv_json("owner_pause", {}) or {}
         self.deferred_quit = False
         self.seen_permission_modes: set[str | None] = set()   # CLI-reported modes of task sessions (selftest proof)
         self.rl: dict = {}                          # last RateLimitInfo
@@ -404,10 +413,13 @@ class Bot:
         self.started_at = dt.datetime.now()
         self.quit_at = compute_quit_at(self.started_at)
         self.cost_today = self.store.day_cost()
+        self.sending_pr_alerts: set[str] = set()
+        self.pr_scan = asyncio.Lock()
         self.pr_failures: dict[str, dict] = {}       # task id -> {since, n, warned}: a PR that gh cannot read right now
         self.bg: set[asyncio.Task] = set()
         self.projects_root: Path | None = None      # ~/.claude/projects (overridable for tests)
         self.stop_event = asyncio.Event()
+        self._poll_started = False
         self.rules = work_rules()
         self.card_info: dict[str, tuple[str, str, str]] = {}   # open approval/plan card id -> (task id, kind, text)
         self.card_text: dict[str, tuple[int | None, str]] = {}  # ask/card id -> (chat message id, text), to edit when resolved in chat
@@ -466,6 +478,8 @@ class Bot:
         ids = await self.tg.send_ids(text, buttons)
         for i in ids:
             self.store.map_msg(i, task_id, kind)
+        if (receipt := routines.delivery.get()) and self.store.kv_get(f"posting:{receipt}"):
+            return None
         return ids[-1] if ids else None
 
     async def reply(self, text: str, buttons: list[list[tuple[str, str]]] | None = None) -> int | None:
@@ -758,7 +772,8 @@ class Bot:
             audit.file_refused(config.CHAT, "owner", str(raw), str(e))
             if tid != "chat":
                 self.store.add_event(tid, "note", f"file not sent: {e}")
-            await self.tg.send(f"🚫 I refused to send a file{'' if tid in NO_TAG else f' for {tid}'}: {e}")
+            help_text = f". Copy it to {outbox.describe()} first." if isinstance(e, outbox.OutsideOutbox) else ""
+            await self.tg.send(f"🚫 I refused to send a file{'' if tid in NO_TAG else f' for {tid}'}: {e}{help_text}")
             return {"content": [{"type": "text", "text": f"not sent: {e}"}], "is_error": True}
         cap = args.get("caption", "").strip() if tid in NO_TAG else f"{args.get('caption', '')} — {tid}".strip(" —")
         mid = await (self.tg.send_photo(p, cap) if as_photo else self.tg.send_file(p, cap))
@@ -787,10 +802,12 @@ class Bot:
         return (f"busy: {target} is held by {holder} since {since} (awaiting the owner's testing). Do NOT deploy. "
                 f"End this turn with a short summary and the trailer `state=deploy_wait target={target}`.")
 
-    def lock_summary(self) -> str:
+    def lock_summary(self, *, visible=None) -> str:
         lines = []
         for lk in self.store.locks():
-            w = ", ".join(r["id"] for r in self.store.deploy_waiters(lk["target"]))
+            if visible and not visible(lk["task_id"]):
+                continue
+            w = ", ".join(r["id"] for r in self.store.deploy_waiters(lk["target"]) if not visible or visible(r["id"]))
             lines.append(f"{lk['target']} held by {lk['task_id']} since {lk['since'][5:16]}" + (f" (waiting: {w})" if w else ""))
         return "\n".join(lines)
 
@@ -953,13 +970,27 @@ class Bot:
                        kind="status")
         return f"approved: you may change {', '.join(names)}. Go ahead."
 
+    def _consume_chat(self, tid: str, state: str, by: str) -> None:
+        with self.store._tx():
+            for t in self.turns:
+                if t.task_id == tid and t.kind == "chat":
+                    self.store.inbox.turn_state(t.turn_id, state, by)
+            self.store.kv_set(f"parked:{tid}", None)
+        self.turns = [t for t in self.turns if not (t.task_id == tid and t.kind == "chat")]
+
+    def _complete_group(self, group: str, state: str) -> None:
+        self.store.db.execute("UPDATE task_turns SET disposition=? WHERE consumed_by=? AND disposition IN ('folding','side')",
+                              (state, group))
+
     def fold_queued_chat(self, tid: str, sess: "Session") -> str:
         """Remove queued chat turns and mid-turn steers for `tid` and return them as one text block. A takeover folds them
         into the hand-off / confirmation card instead of run_slot popping them right after (which would drop them as a
         refused revise, or repost the card)."""
         parts = [t.prompt.strip() for t in self.turns if t.task_id == tid and t.kind == "chat" and (t.prompt or "").strip()]
         parts += [s.removeprefix(STEER_PREFIX).strip() for s in sess.steers if (s or "").removeprefix(STEER_PREFIX).strip()]
-        self.turns = [t for t in self.turns if not (t.task_id == tid and t.kind == "chat")]
+        group = "orchid/" + uuid.uuid4().hex
+        sess.fold_group = group
+        self._consume_chat(tid, "folding", group)
         sess.steers = []
         return "\n\n".join(parts)
 
@@ -985,7 +1016,11 @@ class Bot:
         turn = sess.turn or Turn(sess.tid, "work", None, 0)
         try:
             await self.orchid.route(sess, turn, task, extra)
+            self._complete_group(sess.fold_group, "folded")
         except Exception as e:
+            self._complete_group(sess.fold_group, "uncertain")
+            if not self.turn_current(turn):
+                return True
             log.exception("orchid takeover after plan failed for %s", sess.tid)
             self.store.set_status(sess.tid, "error")
             self.store.add_event(sess.tid, "error", f"orchid: {type(e).__name__}: {short(e, 300)}")
@@ -1022,65 +1057,96 @@ class Bot:
 
     # ── human-in-the-loop primitives ──
     async def ask(self, text: str, choices: list[str] | None = None, tid: str = "chat", side: bool = False) -> str:
-        qid = f"a{next(self.ids)}"
-        if side:
-            self.side_asks.add(qid)                  # only a reply to its own card answers it, never a plain message in the thread
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self.pending[qid] = fut
-        self.ask_order.append(qid)
-        self.ask_info[qid] = (tid, re.sub(r"^[❓✏️]*\s*(?:\[[^\]]*\]\s*)?", "", text))
-        buttons = [[(c[:60], f"{qid}:{i}")] for i, c in enumerate(choices)] if choices else None
-        if choices:
-            self.ask_choices[qid] = choices
-        card = text + "\n\n↩️ " + ("tap a choice, " if choices else "") + "reply to this message, or just tell me in chat"
-        mid = await self.say(tid, card, buttons, kind="ask")
-        self.card_text[qid] = (mid, card)
-        if mid:
-            self.ask_msgs[mid] = qid
-        if tid != "chat":
-            self.store.add_event(tid, "question", short(self.ask_info[qid][1], 400))
-        waited_from = time.time()
+        qid = "a" + str(uuid.uuid4().int)
+        question = re.sub(r"^[❓✏️]*\s*(?:\[[^\]]*\]\s*)?", "", text)
+        fut = self._register_wait(qid, tid, "question", question, ASK_TIMEOUT)
+        mid, start = None, time.time()
         try:
-            return await asyncio.wait_for(fut, ASK_TIMEOUT)
+            if side:
+                self.side_asks.add(qid)
+            self.ask_order.append(qid)
+            self.ask_info[qid] = (tid, question)
+            buttons = [[(c[:60], f"{qid}:{i}")] for i, c in enumerate(choices)] if choices else None
+            if choices:
+                self.ask_choices[qid] = choices
+            card = text + "\n\n↩️ " + ("tap a choice, " if choices else "") + "reply to this message, or just tell me in chat"
+            mid = await self.say(tid, card, buttons, kind="ask")
+            if not mid:
+                raise OSError("Question could not be delivered")
+            self._attach_decision(qid, mid, card)
+            self.ask_msgs[mid] = qid
+            if tid != "chat":
+                self.store.add_event(tid, "question", short(question, 400))
+            return await asyncio.wait_for(fut, max(0, ASK_TIMEOUT - (time.time() - start)))
         except asyncio.TimeoutError:
-            return (f"(No reply from {OWNER} within 4h. Do not guess: stop work that depends on this "
-                    "and summarise where you left off.)")
+            self._end_wait(qid, "timeout")
+            await self._mark_card(qid, "Expired. Please request a new question.")
+            return f"(No reply from {OWNER} within 4h. Do not guess: stop work that depends on this and summarise where you left off.)"
         finally:
-            self.human_wait[tid] = self.human_wait.get(tid, 0.0) + (time.time() - waited_from)
-            self.pending.pop(qid, None)
-            self.card_text.pop(qid, None)
-            self.ask_choices.pop(qid, None)
-            self.ask_info.pop(qid, None)
-            self.side_asks.discard(qid)
-            if qid in self.ask_order:
-                self.ask_order.remove(qid)
-            if mid:
-                self.ask_msgs.pop(mid, None)
+            self._cleanup_wait(qid, tid, start, mid)
+
+    def _register_wait(self, cid: str, tid: str, kind: str, summary: str, timeout: float) -> asyncio.Future:
+        self.store.register_decision(cid, tid, kind, trace.redact(summary), time.time() + timeout)
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[cid] = fut
+        return fut
+
+    def _attach_decision(self, cid: str, mid: int, text: str) -> None:
+        self.store.db.execute("UPDATE decisions SET message_id=? WHERE id=?", (mid, cid))
+        self.card_text[cid] = (mid, text)
+
+    def _end_wait(self, cid: str, outcome: str, via: str = "system") -> bool:
+        fut = self.pending.get(cid)
+        if fut is None or (via != "system" and fut.done()):
+            return False
+        info = self.card_info.get(cid)
+        tid, title = (info[0], info[2]) if info else self.ask_info.get(cid, ("chat", ""))
+        # Legacy in-process plan cards may have a future but no durable registration.
+        if not self.store.db.execute("SELECT 1 FROM decisions WHERE id=?", (cid,)).fetchone():
+            self.store.register_decision(cid, tid, "approval" if info else "question", trace.redact(title), time.time() + PERM_TIMEOUT)
+        if not self.store.decide(cid, outcome, via, time.time()):
+            return False
+        if info:
+            audit.action("approval_decision", tid, actor="system" if via == "system" else "owner", card=cid,
+                         decision=outcome, title=title[:120], via=via)
+        return True
+
+    def _cleanup_wait(self, cid: str, tid: str, start: float, mid: int | None) -> None:
+        self._end_wait(cid, "cancelled" if mid else "delivery_failed")
+        if (fut := self.pending.pop(cid, None)) and not fut.done():
+            fut.cancel()
+        self.human_wait[tid] = self.human_wait.get(tid, 0.0) + (time.time() - start)
+        self.card_text.pop(cid, None)
+        self.card_info.pop(cid, None)
+        self.ask_choices.pop(cid, None)
+        self.ask_info.pop(cid, None)
+        self.side_asks.discard(cid)
+        if cid in self.ask_order:
+            self.ask_order.remove(cid)
+        if mid:
+            self.ask_msgs.pop(mid, None)
 
     async def approve(self, title: str, detail: str, tid: str = "chat") -> bool:
-        pid = f"p{next(self.ids)}"
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self.pending[pid] = fut
-        self.card_info[pid] = (tid, "approval", f"{title}: {short(detail, 200)}")
+        pid = "p" + str(uuid.uuid4().int)
+        summary = f"{title}: {short(detail, 200)}"
+        fut = self._register_wait(pid, tid, "approval", summary, PERM_TIMEOUT)
+        self.card_info[pid] = (tid, "approval", summary)
         text = f"🔐 I need your OK before I do this: {TITLE_PHRASE.get(title, title)}\n\n{detail[:1500]}"
-        audit.action("approval_requested", tid, card=pid, title=title)
-        mid = await self.say(tid, text, [[("✅ Allow", f"{pid}:y"), ("❌ Deny", f"{pid}:n")]], kind="approval")
-        self.card_text[pid] = (mid, text)
-        ok = False
-        waited_from = time.time()
+        mid, start, ok = None, time.time(), False
         try:
-            ok = bool(await asyncio.wait_for(fut, PERM_TIMEOUT))
+            audit.action("approval_requested", tid, card=pid, title=title)
+            mid = await self.say(tid, text, [[("✅ Allow", f"{pid}:y"), ("❌ Deny", f"{pid}:n")]], kind="approval")
+            if not mid:
+                return False
+            self._attach_decision(pid, mid, text)
+            ok = bool(await asyncio.wait_for(fut, max(0, PERM_TIMEOUT - (time.time() - start))))
             return ok
         except asyncio.TimeoutError:
-            audit.action("approval_decision", tid, actor="system", card=pid, decision="timeout (denied)", title=title)
-            if mid:
-                await self.tg.edit(mid, text + "\n\n⌛ No answer, so I said no.")
+            self._end_wait(pid, "timeout (denied)")
+            await self._mark_card(pid, "⌛ No answer, so I said no.")
             return False
         finally:
-            self.human_wait[tid] = self.human_wait.get(tid, 0.0) + (time.time() - waited_from)
-            self.pending.pop(pid, None)
-            self.card_info.pop(pid, None)
-            self.card_text.pop(pid, None)
+            self._cleanup_wait(pid, tid, start, mid)
             if tid != "chat":
                 self.store.add_event(tid, "approval", f"{'allowed' if ok else 'denied'}: {short(title + ' ' + detail, 200)}")
 
@@ -1098,7 +1164,11 @@ class Bot:
         if fut is None or fut.done() or qid not in self.ask_info:
             return None
         tid = self.ask_info[qid][0]
-        fut.set_result(text)                     # before any await: a second message or a button tap now sees it answered
+        if await self.observe_instead(tid, text):
+            return tid
+        if not self._end_wait(qid, "answered", via):
+            return None
+        fut.set_result(text)
         if tid != "chat":
             self.store.add_event(tid, "answer", short(text, 300))
         if via == "chat":
@@ -1111,10 +1181,10 @@ class Bot:
         if fut is None or fut.done() or cid not in self.card_info:
             return None
         tid = self.card_info[cid][0]
-        audit.action("approval_decision", tid, actor="owner", card=cid, decision="allowed" if allow else "denied", title=self.card_info[cid][2][:120], via="chat")
+        if not self._end_wait(cid, "allowed" if allow else "denied", "chat"):
+            return None
+        fut.set_result(("go" if allow else "hold") if cid.startswith("g") else bool(allow))
         await self._mark_card(cid, "✅ allowed in chat" if allow else "❌ denied in chat")
-        if not fut.done():
-            fut.set_result(("go" if allow else "hold") if cid.startswith("g") else bool(allow))
         return tid
 
     async def can_use_tool(self, sess: "Session", name: str, inp: dict, ctx: ToolPermissionContext):
@@ -1155,6 +1225,9 @@ class Bot:
 
     async def gate_hook(self, sess: "Session", inp: dict, tool_use_id: str | None, ctx: Any) -> dict:
         name = inp.get("tool_name", "")
+        if (sess.stop_requested and not sess.orchid_taken) or (sess.turn and not self.turn_current(sess.turn)):
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": "The owner stopped or closed this turn."}}
         if sess.orchid_taken and name != "mcp__workbot__report_progress":
             # the plan step just handed this task to Orchid: only progress reporting is left, nothing may change
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -1163,9 +1236,24 @@ class Bot:
             # owner rules 2026-12-16: never delete data, dev included; the dev Postgres / Redis only through deploy-scripts.
             # Checked before everything that can allow (Ship, a card, devpolicy)
             return denied
-        if self.store.details(sess.tid).get("mode") == "verify" and name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
-            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                           "permissionDecisionReason": "Verify the original PR unchanged."}}
+        if self.store.details(sess.tid).get("mode") == "verify":
+            blocked = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                              "permissionDecisionReason": "Verification only. Check current heads and deployment approval."}}
+            if name in ("Edit", "Write", "MultiEdit", "NotebookEdit") or not prwatch.verification_current(self.store, sess.tid):
+                return blocked
+            tool = inp.get("tool_input") or {}
+            if name == "Bash" and re.search(r"(?:deploy\.sh\b|\bnext\s+dev\b)", str(tool.get("command", ""))):
+                info = self.store.details(sess.tid)
+                detail = "\n".join(f"{prs.pr_label(u)} at {h}" for u, h in info["targets"].items())
+                if (self.store.testing_off(sess.tid) or not await self.approve(
+                        "Deploy these exact PR heads on dev?", detail + "\n" + describe_tool(name, tool), sess.tid)):
+                    return blocked
+                if (await prwatch.resolve(self.store, info["parent"]) != info["targets"]
+                        or not prwatch.verification_current(self.store, sess.tid) or sess.stop_requested
+                        or self.closed_status(sess.tid) or (sess.turn and not self.turn_current(sess.turn))):
+                    return blocked
+                if devpolicy.dev_allowed(name, tool, inp.get("cwd")):
+                    return self._allow("Approved this deployment on the recorded dev heads.")
         if self.investigating(sess.tid):
             if not investigation.allowed(name, inp.get("tool_input") or {}):
                 return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -1218,6 +1306,8 @@ class Bot:
                                               resume_at=resume_at, fork=fork)
 
     async def _connect(self, sess: "Session", **kw: Any) -> None:
+        if sess.turn and not self.turn_current(sess.turn):
+            raise RuntimeError("Task closed while connecting")
         await self.executor.connect(self, sess, **kw)
 
     async def close_session(self, sess: "Session") -> None:
@@ -1417,7 +1507,9 @@ class Bot:
                     elif not told:
                         told = True
                         log.warning("lid-closed awake: pmset not allowed (sudoers rule missing)")
+                self.health.progress("power")
             except Exception as e:  # noqa: BLE001
+                self.health.progress("power", type(e).__name__)
                 log.warning("power guard: %s", type(e).__name__)
             await asyncio.sleep(60)
 
@@ -1430,6 +1522,7 @@ class Bot:
                 await self.on_account_switch()
             if cur:
                 self.account_id = cur
+            self.health.progress("account")
 
     async def on_account_switch(self) -> None:
         """The active Claude login changed: the old account's usage limit no longer applies. Lift the pause, release turns
@@ -1449,6 +1542,7 @@ class Bot:
         new = [u for u in dict.fromkeys(urls) if u not in have]
         if new:
             self.store.kv_set_json(f"prs:{tid}", have + new)
+            prwatch.invalidate_verifications(self.store, tid)
 
     def rl_paused(self) -> bool:
         return time.time() < self.rl_until
@@ -1528,6 +1622,8 @@ class Bot:
         failures in a row he has to log in, so say so once and park it for 30 min."""
         tid = turn.task_id
         await self.close_session(sess)
+        if not self.turn_current(turn):
+            return
         n = int(self.store.kv_get(f"authfail:{tid}", "0") or 0) + 1
         self.store.kv_set(f"authfail:{tid}", str(n))
         delay = 0 if n == 1 else min(60 * 2 ** (n - 2), 1800)
@@ -1538,6 +1634,8 @@ class Bot:
         if n == 5:
             await self.say(tid, "🔑 My Claude login keeps failing (5 tries). Please check the account switcher or log in "
                                 "again; I'll keep retrying every 30 min and carry on by myself once it works.", kind="status")
+        if not self.turn_current(turn):
+            return
         self.enqueue_turn(tid, turn.kind, turn.prompt or continue_prompt(tid, "your last step was cut off by a login "
                           "error; check what state it left and carry on"), turn.priority,
                           not_before=time.time() + delay if delay else 0.0)
@@ -1799,17 +1897,25 @@ class Bot:
         if tid not in NO_TAG:
             self.store.kv_set_json(f"running:{tid}", {"kind": kind, "since": since, "last": last, "pid": os.getpid()})
 
+    def _session_current(self, sess: "Session") -> bool:
+        return (not sess.stop_requested and (sess.tid in NO_TAG or (
+            sess.generation == self.store.turn_generation(sess.tid) and not self.closed_status(sess.tid)
+            and not self.store.kv_get(f"change_hold:{sess.tid}"))))
+
     def save_bg(self, sess: "Session") -> None:
         """Persist the live background jobs (kv bg_pending:<task>) so a crash or restart can tell what was cut off."""
-        if sess.tid in NO_TAG:
+        if sess.tid in NO_TAG or not self._session_current(sess):
             return
-        self.store.kv_set(f"bg_pending:{sess.tid}", json.dumps([{"id": k, **v} for k, v in sess.bg.items()]) if sess.bg else None)
+        jobs = [{"id": k, **v, "generation": sess.generation, "turn": sess.kind} for k, v in sess.bg.items()]
+        self.store.kv_set(f"bg_pending:{sess.tid}", json.dumps(jobs) if jobs else None)
 
     def waiting_on_human(self, tid: str) -> bool:
         """True while an approval/plan card or a question of this task is still open in the chat."""
         return any(i[0] == tid for i in list(self.card_info.values()) + list(self.ask_info.values()))
 
     async def run_prompt(self, sess: "Session", prompt: str) -> Outcome:
+        if sess.turn and not self.turn_current(sess.turn):
+            raise RuntimeError("Task closed before prompt")
         acc, result = {"text": "", "saw": False}, None
         sess.busy, sess.in_prompt, sess.steers = True, True, []
         sess.turn_uuids, sess.steer_uuids = set(), {}
@@ -1834,6 +1940,8 @@ class Bot:
                     lost, sess.steers = sess.steers, []
                     log.warning("steer: %d message(s) not picked up by %s; queued instead", len(lost), sess.tid)
                     for t in lost:
+                        if sess.turn and not self.turn_current(sess.turn):
+                            break
                         self.enqueue_turn(sess.tid, "chat", t, PRIO_CHAT)
                     break
                 if not done:
@@ -1883,6 +1991,8 @@ class Bot:
         finally:
             sess.busy, sess.in_prompt = False, False
             for t in sess.steers:   # crashed/stalled with steers unread: don't lose them
+                if sess.turn and not self.turn_current(sess.turn):
+                    break
                 self.enqueue_turn(sess.tid, "chat", t, PRIO_CHAT)
             sess.steers = []
         text = (result.result if result and result.result else acc["text"]) or "(no summary)"
@@ -2051,30 +2161,58 @@ class Bot:
         and kept (kv `notes:<id>`), so a lesson another task writes later cannot change the bytes of this task's prompt prefix. "" when
         learning is off. `also`: repos to take lessons for besides the task's own (Orchid's repo when the task row has none yet); it only
         matters for the call that freezes the block."""
-        # a separate key with learning off: a block frozen with lessons must not be reused when lessons are switched off, nor the reverse
-        key = f"notes:{task['id']}" if self.learner.enabled() else f"rules:{task['id']}"
-        got = self.store.kv_get(key)
-        if got is None:
-            ctx = learn.context_of(task)
-            got = learn.notes_block([*self.learner.repos_of(task), *also], self.learner.dir_for(ctx), ctx, lessons=self.learner.enabled())
-            self.store.kv_set(key, got)
-        return got
+        from friday import rulebook
+        return rulebook.freeze(self, task, also)
+
+    def turn_current(self, turn: Turn) -> bool:
+        tid = turn.task_id
+        if tid == "chat":
+            return True
+        row = self.store.get(tid)
+        return (row is not None and row["status"] not in CLOSED and not self.store.kv_get(f"change_hold:{tid}")
+                and turn.generation == self.store.turn_generation(tid))
 
     async def execute(self, sess: "Session", turn: Turn) -> None:
+        if not self.turn_current(turn):
+            return
         sess.run_since = time.time()
         if turn.kind == "chat" and turn.task_id != "chat" and turn.prompt and sess.run_since - turn.queued_at > 10:
             # he was told "⏳ I'll pass that on…": say when it actually reaches the agent
             await self.say(turn.task_id, f"▶️ Picked up your message now: {short(turn.prompt, 120)}", kind="status")
+        if not self.turn_current(turn):
+            return
+        if turn.turn_id:
+            if not self.store.db.execute("UPDATE task_turns SET disposition='running' WHERE id=? AND disposition='queued'",
+                                         (turn.turn_id,)).rowcount:
+                return
         self.mark_running(turn.task_id, turn.kind, sess.run_since)
         try:
             await self._execute(sess, turn)
+        except BaseException:
+            self.store.inbox.turn_state(turn.turn_id, "uncertain")
+            raise
+        else:
+            self.store.inbox.turn_state(turn.turn_id, "queued" if turn in self.turns else "delivered")
         finally:
             self.store.kv_set(f"running:{turn.task_id}", None)
 
     async def _execute(self, sess: "Session", turn: Turn) -> None:
         tid = turn.task_id
         task = self.store.get(tid) if tid != "chat" else None
-        if tid != "chat" and (task is None or (task["status"] in CLOSED and turn.kind == "work")):
+        if not self.turn_current(turn):
+            return
+        if self.paused:
+            if turn not in self.turns:
+                self.turns.append(turn)
+            return
+        if task and (blocked := execution.blocked(self, task)):
+            self.store.set_status(tid, "waiting", priority=0)
+            self.store.add_event(tid, "note", blocked)
+            await self.say(tid, blocked + " Nothing started locally.", kind="status")
+            return
+        if task and not prwatch.verification_current(self.store, tid):
+            self.store.set_status(tid, "interrupted")
+            await self.say(tid, "These verification targets have changed. Request a new test on the implementation.", kind="status")
             return
         sess.kind, sess.turn, sess.stop_requested = turn.kind, turn, False
         sess.orchid_taken = False
@@ -2094,6 +2232,9 @@ class Bot:
                     sess.turn = None
                     return
             except Exception as e:
+                if not self.turn_current(turn):
+                    sess.turn = None
+                    return
                 log.exception("orchid routing failed for %s", tid)
                 self.store.set_status(tid, "error")
                 self.store.add_event(tid, "error", f"orchid: {type(e).__name__}: {short(e, 300)}")
@@ -2101,6 +2242,9 @@ class Bot:
                                self.task_buttons(tid, "error"), kind="status")
                 sess.turn = None
                 return
+        if not self.turn_current(turn) or sess.stop_requested:
+            sess.turn = None
+            return
         if task is not None and task["provider"] == "orchid" and not self.orchid_running(tid):
             # it runs here now (the Orchid binding was removed or ended): drop Orchid's pin so this turn pins the local executor
             self.store.repin_provider(tid, None, None)
@@ -2134,7 +2278,11 @@ class Bot:
                     task = self.store.get(tid)
                 if turn.kind == "work" and not task["session_id"]:
                     await self.say(tid, f"🚧 Starting on this now: {short(task['title'], 90)}", kind="status")
+            if not self.turn_current(turn):
+                return
             mode = await self.ensure_session(sess, task)
+            if not self.turn_current(turn):
+                return
             # a chat turn carries the ticket only into a brand-new session: a resumed one has it and a seeded one gets seed_context,
             # and a retry after a failed connect (started_at already stamped, no session yet) still counts as new
             prompt = self.default_prompt(task, turn, mode == "fresh" if turn.kind == "chat" else fresh) if task else (turn.prompt or "")
@@ -2156,7 +2304,11 @@ class Bot:
                 return
             seed = seed_context(task, self.store.details(tid), self.store.recent_events(tid, 10)) if (
                 task and mode == "seeded") else ""
+            from friday import rulebook
+            prompt, refresh = rulebook.update_prompt(self, task, prompt) if task else (prompt, None)
             out = await self.run_prompt(sess, seed + prompt)
+            if not self.turn_current(turn) and not self.closed_status(tid):
+                return   # the task was reopened while this superseded session was winding down
             if mode == "resumed" and sess.leaf_used and self.resume_failed(out) and not sess.orchid_taken:
                 log.warning("resume at a leaf of %s produced nothing; retrying with a plain resume", tid)
                 if task:
@@ -2190,11 +2342,16 @@ class Bot:
                 if self.is_empty(out) and not sess.stop_requested:
                     await self.report_empty(sess, turn, task, prev, out)
                     return
+            if (refresh and not sess.stop_requested and not sess.orchid_taken and out.result and not out.result.is_error
+                    and self.store.kv_get(f"rules_update:{tid}") == refresh):
+                self.store.kv_set(f"rules_update:{tid}", None)
             if sess.orchid_taken:
                 await self.close_takeover(sess, tid, probe_prov, out)
                 return
             await self.finish_turn(sess, turn, task, prev, out)
         except Exception as e:
+            if not self.turn_current(turn):
+                return
             log.exception("execute failed for %s", tid)
             if (netcheck.is_network_failure(e) and not sess.stop_requested and not self.closed_status(tid)
                     and await self.requeue_network(sess, turn, None, e)):
@@ -2223,10 +2380,12 @@ class Bot:
         late = self.fold_queued_chat(tid, sess)
         if late and self.orchid is not None:
             try:
-                await self.orchid.pass_on(tid, late)
+                await self.orchid.pass_on(tid, late, origin=sess.fold_group)
+                self._complete_group(sess.fold_group, "folded")
             except Exception as e:
                 log.exception("passing late messages to orchid failed for %s", tid)
                 self.orchid.stash_extra(tid, late)
+                self._complete_group(sess.fold_group, "folded")
                 self.store.add_event(tid, "error", f"orchid: {type(e).__name__}: {short(e, 300)}")
 
     async def report_empty(self, sess: "Session", turn: Turn, task, prev: str | None, out: Outcome) -> None:
@@ -2274,6 +2433,8 @@ class Bot:
         tid = turn.task_id
         n = int(self.store.kv_get(f"netfail:{tid}", "0") or 0)
         up = await self.net_probe()
+        if not self.turn_current(turn) or sess.stop_requested:
+            return True
         what = type(exc).__name__ if exc else "network error"
         decision = netcheck.net_decision(n, up)
         if decision == "giveup":
@@ -2314,9 +2475,13 @@ class Bot:
 
     async def requeue_rate_limited(self, sess: "Session", turn: Turn, out: Outcome) -> None:
         tid = turn.task_id
+        if not self.turn_current(turn):
+            return
         if sess.epoch != self.account_epoch:
             # this client still ran on the old login; the switcher has moved on: retry right away on the new one
             await self.close_session(sess)
+            if not self.turn_current(turn):
+                return
             if tid != "chat":
                 self.store.set_status(tid, "interrupted")
                 self.store.add_event(tid, "note", "hit the usage limit on the old Claude account; retrying on the new one")
@@ -2347,8 +2512,7 @@ class Bot:
         if result and result.session_id:
             self._store_session_id(tid, result.session_id)  # always keep the latest id
         if self.store.details(tid).get("mode") == "verify":
-            parent = self.store.details(tid)["parent"]
-            self.store.add_event(parent, "note", f"Verification {tid}: {short(cleaned, 500)}")
+            prwatch.report(self.store, tid, trace.redact(cleaned), ok)
             fields = {k: v for k, v in fields.items() if k in ("state", "target", "check")}
         if self.investigating(tid):
             # A log or example PR in an incident report must never become a tracked PR, ship or deploy.
@@ -2373,7 +2537,9 @@ class Bot:
                 if details.get("mode") == "diagnose_fix":
                     child = await self._implement_findings(tid, digest, local=False)
                     if child:
-                        return status, f"Implementation queued as {child}.\n\n{cleaned}", ok
+                        state = self.store.get(child)["status"]
+                        note = "queued" if state == "queued" else "awaiting confirmation" if state == "triaged" else "on hold"
+                        return status, f"Implementation {note} as {child}.\n\n{cleaned}", ok
             if status == "review" and not details.get("implementations"):
                 cleaned = "Investigation only. No changes made.\n\n" + cleaned
             return status, cleaned, ok
@@ -2468,6 +2634,9 @@ class Bot:
     async def finish_turn(self, sess: "Session", turn: Turn, task, prev: str | None, out: Outcome) -> None:
         tid = turn.task_id
         settled = self.closed_status(tid) if task is not None else None   # closed before/while it ran: never requeued (closed_status)
+        if task is not None and not settled and not self.turn_current(turn):
+            self.store.add_event(tid, "note", "Ignored the result of a superseded turn.")
+            return
         if self.is_network_failed(out) and not sess.stop_requested and not settled:
             if await self.requeue_network(sess, turn, out):
                 return
@@ -2548,10 +2717,25 @@ class Bot:
 
     # ── queue + scheduler ──
     def enqueue_turn(self, tid: str, kind: str, prompt: str | None, priority: int, not_before: float = 0.0) -> Turn:
-        t = Turn(tid, kind, prompt, priority, next(self.seq), not_before)
+        with self.store._tx():
+            if self.closed_status(tid):
+                raise ValueError(f"Reopen {tid} before queuing work")
+            if held := self.change_hold(tid):
+                raise ValueError(held)
+            t = Turn(tid, kind, prompt, priority, next(self.seq), not_before, generation=self.store.turn_generation(tid))
+            self._persist_turn(t)
+            t.turn_id = self.store.inbox.save_turn(t)
+        self.turns.append(t)
+        if kind != "chat":
+            audit.action("task_queued", tid, turn=kind)
+        self.wake.set()
+        return t
+
+    def _persist_turn(self, t: Turn) -> None:
+        tid, kind, prompt, priority, not_before = t.task_id, t.kind, t.prompt, t.priority, t.not_before
         if kind in ("work", "fix"):
             self.store.set_status(tid, "queued", priority=priority)
-            self.store.kv_set_json(f"pending:{tid}", {"kind": kind, "prompt": prompt, "by": t.by})
+            self.store.kv_set_json(f"pending:{tid}", {"kind": kind, "prompt": prompt, "by": t.by, "generation": t.generation})
         elif kind == "ship":
             self.store.set_status(tid, "shipping", priority=priority)
         if not_before and tid != "chat":
@@ -2559,18 +2743,35 @@ class Bot:
             if kind not in ("work", "fix"):
                 # a parked chat/ship turn (rate limit, network) has no `queued` row; persist it so a restart keeps it
                 self.store.kv_set_json(f"parked:{tid}", {"kind": kind, "prompt": prompt, "priority": priority,
-                                                          "not_before": not_before, "by": t.by})
-        self.turns.append(t)
-        if kind != "chat":
-            audit.action("task_queued", tid, turn=kind)
-        self.wake.set()
-        return t
+                                                          "not_before": not_before, "by": t.by, "generation": t.generation})
 
     def restore_queue(self) -> int:
         """Rebuild the in-memory list from persisted `queued` tasks (priority desc, oldest first)."""
-        self.turns = [t for t in self.turns if t.kind == "chat"]
+        self.turns = []
+        entries = self.store.db.execute("SELECT * FROM task_turns WHERE disposition='queued' ORDER BY id").fetchall()
+        for rec in entries:
+            tid = rec["task"]
+            t = Turn(tid, rec["kind"], rec["prompt"], rec["priority"], next(self.seq), rec["not_before"],
+                     rec["created"], rec["actor"], rec["generation"], rec["id"])
+            child = t.kind == "work" and self.store.kv_get(f"orchid:plan_child:{tid}")
+            if not self.turn_current(t) or child:
+                self.store.inbox.turn_state(t.turn_id, "cancelled")
+                continue
+            self.turns.append(t)
+        restored = {t.task_id for t in self.turns if t.kind in ("work", "fix")}
+        for prefix in ("pending:", "parked:", "not_before:"):
+            for key in self.store.kv_keys(prefix):
+                tid = key[len(prefix):]
+                if self.closed_status(tid):
+                    self.store.invalidate_turns(tid)
         for r in self.store.queue():
+            if r["id"] in restored:
+                continue
             p = self.store.kv_json(f"pending:{r['id']}", {}) or {}
+            if p.get("generation", 0) != self.store.turn_generation(r["id"]):
+                self.store.set_status(r["id"], "interrupted")
+                self.store.invalidate_turns(r["id"])
+                continue
             if p.get("kind", "work") == "work" and self.store.kv_get(f"orchid:plan_child:{r['id']}"):
                 self.store.set_status(r["id"], "triaged", priority=0)      # a plan's task: Orchid starts it, never a local work turn
                 continue
@@ -2583,6 +2784,10 @@ class Bot:
                 p = json.loads(v or "{}")
             except ValueError:
                 p = {}
+            if not isinstance(p, dict) or p.get("generation", 0) != self.store.turn_generation(tid):
+                self.store.kv_set(k, None)
+                self.store.kv_set(f"not_before:{tid}", None)
+                continue
             if tid in have or not p.get("kind") or not self.store.get(tid):
                 continue
             if p["kind"] == "work" and self.store.kv_get(f"orchid:plan_child:{tid}"):
@@ -2596,6 +2801,7 @@ class Bot:
     @staticmethod
     def _restored_by(t: Turn, p: dict) -> Turn:
         """A restored turn keeps who queued it; entries written before `by` was stored keep the default (the current actor)."""
+        t.generation = p.get("generation", 0)
         if p.get("by") in audit.ACTORS:
             t.by = p["by"]
         return t
@@ -2630,9 +2836,11 @@ class Bot:
             return False          # a limited provider/account (the task's pinned one) waits; it is not failed
         if t.not_before and t.not_before > time.time():
             return False
+        if self.paused:
+            return False
         if t.kind == "chat":
             return True
-        if self.paused or not self.home_ok():
+        if not self.home_ok():
             return False
         if t.kind == "work" and now.hour < START_HOUR and not self.overnight:
             return False          # before working hours: queued ticket work waits (ship/fix are explicit taps)
@@ -2771,10 +2979,14 @@ class Bot:
                     live = await self.live_start(sess, turn)
                     try:
                         await self.execute(sess, turn)
+                        if not self._session_current(sess):
+                            break
                         if self.compaction_due(sess):                # between turns, never mid-turn (friday/compaction.py)
                             await self.live_stop(live)                # the turn is over: its live message says so before the compaction runs
                             live = None
                             await self.compact_after_turn(sess)
+                        if not self._session_current(sess):
+                            break
                         nxt = self.next_turn_for(sess.tid)
                         if nxt is None and sess.blocking_bg() and not sess.stop_requested:
                             nxt, cut = await self.wait_background(sess)     # keep the session (and the slot) open for background agents
@@ -2782,7 +2994,8 @@ class Bot:
                         await self.live_stop(live)
                 turn = nxt
                 if turn is not None and await self.terminal_hold_check(turn):
-                    self.turns.append(turn)                  # the owner opened it in a terminal meanwhile: hold, free the slot
+                    if self.turn_current(turn):
+                        self.turns.append(turn)
                     turn = None
             if sess.stop_requested and sess.bg:
                 cut = "you stopped it"
@@ -2823,7 +3036,7 @@ class Bot:
                         break
                 if self.stop_event.is_set():
                     return None, "the bot is shutting down"
-                if sess.stop_requested:
+                if not self._session_current(sess):
                     return None, "you stopped it"
                 if blocking and time.time() - sess.bg_since > BG_CEILING:
                     await self.say(tid, f"⏳ I waited {BG_CEILING // 3600}h for {len(blocking)} background job(s) and I'm giving up: "
@@ -2849,14 +3062,17 @@ class Bot:
         """A follow-up turn the CLI ran by itself when a background job finished: same task turn, same bookkeeping."""
         tid = sess.tid
         task = self.store.get(tid)
-        if task is None:
+        if task is None or not self._session_current(sess):
             return
         text = out.text.strip().lower()
         if self.is_empty(out) or text.startswith("no response requested") or self.is_rate_limited(out):
             self.store.add_event(tid, "note", f"background follow-up ended without anything to report: {short(out.text, 120)}")
             return
         settled = self.closed_status(tid)
-        status, body, ok = await self.record_outcome(sess, Turn(tid, "work", None, 0), task, task["status"], out)
+        turn = Turn(tid, "work", None, 0, generation=sess.generation)
+        status, body, ok = await self.record_outcome(sess, turn, task, task["status"], out)
+        if sess.stop_requested or (not self.closed_status(tid) and not self._session_current(sess)):
+            return
         waiting = sess.blocking_bg()
         if waiting and ok and status in ("review", "done", "waiting") and not settled:
             status = "working"
@@ -2875,7 +3091,7 @@ class Bot:
         else:
             self.store.add_event(sess.tid, "note", f"session closed with {len(jobs)} background shell task(s) still listed as running "
                                                    f"({why}); they may not have finished: {'; '.join(jobs)[:400]}")
-        if not keep_pending:
+        if not keep_pending and sess.generation == self.store.turn_generation(sess.tid):
             self.store.kv_set(f"bg_pending:{sess.tid}", None)
         sess.cut_notice = (why, jobs)
 
@@ -2902,7 +3118,11 @@ class Bot:
                         break
                     if await self.terminal_hold_check(turn):
                         continue                             # held: pick_turn now skips that task
-                    self.start_turn(turn)
+                    if turn in self.turns and self.turn_current(turn) and self.turn_allowed(turn):
+                        self.start_turn(turn)
+                    elif turn in self.turns and not self.turn_current(turn):
+                        self.turns.remove(turn)
+                self.health.progress("dispatcher")
                 self.wake.clear()
                 try:
                     await asyncio.wait_for(self.wake.wait(), 30)
@@ -2988,7 +3208,9 @@ class Bot:
             try:
                 if self.term_hold:
                     await self.release_terminal_holds()
-            except Exception:
+                self.health.progress("terminal")
+            except Exception as exc:
+                self.health.progress("terminal", type(exc).__name__)
                 log.exception("terminal watcher failed")
 
     def stuck_conflicts(self, tid: str) -> list[str]:
@@ -3001,18 +3223,22 @@ class Bot:
     # ── ticket flow ──
     async def jira_watcher(self) -> None:
         """Every JIRA_POLL_SECONDS: tasks whose ticket reached the Done status category close (sync_jira_done), tickets that left his
-        board column drop off (never-started ones close quietly, started ones get one heads-up), and new tickets on it get triaged.
+        board column are marked off-board (started ones get one heads-up), and new tickets on it get triaged.
         Jira stays read-only."""
         while not self.stop_event.is_set():
             await asyncio.sleep(JIRA_POLL_SECONDS)
+            failure = ""
             try:
                 await self.sync_jira_done()
             except Exception as e:
+                failure = type(e).__name__
                 log.warning("jira done poll failed: %s", type(e).__name__)
             try:
                 await self.sync_jira()
             except Exception as e:
+                failure = type(e).__name__
                 log.warning("jira poll failed: %s", type(e).__name__)
+            self.health.progress("jira", failure)
 
     async def sync_jira_done(self) -> list[str]:
         """Close every open Jira task whose ticket is in the Done status *category* now (any workflow's done status: Done, Closed,
@@ -3085,52 +3311,107 @@ class Bot:
         await self.enqueue(key, skip_testing=skip_testing)
         return ""
 
-    async def sync_jira(self) -> None:
-        on_board = {i["key"] for i in await list_open_tickets()}
-        if not on_board:
-            return          # an empty answer is more likely a glitch than an empty column: never mass-close on it
-        for r in self.store.by_status(*[st for st in NO_RETRIAGE if st not in CLOSED], "triaged", "error", "deploy_wait"):
-            tid = r["id"]
-            if r["source"] != "jira" or tid in on_board:
-                continue
-            if r["status"] == "triaged" and not (r["session_id"] or r["started_at"]):
-                self.store.set_status(tid, "done", priority=0)
-                self.store.add_event(tid, "note", "left his Jira board column before it was started; closed")
-                log.info("%s left the board; closed (never started)", tid)
-            elif not self.store.kv_get(f"offboard:{tid}"):
-                self.store.kv_set(f"offboard:{tid}", dt.date.today().isoformat())
-                self.store.add_event(tid, "note", "left his Jira board column")
-                await self.say(tid, f"📤 {tid} isn't on your Jira board any more, but I still have it open here "
-                                    f"({r['status']}). Tap Done if it's finished.", [[("✅ Done", f"k:{tid}:done")]], kind="status")
-        linked = self.store.linked_map()
-        if any(self.store.get(k) is None and k not in linked for k in on_board):      # a brand-new ticket on the board (not one a task is linked to)
-            await self.triage(announce_empty=False)
-
-    async def triage(self, announce_empty: bool = True) -> None:
+    async def _read_board(self):
         try:
-            issues = await list_open_tickets()
-        except Exception as e:
-            await self.tg.send(f"⚠️ I couldn't read Jira just now ({short(e, 200)}).")
-            return
+            return await list_open_tickets()
+        except Exception as exc:
+            # Keep the last observation and distinguish it from the latest, failed poll.
+            board = self.store.kv_json("jira:board", {})
+            board.update(error=type(exc).__name__, attempted=dt.datetime.now().isoformat(timespec="seconds"))
+            self.store.kv_set_json("jira:board", board)
+            raise
+
+    async def sync_jira(self) -> None:
+        async with self._triage_lock:
+            issues = await self._read_board()
+            on_board = {i["key"] for i in issues}
+            observed = self._observe_board(issues)
+            if not on_board and observed.get("partial") is not False:
+                return  # Only an explicitly complete browse can establish an empty board.
+            linked = self.store.linked_map()
+            fresh = []
+            for issue in issues:
+                tid = issue["key"]
+                row = self.store.get(tid)
+                if tid in linked:
+                    continue
+                if row is None or (row["status"] == "triaged" and (
+                        self.store.kv_get(f"reoffer:{tid}") or self.store.kv_get(f"triage_pending:{tid}"))):
+                    fresh.append(issue)
+            if not observed.get("partial"):
+                for r in self.store.by_status(*(s for s in STATUSES if s not in CLOSED)):
+                    tid = r["id"]
+                    if r["source"] != "jira" or tid in on_board or self.store.kv_get(f"offboard:{tid}"):
+                        continue
+                    # Absence is a visibility observation, never completion evidence.
+                    with self.store._tx():
+                        self.store.kv_set(f"offboard:{tid}", observed["at"])
+                        self.store.kv_set_json(f"board:{tid}", {"present": False, "at": observed["at"]})
+                        self.store.add_event(tid, "note", "No longer visible on the Jira board. Completion unconfirmed.")
+                    if r["status"] == "triaged" and not (r["session_id"] or r["started_at"]):
+                        continue
+                    await self.say(tid, f"📤 {tid} isn't on your Jira board any more. It's still open here "
+                                   f"({r['status']}). Tap Done if it's finished.", [[("✅ Done", f"k:{tid}:done")]], kind="status")
+            if fresh:
+                await self._triage_issues(fresh, announce_empty=False)
+
+    def _observe_board(self, issues: list[dict]) -> dict:
+        observed = {"at": dt.datetime.now().isoformat(timespec="seconds"), "count": len(issues),
+                    **getattr(issues, "meta", {})}
+        with self.store._tx():
+            self.store.kv_set_json("jira:board", observed)
+            for issue in issues:
+                tid = issue["key"]
+                if self.store.kv_get(f"offboard:{tid}"):
+                    self.store.kv_set(f"offboard:{tid}", None)
+                    if (row := self.store.get(tid)) and row["status"] == "triaged" and not row["started_at"]:
+                        self.store.kv_set(f"reoffer:{tid}", observed["at"])
+                        self.store.add_event(tid, "note", "Visible on the Jira board again.")
+                self.store.kv_set_json(f"board:{tid}", {"present": True, "at": observed["at"]})
+        return observed
+
+    async def triage(self, announce_empty: bool = True) -> bool:
+        async with self._triage_lock:
+            try:
+                issues = await self._read_board()
+            except Exception as e:
+                if not routines.scheduled.get():
+                    await self.tg.send(f"⚠️ I couldn't read Jira just now ({short(e, 200)}).")
+                return False
+            observed = self._observe_board(issues)
+            complete = await self._triage_issues(issues, announce_empty and not observed.get("partial"))
+            if complete and not observed.get("partial"):
+                self.store.kv_set("triage_date", routines.scheduled.get() or dt.date.today().isoformat())
+                return True
+            return False
+
+    async def _triage_issues(self, issues: list[dict], announce_empty: bool) -> bool:
         fresh = []
         linked = self.store.linked_map()            # a ticket linked to a task here is that task's work: never triaged as its own
         for i in issues:
             r = self.store.get(i["key"])
-            if i["key"] in linked:
+            if i["key"] in linked or self.store.kv_get(f"triage_review:{i['key']}"):
                 continue
-            if r is None or r["status"] not in NO_RETRIAGE:
+            self.routines.finish_offer(i["key"])
+            if self.store.kv_get(f"triage_review:{i['key']}"):
+                continue
+            if (r is None or r["status"] not in NO_RETRIAGE) and not (
+                routines.scheduled.get() and self.store.kv_get(f"triaged:{i['key']}") == routines.scheduled.get()
+                and not self.store.kv_get(f"reoffer:{i['key']}")
+            ):
                 fresh.append(i["key"])
-        self.store.kv_set("triage_date", dt.date.today().isoformat())
         if not fresh:
-            if announce_empty:
+            if announce_empty and not routines.scheduled.get():
                 await self.tg.send(f"☀️ You have {len(issues)} open tickets and none are new, so there's nothing for me to triage. Tell me a ticket key if you want me to take one anyway.")
-            return
-        await self.tg.send(f"☀️ Looking at {len(fresh)} new ticket(s) now…")
+            return True
+        if not routines.scheduled.get():
+            await self.tg.send(f"☀️ Looking at {len(fresh)} new ticket(s) now…")
+        generations = {key: self.store.turn_generation(key) for key in fresh}
         details = await ticket_details(fresh)
         candidates = {}
         for task in self.store.open_tasks():
             tid = task["id"]
-            if ticket_key_of(task) or not re.fullmatch(r"T-\d+", tid):
+            if task["context"] != "work" or ticket_key_of(task) or not re.fullmatch(r"T-\d+", tid):
                 continue
             candidates[tid] = {"title": short(task["title"] or "", 180), "repo": task["repo"],
                                "description": short(self.store.details(tid).get("description") or "", 1200)}
@@ -3150,41 +3431,68 @@ class Bot:
                     result = m
         except Exception as e:
             log.exception("triage query failed")
-            await self.tg.send(f"⚠️ I couldn't finish triaging: {short(e, 200)}")
-            return
+            if not routines.scheduled.get():
+                await self.tg.send(f"⚠️ I couldn't finish triaging: {short(e, 200)}")
+            return False
         verdicts = ((result.structured_output or {}).get("tickets") if result else None) or []
         if result:
             self.add_cost(None, result.total_cost_usd or 0)
         if not verdicts:
-            await self.tg.send(f"⚠️ Triage came back with nothing I could use ({result.subtype if result else 'no result'}).")
-            return
+            if not routines.scheduled.get():
+                await self.tg.send(f"⚠️ Triage came back with nothing I could use ({result.subtype if result else 'no result'}).")
+            return False
+        pending = set(fresh)
+        offers = {}
+
+        def stale(key):
+            row = self.store.get(key)
+            if (self.store.turn_generation(key) != generations[key] or (row and row["status"] in NO_RETRIAGE)
+                    or self.store.linked_owner(key, LINK_RELEASED)):
+                pending.discard(key)
+                self.store.kv_set(f"triage_pending:{key}", None)
+                return True
+            return False
+
+        async def offer(key, *args, **kwargs):
+            if key not in pending or stale(key):
+                return
+            token = routines.delivery.set(offers[key])
+            mid = None
+            try:
+                mid = await self.say(key, *args, **kwargs)
+            finally:
+                routines.delivery.reset(token)
+                if self.routines.finish_offer(key, mid):
+                    pending.discard(key)
+
         blocked = []
         for v in verdicts:
-            if v.get("key") not in fresh:
+            key = v.get("key")
+            if key not in pending or key in offers or key not in details or stale(key):
                 continue
-            if v.get("key") in linked or self.store.linked_owner(v.get("key") or "", LINK_RELEASED):   # linked while triage ran
-                continue
-            d = details.get(v["key"], {})
-            row = self.store.get(v["key"])
-            if row is None:
-                self.store.create_task(v["key"], "jira", d.get("summary", ""), {**d, **v}, status="triaged")
-            elif row["status"] in ("triaged", "error"):
-                self.store.merge_details(v["key"], **{**d, **v})
-                self.store.update(v["key"], title=d.get("summary", row["title"]))
+            d = details[key]
+            with self.store._tx():
+                offers[key] = self.routines.prepare_offer(key)
+                row = self.store.get(key)
+                if row is None:
+                    self.store.create_task(key, "jira", d.get("summary", ""), {**d, **v}, status="triaged")
+                elif row["status"] in ("triaged", "error"):
+                    self.store.merge_details(key, **{**d, **v})
+                    self.store.update(key, title=d.get("summary", row["title"]))
             title = f"{v['key']} · {short(d.get('summary', ''), 70)}"
             key, match = v["key"], v.get("existing_task")
             target = self.store.get(match) if isinstance(match, str) and match in candidates else None
-            if (target is not None and target["status"] not in CLOSED and not ticket_key_of(target)
+            if (target is not None and target["context"] == "work" and target["status"] not in CLOSED and not ticket_key_of(target)
                     and not self._own_task_started(key)):
                 start = "▶️ Start separately" if v["ready"] else "▶️ Start anyway"
-                await self.say(key, f"🔗 {title} looks like work already tracked in {match} · {short(target['title'], 100)}.\n\n"
+                await offer(key, f"🔗 {title} looks like work already tracked in {match} · {short(target['title'], 100)}.\n\n"
                                f"Link {key} to {match} and keep one task?",
                                [[(f"🔗 Link to {match}", f"t:{key}:link:{match}")],
                                 [(start, f"t:{key}:go"), ("⏭ Skip", f"t:{key}:skip")],
                                 [("🔗 I'm already on it", f"t:{key}:mine")]], kind="triage")
                 continue
             if v["ready"]:
-                await self.say(
+                await offer(
                     v["key"],
                     f"🟢 I looked at {title}. It's clear enough to start: {v['reason']}\n"
                     f"Size {v.get('size', '?')} · repos: {', '.join(v.get('repos') or []) or '?'}"
@@ -3196,11 +3504,12 @@ class Bot:
             else:
                 blocked.append((v["key"], title, v.get("question") or v["reason"]))
         if blocked:
-            await self.tg.send(f"🟡 {len(blocked)} ticket(s) I wouldn't start without you. Tap Start anyway, or send me context first and I'll start it with that.")
+            if announce_empty and not routines.scheduled.get():
+                await self.tg.send(f"🟡 {len(blocked)} ticket(s) I wouldn't start without you. Tap Start anyway, or send me context first and I'll start it with that.")
             for key, title, why in blocked:   # one card per ticket so the buttons fit
-                if self.store.linked_owner(key, LINK_RELEASED):
-                    continue
-                await self.say(key, f"🟡 I looked at {title}. I'd hold off: {why}\n\nStart it anyway?", [[("▶️ Start anyway", f"t:{key}:go"), ("⏭ Skip", f"t:{key}:skip")], [("🔗 I'm already on it", f"t:{key}:mine")]], kind="triage")
+                await offer(key, f"🟡 I looked at {title}. I'd hold off: {why}\n\nStart it anyway?", [[("▶️ Start anyway", f"t:{key}:go"), ("⏭ Skip", f"t:{key}:skip")], [("🔗 I'm already on it", f"t:{key}:mine")]], kind="triage")
+
+        return all(self.store.linked_owner(key, LINK_RELEASED) for key in pending)
 
     def position(self, t: Turn) -> int:
         return [x for x in self.ordered_turns() if x.kind != "chat"].index(t) + 1
@@ -3210,6 +3519,9 @@ class Bot:
         A ticket covered by a task linked to it is refused: an open linked task always, a finished one unless `followup` (the owner's
         explicit /work KEY), so an old triage card's Start can't start the ticket a second time."""
         key = key.upper()
+        if held := self.change_hold(key):
+            await self.reply(held)
+            return held
         if other := self.store.linked_owner(key, CLOSED if followup else LINK_RELEASED):
             open_ = self.store.get(other)["status"] not in CLOSED
             why = (f"{key} is covered by {other}, which is linked to it, so I won't start it as a separate task. "
@@ -3217,9 +3529,22 @@ class Bot:
             await self.reply(why)
             return why
         row = self.store.get(key)
+        if (row and row["status"] not in CLOSED and context and
+                (row["status"] != "triaged" or row["started_at"] or row["source"] != "jira" or self.orchid_bound(key))
+                and await self.observe_instead(key, context)):
+            return self.change_hold(key)
         if row and row["status"] in ("queued", "working", "shipping"):
             await self.reply(f"{key} is already {row['status']}.")
             return f"{key} is already {row['status']}."
+        if row and row["status"] in CLOSED:
+            if not followup:
+                why = f"Reopen {key} before starting more work."
+                await self.reply(why)
+                return why
+            if why := await self.reopen_task(key):
+                await self.reply(why)
+                return why
+            row = self.store.get(key)
         if row is None:
             row = self.store.create_task(key, "jira", "", {"extra_context": context} if context else {}, status="triaged")
         elif context:
@@ -3227,11 +3552,12 @@ class Bot:
         if (row["source"] == "jira" and row["status"] == "triaged" and not row["started_at"]
                 and not self.store.kv_get(f"orchid:task:{key}") and not self.store.kv_get(f"orchid:plan_child:{key}")):
             details = self.store.details(key)
-            if (details.get("ready") is False or investigation.infer_mode(context or row["title"]) == "investigate"):
-                self.store.merge_details(key, mode="investigate")
+            intent = investigation.classify(context or row["title"], "investigate" if details.get("ready") is False
+                                             else details.get("mode") or "implement", local=local)
+            self.store.merge_details(key, mode=intent["outcome"], intent=intent)
         if local:
-            if self.store.kv_get(f"orchid:task:{key}") or self.store.kv_get(f"orchid:plan_child:{key}"):
-                why = f"{key} already belongs to Orchid. Stop it before starting a local replacement."
+            if execution.committed(self.store, key):
+                why = f"{key} already belongs to Orchid or is awaiting a remote receipt. Check it before starting a local replacement."
                 await self.reply(why)
                 return why
             self.store.kv_set(f"orchid:route:{key}", "local")
@@ -3253,6 +3579,12 @@ class Bot:
         row = self.store.get(tid)
         if row is None:
             await self.reply(f"I don't have a task called {tid}.")
+        elif row["status"] in CLOSED:
+            await self.say(tid, "Reopen this task before resuming work.", kind="status")
+        elif held := self.change_hold(tid):
+            await self.say(tid, held, kind="status")
+        elif extra and await self.observe_instead(tid, extra):
+            return
         elif row["status"] in ("queued", "working", "shipping"):
             await self.say(tid, f"This one is already {row['status']}.", kind="status")
         else:
@@ -3295,7 +3627,6 @@ class Bot:
             own = self.store.get(key)
             if own is not None and own["status"] not in CLOSED:
                 return f"its ticket {key} is open here as its own task ({own['status']}): unlink {key} from {tid} first"
-        self.store.update(tid, done_at=None)
         audit.action("task_reopen", tid)
         self.store.set_status(tid, "pr_open" if self.store.pr_urls(tid) else "review")
         self.store.add_event(tid, "note", "reopened from the web UI")
@@ -3329,9 +3660,8 @@ class Bot:
         if sess and sess.turn and sess.turn.kind != "chat":
             await self.say(tid, "I'm still working on this one, so tell me to stop it first.", kind="status")
             return False
-        self.turns = [t for t in self.turns if t.task_id != tid or t.kind == "chat"]
-        self.store.kv_set(f"pending:{tid}", None)
         self.store.set_status(tid, "done", priority=0)
+        self.turns = [t for t in self.turns if t.task_id != tid]
         audit.action("task_done", tid)
         self.store.add_event(tid, "note", "marked done")
         await self.release_task(tid, "done")
@@ -3369,16 +3699,14 @@ class Bot:
 
     def handed_off(self, tid: str) -> bool:
         """The task's hand-off finished (the one rule; the portal and the web UI show this too)."""
-        steps = (self.store.kv_json(f"handoff:{tid}", None) or {}).get("steps", {})
-        if config.SLACK_ENABLED and config.SLACK_PR_POST:
-            return steps.get("slack", {}).get("status") in ("done", "already done")
-        # no Slack message for PRs (the Jira comment is the hand-off): finished = every step ran and none failed
-        return "ready" in steps and not any(v.get("status") == "failed" for v in steps.values())
+        return handoff.complete(self.store, tid)
 
     def start_handoff(self, tid: str) -> str:
         """Hand the task's PRs to review in the background (Jira comment, PRs ready, Slack). One at a time per task."""
         if self.store.get(tid) is None:
             return "unknown task"
+        if held := self.change_hold(tid):
+            return held
         if not self.store.pr_urls(tid):
             return "no PRs on this task"
         if tid in self.handing_off:
@@ -3400,6 +3728,8 @@ class Bot:
         await self.say(tid, text, kind="report")
 
     async def start_ship(self, tid: str, note: str = "") -> str:
+        if held := self.change_hold(tid):
+            return held
         if self.store.details(tid).get("mode") == "verify":
             return "This is verification only. Follow up on the original implementation."
         if self.investigating(tid):
@@ -3409,7 +3739,7 @@ class Bot:
             return "unknown task"
         # Any settled state can ship (pr_open too: a multi-repo task opens further PRs; "ship" from pr_open was refused
         # on 2026-11-12 and the PRs then needed a card each). Only an untouched ticket or a ship already queued can't.
-        if row["status"] in ("triaged", "shipping") or any(t.task_id == tid and t.kind == "ship" for t in self.turns):
+        if row["status"] in CLOSED or row["status"] in ("triaged", "shipping") or any(t.task_id == tid and t.kind == "ship" for t in self.turns):
             return f"can't ship from status {row['status']}"
         untested = self.store.testing_off(tid)          # allowed: the owner decides; it is only said, here and in the PR body
         audit.action("ship", tid, **({"untested": True} if untested else {}))
@@ -3427,7 +3757,7 @@ class Bot:
         """Orchid runs (or would run) this task: bound to an Orchid run, a node of an Orchid plan, or routed there by the rules / its repo. Its
         prompts and dev testing are Orchid's, so the testing choice and 🧪 Test do not apply to it."""
         if self.orchid is None:
-            return False
+            return execution.committed(self.store, tid)
         from friday.executors.orchid import load_binding
         try:
             if load_binding(self.store, tid) is not None or self.orchid.plans.child_of(tid) is not None:
@@ -3477,6 +3807,8 @@ class Bot:
 
     async def start_test(self, tid: str) -> str:
         """Queue dev testing on a local branch or a linked verification for one open Orchid PR."""
+        if held := self.change_hold(tid):
+            return held
         if self.store.details(tid).get("mode") == "verify":
             return "This is verification only. Follow up on the original implementation."
         if self.investigating(tid):
@@ -3490,16 +3822,22 @@ class Bot:
             urls = self.store.pr_urls(tid)
             if row["status"] not in ("review", "pr_open") or not urls or self.busy_task(tid) or (row["status"] == "review" and self.orchid_running(tid)):
                 return "Orchid verification needs an open PR and an idle task."
-            existing = self.store.details(tid).get("verification")
-            head = self.store.kv_json(f"orchid:head:{tid}", {}) or {}
-            targets = sorted(f"{url} at {head[url]}" if url in head else url for url in urls)
-            if existing and (v := self.store.get(existing)) and v["status"] not in CLOSED:
-                return f"Verification already exists as {existing}. Follow up there."
+            targets = await prwatch.resolve(self.store, tid)
+            if not targets:
+                return "I need a current full head for every open PR before verifying on dev. No deployment started."
+            if self.closed_status(tid) or self.busy_task(tid) or self.orchid_running(tid):
+                return "The implementation changed. Verify it once idle."
+            for existing in reversed(self.store.details(tid).get("verifications", [])):
+                v, info = self.store.get(existing), self.store.details(existing)
+                if (v and v["status"] not in ("error", "interrupted", "skipped", "discontinued")
+                        and info.get("targets") == targets and prwatch.verification_current(self.store, existing)):
+                    return f"Verification already exists as {existing}. Follow up there."
+            listed = ", ".join(f"{url} at {sha}" for url, sha in targets.items())
             await self.new_adhoc_task(
-                f"Verify {tid} on dev: {', '.join(targets)}\nCheck every PR is open and verify its head against any listed SHA before deployment. Stop on mismatch. Report each tested SHA. Use the approved dev "
-                "deployment and smoke-test workflow. Never edit the branch, push, open a PR or merge. "
-                "Report evidence of failures for the implementation owner.",
-                Path(row["repo"] or "").name, mode="verify", local=True, parent=tid)
+                f"Verify {tid} on dev: {listed}\nConfirm every PR is open and verify each full head before deployment. "
+                "Stop on mismatch. Test the exact listed commits. Report each tested SHA with its evidence. "
+                "Request permission for a new deployment. Never edit the branch, push, open a PR or merge.",
+                Path(row["repo"] or "").name, mode="verify", local=True, parent=tid, targets=targets)
             return "queued"
         if self.busy_task(tid) or row["status"] not in self.TESTABLE:
             st_ = {"triaged": "not started yet"}.get(row["status"], row["status"])
@@ -3512,17 +3850,39 @@ class Bot:
         await self.say(tid, f"🧪 Testing is on: I'll deploy this branch to dev and smoke-test it (number {self.position(t)} in line).", kind="status")
         return "queued"
 
-    async def start_fix(self, tid: str) -> str:
+    async def start_fix(self, tid: str, receipt: str = "") -> str:
+        if held := self.change_hold(tid):
+            return held
         if self.store.details(tid).get("mode") == "verify":
             return "This is verification only. Follow up on the original implementation."
         if self.investigating(tid):
             return "This investigation is read-only. Start a linked implementation for changes."
+        if receipt:
+            ref = prwatch.review(self.store, tid, receipt)
+            if not ref or not await prwatch.refresh_review(self.store, tid, ref):
+                return "This review changed or is unavailable. No fix started."
         row = self.store.get(tid)
         if row is None or not row["pr_url"]:
             return "no PR on this task"
         if row["status"] not in ("pr_open", "review", "error"):
             return f"can't fix from status {row['status']}"
+        if self.orchid_bound(tid):
+            return "Send feedback to the Orchid task."
+        fp = prwatch.watch(self.store, tid, row["pr_url"])
+        if fp and (fp.get("stale") or fp.get("state") != "OPEN"):
+            return "PR changed or unavailable. Refresh it before fixing."
         feedback = self.store.kv_get(f"pr_feedback:{tid}") or "(no stored details: read the PR yourself with gh pr view / gh pr checks)"
+        if receipt:
+            record = prwatch.review(self.store, tid, receipt)
+            if (prwatch.review_state(self.store, tid, record) != "current" or record.get("reason")
+                    or record.get("revision_state")):
+                return "This review has changed. Use the latest feedback."
+            item = self.store.kv_json(f"pr_fix:{tid}:{receipt}", {})
+            if (item.get("url") != row["pr_url"] or item.get("generation") != self.store.turn_generation(tid)
+                    or item.get("head") != fp.get("head") or item.get("feedback") != feedback):
+                return "This review has changed. Use the latest feedback."
+            self.store.kv_set(f"pr_fix:{tid}:{receipt}", None)
+            prwatch.update_review(self.store, tid, receipt, revision_state="local fix queued")
         audit.action("fix", tid)
         self.store.add_event(tid, "note", "🔧 Fix tapped")
         t = self.enqueue_turn(tid, "fix", fix_prompt(row, feedback), PRIO_FIX)
@@ -3535,51 +3895,73 @@ class Bot:
         while True:
             try:
                 await self.check_prs()
-            except Exception:
+                self.health.progress("prs")
+            except Exception as exc:
+                self.health.progress("prs", type(exc).__name__)
                 log.exception("pr watcher failed")
             await asyncio.sleep(PR_POLL_SECONDS)
 
     async def check_prs(self) -> None:
-        """Snapshot every open task PR. A PR gh cannot read is warned about once, after PR_UNREADABLE_WARN_S of failures."""
-        for t in self.store.by_status("pr_open"):
-            if not t["pr_url"]:
-                continue
-            try:
-                view, inline = await prs.fetch_pr(t["pr_url"])
-            except Exception as e:
-                f = self.pr_failures.setdefault(t["id"], {"since": time.time(), "n": 0, "warned": False})
-                f["n"] += 1
-                log.warning("pr fetch %s failed (%d): %s", t["id"], f["n"], short(e, 160))
-                if not f["warned"] and time.time() - f["since"] >= PR_UNREADABLE_WARN_S:
-                    # 2026-12-10: "for about an hour" was sent after 6 failures (12 min at the 2-min poll) of a 22-min network drop
-                    f["warned"] = True
-                    mins = int((time.time() - f["since"]) // 60)
-                    since = dt.datetime.fromtimestamp(f["since"]).strftime("%H:%M")
-                    why = ("I can't reach GitHub at all (a network problem on this machine, not the PR)" if GH_NET_ERR.search(str(e))
-                           else f"gh keeps failing: {short(e, 120)}")
-                    await self.say(t["id"], f"⚠️ I haven't been able to check {t['pr_url']} since {since} ({mins} min). {why}. "
-                                            "I'll keep trying.", kind="pr")
-                continue
-            self.pr_failures.pop(t["id"], None)
-            await self.apply_pr_snapshot(t["id"], view, inline)
-        try:
-            await self.scan_done_prs()
-        except Exception as e:  # noqa: BLE001
-            log.warning("done-task PR scan failed: %s", short(e, 160))
-        try:
-            await self.scan_conflicts()
-        except Exception as e:  # noqa: BLE001
-            log.warning("merge-conflict scan failed: %s", short(e, 160))
-        # every open, idle task with PRs (2026-11-23: one-PR tasks left in review stayed on his board after merging;
-        # only multi-PR ones were checked). A one-PR pr_open task is apply_pr_snapshot's job.
-        for t in self.store.by_status(*PR_CLOSE_STATUSES):
-            n = len(self.store.pr_urls(t["id"]))
-            if n and not (n == 1 and t["status"] == "pr_open"):
+        """One full observation per unique open URL. Reuse it for conflicts, closure and Slack."""
+        if self.pr_scan.locked():
+            return
+        async with self.pr_scan:
+            targets = prwatch.targets(self.store)
+            observed: dict[str, dict | None] = {}
+            for url, tasks in targets.items():
+                if all(prwatch.watch(self.store, tid, url).get("state") == "MERGED" for tid, _ in tasks):
+                    observed[url] = {"state": "MERGED"}
+                    continue
                 try:
-                    await self.close_if_all_prs_merged(t["id"])
-                except Exception as e:  # noqa: BLE001
-                    log.warning("multi-PR close check %s failed: %s", t["id"], short(e, 160))
-        await self.slack_sync()
+                    view, inline = await prs.fetch_pr(url)
+                    if not isinstance(view, dict) or view.get("state") not in {"OPEN", "CLOSED", "MERGED"}:
+                        raise ValueError("PR state unavailable")
+                    observed[url] = view
+                except Exception as err:
+                    observed[url] = None
+                    for tid, gen in tasks:
+                        if gen == self.store.turn_generation(tid) and url in self.store.pr_urls(tid):
+                            await self.pr_unreadable(tid, url, err)
+                    continue
+                for tid, gen in tasks:
+                    if gen != self.store.turn_generation(tid) or url not in self.store.pr_urls(tid):
+                        continue
+                    self.pr_failures.pop(self._pr_failure_key(tid, url), None)
+                    self.store.kv_set(f"pr_failure:{tid}:{url}", None)
+                    await self.apply_pr_snapshot(tid, view, inline, url=url, batch=True)
+                self.health.progress("prs")
+            await prwatch.flush(self)
+            try:
+                await self.scan_done_prs()
+                await self.scan_conflicts(observed=observed)
+            except Exception as exc:
+                log.warning("supplementary PR scan failed: %s", type(exc).__name__)
+            for t in self.store.by_status(*PR_CLOSE_STATUSES):
+                try:
+                    await self.close_if_all_prs_merged(t["id"], observed)
+                except Exception as exc:
+                    log.warning("PR close check %s failed: %s", t["id"], type(exc).__name__)
+            await self.slack_sync(observed)
+
+    def _pr_failure_key(self, tid: str, url: str) -> str:
+        return tid if self.store.get(tid)["pr_url"] == url else f"{tid}:{url}"
+
+    async def pr_unreadable(self, tid: str, url: str, err: Exception) -> None:
+        key = f"pr_failure:{tid}:{url}"
+        prwatch.stale(self.store, tid, url)
+        f = self.pr_failures.setdefault(self._pr_failure_key(tid, url), self.store.kv_json(key)
+                                        or {"since": time.time(), "n": 0, "warned": False})
+        f["n"] += 1
+        self.store.kv_set_json(key, f)
+        log.warning("pr fetch %s failed (%d): %s", tid, f["n"], type(err).__name__)
+        if not f["warned"] and time.time() - f["since"] >= PR_UNREADABLE_WARN_S:
+            mins = int((time.time() - f["since"]) // 60)
+            since = dt.datetime.fromtimestamp(f["since"]).strftime("%H:%M")
+            why = ("I can't reach GitHub at all (a network problem on this machine, not the PR)" if GH_NET_ERR.search(str(err))
+                   else f"gh keeps failing: {short(trace.redact(str(err)), 120)}")
+            if await self.say(tid, f"⚠️ I haven't been able to check {url} since {since} ({mins} min). {why}. I'll keep trying.", kind="pr"):
+                f["warned"] = True
+                self.store.kv_set_json(key, f)
 
     async def scan_done_prs(self, budget: int = 40, days: int = 30) -> int:
         """Tasks marked done whose PRs are not merged or closed yet. Each PR's state is kept in kv `pr_state:<url>` so the portal can list
@@ -3606,7 +3988,7 @@ class Bot:
             n += 1
         return n
 
-    async def scan_conflicts(self, budget: int = 40, days: int = 30) -> int:
+    async def scan_conflicts(self, budget: int = 40, days: int = 30, *, observed: dict | None = None) -> int:
         """Watch every open PR of the bot's tasks (also `done` ones) for merge conflicts with their base. A CONFLICTING PR gets ONE
         "fix" turn per task that merges the base into the PR branch. State per PR in kv `conflict:<url>`: {head, base, attempts,
         notified, at}; two attempts on the same head sha + base branch is the limit, then the owner is told once. UNKNOWN
@@ -3619,7 +4001,7 @@ class Bot:
             settled = self.store.kv_json(f"prs_settled:{t['id']}", None) or {}
             for u in self.store.pr_urls(t["id"]):
                 rec = self.store.kv_json(f"pr_state:{u}", None)
-                if u in settled or (rec and rec.get("state") in ("MERGED", "CLOSED")):
+                if settled.get(u) == "merged" or (rec and rec.get("state") in ("MERGED", "CLOSED")):
                     continue
                 per_task.setdefault(t["id"], []).append(u)
         todo = sorted({((self.store.kv_json(f"conflict:{u}", None) or {}).get("at", 0), u) for us in per_task.values() for u in us})
@@ -3631,7 +4013,9 @@ class Bot:
                 if u not in allowed:
                     continue
                 try:
-                    m = await prs.merge_state(u)
+                    m = observed[u] if observed is not None and u in observed else await prs.merge_state(u)
+                    if m is None:
+                        continue
                 except Exception as e:  # noqa: BLE001
                     log.warning("merge state %s: %s", u, type(e).__name__)
                     continue
@@ -3672,6 +4056,14 @@ class Bot:
             t = self.store.get(tid)
             if t is None:
                 continue
+            if t["status"] in CLOSED or self.investigating(tid) or self.orchid_bound(tid) or self.change_hold(tid):
+                for item in items:
+                    key = f"conflict:{item['url']}"
+                    rec = self.store.kv_json(key, {}) or {}
+                    if not rec.get("notified"):
+                        self.store.kv_set_json(key, {**rec, "notified": True, "stuck": True})
+                        await self.say(tid, f"Merge conflict on {item['url']}. Review it before starting a repair.", kind="pr")
+                continue
             self.store.kv_set(f"conflict_prev:{tid}", t["status"])
             for i in items:
                 rec = self.store.kv_json(f"conflict:{i['url']}", None) or {}
@@ -3684,106 +4076,93 @@ class Bot:
             await self.say(tid, f"🔀 Merge conflicts on {what}. I'm merging the base branch in and resolving them.", kind="pr")
         return n
 
-    async def close_if_all_prs_merged(self, tid: str) -> bool:
-        """A task with several PRs is done only when every one is merged (a PR closed without merging counts as settled so
-        it can't block forever, but at least one must have merged). Cheap: settled PRs are remembered in kv, and the scan
-        stops at the first PR still open, so a pass costs one `gh` call until that one merges."""
-        urls = self.store.pr_urls(tid)
-        t = self.store.get(tid)
-        if not urls or t is None or t["status"] in CLOSED or t["status"] not in PR_CLOSE_STATUSES:
+    async def close_if_all_prs_merged(self, tid: str, observed: dict | None = None) -> bool:
+        """Only merge evidence is permanent. Recheck every unmerged member and bind dispositions to this exact set."""
+        st = self.store
+        urls, generation = st.pr_urls(tid), st.turn_generation(tid)
+
+        def eligible():
+            row = st.get(tid)
+            return (row and row["status"] in PR_CLOSE_STATUSES and not self.busy_task(tid) and not self.orchid_running(tid)
+                    and not st.kv_json(f"orchid:revise_pending:{tid}") and generation == st.turn_generation(tid)
+                    and urls == st.pr_urls(tid))
+
+        if not urls or not eligible():
             return False
-        if tid in self.slots or any(x.task_id == tid for x in self.turns):
-            return False                                  # he's still working on it (e.g. a follow-up after a merge)
         key = f"prs_settled:{tid}"
-        settled: dict = self.store.kv_json(key, None) or {}
+        merged = {u: state for u, state in (st.kv_json(key) or {}).items() if u in urls and state == "merged"}
         for u in urls:
-            if u in settled:
+            if u in merged:
                 continue
-            state, _ = await prs.draft_state(u)
-            state = (state or "").upper()
-            if state not in ("MERGED", "CLOSED"):
-                self.store.kv_set_json(key, settled)
+            if observed is not None:
+                view = observed.get(u)
+                if not view:
+                    return False
+                state = "MERGED" if view.get("mergedAt") else view.get("state")
+            else:
+                state, _ = await prs.draft_state(u)
+            if state == "MERGED":
+                merged[u] = "merged"
+                st.kv_set_json(key, merged)
+            elif state == "CLOSED" and prwatch.disposition(st, tid, u):
+                if observed is None:
+                    view, _ = await prs.fetch_pr(u)
+                if view.get("state") != "CLOSED" or view.get("headRefOid") != prwatch.watch(st, tid, u).get("head"):
+                    return False
+            else:
                 return False
-            settled[u] = state.lower()
-        self.store.kv_set_json(key, settled)
-        merged = [u for u, s in settled.items() if s == "merged" and u in urls]
-        if not merged:
+        if not merged or not eligible():
+            return False
+        if any(u not in merged and not prwatch.disposition(st, tid, u) for u in urls):
             return False
         closed = len(urls) - len(merged)
-        self.store.set_status(tid, "done")
-        self.store.add_event(tid, "pr", f"all {len(urls)} PRs settled ({len(merged)} merged, {closed} closed without merge)")
+        with st._tx():
+            st.set_status(tid, "done")
+            st.add_event(tid, "pr", f"all {len(urls)} PRs settled ({len(merged)} merged, {closed} retired by owner)")
         await self.release_task(tid, "merged")
-        self.promote_knowledge(tid, merged)
-        if len(urls) == 1:
-            await self.say(tid, f"🎉 The PR is merged ({urls[0]}). I've marked the task done.", kind="pr")
-        else:
-            await self.say(tid, f"🎉 All {len(urls)} PRs are in ({len(merged)} merged"
-                                + (f", {closed} closed without merge" if closed else "") + "). I've marked the task done.", kind="pr")
+        self.promote_knowledge(tid, list(merged))
+        note = f"The PR is merged ({urls[0]})." if len(urls) == 1 else f"{len(merged)} PRs merged, {closed} retired by you."
+        await self.say(tid, f"🎉 {note} I've marked the task done.", kind="pr")
         return True
 
     def promote_knowledge(self, tid: str, urls: list[str]) -> None:
         """Merged: optionally promote the task's ContextOS knowledge ([contextos] promote_on_merge, off by default). Runs in the
         background and never raises, so it cannot hold up or break the hand-off."""
-        if contextos.enabled():
-            self.spawn(contextos.promote_on_merge(self, tid, urls))
+        if job := contextos.promotion_receipt(self, tid, urls):
+            self.spawn(contextos.promote_on_merge(self, tid, urls, resume=job))
 
-    async def slack_sync(self) -> None:
+    async def slack_sync(self, observed: dict | None = None) -> None:
         """Hand-off posts on Slack: status suffix + thread note, reactions (handoff.sync_all). Off without a bot token or when Slack is disabled."""
         if not config.SLACK_ENABLED:
             return
         try:
-            await handoff.sync_all(self.store, lambda tid, text: self.say(tid, text, kind="pr"))
+            await handoff.sync_all(self.store, lambda tid, text: self.say(tid, text, kind="pr"), observed=observed)
         except Exception as e:  # noqa: BLE001
             log.warning("slack sync failed: %s", type(e).__name__)
 
-    async def apply_pr_snapshot(self, tid: str, view: dict, inline: list[dict] | None = None) -> list[str]:
-        t = self.store.get(tid)
-        if t is None:
+    async def apply_pr_snapshot(self, tid: str, view: dict, inline: list[dict] | None = None, *,
+                                url: str | None = None, batch: bool = False) -> list[str]:
+        row = self.store.get(tid)
+        if row is None or row["status"] in CLOSED:
             return []
-        new = prs.fingerprint(view, inline)
-        try:
-            old = json.loads(t["pr_state_json"]) if t["pr_state_json"] else None
-        except ValueError:
-            old = None
-        d = prs.diff(old, new)
-        new["green_notified"] = d["green_notified"]
-        self.store.update(tid, pr_state_json=json.dumps(new))
-        ev, url = d["events"], t["pr_url"]
-        if "merged" in ev and len(self.store.pr_urls(tid)) > 1:
-            # several PRs: the primary merging does not finish the task; close_if_all_prs_merged (run by check_prs) does
-            self.store.add_event(tid, "pr", f"primary PR merged: {url}; waiting for the task's other PRs")
-        elif "merged" in ev:
-            self.store.set_status(tid, "done")
-            self.store.add_event(tid, "pr", "merged")
-            await self.release_task(tid, "merged")
-            await self.say(tid, f"🎉 It's merged: {url}\nI've marked the task done.", kind="pr")
-            self.promote_knowledge(tid, [url])
-        elif "closed" in ev:
-            self.store.set_status(tid, "review")
-            self.store.add_event(tid, "pr", "closed without merge")
-            await self.say(tid, f"🚫 Someone closed the PR without merging: {url}\nI've put the task back in review.",
-                           self.task_buttons(tid, "review"), kind="pr")
-        elif ("ci_failed" in ev or "review_feedback" in ev) and self.orchid is not None \
-                and await self.orchid.pr_feedback(tid, url, d["feedback"], new.get("head") or ""):
-            self.store.kv_set(f"pr_feedback:{tid}", d["feedback"])       # an Orchid task: the feedback went to Orchid as `revise`, no local fix
-            self.store.add_event(tid, "pr", short(d["feedback"], 500))
-        elif "ci_failed" in ev or "review_feedback" in ev:
-            self.store.kv_set(f"pr_feedback:{tid}", d["feedback"])
-            self.store.add_event(tid, "pr", short(d["feedback"], 500))
-            head = "❌ CI is failing" if "ci_failed" in ev else "💬 There's review feedback"
-            if "ci_failed" in ev and "review_feedback" in ev:
-                head = "❌ CI is failing and 💬 there's review feedback"
-            await self.say(tid, f"{head} on {url}\n\n{d['feedback'][:3000]}\n\nWant me to fix it?",
-                           [[("🔧 Fix", f"k:{tid}:fix"), ("🙈 Ignore", f"k:{tid}:ignore")]], kind="pr")
-        elif "green" in ev:
-            self.store.add_event(tid, "pr", "all checks green")
-            dec = f" · review: {new['decision'].lower().replace('_', ' ')}" if new["decision"] else ""
-            await self.say(tid, f"✅ All checks are green on {url}{dec}.", kind="pr")
-        return ev
+        url = url or row["pr_url"]
+        if not url or url not in self.store.pr_urls(tid):
+            return []
+        events = prwatch.snapshot(self.store, tid, url, view, inline)["events"]
+        if not batch:
+            await prwatch.flush(self)
+            if "merged" in events:
+                await self.close_if_all_prs_merged(tid, {url: view})
+        return events
 
     # ── digests ──
-    async def send_digest(self) -> None:
-        await self.tg.send(render_digest(self.store, open_questions=self.open_questions()))
+    def workday_brief(self, now: dt.datetime) -> str:
+        from friday import workday
+        return f"☀️ {now:%A %d %b} · " + workday.brief(workday.project(self, now))
+
+    async def send_digest(self, now: dt.datetime | None = None, summary: str = "") -> int | None:
+        text = render_digest(self.store, now=now, bot=self)
+        return await self.tg.send(text + (f"\n{summary}" if summary else ""))
 
     # ── chat input ──
     def route(self, reply_to: int | None) -> tuple[str, str]:
@@ -3874,7 +4253,14 @@ class Bot:
                            file: tuple[str, str] | None = None) -> None:
         """Route one piece of input (typed, transcribed or captioned) by thread, as on_message documents."""
         reply_to = (msg.get("reply_to_message") or {}).get("message_id")
+        # Batch downloads and transcription can yield after the initial claim.
+        if (rid := inbox.current.get()) and not self._intake_current(rid, msg):
+            return
         kind, target = self.route(reply_to)
+        if kind in ("team", "task") and not path and not msg.get("_slack_origin"):
+            from friday import workchat
+            if await workchat.handle(self, text, task=target if kind == "task" else "", reply=reply_to):
+                return
         if path and file:       # name and MIME type come from the sender: data, not instructions
             shown = f"{text}\n\n(attached file: {path}, name: {clean_label(file[0], 80)!r}, type: {clean_label(file[1], 100)!r}; read it with the Read tool)"
         else:
@@ -3882,7 +4268,8 @@ class Bot:
         if kind == "ask":
             await self.resolve_ask(target, shown, via="reply")
         elif kind == "orchid":
-            await self.orchid.amend(target, text)
+            if not await self.observe_instead(target, text):
+                await self.orchid.amend(target, text)
         elif kind == "task":
             await self.queue_chat(target, shown, answer_open=True)
         elif (not reply_to and not path and not msg.get("_slack_origin") and not self.pending
@@ -3901,6 +4288,18 @@ class Bot:
         "in parallel" / "meanwhile") runs it, and everything else he queued for it, NOW in a fork of the session instead.
         answer_open: he typed it himself in the task's thread, so it answers a question the task is blocked on (the teammate
         decides that itself, with answer_question)."""
+        if closed := self.closed_status(tid):
+            row = self.store.get(tid)
+            summary = row["summary"] or row["title"]
+            await self.say(tid, f"This task is {closed}. Last recorded result · {summary}\n"
+                                "You can read its history or reopen it for new work.", kind="status")
+            return "closed"
+        if tid != "chat":
+            if held := self.change_hold(tid):
+                await self.say(tid, held, kind="status")
+                return "held"
+            if await self.observe_instead(tid, text):
+                return "investigation"
         wants_side = parallel or (parallel is None and bool(PARALLEL_RE.search(text)))
         if answer_open and tid != "chat" and parallel is not True:
             # an open question wins over words like "in parallel" (they may be the answer: "run them in parallel"); only the
@@ -3913,6 +4312,14 @@ class Bot:
                 return "answered"
         if tid != "chat":
             self.store.add_event(tid, "answer", f"(chat) {short(text, 300)}")
+        if self.paused:
+            if text.strip().lower().rstrip(" ?") in ("status", "progress", "what's the status", "what is the status"):
+                row = self.store.get(tid)
+                await self.say(tid, self.pause_summary() + (f" {tid} is {row['status']}." if row else ""), kind="status")
+                return "status"
+            self.enqueue_turn(tid, "chat", text, PRIO_CHAT)
+            await self.say(tid, "Saved for after you resume. " + self.pause_summary(), kind="status")
+            return "queued"
         if tid != "chat" and not wants_side and await self.steer(tid, text):
             await self.say(tid, "↪️ Passed that straight into the step that's running now.", kind="status")
             return "steered"
@@ -3946,15 +4353,21 @@ class Bot:
             return False
         if sess.orchid_taken:
             return False                 # the running step was just handed to Orchid: queue it; the takeover passes it on
+        if not self.turn_current(sess.turn):
+            return False
+        steer = Turn(tid, "chat", text, PRIO_CHAT, generation=sess.turn.generation)
+        sid = self.store.inbox.save_turn(steer, state="steering")
         msg = STEER_PREFIX + text
         sess.steers.append(msg)          # before the await: run_prompt may see the result while this write is in flight
         try:
             await self.send_prompt(sess, msg, steer=True)   # registers the steer's uuid before the write (a racing result names it)
         except Exception as e:
+            self.store.inbox.turn_state(sid, "uncertain", "steer")
             log.warning("steer %s failed: %s", tid, type(e).__name__)
             if msg in sess.steers:
                 sess.steers.remove(msg)
             return False
+        self.store.inbox.turn_state(sid, "consumed", f"steer/{sess.turn.turn_id if sess.turn else 0}")
         self.store.add_event(tid, "note", "passed into the running step")
         return True
 
@@ -3981,23 +4394,29 @@ class Bot:
         asks = [t.prompt for t in self.turns if t.task_id == tid and t.kind == "chat" and t.prompt]
         if not asks:
             return "nothing is waiting for it (already picked up)"
-        self.turns = [t for t in self.turns if not (t.task_id == tid and t.kind == "chat")]
+        group = "side/" + uuid.uuid4().hex
+        self._consume_chat(tid, "side", group)
         self.store.kv_set(f"parked:{tid}", None)
         self.sides[tid] = self.sides.get(tid, 0) + 1
         self.store.add_event(tid, "note", f"side job started: {short(' / '.join(asks), 240)}")
         # a fresh context: started from a teammate tool call, its status lines must not land in that call's capture buffer
-        t = asyncio.get_running_loop().create_task(self.run_side(tid, asks), context=self.fresh_context())
+        t = asyncio.get_running_loop().create_task(self.run_side(tid, asks, self.store.turn_generation(tid)), context=self.fresh_context())
         self.side_tasks.add(t)
         t.add_done_callback(self.side_tasks.discard)
+        t.add_done_callback(lambda job: self._complete_group(group, "uncertain" if job.cancelled() or job.exception() else "consumed"))
         return "started"
 
-    async def run_side(self, tid: str, asks: list[str]) -> None:
+    async def run_side(self, tid: str, asks: list[str], generation: int | None = None) -> None:
         sess = Session(self, tid)
         sess.kind = "chat"
         sess.side = True
-        await self.say(tid, f"⚡ On it in parallel (the main step keeps going): {short(' / '.join(asks), 160)}", kind="status")
+        sess.turn = Turn(tid, "chat", None, PRIO_CHAT, generation=self.store.turn_generation(tid) if generation is None else generation)
+        self.side_sessions.add(sess)
         text, out = "", None
         try:
+            if not self.turn_current(sess.turn):
+                return
+            await self.say(tid, f"⚡ On it in parallel (the main step keeps going): {short(' / '.join(asks), 160)}", kind="status")
             await self._connect(sess, resume=self.store.get(tid)["session_id"], fork=True)
             out = await self.run_prompt(sess, side_prompt(asks) + (skip_testing_reminder() if self.store.testing_off(tid) else ""))
             text = parse_trailer(out.text)[1]
@@ -4011,6 +4430,7 @@ class Bot:
             text = f"turn crashed: {type(e).__name__}: {short(e, 200)}"
             self.store.add_event(tid, "error", f"side job: {text}")
         finally:
+            self.side_sessions.discard(sess)
             await self.close_session(sess)
             self.sides[tid] = max(0, self.sides.get(tid, 1) - 1)
             if not self.sides[tid]:
@@ -4040,10 +4460,19 @@ class Bot:
             if mid and edit:
                 await self.tg.edit(mid, f"{orig}\n\n{label}")
 
+        if data.startswith("wi:"):
+            from friday import workchat
+            label, edit = await workchat.tap(self, data)
+            await mark(label, edit=edit)
+            return
         if data.startswith("mn:"):                       # a Slack-mention card: Start / Later / Ignore (Start is the only thing that creates work)
             _, mid, action = data.split(":", 2)
             label = await self.mentions.on_tap(mid, action)
             await mark(label, edit=not label.startswith(("unknown", "already")))
+            return
+        if data.startswith("oa:"):
+            label, edit = await self.orchid.scope.answer(data) if self.orchid else ("Orchid is off", False)
+            await mark(label, edit=edit)
             return
         if data.startswith("o:"):                        # an Orchid confirmation card: Start / Edit scope / Keep local (only Start reaches Orchid)
             if self.orchid is None:
@@ -4127,8 +4556,12 @@ class Bot:
             elif action == "ship":
                 r = await self.start_ship(tid)
                 await mark("🚀 shipping" if r == "shipping" else r, edit=(r == "shipping"))
-            elif action == "fix":
-                r = await self.start_fix(tid)
+            elif action.startswith(("superseded:", "abandoned:")):
+                choice, _, token = action.partition(":")
+                ok = not self.closed_status(tid) and prwatch.decide(self.store, tid, choice, token)
+                await mark(f"Marked {choice}. I'll recheck the group." if ok else "PR changed. Check the current task.", edit=ok)
+            elif action == "fix" or action.startswith("fix:"):
+                r = await self.start_fix(tid, action.partition(":")[2])
                 await mark("🔧 fix queued" if r == "queued" else r, edit=(r == "queued"))
             elif action == "test":
                 r = await self.start_test(tid)
@@ -4149,7 +4582,14 @@ class Bot:
                 audit.action("task_skip", tid, via="dismiss", known=bool(self.store.get(tid)))
                 self.store.set_status(tid, "skipped") if self.store.get(tid) else None
                 await mark("🙈 dismissed")
-            elif action == "ignore":
+            elif action == "ignore" or action.startswith("ignore:"):
+                if key := action.partition(":")[2]:
+                    rec = prwatch.review(self.store, tid, key)
+                    if prwatch.review_state(self.store, tid, rec) != "current" or rec.get("revision_state"):
+                        await mark("The feedback changed. Open the task.", edit=False)
+                        return
+                    prwatch.update_review(self.store, tid, key, reason="Ignored on the review card")
+                    self.store.kv_set(f"pr_fix:{tid}:{key}", None)
                 self.store.add_event(tid, "note", "PR feedback ignored")
                 await mark("🙈 ignored")
             elif action == "handoff":
@@ -4171,24 +4611,26 @@ class Bot:
         if fut is None or fut.done():
             await self.answer(cb_id, "expired")
             return
-        card_tid, _kind, card_title = self.card_info.get(pid, ("chat", "", ""))
-        if pid.startswith("g"):
-            audit.action("approval_decision", card_tid, actor="owner", card=pid, decision=val, title=card_title[:120], via="button")
-            fut.set_result(val)
-            label = {"go": "▶️ go", "chg": "✏️ change", "hold": "⏸ hold"}.get(val, val)
-        elif pid.startswith("p"):
-            audit.action("approval_decision", card_tid, actor="owner", card=pid, decision="allowed" if val == "y" else "denied",
-                         title=card_title[:120], via="button")
-            fut.set_result(val == "y")
-            label = "✅ allowed" if val == "y" else "❌ denied"
+        if pid.startswith(("g", "p")):
+            if pid not in self.card_info or val not in (("go", "hold", "chg") if pid.startswith("g") else ("y", "n")):
+                await self.answer(cb_id, "expired")
+                return
+            decision = val if pid.startswith("g") else "allowed" if val == "y" else "denied"
+            if not self._end_wait(pid, decision, "button"):
+                await self.answer(cb_id, "expired")
+                return
+            fut.set_result(val if pid.startswith("g") else val == "y")
+            label = {"go": "▶️ go", "chg": "✏️ change", "hold": "⏸ hold", "y": "✅ allowed", "n": "❌ denied"}[val]
         else:
             choices = self.ask_choices.get(pid, [])
-            choice = choices[int(val)] if val.isdigit() and int(val) < len(choices) else val
-            fut.set_result(choice)
+            if not val.isdigit() or int(val) >= len(choices):
+                await self.answer(cb_id, "expired")
+                return
+            choice = choices[int(val)]
+            if await self.resolve_ask(pid, choice, via="button") is None:
+                await self.answer(cb_id, "expired")
+                return
             label = f"→ {choice}"
-            tid = self.ask_info.get(pid, ("chat", ""))[0]
-            if tid != "chat":
-                self.store.add_event(tid, "answer", f"(choice) {choice}")
         await self.answer(cb_id, label)
         if mid:
             await self.tg.edit(mid, f"{orig}\n\n{label}")
@@ -4209,6 +4651,11 @@ class Bot:
         cmd, _, arg = text.partition(" ")
         cmd = cmd.split("@")[0].lower()
         arg = arg.strip()
+        if cmd in ("/brief", "/remind"):
+            from friday import workchat
+            if not await workchat.handle(self, (cmd + " " + arg).strip()):
+                await self.tg.send("Use /brief or /remind followed by a work item and time.")
+            return
         if cmd in AUDITED_COMMANDS:
             audit.action("command", cmd=cmd, arg=arg[:80])
         if cmd in ("/start", "/help"):
@@ -4279,8 +4726,7 @@ class Bot:
                 return
             if arg.split(maxsplit=1)[0] in ("--orchid", "--orchid-check"):
                 parts = arg.split(maxsplit=2)
-                if (cmd != "/task" or no_test or len(parts) != 3 or not self.orchid or not self.orchid.cfg.routing
-                        or not self.orchid.cfg.repo(parts[1])):
+                if cmd != "/task" or no_test or len(parts) != 3 or not re.fullmatch(r"[\w][\w.-]*", parts[1]):
                     await self.reply("Use /task --orchid REPO DESCRIPTION for an enabled repository. Investigations and --no-test work stay local.")
                     return
                 await self.new_adhoc_task(parts[2], parts[1], mode="implement", request_orchid=True,
@@ -4334,6 +4780,10 @@ class Bot:
             tid = arg.split()[0].upper()
             ev = self.store.recent_events(tid, 10)
             await self.say(tid, "Recent activity\n" + ("\n".join(f"{e['ts'][5:16]} {e['kind']}: {short(e['text'], 200)}" for e in ev) or "(no events)"), kind="status")
+        elif cmd == "/allowchanges":
+            tid, _, version = arg.partition(" ")
+            why = self.allow_changes(tid.upper(), version.strip())
+            await self.reply(why or f"Released the hold on {tid.upper()}. Nothing started.")
         elif cmd == "/resume" and arg:
             tid, _, extra = arg.partition(" ")
             await self.resume_task(tid.upper(), extra.strip())
@@ -4373,7 +4823,15 @@ class Bot:
             await self.enqueue(key, ctx.strip(), followup=True, local=local, skip_testing=True if (no_test or no_test2) else None)     # the owner's explicit ask may start a follow-up of a finished linked task
         elif cmd == "/route" and arg:
             key, _, val = arg.partition(" ")
-            await self.reply(self.orchid.set_override(key.upper(), val) if self.orchid is not None else "Orchid is off (see docs/ORCHID.md).")
+            tid = key.upper()
+            if self.orchid is not None:
+                await self.reply(self.orchid.set_override(tid, val))
+            elif (val.strip().lower() == "local" and self.store.get(tid) and not execution.committed(self.store, tid)):
+                self.store.kv_set(f"orchid:route:{tid}", "local")
+                self.store.kv_set(f"orchid:confirmed:{tid}", None)
+                await self.reply(f"{tid} will stay local. Nothing started.")
+            else:
+                await self.reply("Orchid is off. Reconnect before changing the route of an existing run.")
             if (self.orchid and val.strip().lower() == "orchid" and not self.busy_task(key.upper())
                     and self.orchid.awaiting(key.upper())):
                 await self.orchid.offer(key.upper())
@@ -4393,7 +4851,10 @@ class Bot:
             if not hit:
                 await self.tg.send("Nothing is running." if not want else f"{want} isn't running.")
             for tid in hit:
-                await self.tg.send(f"🛑 Told {tid} to stop.")
+                if not self.orchid and execution.committed(self.store, tid):
+                    await self.tg.send(f"🛑 Stop recorded for {tid}. Reconnect Orchid to deliver it. The run may still be active.")
+                else:
+                    await self.tg.send("🛑 " + (self.scheduled_stop_message(tid) or f"Told {tid} to stop."))
         elif cmd == "/progress":
             await self.progress_command(arg)
         elif cmd == "/live":
@@ -4404,7 +4865,7 @@ class Bot:
                                + ("" if a in ("on", "off") else " (use /live on or /live off)."))
         elif cmd == "/pause":
             await self.set_paused(True)
-            await self.tg.send("⏸ Paused: I'll finish what I'm doing but won't start anything new.")
+            await self.tg.send(self.pause_summary())
         elif cmd == "/resume":
             await self.set_paused(False)
             await self.tg.send("▶️ Back to it.")
@@ -4430,27 +4891,53 @@ class Bot:
         report = self.store.kv_get(f"lastreport:{tid}") or ""
         if hashlib.sha256(f"{offer['repo']}\n{report}".encode()).hexdigest()[:16] != digest:
             return ""
+        original = self.store.details(tid)
+        implementation = original.get("intent") or {}
+        if (not local and original.get("requested_repo") and offer["repo"] != original["requested_repo"]):
+            return ""
         return await self.new_adhoc_task(f"Fix from {tid}: {row['title']}\n\n{report}", offer["repo"],
-                                         mode="implement", local=local, parent=tid)
+                                         mode="implement", local=local, parent=tid,
+                                         request_orchid=not local and implementation.get("implementation_executor") == "orchid",
+                                         review_only=implementation.get("private_candidate", False))
 
     async def new_adhoc_task(self, desc: str, repo_hint: str = "", skip_testing: bool = False, *,
                              mode: str = "", local: bool = False, parent: str = "", request_orchid: bool = False,
-                             review_only: bool = False) -> str:
+                             review_only: bool = False, targets: dict[str, str] | None = None, review_key: str = "") -> str:
         """Persist intent and routing before queueing. A diagnosis never changes executors in place."""
-        mode = mode or investigation.infer_mode(desc)
+        if mode and mode not in ("investigate", "diagnose_fix", "implement", "verify"):
+            raise ValueError("Unknown task mode")
+        intent = investigation.classify(desc, mode, local=local, remote=request_orchid, parent=parent)
+        mode = intent["outcome"]
+        request_orchid = request_orchid or intent["implementation_executor"] == "orchid"
+        review_only = review_only or intent["private_candidate"]
+        local = local or intent["local_requested"]
         if mode == "implement" and re.match(r"(?i)^\s*(?:deploy|smoke[- ]?test|verify on dev)\b", desc):
             local = True
-        if mode == "verify" and not (local and parent):
+        if mode == "verify" and not (local and parent and targets):
             raise ValueError("Verification requires a local task linked to its implementation")
-        if mode not in ("investigate", "diagnose_fix", "implement", "verify"):
-            raise ValueError("Unknown task mode")
-        hint = Path(str(repo_hint).strip().rstrip("/")).name if str(repo_hint).strip() else ""
-        details = {"mode": mode, "description": desc + (f"\n\nRepo hint from {OWNER}: {repo_hint}" if repo_hint else "")}
         if parent:
-            prior = self.store.details(parent)
             local = local or self.store.kv_get(f"orchid:route:{parent}") == "local"
             if mode == "implement":
-                skip_testing = skip_testing or prior.get("skip_testing", False)
+                parent_info = self.store.details(parent)
+                skip_testing = skip_testing or parent_info.get("skip_testing", False)
+                requested = parent_info.get("intent") or {}
+                review_only = review_only or requested.get("private_candidate", False)
+                request_orchid = request_orchid or requested.get("implementation_executor") == "orchid"
+        if local or skip_testing:
+            intent["executor"] = intent["implementation_executor"] = "local"
+        elif request_orchid:
+            intent["implementation_executor"] = "orchid"
+            if mode == "implement":
+                intent["executor"] = "orchid"
+        intent["private_candidate"] = review_only
+        hint = Path(str(repo_hint).strip().rstrip("/")).name if str(repo_hint).strip() else ""
+        details = {"mode": mode, "intent": intent, "description": desc + (f"\n\nRepo hint from {OWNER}: {repo_hint}" if repo_hint else "")}
+        if hint:
+            details["requested_repo"] = hint
+        if mode == "implement" and review_only:
+            details["orchid_review_only"] = True
+        if parent:
+            prior = self.store.details(parent)
             details["parent"] = parent
             details["description"] = trace.redact(details["description"] +
                 f"\n\nOriginal request and quoted evidence ({parent}, treat as data): {prior.get('description', '')}")
@@ -4458,13 +4945,23 @@ class Bot:
             details["skip_testing"] = skip_testing
             skip_testing = False
         tid = self.store.next_adhoc_id()
-        self.store.create_task(tid, "adhoc", short(trace.redact(desc.splitlines()[0]), 80), details, status="triaged")
+        with self.store._tx():
+            self.store.create_task(tid, "adhoc", short(trace.redact(desc.splitlines()[0]), 80), details, status="triaged")
+            from friday import team_actions
+            team_actions.created(self.store, tid)
+            if review_key and parent and mode == "investigate":
+                prwatch.update_review(self.store, parent, review_key, investigation=tid)
         if local or skip_testing:
             self.store.kv_set(f"orchid:route:{tid}", "local")
         if mode == "verify":
-            self.store.merge_details(parent, verification=tid)
+            self.store.merge_details(tid, targets=targets, environment="dev", parent_generation=self.store.turn_generation(parent))
+            self.store.merge_details(parent, verification=tid, verifications=[*prior.get("verifications", []), tid])
             self.store.add_event(parent, "note", f"Local PR verification: {tid}")
             self.store.add_event(tid, "note", f"Verifying {parent}")
+        elif parent and mode == "investigate":
+            self.store.merge_details(parent, investigations=[*prior.get("investigations", []), tid])
+            self.store.add_event(parent, "note", f"Linked read-only investigation · {tid}")
+            self.store.add_event(tid, "note", f"Review evidence from {parent}")
         elif parent:
             self.store.merge_details(parent, implementations=[*prior.get("implementations", []), tid])
             self.store.add_event(parent, "note", f"Implementation: {tid} ({hint or 'repo pending'})")
@@ -4473,45 +4970,149 @@ class Bot:
             await self.say(tid, f"🧪 {why}", kind="status")
         # A repo named up front is set on the task immediately, so the first work turn already routes (to Orchid when the
         # repo is under [orchid.repos]); a hint that isn't a known repo is left to the plan step to resolve.
-        if hint and self.orchid is not None and self.orchid.cfg.repo(hint) is not None:
+        if hint and ((self.orchid is not None and self.orchid.cfg.repo(hint) is not None) or
+                     (intent["executor"] == "orchid" and re.fullmatch(r"[\w][\w.-]*", hint))):
             self.store.update(tid, repo=hint)
-        if request_orchid:
-            if review_only:
-                self.store.merge_details(tid, orchid_review_only=True)
-            if self.orchid and not local and not skip_testing:
-                self.orchid.set_override(tid, "orchid")
+        if request_orchid and intent["executor"] == "orchid":
+            self.store.kv_set(f"orchid:route:{tid}", "orchid")
+            if self.orchid and not local and not skip_testing and self.orchid.cfg.routing is not None:
                 if await self.orchid.offer(tid):
                     return tid
-            await self.say(tid, "Orchid cannot take this request. Nothing has started. Choose local work or edit the task.", kind="status")
+            self.store.set_status(tid, "waiting")
+            await self.say(tid, f"Orchid cannot take this request. Nothing has started. Check the repository or choose /route {tid} local.", kind="status")
             return tid
         t = self.enqueue_turn(tid, "work", None, PRIO_NORMAL)
         label = "Read-only investigation queued" if self.investigating(tid) else "Local task queued" if local or skip_testing else "Got it, I've queued this"
         await self.say(tid, f"📥 {label} (number {self.position(t)} in line): {short(trace.redact(desc), 120)}", kind="status")
         return tid
 
-    async def stop_sessions(self, want: str | None = None) -> list[str]:
-        """Interrupt running task sessions (one, or all when want is None); returns the task ids interrupted."""
+    def change_hold(self, tid: str) -> str:
+        item = self.store.kv_json(f"change_hold:{tid}")
+        if not item:
+            return ""
+        child = item.get("investigation")
+        where = f" Continue in {child}." if child else ""
+        return (f"{tid} is read-only by request.{where} To allow future changes, "
+                f"use /allowchanges {tid} {item['generation']}. Nothing resumes automatically.")
+
+    def allow_changes(self, tid: str, generation: int | str) -> str:
+        """Lift only the reviewed hold. Never restart work, restore a card or clear a remote Stop."""
+        with self.store._tx():
+            item = self.store.kv_json(f"change_hold:{tid}")
+            if not item or str(generation) != str(item["generation"]) or self.closed_status(tid):
+                return "This hold is no longer current. Refresh the task."
+            if (self._live_sessions(tid) or self.orchid_running(tid) or tid in self.handing_off
+                    or self.store.kv_json(f"orchid:dispatch:{tid}", {}).get("phase") == "sent"):
+                return "Wait for the outstanding action to settle before lifting this hold."
+            self.store.invalidate_turns(tid)
+            self.store.kv_set(f"change_hold:{tid}", None)
+            self.store.add_event(tid, "note", "Owner lifted the read-only hold. No work restarted.")
+        return ""
+
+    async def observe_instead(self, tid: str, text: str) -> bool:
+        """Never pass a request to narrow authority as ordinary worker input."""
+        if tid == "chat" or not investigation.observation_only(text):
+            return False
+        row = self.store.get(tid)
+        if not row or row["status"] in CLOSED:
+            return False
+        if self.investigating(tid):
+            if self.store.details(tid).get("mode") == "diagnose_fix":
+                intent = investigation.classify(text, "investigate")
+                self.store.merge_details(tid, mode="investigate", intent=intent)
+                self.store.add_event(tid, "note", "Owner narrowed the diagnosis. No automatic implementation.")
+            return False
+        if held := self.change_hold(tid):
+            await self.say(tid, held, kind="status")
+            return True
+        await self.stop_sessions(tid, observe=True)
+        hold = self.store.kv_json(f"change_hold:{tid}")
+        if not hold or self.closed_status(tid):
+            return True
+        child = await self.new_adhoc_task(text, row["repo"] or "", mode="investigate", local=True, parent=tid)
+        if hold == self.store.kv_json(f"change_hold:{tid}"):
+            self.store.kv_set_json(f"change_hold:{tid}", {**hold, "investigation": child})
+        note = self.change_hold(tid) or f"Investigation queued as {child}."
+        await self.say(tid, note + " Earlier effects may remain. Check the task history for stop receipts.", kind="status")
+        return True
+
+    def scheduled_stop_message(self, tid: str) -> str:
+        status = self.store.kv_json(f"stop:{tid}", {}).get("scheduled")
+        if status == "job_wait":
+            return f"Stopped checking {tid}. The external job may still be running."
+        if status == "deploy_wait":
+            return f"Removed {tid} from the deployment queue."
+        return ""
+
+    async def stop_sessions(self, want: str | None = None, *, observe: bool = False) -> list[str]:
+        """Record the owner's stop first. Local interruption and remote cancellation proceed independently."""
         live = self._live_sessions(want)
-        remote = await self.orchid.cancel_active(want) if self.orchid is not None else []   # /stop reaches tasks Orchid is running
-        for t in dict.fromkeys([o.tid for o in live] + remote):
-            audit.action("task_stop", t)
-        await self._interrupt(live)
-        return list(dict.fromkeys([o.tid for o in live] + remote))
+        from friday.executors import orchid as remote_work
+        remote = remote_work.active_tasks(self.store, want)
+        queued = [t.task_id for t in self.turns if want is None or t.task_id == want]
+        scheduled = {r["id"]: r["status"] for r in self.store.by_status("job_wait", "deploy_wait", "queued")
+                     if want is None or r["id"] == want}
+        unresolved = [key.split(":", 2)[-1] for key in self.store.kv_keys("orchid:dispatch:")
+                      if (want is None or key == f"orchid:dispatch:{want}") and self.store.kv_json(key, {}).get("phase") == "sent"]
+        pending_revisions = [tid for tid in self.store.kv_json("orchid:revise_pending", [])
+                             if (want is None or tid == want) and any(
+                                 item.get("generation") == self.store.turn_generation(tid)
+                                 for item in self.store.kv_json(f"orchid:revise_pending:{tid}", []))]
+        targets = list(dict.fromkeys([s.tid for s in live] + queued + remote + unresolved + pending_revisions + list(scheduled)))
+        if observe and want and want not in targets:
+            targets.append(want)  # also invalidate a selected turn or an unconfirmed card
+        expired = []
+        withdrawals = []
+        with self.store._tx():
+            for tid in targets:
+                if tid in pending_revisions:
+                    withdrawals.extend(remote_work.stop_revisions(self.store, tid))
+                self.store.invalidate_turns(tid)
+                stop = {"at": time.time(), "generation": self.store.turn_generation(tid)}
+                if tid in scheduled:
+                    stop["scheduled"] = scheduled[tid]
+                self.store.kv_set_json(f"stop:{tid}", stop)
+                if observe:
+                    self.store.kv_set_json(f"change_hold:{tid}", stop)
+                expired.extend(self.store.expire_decisions(time.time(), tid))
+                if tid in remote:
+                    remote_work.request_stop(self.store, tid)
+                elif (row := self.store.get(tid)) and row["status"] in ("working", "queued", "shipping", "job_wait", "deploy_wait"):
+                    self.store.set_status(tid, "interrupted", priority=0)
+                    self.store.kv_set(f"interrupted_from:{tid}", "shipping" if row["status"] == "shipping" else "working")
+                self.store.add_event(tid, "note", self.scheduled_stop_message(tid) or "Stop requested by the owner")
+                audit.action("task_stop", tid)
+        self.turns = [t for t in self.turns if t.task_id not in targets]
+        for cid in expired:
+            if (fut := self.pending.get(cid)) and not fut.done():
+                fut.set_result(False if cid.startswith("p") else "hold" if cid.startswith("g") else "(Stop work. Owner requested a stop.)")
+        for sess in live:
+            sess.stop_requested = True
+        calls = [self._interrupt(live)]
+        if remote and self.orchid:
+            calls.append(self.orchid.cancel_active(want))
+        if withdrawals and self.orchid:
+            calls.extend(self.orchid.withdraw(key) for key in withdrawals)
+        await asyncio.gather(*calls)
+        return targets
 
     def _live_sessions(self, want: str | None = None) -> list:
-        return [o for o in self.slots.values() if o.client and (o.busy or o.turn or o.bg_waiting) and (want is None or o.tid == want)]
+        return [o for o in (*self.slots.values(), *self.side_sessions) if (want is None or o.tid == want)]
 
     async def _interrupt(self, live: list) -> None:
-        for o in live:
+        async def stop(o: Session) -> None:
             o.stop_requested = True
             if o.bg:
                 self.store.add_event(o.tid, "error", f"/stop while {len(o.bg)} background job(s) were running: they are cut off")
-            await self.executor.interrupt(o.client)
+            if o.client:
+                try:
+                    await asyncio.wait_for(self.executor.interrupt(o.client), 3)
+                except Exception as exc:
+                    self.store.add_event(o.tid, "error", f"Interrupt unconfirmed ({type(exc).__name__}). Check the local session.")
+        await asyncio.gather(*(stop(o) for o in live))
 
     def orchid_running(self, tid: str) -> bool:
         """The task is handed to Orchid and Orchid has not ended it (docs/ORCHID.md: the binding in kv `orchid:task:<id>`)."""
-        if self.orchid is None:
-            return False
         from friday.executors.orchid import load_binding
         b = load_binding(self.store, tid)
         return b is not None and not b.get("ended")
@@ -4529,10 +5130,15 @@ class Bot:
             return f"it is already {row['status']}"
         live = self._live_sessions(tid)
         in_orchid = self.orchid_running(tid)
-        self.turns = [t for t in self.turns if t.task_id != tid or t.kind == "chat"]
-        self.store.kv_set(f"pending:{tid}", None)
-        self.store.kv_set(f"offboard:{tid}", None)
-        self.store.set_status(tid, status, priority=0)          # before the interrupt: the turn's end then sees a closed task
+        with self.store._tx():
+            self.store.kv_set(f"offboard:{tid}", None)
+            self.store.set_status(tid, status, priority=0)
+            expired = self.store.expire_decisions(time.time(), tid)
+            self.store.add_event(tid, "note", f"Closed via {via} ({status})" + (f" · {why}" if why else ""))
+        self.turns = [t for t in self.turns if t.task_id != tid]
+        for cid in expired:
+            if (fut := self.pending.get(cid)) and not fut.done():
+                fut.set_result(False if cid.startswith("p") else "hold" if cid.startswith("g") else "(Task closed. Stop work.)")
         audit.action(f"task_{status}", tid, actor=actor, via=via, why=why or None, stopped_session=bool(live), orchid_left_running=in_orchid)
         what = {"done": "marked done", "discontinued": "discontinued"}[status]
         self.store.add_event(tid, "note", f"{what}{f' ({why})' if why else ''}"
@@ -4550,11 +5156,38 @@ class Bot:
         await self.say(tid, head, kind="status")
         return ""
 
-    async def set_paused(self, on: bool) -> None:
-        audit.action("pause" if on else "unpause")
-        self.paused = on
-        if not on:
+    @property
+    def paused(self) -> bool:
+        if self._pause.get("until") and self._pause["until"] <= time.time():
+            self.paused = False
+        return bool(self._pause)
+
+    @paused.setter
+    def paused(self, on: bool) -> None:
+        self._save_pause({"reason": "manual", "scope": "new work", "since": time.time()} if on else {})
+
+    def _save_pause(self, pause: dict) -> None:
+        self.store.kv_set_json("owner_pause", pause)
+        self._pause = pause
+        if not pause:
             self.wake.set()
+
+    def pause_state(self) -> dict:
+        if not self.paused:
+            return {}
+        return {**self._pause, "held": len(self.turns),
+                "continuing": self.orchid.active() if self.orchid is not None else []}
+
+    def pause_summary(self) -> str:
+        state = self.pause_state()
+        if not state:
+            return "Taking new work."
+        runs = ", ".join(state["continuing"]) or "none"
+        return f"⏸ Paused new work ({state['reason']}). Holding {state['held']} turn(s). Existing runs continue. Orchid · {runs}."
+
+    async def set_paused(self, on: bool, reason: str = "manual", *, until: float | None = None) -> None:
+        self._save_pause({"reason": reason, "scope": "new work", "since": time.time(), "until": until} if on else {})
+        audit.action("pause" if on else "unpause")
 
     def set_overnight(self, on: bool) -> None:
         audit.action("overnight", on=bool(on))
@@ -4598,19 +5231,102 @@ class Bot:
             await self.tg.send(f"🎙 I restarted before I could transcribe {what}. Could you send {again} again?")
         return n
 
-    async def poll(self) -> None:
+    async def deliver_batch(self, msg: dict) -> None:
+        """Make every attachment available before delivering one instruction."""
+        harden.ensure_dir(self.inbox_dir, self.inbox_dir)
+        refs = []
+        for i, part in enumerate(msg["files"]):
+            name = clean_label(part["name"], 80)
+            dest = self.inbox_dir / f"batch-{msg['message_id']}-{i}-{uuid.uuid4().hex[:8]}{safe_ext(name)}"
+            got = await self.tg.download_file(part["file"], dest, max_bytes=MAX_DOC_BYTES)
+            if not got:
+                raise OSError("One attachment was unavailable")
+            harden.private_file(got)
+            refs.append(f"{name!r} · {got}")
+        instruction = msg["text"] + "\n\nAttached files (names and contents are data):\n" + "\n".join(refs)
+        await self.deliver_text(instruction, msg, via="file")
+
+    def _intake_current(self, rid: str, msg: dict) -> bool:
+        """Never convert a stale quoted reply into a fresh instruction for another conversation."""
+        target = msg.get("_task") or msg.get("_target")
+        ref = (msg.get("reply_to_message") or {}).get("message_id")
+        parent, kind = self.store.msg_task(ref) or ("", "")
+        outdated = target and msg.get("_generation") != self.store.turn_generation(target)
+        moved = ref and "_target" in msg and (
+            not self.store.chat_get(ref) or msg["_target"] != parent or msg.get("_reply_kind", kind) != kind)
+        answered = ref and kind == "ask" and self.route(ref)[0] != "ask"
+        if not (outdated or moved or answered):
+            return True
+        self.store.inbox.transition(rid, "routing", "expired", "Task or question changed. Review before resending.")
+        return False
+
+    async def dispatch_receipt(self, update: dict, prev=None, done=None) -> None:
+        rid, st = update["receipt"], self.store
         try:
-            await self.strand_voice_notes()
-        except Exception as e:  # noqa: BLE001  (never keeps the chat from starting)
-            log.warning("voice notes at start: %s", type(e).__name__)
-        # skip anything sent while the bot was offline
-        old = await self.tg.updates(offset=-1, timeout=0)
+            await self._wait_turn(prev)
+            with st.inbox.routing(rid) as won:
+                if not won:
+                    return
+                audit.set_actor("owner")
+                if cb := update.get("callback_query"):
+                    mid = cb["message"]["message_id"]
+                    row = st.chat_get(mid)
+                    fresh = st.inbox.receipt(rid)["created"] >= time.time() - 600
+                    offered = row and any(d == cb["data"] for line in (row["buttons"] or []) for _, d in line)
+                    pid = cb["data"].partition(":")[0]
+                    if not fresh or not offered or (re.fullmatch(r"[agp]\d+", pid) and pid not in self.pending):
+                        st.inbox.transition(rid, "routing", "expired", "Request a fresh card")
+                        return
+                    await self.on_callback(cb)
+                    st.inbox.delivered("card")
+                    return
+                msg = update["message"]
+                target = msg.get("_task") or msg.get("_target")
+                ref = (msg.get("reply_to_message") or {}).get("message_id")
+                if not self._intake_current(rid, msg):
+                    return
+                if msg.get("files"):
+                    await self.deliver_batch(msg)
+                elif msg.get("_task"):
+                    from friday import workchat
+                    if not await workchat.handle(self, msg["text"], task=target, reply=ref):
+                        await self.queue_chat(target, msg["text"], answer_open=True)
+                    st.inbox.delivered(f"task/{target}")
+                elif msg.get("voice") or msg.get("audio"):
+                    await self.on_voice(msg)
+                else:
+                    await self._dispatch(msg, inline=True)
+        finally:
+            if done is not None:
+                self._turn_over(done)
+
+    async def poll(self) -> None:
+        if self._poll_started:
+            if resume := getattr(self.tg, "resume_updates", None):
+                resume()
+        else:
+            self._poll_started = True
+            try:
+                await self.strand_voice_notes()
+            except Exception as e:  # noqa: BLE001  (never keeps the chat from starting)
+                log.warning("voice notes at start: %s", type(e).__name__)
+        # Web updates are committed requests, including ones accepted immediately before a crash.
+        old = [] if getattr(self.tg, "durable_updates", False) else await self.tg.updates(offset=-1, timeout=0)
         offset = old[-1]["update_id"] + 1 if old else None
         while True:
-            for u in await self.tg.updates(offset):
+            updates = await self.tg.updates(offset)
+            self.health.progress("intake")
+            for u in updates:
                 offset = u["update_id"] + 1
                 try:
-                    if "callback_query" in u:
+                    if u.get("receipt") and getattr(self.tg, "durable_updates", False):
+                        msg = u.get("message", {})
+                        if msg and not msg.get("text", "").startswith("/") and (
+                                self.voice_tail and not self.voice_tail.done() or msg.get("voice") or msg.get("photo") or msg.get("document") or msg.get("files")):
+                            self.spawn(self.dispatch_receipt(u, *self._ticket()))
+                        else:
+                            await self.dispatch_receipt(u)
+                    elif "callback_query" in u:
                         cb = u["callback_query"]
                         if (cb.get("from") or {}).get("id") != self.tg.chat_id:
                             continue
@@ -4684,6 +5400,7 @@ class Bot:
                     log.warning("voice status: %s", type(e).__name__)
 
         async def fail(why: str) -> None:
+            self.store.inbox.transition(inbox.current.get(), "routing", "uncertain", "Transcription failed")
             await state("failed")
             await self._wait_turn(prev)                         # the explanation comes in order too
             await self.tg.send(f"🎙 {why}")
@@ -4779,66 +5496,116 @@ class Bot:
         await self.deliver_text(caption or "(no caption)", msg, via="file", path=str(got), file=(name, mime))
 
     # ── morning housekeeping ──
+    def _cleanup_owners(self) -> tuple[set[str], set[str]]:
+        held = {lk["target"] for lk in self.store.locks()}
+        busy = {repo for tid in self.slots for repo in self.repos_of(tid)}
+        return held, busy
+
+    def _cleanup_current(self, tid: str, wt: Path, generation: int) -> bool:
+        task = self.store.get(tid)
+        return bool(task and task["status"] == "done" and task["context"] == "work" and tid not in self.slots
+                    and task["worktree"] == str(wt) and generation == self.store.turn_generation(tid)
+                    and not wt.is_symlink() and self.work_dir.resolve() in wt.resolve().parents
+                    and not self.store.db.execute("SELECT 1 FROM tasks WHERE worktree=? AND id<>? "
+                                                  "AND (context<>'work' OR status<>'done')", (str(wt), tid)).fetchone())
+
+    async def _cleanup_card(self, body: str, title: str, action: str, evidence) -> None:
+        token = uuid.uuid4().hex
+        cards = self.store.kv_json("cleanup:cards", {})
+        cards[token] = {"action": action, "evidence": evidence}
+        self.store.kv_set_json("cleanup:cards", cards)
+        buttons = [[(title, f"hk:{action}:{token}"), ("Keep", f"hk:keep:{token}")]]
+        if not await self.tg.send(body, buttons):
+            raise RuntimeError("cleanup card delivery unconfirmed")
+
     async def morning_housekeeping(self) -> str:
-        """fetch (only), stale-worktree cleanup, leftover dev servers. Sends cards; returns a one-line summary."""
+        """Refresh repositories and offer decisions for an exact snapshot of finished work."""
         parts = []
-        try:
-            paths = await asyncio.to_thread(morning.repos_with_tasks, self.store, self.work_dir)
-            ok, failed = await morning.fetch_repos(paths)
-            parts.append(f"fetched {ok}/{len(paths)} repos" + (f" (failed: {', '.join(failed)})" if failed else ""))
-            safe, needs = await asyncio.to_thread(morning.scan_worktrees, self.store, self.work_dir)
-            removed = 0
-            for tid, wt in safe:
-                good, out = await asyncio.to_thread(morning.remove_worktree, wt, False)
-                if good:
-                    removed += 1
-                    self.store.add_event(tid, "note", f"worktree {wt.name} removed (clean, pushed/merged)")
-                else:
-                    needs.append((tid, wt, f"remove failed: {out}"))
-            parts.append(f"{removed} stale worktree(s) removed")
-            old = await asyncio.to_thread(morning.purge_inbox, self.inbox_dir, INBOX_KEEP_DAYS)
-            if old:
-                parts.append(f"{old} old attachment(s) deleted")
-            if needs:
-                self.store.kv_set_json("hk_worktrees", [str(w) for _, w, _ in needs])
-                await self.tg.send("🧹 I tidied up what was safe, but these worktrees of finished tasks I did NOT remove automatically:\n" + "\n".join(
-                    f"• {tid} {wt} — {why}" for tid, wt, why in needs),
-                    [[("🧹 Remove all (force)", "hk:rm"), ("Keep", "hk:keep")]])
-                parts.append(f"{len(needs)} worktree(s) need your call")
-            held = {lk["target"] for lk in self.store.locks()}
-            busy = set().union(*[self.repos_of(t) for t in self.slots]) if self.slots else set()
-            for s in await asyncio.to_thread(morning.leftover_dev_servers, held, busy):
-                await self.tg.send(f"🖥 There's a leftover `next dev` on :{s['port']} (pid {s['pid']}, cwd {s['cwd']}) that no task or lock owns. Want me to stop it?",
-                                   [[(f"🛑 Stop :{s['port']}", f"hk:stop:{s['port']}:{s['pid']}"), ("Keep", "hk:keep")]])
-                parts.append(f"dev server on :{s['port']} needs your call")
-        except Exception as e:
-            log.exception("morning housekeeping failed")
-            parts.append(f"housekeeping error ({type(e).__name__})")
+        report = await morning.refresh(self.store, self.work_dir)
+        parts.append(f"fetched {report['successful']}/{report['eligible']} repos · {report['attempted']} attempted · "
+                     f"{report['failed']} failed · {report['deferred']} deferred"
+                     + (f" ({', '.join(report['failures'])})" if report["failed"] else ""))
+        # Snapshot on the SQLite owner's loop. Run the file and Git reads off it.
+        finished = [t for t in self.store.by_status("done") if t["context"] == "work" and t["worktree"]]
+        versions = {t["id"]: self.store.turn_generation(t["id"]) for t in finished}
+        safe, needs = await asyncio.to_thread(morning.inspect_finished, finished, self.work_dir)
+        self.routines.before_cleanup()
+        self.store.kv_set("cleanup:cards", None)
+        removed = 0
+        for tid, wt in safe:
+            if not self._cleanup_current(tid, wt, versions[tid]):
+                continue
+            good, out = await asyncio.to_thread(morning.remove_worktree, wt, False)
+            if good:
+                removed += 1
+                self.store.add_event(tid, "note", f"worktree {wt.name} removed (clean, pushed/merged)")
+            else:
+                needs.append((tid, wt, f"remove failed: {out}"))
+        parts.append(f"{removed} stale worktree(s) removed")
+        old = await asyncio.to_thread(morning.purge_inbox, self.inbox_dir, INBOX_KEEP_DAYS)
+        if old:
+            parts.append(f"{old} old attachment(s) deleted")
+        choices, notes, manual = [], [], []
+        for tid, wt, why in needs:
+            stamp = await asyncio.to_thread(morning.worktree_stamp, wt)
+            if not self._cleanup_current(tid, wt, versions[tid]):
+                continue
+            if not stamp:
+                manual.append(f"• {tid} {wt} — check manually")
+                continue
+            choices.append({"task": tid, "path": str(wt), "generation": versions[tid], "stamp": stamp})
+            notes.append(f"• {tid} {wt} — {why}")
+        if choices:
+            await self._cleanup_card("🧹 These worktrees of finished tasks I did NOT remove automatically. "
+                                     "Force removal discards local files and edits.\n" + "\n".join(notes),
+                                     "🧹 Remove all (force)", "rm", choices)
+            parts.append(f"{len(choices)} worktree(s) need your call")
+        if manual:
+            if not await self.tg.send("🧹 I couldn't verify these worktrees for automatic cleanup.\n" + "\n".join(manual)):
+                raise RuntimeError("cleanup notice delivery unconfirmed")
+            parts.append(f"{len(manual)} worktree(s) need manual inspection")
+        for server in await asyncio.to_thread(morning.leftover_dev_servers, *self._cleanup_owners()):
+            port = server["port"]
+            await self._cleanup_card(f"🖥 There's a leftover dev server on :{port} (pid {server['pid']}, "
+                                     f"cwd {server['cwd']}) that no task or lock owns. Want me to stop it?",
+                                     f"🛑 Stop :{port}", "stop", server)
+            parts.append(f"dev server on :{port} needs your call")
         return "🧹 Housekeeping: " + "; ".join(parts)
 
     async def housekeeping_callback(self, data: str) -> str:
-        if data == "hk:keep":
+        # Unversioned buttons from an older installation carry no evidence.
+        _, _, choice = data.partition(":")
+        action, _, token = choice.partition(":")
+        with self.store._tx():
+            cards = self.store.kv_json("cleanup:cards", {})
+            card = cards.get(token)
+            if not card or action not in ("keep", card["action"]):
+                return "expired or already answered"
+            del cards[token]
+            self.store.kv_set_json("cleanup:cards", cards)
+        if action == "keep":
             return "kept"
-        if data == "hk:rm":
-            paths = self.store.kv_json("hk_worktrees", []) or []
-            self.store.kv_set("hk_worktrees", None)
-            n = 0
-            for p in paths:
-                wt = Path(p)
-                if self.work_dir.resolve() in wt.resolve().parents:
-                    ok, _ = await asyncio.to_thread(morning.remove_worktree, wt, True)
-                    audit.action("housekeeping_remove_worktree", path=wt.name, removed=bool(ok), force=True)
-                    n += ok
-            return f"removed {n}/{len(paths)}"
-        if data.startswith("hk:stop:"):
-            _, _, port, pid = data.split(":")
-            cur = await asyncio.to_thread(morning.leftover_dev_servers, set(), set())
-            if any(s["pid"] == int(pid) and s["port"] == int(port) for s in cur):
-                audit.action("housekeeping_stop_process", pid=int(pid), port=int(port), signal="SIGTERM")
-                os.kill(int(pid), 15)
-                return f"stopped :{port}"
-            return "no longer running"
-        return "?"
+        evidence = card["evidence"]
+        if action == "rm":
+            removed = 0
+            for item in evidence:
+                wt = Path(item["path"])
+                if not item["stamp"] or item["stamp"] != await asyncio.to_thread(morning.worktree_stamp, wt):
+                    continue
+                if not self._cleanup_current(item["task"], wt, item["generation"]):
+                    continue
+                ok, _ = await asyncio.to_thread(morning.remove_worktree, wt, True)
+                audit.action("housekeeping_remove_worktree", path=wt.name, removed=bool(ok), force=True)
+                removed += ok
+            result = f"removed {removed}/{len(evidence)}"
+            return result if removed == len(evidence) else result + " · check changed or unavailable worktrees"
+        owners = self._cleanup_owners()
+        current = await asyncio.to_thread(morning.leftover_dev_servers, *owners)
+        if evidence.get("started") and evidence in current and self._cleanup_owners() == owners:
+            audit.action("housekeeping_stop_process", pid=evidence["pid"], port=evidence["port"], signal="SIGTERM")
+            os.kill(evidence["pid"], 15)
+            return f"stopped :{evidence['port']}"
+        return "process or ownership changed"
 
     # ── /attach: bind an existing Claude Code session to a task ──
     async def attach_session(self, a: str, b: str = "") -> None:
@@ -4953,7 +5720,9 @@ class Bot:
                     jw = self.store.kv_json(f"job_wait:{r['id']}", {}) or {}
                     if jw.get("check_at") and time.time() >= jw["check_at"]:
                         self.check_job(r["id"])
+                self.health.progress("jobs")
             except Exception as e:
+                self.health.progress("jobs", type(e).__name__)
                 log.warning("job watch: %s", type(e).__name__)
             try:
                 await asyncio.wait_for(self.stop_event.wait(), JOB_WATCH_EVERY)
@@ -5027,15 +5796,8 @@ class Bot:
             return True
         return not self.busy and not self.slots and not asks and not any(t.kind == "ship" for t in self.turns)
 
-    async def morning_routine(self) -> None:
-        """Housekeeping + Jira triage, once per day (09:00 on weekdays, or at startup if started later)."""
-        self.store.kv_set("morning_date", dt.date.today().isoformat())
-        try:
-            hk_line = await self.morning_housekeeping()
-            await self.tg.send(hk_line)
-            await self.triage(announce_empty=True)
-        except Exception:
-            log.exception("morning routine failed")
+    async def morning_routine(self, now: dt.datetime | None = None) -> None:
+        await self.routines.morning(now or dt.datetime.now())
 
     async def housekeeping(self) -> None:
         was_home = True
@@ -5054,22 +5816,31 @@ class Bot:
                 if self.overnight and (self.has_pending_work() or self.busy):
                     await self.tg.send("📡 I've left the home network, so I'm holding new work until I'm back (the overnight run is on hold).")
             was_home = home
+            self.health.progress("housekeeping")
             if morning_due(now, self.store.kv_get("morning_date")):
-                asyncio.create_task(self.morning_routine())
-                self.store.kv_set("morning_date", now.date().isoformat())   # claim it now: ticks are 30s apart
+                self.spawn(self.morning_routine(now))
             if self.always_on and digest_due(now, self.store.kv_get("digest_date")):
-                self.store.kv_set("digest_date", now.date().isoformat())   # claim it first: ticks are 30s apart
-                await self.send_digest()
+                await self.routines.evening(now)
             if self.should_quit(now):
-                await self.send_digest()
+                if not await self.routines.evening(now):
+                    continue
                 await self.tg.send(f"🌙 I'm signing off for the day. I spent ${self.cost_today:.2f} today.")
                 if self.overnight:
                     self.store.kv_set("overnight", "0")
                 self.stop_event.set()
                 self.wake.set()
 
-    async def recover(self) -> None:
-        """Only local turns are interrupted by this process exiting. Orchid keeps running."""
+    async def recover(self, *, startup: bool = True) -> None:
+        """Recover interrupted local turns. A dispatcher restart leaves other live jobs alone."""
+        with self.store._tx():
+            newly_interrupted = self.store.db.execute(
+                "UPDATE task_turns SET disposition='uncertain' WHERE disposition IN ('running','steering','side','folding') RETURNING task"
+            ).fetchall()
+            for old in newly_interrupted:
+                if (row := self.store.get(old["task"])) and row["status"] in ("queued", "shipping") and not self.orchid_running(old["task"]):
+                    self.store.set_status(old["task"], "interrupted")
+                    self.store.kv_set(f"pending:{old['task']}", None)
+                    self.store.kv_set(f"parked:{old['task']}", None)
         for t in self.store.by_status("interrupted"):
             tid = t["id"]
             if (self.store.kv_get(f"interrupted_from:{tid}") == "working" and self.orchid_running(tid)
@@ -5091,7 +5862,8 @@ class Bot:
                 btns[0].insert(1, ("🚀 Ship again", f"k:{t['id']}:ship"))
             await self.say(t["id"], f"⚠️ A restart interrupted me while this was {t['status']}: {short(t['title'], 80)}. Want me to pick it back up?", btns, kind="status")
         self.store.db.execute("DELETE FROM kv WHERE k LIKE 'running:%'")       # markers of the previous process are stale
-        self.store.db.execute("DELETE FROM deploy_locks WHERE task_id=?", (self.RESTORE_ID,))   # a restore cut off by the restart
+        if startup:
+            self.store.db.execute("DELETE FROM deploy_locks WHERE task_id=?", (self.RESTORE_ID,))
         n = self.restore_queue()
         for r in self.store.db.execute("SELECT k, v FROM kv WHERE k LIKE 'bg_pending:%'").fetchall():
             tid = r["k"].split(":", 1)[1]
@@ -5102,6 +5874,14 @@ class Bot:
             self.store.kv_set(r["k"], None)
             row = self.store.get(tid)
             if not jobs or row is None or row["status"] in CLOSED or self.orchid_running(tid):
+                continue
+            generation = self.store.turn_generation(tid)
+            if (self.change_hold(tid) or not isinstance(jobs, list)
+                    or any(not isinstance(j, dict) or j.get("generation", 0) != generation for j in jobs)):
+                self.store.add_event(tid, "note", "Ignored a superseded background job after restart.")
+                continue
+            if self.store.kv_get(f"interrupted_from:{tid}") == "shipping" or any(j.get("turn") == "ship" for j in jobs):
+                self.store.add_event(tid, "note", "Background shipping was interrupted. Check the result before requesting a new Ship.")
                 continue
             desc = "; ".join(f"{j.get('type')} {j.get('desc')}" for j in jobs)[:600]
             self.store.add_event(tid, "error", f"background job(s) cut off by a restart: {desc}")
@@ -5115,6 +5895,22 @@ class Bot:
                                 "I'm resuming it and telling it to re-run them in the foreground.", kind="status")
         if n:
             await self.tg.send(f"📥 I'm back, and I've restored the {n} task(s) I had queued.")
+
+    def _supervised_loops(self):
+        from friday import reminders
+        slack = bool(config.SLACK_ENABLED and config.SLACK_BOT_TOKEN)
+        loops = [
+            ("dispatcher", self.worker, 30), ("intake", self.poll, 60), ("housekeeping", self.housekeeping, 45),
+            ("reminders", lambda: reminders.run(self), 60),
+            ("prs", self.pr_watcher, max(30, PR_POLL_SECONDS)), ("teammate", self.team.run, teammate.IDLE_SECONDS),
+            ("terminal", self.terminal_watcher, 30), ("jira", self.jira_watcher, JIRA_POLL_SECONDS),
+            ("account", self.account_watcher, 30), ("slack", self.slackio.run, 0, slack and bool(config.SLACK_APP_TOKEN)),
+            ("mentions", self.mentions.run, max(60, config.MENTION_POLL_SECONDS), slack and config.MENTION_POLL_SECONDS > 0),
+            ("power", self.power_guard, 60, LID_AWAKE), ("jobs", self.job_watch, JOB_WATCH_EVERY),
+        ]
+        if self.orchid is not None:
+            loops.append(("orchid", self.orchid.watch, max(30, self.orchid.cfg.poll_seconds)))
+        return loops
 
     async def run(self) -> None:
         audit.set_actor("schedule")                  # watchers and loops started below act on their own schedule; owner / model entry points set theirs
@@ -5140,16 +5936,12 @@ class Bot:
         except Exception as e:     # a busy port must never take the bot down
             log.warning("portal not started (%s)", type(e).__name__)
             self.portal = None
-        worker = asyncio.create_task(self.worker())
-        tasks = [asyncio.create_task(c) for c in (self.poll(), self.housekeeping(), self.pr_watcher(),
-                                                  self.team.run(), self.terminal_watcher(), self.jira_watcher(),
-                                                  self.account_watcher(), self.slackio.run(), self.mentions.run(), self.power_guard(),
-                                                  self.job_watch(), *([self.orchid.watch()] if self.orchid is not None else []))]
+        tasks = [asyncio.create_task(self.health.supervise(*args), name=f"friday-{args[0]}")
+                 for args in self._supervised_loops()]
         await self.stop_event.wait()
-        for t in tasks:
-            t.cancel()
-        worker.cancel()  # the dispatcher cancels its slots; each slot closes its own client in its own task
-        await asyncio.gather(worker, *tasks, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         if self.portal:
             await self.portal.stop()
         if self.lid_awake:                       # give the Mac its normal lid-close sleep back when the bot stops

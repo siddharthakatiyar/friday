@@ -20,14 +20,15 @@ import re
 import time
 from typing import Any, Awaitable, Callable
 
-from friday import config, handoff, jira
+from friday import config, handoff, jira, routines
 from friday.config import short
 
 log = logging.getLogger("workbot")
 
 _TICKET = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d+)\b")
 SNOOZE_SECONDS = 3 * 3600
-MAX_PER_PASS = 25          # never flood the chat: the rest wait for the next pass
+MAX_PER_PASS = 25
+MAX_NOTICES = 10
 SCHEMA = {
     "type": "object",
     "properties": {"items": {"type": "array", "items": {
@@ -242,6 +243,7 @@ class MentionWatcher:
         self.bot = bot
         self.names: dict[str, str] = {}
         self.classify: Callable[[list[dict], str], Awaitable[list[dict]]] = self._classify_llm   # replaced in tests
+        self.poll_lock = asyncio.Lock()
         self.warned_owner = False
         self.stop = False
 
@@ -257,7 +259,10 @@ class MentionWatcher:
         while not self.stop:
             try:
                 await self.poll_once()
+                info = self.store.kv_json("mentions:status", {})
+                self.bot.health.progress("mentions", "Incomplete" if info.get("failed") or info.get("uncertain") else "")
             except Exception as e:  # noqa: BLE001
+                self.bot.health.progress("mentions", type(e).__name__)
                 log.warning("mention watcher: %s", type(e).__name__)
             await asyncio.sleep(config.MENTION_POLL_SECONDS)
 
@@ -279,14 +284,59 @@ class MentionWatcher:
         return await name_lookup(self.names, uid)
 
     async def history(self, channel: str, oldest: str) -> list[dict]:
-        d = await handoff.slack_call("conversations.history", {"channel": channel, "oldest": oldest, "limit": 200})
-        return d.get("messages") or []
+        params = {"channel": channel, "oldest": oldest, "limit": 200}
+        seen, messages = set(), []
+        while True:
+            page = await handoff.slack_call("conversations.history", params.copy())
+            rows = page.get("messages") or []
+            messages.extend(rows)
+            cursor = (page.get("response_metadata") or {}).get("next_cursor", "").strip()
+            if cursor:
+                params["cursor"] = cursor
+            elif page.get("has_more") and rows:
+                params.pop("cursor", None)
+                params["latest"] = min(rows, key=lambda m: float(m["ts"]))["ts"]
+            elif page.get("has_more"):
+                raise RuntimeError("incomplete history")
+            else:
+                return messages
+            mark = (cursor, params.get("latest"))
+            if mark in seen:
+                raise RuntimeError("history did not advance")
+            seen.add(mark)
 
     async def thread(self, channel: str, thread_ts: str) -> list[dict]:
         return await fetch_thread(channel, thread_ts, 15)      # paginated; the parent is always kept
 
     # ── one pass ──
     async def poll_once(self) -> dict:
+        async with self.poll_lock:
+            return await self._poll()
+
+    def _next(self) -> list[dict]:
+        queues = {}
+        for key in self.store.kv_keys("mention_pending:"):
+            row = self.store.kv_json(key)
+            queues.setdefault(row["channel"], []).append(row)
+        for queue in queues.values():
+            queue.sort(key=lambda f: (f.get("tried", 0), float(f["m"]["ts"])), reverse=True)
+        after = self.store.kv_get("mentions:after", "")
+        channels = sorted(queues, key=lambda ch: (ch <= after, ch))
+        batch = []
+        while channels and len(batch) < MAX_PER_PASS:
+            ch = channels.pop(0)
+            batch.append(queues[ch].pop())
+            if queues[ch]:
+                channels.append(ch)
+        if batch:
+            with self.store._tx():
+                self.store.kv_set("mentions:after", batch[-1]["channel"])
+                for item in batch:
+                    item["tried"] = time.time()
+                    self.store.kv_set_json(f"mention_pending:{item['id']}", item)
+        return batch
+
+    async def _poll(self) -> dict:
         if not config.SLACK_ENABLED:
             return {"channels": 0, "new": 0}
         owner = await self.bot.slackio.owner_id()
@@ -297,28 +347,39 @@ class MentionWatcher:
             return {"channels": 0, "new": 0}
         base = await self.base_url()
         chans = await self.channels()
-        found: list[dict] = []
+        new = failed = 0
         for ch in chans:
             ckey = f"mention_cursor:{ch['id']}"
             oldest = self.store.kv_get(ckey) or f"{time.time() - config.MENTION_BACKFILL_HOURS * 3600:.6f}"
+            if not self.store.kv_get(ckey):
+                self.store.kv_set(ckey, oldest)  # freeze the first unread instant even if paging fails
             try:
                 msgs = await self.history(ch["id"], oldest)
-            except RuntimeError as e:
-                log.debug("mention watcher: %s: %s", ch["name"], e)
+            except (RuntimeError, OSError) as e:
+                failed += 1
+                log.debug("mention watcher history failed (%s)", type(e).__name__)
                 continue
-            if msgs:
-                self.store.kv_set(ckey, max(msgs, key=lambda m: float(m["ts"]))["ts"])
-            elif not self.store.kv_get(ckey):
-                self.store.kv_set(ckey, oldest)
-            for m in mentions_in(msgs, owner):
-                if self.store.kv_get(f"mention_seen:{ch['id']}:{m['ts']}"):
-                    continue
-                found.append({"channel": ch["id"], "name": ch["name"], "m": m})
-        found = found[:MAX_PER_PASS]
-        if found:
-            await self.deliver(found, owner, base)
-        await self.resend_snoozed()
-        return {"channels": len(chans), "new": len(found)}
+            with self.store._tx():
+                for m in mentions_in(msgs, owner):
+                    source = f"{ch['id']}:{m['ts']}"
+                    mid = hashlib.sha256(source.encode()).hexdigest()[:20]
+                    key = f"mention_pending:{mid}"
+                    if self.store.kv_get(f"mention_seen:{source}") or self.store.kv_get(key):
+                        continue
+                    message = {k: m[k] for k in ("ts", "user", "text", "thread_ts") if k in m}
+                    self.store.kv_set_json(key, {"id": mid, "channel": ch["id"], "name": ch["name"], "m": message})
+                    new += 1
+                if msgs:
+                    self.store.kv_set(ckey, max(msgs, key=lambda m: float(m["ts"]))["ts"])
+        if found := self._next():
+            failed += await self.deliver(found, owner, base)
+        await self.resend_snoozed(flush=False)
+        await self.flush_notices()
+        notices = [self.store.kv_json(k) for k in self.store.kv_keys("mention_notice:")]
+        self.store.kv_set_json("mentions:status", {
+            "at": time.time(), "failed": failed, "pending": len(self.store.kv_keys("mention_pending:")),
+            "notices": len(notices), "uncertain": sum(n["state"] == "uncertain" for n in notices)})
+        return {"channels": len(chans), "new": new}
 
     async def known_work(self) -> dict[str, str]:
         """key -> title of everything already being tracked: open Jira tickets and the bot's open tasks."""
@@ -332,7 +393,7 @@ class MentionWatcher:
             known.setdefault(r["id"], r["title"] or "")
         return known
 
-    async def deliver(self, found: list[dict], owner: str, base: str) -> None:
+    async def deliver(self, found: list[dict], owner: str, base: str) -> int:
         items = []
         for f in found:
             m = f["m"]
@@ -347,7 +408,7 @@ class MentionWatcher:
                     pass
             for u in set(re.findall(r"<@([A-Z0-9]+)", m.get("text", ""))):
                 await self.name_of(u)
-            items.append({"id": hashlib.sha1(f"{f['channel']}:{m['ts']}".encode()).hexdigest()[:8], "channel": f["name"],
+            items.append({"id": f["id"], "channel": f["name"],
                           "from": await self.name_of(m["user"]), "text": short(plain(m["text"], self.names), 1500), "thread": thread,
                           "_ch": f["channel"], "_ts": m["ts"], "_thread_ts": m.get("thread_ts")})
         known = await self.known_work()
@@ -355,12 +416,12 @@ class MentionWatcher:
             verdicts = {v["id"]: v for v in await self.classify(items, "\n".join(f"{k}: {short(t, 90)}" for k, t in known.items()))}
         except Exception as e:  # noqa: BLE001
             log.warning("mention triage failed: %s", type(e).__name__)
-            return          # nothing is marked seen, so the next pass retries
-        action, notes = [], []
+            return len(items)
+        missing = 0
         for it in items:
             v = verdicts.get(it["id"])
-            self.store.kv_set(f"mention_seen:{it['_ch']}:{it['_ts']}", "1")
-            if v is None:
+            if not v or v.get("verdict") not in ("action", "fyi", "tracked") or not v.get("summary"):
+                missing += 1
                 continue
             keys = [k for k in _TICKET.findall(it["text"] + " " + " ".join(t["text"] for t in it["thread"])) if k in known]
             link = permalink(base, it["_ch"], it["_ts"], it["_thread_ts"]) if base else ""
@@ -368,37 +429,83 @@ class MentionWatcher:
                 v = {**v, "verdict": "tracked", "tracked_key": keys[0]}      # it names a ticket we already have (still listed in the digest)
             if v["verdict"] == "action":
                 rec = {"channel": it["_ch"], "name": it["channel"], "ts": it["_ts"], "link": link, "from": it["from"],
-                       "summary": v["summary"], "ask": v.get("ask", ""), "urgency": v["urgency"], "title": v.get("task_title") or v["summary"],
+                       "summary": v["summary"], "ask": v.get("ask", ""), "urgency": v.get("urgency", "normal"), "title": v.get("task_title") or v["summary"],
                        "text": it["text"], "thread": it["thread"], "state": "new"}
-                self.store.kv_set_json(f"mention:{it['id']}", rec)
-                action.append((it["id"], rec))
+                notice = {"card": it["id"], "urgent": rec["urgency"] == "high"}
             else:
                 tag = f" (already {v.get('tracked_key')})" if v["verdict"] == "tracked" and v.get("tracked_key") else ""
-                notes.append(f"{'✓' if tag else 'ℹ️'} {it['from']} in #{it['channel']}: {short(v['summary'], 140)}{tag} {link}".strip())
-        action.sort(key=lambda x: x[1]["urgency"] != "high")
-        for mid, rec in action:
-            await self.send_card(mid, rec)
-        if notes:
-            await self.bot.tg.send(f"📭 {len(notes)} Slack mention(s) that need nothing from you:\n" + "\n".join(notes))
+                note = f"{'✓' if tag else 'ℹ️'} {it['from']} in #{it['channel']}: {short(v['summary'], 140)}{tag} {link}".strip()
+                notice = {"note": note}
+            with self.store._tx():
+                if "card" in notice:
+                    self.store.kv_set_json(f"mention:{it['id']}", rec)
+                self.store.kv_set_json(f"mention_notice:{it['id']}", dict(notice, state="queued", at=time.time()))
+                self.store.kv_set(f"mention_seen:{it['_ch']}:{it['_ts']}", "1")
+                self.store.kv_set(f"mention_pending:{it['id']}", None)
+        return missing
 
-    async def send_card(self, mid: str, rec: dict, again: bool = False) -> None:
+    async def flush_notices(self) -> None:
+        # A lost provider reply never causes another automatic post. Local
+        # chat commits the receipt and the message in the same transaction.
+        ready = []
+        for key in self.store.kv_keys("mention_notice:"):
+            row = self.store.kv_json(key)
+            if row["state"] == "queued":
+                ready.append((key, row))
+            elif self.store.kv_get("sent:" + row["receipt"]):
+                self.store.kv_set(key, None)
+        ready.sort(key=lambda pair: (not pair[1].get("urgent"), pair[1]["at"]))
+        batch = ready[:MAX_NOTICES]
+        notes = [(k, r) for k, r in batch if "note" in r]
+        groups = [[(k, r)] for k, r in batch if "card" in r]
+        if notes:
+            groups.append(notes)
+        for group in groups:
+            receipt = "mentions:" + hashlib.sha256("|".join(k for k, _ in group).encode()).hexdigest()
+            card = group[0][1].get("card")
+            with self.store._tx():
+                if any(self.store.kv_json(k) != r for k, r in group):
+                    continue
+                if card and self.store.kv_json(f"mention:{card}", {}).get("state") != "new":
+                    self.store.kv_set(group[0][0], None)
+                    continue
+                for key, row in group:
+                    self.store.kv_set_json(key, dict(row, state="uncertain", receipt=receipt))
+            token = routines.delivery.set(receipt)
+            try:
+                if card:
+                    result = await self.send_card(card, self.store.kv_json(f"mention:{card}"), again=group[0][1].get("again", False))
+                else:
+                    result = await self.bot.tg.send(f"📭 {len(group)} Slack mention(s) that need nothing from you:\n"
+                                                    + "\n".join(r["note"] for _, r in group))
+                if result is not None:
+                    with self.store._tx():
+                        for key, _ in group:
+                            self.store.kv_set(key, None)
+            except Exception as exc:
+                log.warning("mention delivery needs reconciliation (%s)", type(exc).__name__)
+            finally:
+                routines.delivery.reset(token)
+
+    async def send_card(self, mid: str, rec: dict, again: bool = False) -> int | None:
         text = (f"📩 {'🔁 ' if again else ''}{'⚡ ' if rec['urgency'] == 'high' else ''}{rec['from']} in #{rec['name']}\n"
                 f"{rec['summary']}\n👉 {rec['ask'] or 'no explicit ask'}\n{rec['link']}\n\nShall I start on it? (I won't touch anything until you tap Start.)")
-        await self.bot.tg.send(text, [[("▶️ Start", f"mn:{mid}:start"), ("🕓 Later (3h)", f"mn:{mid}:later"), ("🙈 Ignore", f"mn:{mid}:ignore")]])
+        return await self.bot.tg.send(text, [[("▶️ Start", f"mn:{mid}:start"), ("🕓 Later (3h)", f"mn:{mid}:later"), ("🙈 Ignore", f"mn:{mid}:ignore")]])
 
-    async def resend_snoozed(self) -> None:
+    async def resend_snoozed(self, *, flush=True) -> None:
         now = time.time()
-        for row in self.store.db.execute("SELECT k, v FROM kv WHERE k LIKE 'mention:%'").fetchall():
-            try:
-                rec = json.loads(row["v"])
-            except ValueError:
-                continue
+        for key in self.store.kv_keys("mention:"):
+            rec = self.store.kv_json(key, {})
             if rec.get("state") == "later" and rec.get("until", 0) <= now:
-                rec["state"] = "new"
-                self.store.kv_set_json(row["k"], rec)
-                await self.send_card(row["k"].split(":", 1)[1], rec, again=True)
+                with self.store._tx():
+                    rec["state"] = "new"
+                    mid = key.partition(":")[2]
+                    self.store.kv_set_json(key, rec)
+                    self.store.kv_set_json(f"mention_notice:{mid}:{rec['until']}", {
+                        "card": mid, "again": True, "state": "queued", "at": now})
+        if flush:
+            await self.flush_notices()
 
-    # ── the owner's say-so ──
     async def on_tap(self, mid: str, action: str) -> str:
         rec = self.store.kv_json(f"mention:{mid}", None)
         if not rec:

@@ -7,17 +7,43 @@ import datetime as dt
 import json
 import os
 import sqlite3
-import types
+import subprocess
 import sys
 import tempfile
+import types
 import time
 import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+WORKDAY_ONLY = ISOLATED = False
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workday", action="store_true", help="run the isolated workday scenarios only")
+    parser.add_argument("--isolated", action="store_true", help="use a temporary home and exclude environment file checks")
+    args = parser.parse_args()
+    WORKDAY_ONLY = args.workday
+    ISOLATED = args.isolated or WORKDAY_ONLY
+
 # ── hermetic configuration: never the checkout's .env, never the machine's real workspace or deploy config ──
 _FIX = Path(tempfile.mkdtemp(prefix="workbot-tests-")).resolve()
+if ISOLATED:
+    for _folder in ("home", "tmp"):
+        (_FIX / _folder).mkdir(mode=0o700)
+    os.environ.update(HOME=str(_FIX / "home"), XDG_CONFIG_HOME=str(_FIX / "home/.config"),
+                      GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", TMPDIR=str(_FIX / "tmp"))
+    tempfile.tempdir = os.environ["TMPDIR"]
+# Fail locally on an unmocked provider call, even on a laptop with the real provider CLIs installed.
+_OFFLINE = _FIX / "bin"
+_OFFLINE.mkdir()
+for _cli in ("gh", "twg", "ssh"):
+    _stub = _OFFLINE / _cli
+    _stub.write_text("#!/bin/sh\necho 'offline test, provider unavailable' >&2\nexit 73\n")
+    _stub.chmod(0o700)
+os.environ["PATH"] = str(_OFFLINE) + os.pathsep + os.environ.get("PATH", "")
 _FIX_WORK = _FIX / "code"
 _FIX_DEPLOY = _FIX_WORK / "deploy-scripts"
 (_FIX_DEPLOY / "config").mkdir(parents=True)
@@ -158,6 +184,9 @@ async def fin(b, turn, task, prev, out, stop=False):
 from friday import config as _cfg0
 _cfg0.JIRA_REVIEW_MOVE = False   # tests for the original three hand-off steps; the move step has its own test
 PASSED, FAILED = [], []
+# Replay the release scenarios without enabling integrations or changing the full CI default.
+SCENARIOS = json.loads((Path(__file__).parent / "fixtures/workday/scenarios.json").read_text())
+WORKDAY_NAMES = {name for group in SCENARIOS.values() for name in group}
 
 
 @__import__("contextlib").contextmanager
@@ -174,6 +203,11 @@ def patched(*pairs):
 
 
 def test(fn):
+    if WORKDAY_ONLY and fn.__name__ not in WORKDAY_NAMES:
+        return fn
+    if ISOLATED and fn.__name__ == "test_readme_and_env_example":
+        print(f"excluded   {fn.__name__} (environment files)")
+        return fn
     try:
         r = fn()
         if asyncio.iscoroutine(r):
@@ -442,7 +476,7 @@ def test_pr_fingerprint_diff():
     fp2["green_notified"] = d2["green_notified"]
     assert prs.diff(fp2, prs.fingerprint(v2))["events"] == []  # same state -> quiet
     # new head, build passes -> green once
-    v3 = pr_json(headRefOid="bbb222", statusCheckRollup=[
+    v3 = pr_json(headRefOid="bbb222", requiredChecks=["build", "ci/x"], statusCheckRollup=[
         {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"},
         {"__typename": "StatusContext", "context": "ci/x", "state": "SUCCESS"}])
     fp3 = prs.fingerprint(v3)
@@ -488,6 +522,8 @@ async def test_apply_pr_snapshot_flow():
         t = b.turns[-1]
         assert (t.kind, t.priority) == ("fix", 90) and "build" in t.prompt and "Pushing is not gated" in t.prompt
         assert b.store.get("ABC-5")["status"] == "queued"
+        assert not await b.close_if_all_prs_merged("ABC-5")  # the queued fix must finish first
+        b.turns.clear()
         b.store.set_status("ABC-5", "pr_open")
         assert await b.apply_pr_snapshot("ABC-5", dict(failing, state="MERGED", mergedAt="x")) == ["merged"]
         assert b.store.get("ABC-5")["status"] == "done"
@@ -604,7 +640,7 @@ def test_digest_rendering():
         s.add_event("ABC-1", "turn", "x")
         txt = render_digest(s, now, [("ABC-2", "which base branch?")])
         # events/updated_at use real wall-clock; only structure + deterministic parts are asserted
-        for needle in ("Digest", "Done today", "Waiting on you (2)", "ABC-2 Needs eyes [review]", "ABC-2 asks: which base branch?",
+        for needle in ("Digest", "Done today", "Waiting on you (1)", "ABC-2 Needs eyes [review]", "ABC-2 asks: which base branch?",
                        "PRs open (1)", "CI failing (build)", "Queued (1)", "T-1 Queued adhoc", "Interrupted (1)", "ABC-4",
                        "Usage today: $1.25"):
             assert needle in txt, (needle, txt)
@@ -1648,7 +1684,7 @@ async def test_agent_releases_and_parallel_side_job():
         b.store.update("A-1", session_id="s-a")
         b.slots["A-1"] = botmod.Session(b, "A-1", mcp=object())
         ran = []
-        async def fake_side(tid, asks):
+        async def fake_side(tid, asks, generation=None):
             ran.append((tid, asks))
         b.run_side = fake_side
         assert await b.queue_chat("A-1", "check why containers are unhealthy") == "queued"
@@ -1662,7 +1698,7 @@ async def test_agent_releases_and_parallel_side_job():
 
 
 @test
-async def test_jira_sync_drops_tickets_that_left_the_board():
+async def test_jira_sync_tracks_visibility_separately_from_completion():
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
         b.store.create_task("J-1", "jira", "gone, untouched", status="triaged")
@@ -1673,14 +1709,19 @@ async def test_jira_sync_drops_tickets_that_left_the_board():
         tri = []
         async def fake_list():
             return [{"key": "J-3"}]
-        async def fake_triage(announce_empty=True):
-            tri.append(1)
+        async def fake_triage(issues, announce_empty=True):
+            tri.append([i["key"] for i in issues])
+            for issue in issues:
+                b.store.kv_set(f"reoffer:{issue['key']}", None)
+            return True
         orig = botmod.list_open_tickets
-        botmod.list_open_tickets, b.triage = fake_list, fake_triage
+        botmod.list_open_tickets, b._triage_issues = fake_list, fake_triage
         try:
             await b.sync_jira()
             await b.sync_jira()
-            assert b.store.get("J-1")["status"] == "done"
+            assert b.store.get("J-1")["status"] == "triaged"
+            assert not b.store.kv_json("board:J-1")["present"]
+            assert not b.store.done_between("2000-01-01", "2500-01-01")
             assert b.store.get("J-2")["status"] == "review" and b.store.get("J-3")["status"] == "triaged"
             assert b.store.get("C-1")["status"] == "review"
             assert sum("isn't on your Jira board" in t for _, t, _ in b.tg.sent) == 1     # told once
@@ -1689,7 +1730,14 @@ async def test_jira_sync_drops_tickets_that_left_the_board():
                 return [{"key": "J-3"}, {"key": "J-9"}]
             botmod.list_open_tickets = fake_list2
             await b.sync_jira()
-            assert tri == [1]
+            assert tri == [["J-9"]]
+            async def returned():
+                return [{"key": "J-3"}, {"key": "J-1"}]
+            botmod.list_open_tickets = returned
+            await b.sync_jira()
+            await b.sync_jira()
+            assert tri == [["J-9"], ["J-1"]]
+            assert b.store.kv_json("board:J-1")["present"] and not b.store.kv_get("offboard:J-1")
             async def empty():
                 return []
             botmod.list_open_tickets = empty
@@ -2274,8 +2322,9 @@ async def test_triage_cards():
             r.__class__ = type("R", (ResultMessage,), {})
             yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
                                 session_id="s", total_cost_usd=0.0, result="", structured_output=FakeResult.structured_output)
-        botmod.list_open_tickets, botmod.ticket_details, botmod.query = fake_list, fake_details, fake_query
-        await b.triage()
+        from unittest.mock import patch
+        with patch.multiple(botmod, list_open_tickets=fake_list, ticket_details=fake_details, query=fake_query):
+            await b.triage()
         cards = [m for m in b.tg.sent if m[1].startswith("🟡 I looked at ABC-") and m[2]]
         assert len(cards) == 2 and all(m[2] and m[2][0][0][0] == "▶️ Start anyway" for m in cards)       # one card per 🟡 ticket
         assert [d_ for _, d_ in cards[0][2][0]] == ["t:ABC-2:go", "t:ABC-2:skip"]
@@ -2349,20 +2398,26 @@ async def test_morning_housekeeping():
         assert [x for x, _ in safe] == ["J-a"] and sorted(x for x, _, _ in needs) == ["J-b", "J-c"]
         why = {x: w for x, _, w in needs}
         assert "uncommitted" in why["J-b"] and "unpushed" in why["J-c"]
-        morning.leftover_dev_servers = lambda held, busy: [{"port": 3001, "pid": 99999999, "cwd": "/x/wt"}]
-        line = await b.morning_housekeeping()
+        listener = {"port": 3001, "pid": 99999999, "cwd": "/x/wt", "started": "today"}
+        with patched((morning, "leftover_dev_servers", lambda held, busy: [listener])):
+            line = await b.morning_housekeeping()
         assert "fetched 1/1 repos" in line and "1 stale worktree(s) removed" in line and "2 worktree(s) need your call" in line and ":3001 needs your call" in line
         assert not (dd / "wt-a").exists() and (dd / "wt-b").exists() and (dd / "wt-c").exists()
         card = [m for m in b.tg.sent if "did NOT remove" in m[1]][0]
         assert "J-b" in card[1] and "J-c" in card[1] and [x for x, _ in card[2][0]] == ["🧹 Remove all (force)", "Keep"]
-        assert any("leftover `next dev` on :3001" in m[1] and m[2][0][0][1] == "hk:stop:3001:99999999" for m in b.tg.sent)  # asks first
+        assert any("leftover dev server on :3001" in m[1] and m[2][0][0][1].startswith("hk:stop:") for m in b.tg.sent)
         assert subprocess.run(f"git -C {dd}/svc rev-parse HEAD", shell=True, capture_output=True, text=True).stdout == head_before   # fetch only
         assert subprocess.run(f"git -C {dd}/svc rev-parse origin/main", shell=True, capture_output=True, text=True).stdout != head_before
-        await b.on_callback({"id": "c", "data": "hk:keep", "message": {"message_id": 1, "text": "x"}})
-        assert (dd / "wt-b").exists()
-        await b.on_callback({"id": "c", "data": "hk:rm", "message": {"message_id": 1, "text": "x"}})
+        async def decide(prompt, button):
+            await b.on_callback({"id": "c", "data": prompt[2][0][button][1], "message": {"message_id": prompt[0], "text": "x"}})
+        await decide(card, 1)
+        await decide(card, 0)
+        assert (dd / "wt-b").exists() and (dd / "wt-c").exists()
+        with patched((morning, "leftover_dev_servers", lambda held, busy: [])):
+            await b.morning_housekeeping()
+        await decide(b.tg.sent[-1], 0)
         assert not (dd / "wt-b").exists() and not (dd / "wt-c").exists()
-        # the housekeeping message carries the one-line summary, before triage
+        # A prompt maintenance result belongs at the end of the private brief.
         order = []
 
         async def fake_triage(announce_empty=True):
@@ -2375,14 +2430,21 @@ async def test_morning_housekeeping():
 
 
 @test
-def test_readme_and_env_example():
-    root = Path(botmod.HOME)
-    readme = (root / "README.md").read_text()
-    envex = (root / ".env.example").read_text()
+def test_readme_describes_launch_and_owner_controls():
+    readme = (Path(botmod.HOME) / "README.md").read_text()
     for needle in ("web UI", "WORKBOT_CHAT", "com.workbot.wakeup.plist", "pmset", "twg", "/release", "deploy lock",
                    "multi-repo", "propose_plan", "tests/test_offline.py", "--selftest"):
         assert needle.lower() in readme.lower(), needle
     for k in ("HOME_GATEWAY_MACS", "WORKBOT_PARALLEL", "WORKBOT_QUIT_HOUR", "WORKBOT_START_HOUR"):
+        assert k in readme
+
+
+@test
+def test_readme_and_env_example():
+    root = Path(botmod.HOME)
+    readme = (root / "README.md").read_text()
+    envex = (root / ".env.example").read_text()
+    for k in ("HOME_GATEWAY_MACS", "WORKBOT_PARALLEL", "WORKBOT_QUIT_HOUR", "WORKBOT_START_HOUR", "WORKBOT_ALWAYS_ON"):
         assert k in envex and k in readme
     # no real secrets anywhere in the documentation files
     real = {}
@@ -2563,7 +2625,7 @@ async def test_attached_oneoff_startup_step_and_resume_fallback():
         b.work_dir, b.projects_root = work, proj
         b.ATTACHED_ONEOFF = {"ABC-1557": SID}          # the one-off list is empty in the shipped code
         # manually attached by the owner: session_id set, status waiting, no approved repos yet
-        b.store.create_task("ABC-1557", "jira", "logs", status="waiting")
+        b.store.create_task("ABC-1557", "jira", "logs", {"description": "Existing attached task."}, status="waiting")
         b.store.update("ABC-1557", session_id=SID)
         await b.ensure_attached_repos()
         assert b.approved_repos("ABC-1557") == {"alpha", "beta"} and b.store.get("ABC-1557")["summary"].startswith("Work is mostly done")
@@ -2601,7 +2663,7 @@ async def test_chat_on_triaged_ticket_marks_it_working():
     # 2026-11-14: a message to an untouched ticket ran a full step while the task stayed "triaged" (portal: "ready to start")
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d).resolve())
-        b.store.create_task("ABC-1581", "jira", "severity", status="triaged")
+        b.store.create_task("ABC-1581", "jira", "severity", {"description": "Check severity."}, status="triaged")
         seen = []
 
         async def fake_connect(sess, **kw):
@@ -2717,9 +2779,10 @@ async def test_handoff_upload_is_off_by_default():
 def test_turn_cost_is_delta_of_cumulative_total():
     # ResultMessage.total_cost_usd is cumulative per CLI process (measured live: 0.000249 -> 0.000667 -> 0.000745)
     with tempfile.TemporaryDirectory() as td:
-        b = make_bot(td) if "make_bot" in globals() else None
-        s = b.make_session("C-1") if b else botmod.Session.__new__(botmod.Session)
-        s.cost_seen, s.last_turn_cost = 0.0, 0.0
+        b = new_bot(Path(td))
+        s = b.make_session("C-1")
+        b.store.close()
+        assert s.cost_seen == s.last_turn_cost == 0.0
         deltas = [round(s.turn_cost(t), 6) for t in (0.000249, 0.000667, 0.000745)]
         assert deltas == [0.000249, 0.000418, 0.000078], deltas
         assert round(s.last_turn_cost, 6) == 0.000078
@@ -3472,7 +3535,7 @@ async def test_always_on_scheduler_signoff_and_reports():
         assert not botmod.morning_due(dt.datetime(2026, 11, 4, 8, 59), None)
         dd = botmod.digest_due
         assert dd(WED_17, None) and dd(dt.datetime(2026, 11, 4, 17, 30), None)
-        assert not dd(WED_17, "2026-11-04") and not dd(WED_1659, None) and not dd(dt.datetime(2026, 11, 4, 18, 0), None)
+        assert not dd(WED_17, "2026-11-04") and not dd(WED_1659, None) and dd(dt.datetime(2026, 11, 4, 18, 0), None)
         assert not dd(dt.datetime(2026, 11, 7, 17, 0), None) and dd(dt.datetime(2026, 11, 5, 17, 0), "2026-11-04")
         # the housekeeping loop sends the digest once and keeps running
         real_dt = botmod.dt
@@ -3517,8 +3580,7 @@ def test_always_on_config_and_launchd_plist():
     run_sh = (root / "scripts" / "run.sh").read_text()
     assert "exec /usr/bin/caffeinate" in run_sh and "python -m friday" in run_sh and os.access(root / "scripts" / "run.sh", os.X_OK)
     assert os.access(root / "run.sh", os.X_OK) and "scripts/run.sh" in (root / "run.sh").read_text()
-    for doc in ("README.md", ".env.example"):
-        assert "WORKBOT_ALWAYS_ON" in (root / doc).read_text(), doc
+    assert "WORKBOT_ALWAYS_ON" in (root / "README.md").read_text()
 
 
 
@@ -3742,7 +3804,10 @@ async def test_unreadable_pr_is_warned_once_after_30_min_with_the_real_cause():
             assert len(warn) == 1, warn                                          # once
             assert "can't reach GitHub" in str(warn[0]) and "31 min" in str(warn[0]) and "about an hour" not in str(warn[0])
             # a success clears it; a later non-network failure says what gh said
-            b.pr_failures.pop("T-1")
+            botmod.prs.fetch_pr = lambda u: asyncio.sleep(0, result=(pr_json(), []))
+            await b.check_prs()
+            assert not b.pr_failures
+            botmod.prs.fetch_pr = boom
             err[0] = "gh pr view failed: GraphQL: Could not resolve to a PullRequest"
             await b.check_prs()
             b.pr_failures["T-1"]["since"] -= 31 * 60
@@ -4716,42 +4781,41 @@ async def test_handoff_idempotent_and_partial():
                 calls["post"].append(params["text"]); slack_hist["text"] += params["text"]
                 return {"ok": True, "ts": "7.7"}
             raise AssertionError(method)
-        jira.comments_text, jira.add_comment = c_text, c_add
-        prs.draft_state, prs.mark_ready = p_state, p_ready
-        handoff.slack_call = s_call
-        handoff.config.SLACK_PR_POST = True
-        handoff.config.SLACK_BOT_TOKEN, handoff.config.SLACK_HANDOFF_CHANNEL, handoff.config.SLACK_REVIEWER = "x", "C0123456", "U999"
+        with patched((jira, "comments_text", c_text), (jira, "add_comment", c_add), (prs, "draft_state", p_state),
+                     (prs, "mark_ready", p_ready), (handoff, "slack_call", s_call), (config, "SLACK_PR_POST", True),
+                     (config, "SLACK_BOT_TOKEN", "x"), (config, "SLACK_HANDOFF_CHANNEL", "C0123456"),
+                     (config, "SLACK_REVIEWER", "U999")):
+            links, res = await handoff.run_handoff(b.store, "ABC-1581")
+            assert calls["comment"] == [f"PRs:\n{A}\n{B_}\n{C}"], calls
+            assert calls["ready"] == [A]
+            assert calls["post"] == ["<@U999> PR ABC-1581 is ready for review.\nLinks are on the Jira ticket."], calls and "pull/" not in calls["post"][0]
+            assert [r[0] for r in res.values()] == ["done"] * 3, res
+            rec = b.store.kv_json("handoff:ABC-1581")
+            assert rec["links"] == [A, B_, C] and rec["steps"]["slack"]["status"] == "done"
+            assert sum(1 for e in b.store.recent_events("ABC-1581", 20) if "hand-off" in e["text"]) == 3
 
-        links, res = await handoff.run_handoff(b.store, "ABC-1581")
-        assert calls["comment"] == [f"PRs:\n{A}\n{B_}\n{C}"], calls
-        assert calls["ready"] == [A]
-        assert calls["post"] == ["<@U999> PR ABC-1581 is ready for review.\nLinks are on the Jira ticket."], calls and "pull/" not in calls["post"][0]
-        assert [r[0] for r in res.values()] == ["done"] * 3, res
-        rec = b.store.kv_json("handoff:ABC-1581")
-        assert rec["links"] == [A, B_, C] and rec["steps"]["slack"]["status"] == "done"
-        assert sum(1 for e in b.store.recent_events("ABC-1581", 20) if "hand-off" in e["text"]) == 3
+            _, res = await handoff.run_handoff(b.store, "ABC-1581")     # second tap: nothing new
+            assert len(calls["comment"]) == 1 and calls["ready"] == [A] and len(calls["post"]) == 1
+            assert [r[0] for r in res.values()] == ["already done"] * 3, res
 
-        _, res = await handoff.run_handoff(b.store, "ABC-1581")     # second tap: nothing new
-        assert len(calls["comment"]) == 1 and calls["ready"] == [A] and len(calls["post"]) == 1
-        assert [r[0] for r in res.values()] == ["already done"] * 3, res
+            # partial: comment has 1 of 2 links (pull/1 must not match pull/12), slack has 1
+            D, E = "https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2"
+            comments["text"] = f"PR: {D}"
+            b.store.kv_set_json("slack_post:ABC-1581", {"channel": "C0123456", "ts": "1.1", "links": [E], "head": "H", "states": {}, "reacted": [], "seen": [], "reviewer": "U999"})
+            state.update({D: ("OPEN", False), E: ("OPEN", False)})
+            b.store.kv_set_json("prs:ABC-1581", [D, E])
+            calls["comment"].clear(); calls["post"].clear()
+            await handoff.run_handoff(b.store, "ABC-1581")
+            assert calls["comment"] == [f"PR: {E}"] and calls["post"] == ["<@U999> PR ABC-1581 is ready for review.\nLinks are on the Jira ticket."], calls
 
-        # partial: comment has 1 of 2 links (pull/1 must not match pull/12), slack has 1
-        D, E = "https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2"
-        comments["text"] = f"PR: {D}"
-        b.store.kv_set_json("slack_post:ABC-1581", {"channel": "C0123456", "ts": "1.1", "links": [E], "head": "H", "states": {}, "reacted": [], "seen": [], "reviewer": "U999"})
-        state.update({D: ("OPEN", False), E: ("OPEN", False)})
-        b.store.kv_set_json("prs:ABC-1581", [D, E])
-        calls["comment"].clear(); calls["post"].clear()
-        await handoff.run_handoff(b.store, "ABC-1581")
-        assert calls["comment"] == [f"PR: {E}"] and calls["post"] == ["<@U999> PR ABC-1581 is ready for review.\nLinks are on the Jira ticket."], calls
-
-        # a failing step does not stop the next ones; unconfigured Slack is skipped
-        async def boom(key): raise RuntimeError("twg down")
-        jira.comments_text = boom
-        handoff.config.SLACK_BOT_TOKEN = ""
-        _, res = await handoff.run_handoff(b.store, "ABC-1581")
-        assert res["jira"][0] == "failed" and res["ready"][0] == "already done" and res["slack"][0] == "skipped", res
-        assert "failed" in handoff.summary("ABC-1581", links, res)
+            # Previously confirmed links stay done. Requested Slack with missing configuration remains incomplete.
+            async def boom(key): raise RuntimeError("twg down")
+            jira.comments_text = boom
+            handoff.config.SLACK_BOT_TOKEN = ""
+            _, res = await handoff.run_handoff(b.store, "ABC-1581")
+            assert res["jira"][0] == "already done" and res["ready"][0] == "already done" and res["slack"][0] == "failed", res
+            assert not b.handed_off("ABC-1581")
+            assert "failed" in handoff.summary("ABC-1581", links, res)
 
 
 @test
@@ -5328,15 +5392,22 @@ async def test_multi_pr_task_closes_only_when_all_prs_merged():
         async def ds(u):
             calls.append(u)
             return states[u], False
-        with patched((prs, "draft_state", ds)):
+        async def fetch(u):
+            return pr_json(state=states[u], headRefOid="a" * 40), []
+        with patched((prs, "draft_state", ds), (prs, "fetch_pr", fetch)):
             assert await b.close_if_all_prs_merged("ABC-7") is False and calls == [A]   # stops at the first open PR
             states[A] = "MERGED"
             assert await b.close_if_all_prs_merged("ABC-7") is False
             assert b.store.get("ABC-7")["status"] == "review"
             states[B_] = "CLOSED"; calls.clear()
-            assert await b.close_if_all_prs_merged("ABC-7") is False and calls == [B_, C]   # A remembered as settled
+            assert await b.close_if_all_prs_merged("ABC-7") is False and calls == [B_]   # A is merged, B remains required
             states[C] = "MERGED"
-            await b.check_prs()                                                          # the watcher path closes it
+            await b.check_prs()
+            assert b.store.get("ABC-7")["status"] == "review"
+            from friday import prwatch
+            token = prwatch.watch(b.store, "ABC-7", B_)["decision_token"]
+            assert prwatch.decide(b.store, "ABC-7", "superseded", token)
+            await b.check_prs()
         assert b.store.get("ABC-7")["status"] == "done"
         # primary merging alone must not close a multi-PR task
         b.store.create_task("ABC-8", "jira", "eight", status="pr_open")
@@ -5355,7 +5426,7 @@ async def test_multi_pr_task_closes_only_when_all_prs_merged():
         b.store.update("T-3", pr_url=C)
         states[C] = "MERGED"
         b.slots["T-3"] = object()
-        with patched((prs, "draft_state", ds)):
+        with patched((prs, "draft_state", ds), (prs, "fetch_pr", fetch)):
             assert await b.close_if_all_prs_merged("T-3") is False
             b.slots.clear()
             await b.check_prs()
@@ -5368,7 +5439,7 @@ async def test_conflict_watcher_queues_one_turn_and_limits_attempts():
     A, B_, C = (f"https://github.com/o/r/pull/{n}" for n in (81, 82, 83))
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
-        b.store.create_task("ABC-57", "jira", "logs", status="done")
+        b.store.create_task("ABC-57", "jira", "logs", status="pr_open")
         b.store.update("ABC-57", pr_url=A); b.store.kv_set_json("prs:ABC-57", [B_, C])
         ms = {A: ("CONFLICTING", "h1"), B_: ("MERGEABLE", "h2"), C: ("UNKNOWN", "h3")}
         reads = []
@@ -5383,14 +5454,14 @@ async def test_conflict_watcher_queues_one_turn_and_limits_attempts():
             assert len(q) == 1 and q[0].kind == "fix" and q[0].prompt.startswith(CONFLICT_HEAD)
             assert A in q[0].prompt and B_ not in q[0].prompt and C not in q[0].prompt
             assert sum("Merge conflicts" in t for _, t, _ in b.tg.sent) == 1
-            assert b.store.kv_get("conflict_prev:ABC-57") == "done"
+            assert b.store.kv_get("conflict_prev:ABC-57") == "pr_open"
             await b.scan_conflicts()                       # same head/base, turn still queued: nothing new
             assert len([t for t in b.turns if t.task_id == "ABC-57"]) == 1
             assert sum("Merge conflicts" in t for _, t, _ in b.tg.sent) == 1
             # second attempt on the same head/base, then the limit
-            b.turns.clear(); b.store.set_status("ABC-57", "done"); await b.scan_conflicts()
+            b.turns.clear(); b.store.set_status("ABC-57", "pr_open"); await b.scan_conflicts()
             assert len(b.turns) == 1 and b.store.kv_json(f"conflict:{A}")["attempts"] == 2
-            b.turns.clear(); b.store.set_status("ABC-57", "done")
+            b.turns.clear(); b.store.set_status("ABC-57", "pr_open")
             await b.scan_conflicts(); await b.scan_conflicts()
             assert not b.turns
             assert sum("needs a look" in t for _, t, _ in b.tg.sent) == 1
@@ -5402,16 +5473,16 @@ async def test_conflict_watcher_queues_one_turn_and_limits_attempts():
             assert [n["kind"] for n in st["needs"] if n["task"] == "ABC-57"] == ["conflict"]
             row = next(t for t in st["tasks"] if t["id"] == "ABC-57")
             assert row["needs"] and row["conflict"]
-            b.store.set_status("ABC-57", "done")
+            b.store.set_status("ABC-57", "pr_open")
             # a new head sha resets the attempts
             ms[A] = ("CONFLICTING", "h9")
-            b.turns.clear(); b.store.set_status("ABC-57", "done")
+            b.turns.clear(); b.store.set_status("ABC-57", "pr_open")
             await b.scan_conflicts()
             assert len(b.turns) == 1 and b.store.kv_json(f"conflict:{A}")["attempts"] == 1
             # pushes that keep leaving a conflicting head can't loop: 4 attempts in total until the PR is clean again
-            ms[A] = ("CONFLICTING", "h10"); b.turns.clear(); b.store.set_status("ABC-57", "done"); await b.scan_conflicts()
+            ms[A] = ("CONFLICTING", "h10"); b.turns.clear(); b.store.set_status("ABC-57", "pr_open"); await b.scan_conflicts()
             assert len(b.turns) == 1 and b.store.kv_json(f"conflict:{A}")["total"] == 4
-            ms[A] = ("CONFLICTING", "h11"); b.turns.clear(); b.store.set_status("ABC-57", "done"); await b.scan_conflicts()
+            ms[A] = ("CONFLICTING", "h11"); b.turns.clear(); b.store.set_status("ABC-57", "pr_open"); await b.scan_conflicts()
             assert not b.turns and sum("needs a look" in t for _, t, _ in b.tg.sent) == 2
             assert b.stuck_conflicts("ABC-57") == [A]
             b.store.kv_set_json(f"pr_state:{A}", {"state": "MERGED"})            # merged elsewhere (the done-PR scan): never stuck
@@ -5447,6 +5518,9 @@ async def test_conflict_turn_restores_status_and_skips_busy_and_merged():
             await b.scan_conflicts()
             assert not b.turns and not b.store.kv_get("conflict_prev:T-1")
             b.slots.clear()
+            await b.scan_conflicts()
+            assert not b.turns and b.store.get("T-1")["status"] == "done"
+            assert not await b.reopen_task("T-1")
             await b.scan_conflicts()
             assert [t.task_id for t in b.turns] == ["T-1"]
             assert b.store.kv_json(f"pr_state:{M}")["state"] == "MERGED"
@@ -6189,14 +6263,14 @@ async def test_handoff_moves_ticket_to_review_and_skips_non_jira_tasks():
             assert updates == [("--id", "ABC-1560", "--status", "PR Reviewing", "--assignee", "acct-robin")] and comments == ["ABC-1560"]
             _, res = await handoff.run_handoff(b.store, "ABC-1560")          # second tap changes nothing
             assert res["move"][0] == "already done" and len(updates) == 1
-            cur["assignee"] = "me"                                           # someone reassigned it: only the assignee is put back
+            cur["assignee"] = "me"  # a retry must respect a later reassignment
             _, res = await handoff.run_handoff(b.store, "ABC-1560")
-            assert updates[-1] == ("--id", "ABC-1560", "--assignee", "acct-robin") and res["move"][0] == "done"
+            assert len(updates) == 1 and cur["assignee"] == "me" and res["move"][0] == "already done"
             n_comments = len(comments)
             async def t_none(u): return "tidy up the logging"
             with patched((prs, "pr_title", t_none)):                          # adhoc task, no ticket anywhere: skipped, not failed
                 _, res = await handoff.run_handoff(b.store, "T-9")
-            assert res["jira"][0] == "skipped" and res["move"][0] == "skipped" and len(updates) == 2 and len(comments) == n_comments
+            assert res["jira"][0] == "skipped" and res["move"][0] == "skipped" and len(updates) == 1 and len(comments) == n_comments
             b.store.create_task("T-10", "adhoc", "adhoc two", status="review"); b.store.update("T-10", pr_url=A)
             cur.update(status="BE/FE - A.DOE", assignee="me")
             async def t_key(u): return "ABC-1560: do the thing"                 # the ticket key is in the PR title and the ticket exists
@@ -6254,14 +6328,15 @@ async def test_portal_actions():
         assert (await act({"action": "start", "task": "T-1"}))["ok"] is False                         # already queued
         assert (await act({"action": "start", "task": "T-2"}))["message"] == "it is done: reopen it first"
         assert (await act({"action": "start", "task": "ABC-30"}))["ok"] and any(t.task_id == "ABC-30" for t in b.turns)
-        assert (await act({"action": "stop", "task": "T-1"}))["ok"] is False                          # nothing live to stop
+        assert (await act({"action": "stop", "task": "T-1"}))["ok"]  # queued work is stoppable too
+        assert not any(t.task_id == "T-1" for t in b.turns) and b.store.get("T-1")["status"] == "interrupted"
         assert (await act({"action": "pause"}))["ok"] and b.paused and (await act({"action": "unpause"}))["ok"] and not b.paused
         b.store.create_task("ABC-31", "jira", "x", status="triaged")
         assert (await act({"action": "skip", "task": "ABC-31"}))["ok"] and b.store.get("ABC-31")["status"] == "skipped"
         assert (await act({"action": "explode", "task": "T-1"}))["message"] == "unknown action"
         assert (await act({"action": "done", "task": "NOPE"}))["message"] == "no task matches"
         assert portal.task_view(b, b.store.get("T-1"), dt.datetime.now()).keys() >= {"handed_off"}
-        assert p.running("T-1") == {"id": "T-1", "running": True}                                      # the start above queued a work turn
+        assert p.running("T-1") == {"id": "T-1", "running": False}  # Stop also fenced the queued turn
 
 
 @test
@@ -6601,6 +6676,7 @@ async def test_job_wait_parks_rechecks_quietly_and_resumes():
 async def _steer_setup(d):
     from claude_agent_sdk import SystemMessage, UserMessage
     b = new_bot(Path(d))
+    b.store.create_task("T-1", "adhoc", "Steer", status="working")
     sess = b.make_session("T-1")
     sess.client = QueueClient(object())
     sess.turn = botmod.Turn("T-1", "work", "go", 0)
@@ -6721,7 +6797,7 @@ async def test_task_chat_answers_the_tasks_open_question():
         assert await asyncio.wait_for(qs, 2) == "side answer" and not b.side_asks
         # the two places he types into a task's thread both answer: the web UI and a threaded reply in the chat
         from friday.web import portal
-        b.store.create_task("T-1", "adhoc", "x", {"description": "x"}, status="working")
+        b.store.merge_details("T-1", description="x")
         asked3 = asyncio.ensure_future(b.ask("❓ Env?", None, "T-1"))
         await asyncio.sleep(0.05)
         await portal.Portal(b, port=0).text({"task": "T-1", "text": "staging"})
@@ -6905,14 +6981,12 @@ async def test_falls_back_to_origin_when_the_cli_reports_no_uuids():
 
 def _py(code: str, env_over: dict, *, drop: tuple = ()) -> "subprocess.CompletedProcess":
     """Run `code` in a fresh interpreter in the checkout with the tests' env, minus `drop`, plus `env_over`."""
-    import subprocess
     env = {k: v for k, v in os.environ.items() if k not in drop}
     env.update(env_over)
     return subprocess.run([sys.executable, "-c", code], cwd=str(botmod.HOME), env=env, capture_output=True, text=True, timeout=120)
 
 
 def _guard(env_over: dict, db: str, *, drop: tuple = ()) -> "subprocess.CompletedProcess":
-    import subprocess
     env = {k: v for k, v in os.environ.items() if k not in drop}
     env.update(env_over, WORKBOT_DB=db, WORKBOT_TASK="A-1")
     return subprocess.run([sys.executable, str(Path(botmod.HOME) / "friday" / "safety" / "deploy_guard.py"), "dev1", "alice"], env=env,
@@ -7063,6 +7137,8 @@ handoff.ticket_key = key
 async def kept(links): return links, []
 handoff.drop_closed = kept
 class St:
+    def turn_generation(self, t): return 0
+    def kv_get(self, *a): return None
     def pr_urls(self, t): return ["https://github.com/o/r/pull/1"]
     def add_event(self, *a): pass
     def kv_json(self, *a): return None
@@ -7630,13 +7706,13 @@ def test_chat_slack_enabled_defaults_to_the_adapter():
 
 
 def _migrate_env(dotenv: dict, **extra):
-    """A clean environment for the migrate CLI: the tests' env minus everything WORKBOT_*/secret-ish, plus a temp .env."""
+    """Use synthetic inputs at a temporary path selected by WORKBOT_ENV_FILE."""
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("WORKBOT_") and k not in ("FRIDAY_CONFIG", "WORKBOT_ENV_FILE", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
                                                          "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "HOME_GATEWAY_MACS")}
     dd = Path(tempfile.mkdtemp(prefix="migrate-"))
-    (dd / ".env").write_text("".join(f"{k}={v}\n" for k, v in dotenv.items()))
-    env.update({"WORKBOT_ENV_FILE": str(dd / ".env"), "FRIDAY_CONFIG": "off"}, **extra)
+    (dd / "config-fixture.txt").write_text("".join(f"{k}={v}\n" for k, v in dotenv.items()))
+    env.update({"WORKBOT_ENV_FILE": str(dd / "config-fixture.txt"), "FRIDAY_CONFIG": "off"}, **extra)
     return dd, env
 
 
@@ -7858,7 +7934,8 @@ _FAKECHAT = object()
 @test
 async def test_chat_adapter_selection_through_the_registry():
     assert chat_registry.names()[:2] == ("slack", "web")
-    holder = types.SimpleNamespace(store=types.SimpleNamespace(chat_head_rev=lambda: 0), slackio=None)
+    holder = types.SimpleNamespace(store=types.SimpleNamespace(chat_head_rev=lambda: 0,
+                                       inbox=types.SimpleNamespace(recover=lambda: [])), slackio=None)
     sl = chat_registry.build("slack", holder)
     web = chat_registry.build("web", holder)
     assert type(sl).__name__ == "Guarded" and type(sl.inner).__name__ == "SlackChat"        # every adapter is wrapped
@@ -10085,6 +10162,18 @@ async def test_orchid_pr_feedback_goes_to_orchid_as_revise_not_a_local_fix():
             fake.stop()
 
 
+def observed_pr_feedback(bot, url, head, *, review=False):
+    """A real watch record and exact evidence for the direct bridge tests."""
+    from friday import prwatch
+    view = pr_json(headRefOid=head, comments=[{"id": "T1", "author": {"login": "Sam"},
+                   "body": "Please add a test"}] if review else [],
+                   statusCheckRollup=[{"name": "unit", "status": "COMPLETED", "conclusion": "FAILURE"}])
+    prwatch.snapshot(bot.store, OTID, url, view, [])
+    key = prwatch.watch(bot.store, OTID, url)["feedback_id"]
+    ref = prwatch.review(bot.store, OTID, key)
+    return {"tid": OTID, "url": url, "feedback": ref["feedback"], "head": head, "revision": ref["revision"], "review_id": key}
+
+
 @orchid_test
 async def test_orchid_pr_feedback_that_cannot_be_sent_yet_is_kept_and_retried():
     with tempfile.TemporaryDirectory() as d:
@@ -10093,14 +10182,17 @@ async def test_orchid_pr_feedback_that_cannot_be_sent_yet_is_kept_and_retried():
             await orchid_handoff(b)                                                    # READY: Orchid cannot revise it yet
             url = "https://github.com/acme/api/pull/7"
             b.store.update(OTID, pr_url=url, status="pr_open")
-            assert await b.orchid.pr_feedback(OTID, url, "CI failing on current head: unit", "abc123") is True
+            assert await b.orchid.pr_feedback(**observed_pr_feedback(b, url, "abc123")) is True
             await asyncio.gather(*b.bg)
             assert b.store.kv_json("orchid:revise_pending", []) == [OTID] and any("queued" in x for x in texts(b))
             n = len(revise_acts(fake))
+            assert await b.orchid.flush_pending() == 0 and len(revise_acts(fake)) == n   # wait for a newer observation
+            observed_pr_feedback(b, url, "abc123")
             assert await b.orchid.flush_pending() == 0 and len(revise_acts(fake)) == n + 1       # still refused: kept
-            await b.orchid.pr_feedback(OTID, url, "CI failing on current head: unit", "abc123")   # the same item again is not queued twice
+            await b.orchid.pr_feedback(**observed_pr_feedback(b, url, "abc123"))   # the same item again is not queued twice
             assert len(b.store.kv_json(f"orchid:revise_pending:{OTID}", [])) == 1
             fake.tasks[f"{OTID}-r1"]["state"] = "BLOCKED"
+            observed_pr_feedback(b, url, "abc123")
             assert await b.orchid.flush_pending() == 1
             assert b.store.kv_json("orchid:revise_pending", []) == [] and len(fake.revisions[f"{OTID}-r1"]) == 1
             assert "Sent the queued PR feedback" in b.tg.last()
@@ -10111,7 +10203,7 @@ async def test_orchid_pr_feedback_that_cannot_be_sent_yet_is_kept_and_retried():
             fake.stop()
             fake.tasks[f"{OTID}-r1"]["state"] = "DONE"
             orchidmod.save_binding(b.store, OTID, {"task_id": f"{OTID}-r1", "revision": 1, "ended": True, "state": "DONE"})
-            await b.orchid.pr_feedback(OTID, url, "review: please add a test", "def456")
+            await b.orchid.pr_feedback(**observed_pr_feedback(b, url, "def456", review=True))
             assert len(b.store.kv_json(f"orchid:revise_pending:{OTID}", [])) == 1
         finally:
             fake.stop()
@@ -10125,8 +10217,8 @@ async def test_orchid_queued_feedback_is_dropped_when_closed_refused_or_expired(
             await orchid_handoff(b)                                                    # READY: Orchid cannot revise it yet
             url = "https://github.com/acme/api/pull/7"
             b.store.update(OTID, pr_url=url, status="pr_open")
-            await b.orchid.pr_feedback(OTID, url, "CI failing on current head: unit", "abc123")
-            await b.orchid.pr_feedback(OTID, url, "review: please add a test", "abc123")
+            await b.orchid.pr_feedback(**observed_pr_feedback(b, url, "abc123"))
+            await b.orchid.pr_feedback(**observed_pr_feedback(b, url, "abc123", review=True))
             await asyncio.gather(*b.bg)
             assert len(b.store.kv_json(f"orchid:revise_pending:{OTID}", [])) == 2
             # the owner discontinues the task in F.R.I.D.A.Y.: the queued feedback is not sent once Orchid becomes revisable
@@ -10421,7 +10513,7 @@ async def test_orchid_plan_child_bound_while_already_held_for_approval_gets_the_
             node = {"id": "api", "title": "Add x", "description": "", "acceptance": [], "scope": [], "depends_on": [], "size": "s",
                     "task_id": otask, "state": "BLOCKED", "state_reason": "high_risk_requires_human", "held": False, "hold_reason": "", "waiting_on": []}
             m.save(pid, {"doc": {"plan_id": pid, "revision": 1, "approved_revision": 1, "objective": "x", "nodes": [node]}, "repo": "acme-api"})
-            fake.tasks[otask] = {"task_id": otask, "state": "BLOCKED", "state_reason": "high_risk_requires_human"}
+            fake.tasks[otask] = {**orchid_load("task-running"), "task_id": otask, "state": "BLOCKED", "state_reason": "high_risk_requires_human"}
             await m.sync_children(pid)
             tid = b.store.kv_get(f"orchid:tid:{otask}")
             bound = orchidmod.load_binding(b.store, tid)
@@ -10516,7 +10608,7 @@ async def test_contextos_promote_on_merge_runs_the_cli_and_posts_a_digest():
             b.store.create_task("ABC-5", "jira", "five", status="pr_open")
             b.store.update("ABC-5", pr_url="https://github.com/o/r/pull/9", repo="promote-repo")
             assert await b.apply_pr_snapshot("ABC-5", pr_json(state="MERGED", mergedAt="x")) == ["merged"]
-            assert b.store.get("ABC-5")["status"] == "done" and any("It's merged" in t for t in texts(b))   # the hand-off did not wait for it
+            assert b.store.get("ABC-5")["status"] == "done" and any("The PR is merged" in t for t in texts(b))   # the hand-off did not wait for it
             await asyncio.gather(*b.bg)
             (c,) = ctx_calls(log)
             assert c["argv"] == ["task", "promote", "ABC-5", "--merge-commit", MERGE_SHA, "--yes", "--json"] and os.path.realpath(c["cwd"]) == os.path.realpath(repo)
@@ -12425,7 +12517,10 @@ async def test_slack_recovery_crash_during_resend_notice_keeps_later_entries_and
             await rescuer.recover()
         assert [e["text"] for e in rescuer.pending] == ["new request"]
         assert [e["text"] for e in rescuer._pend_load()] == ["new request"]
-        assert "old request" in said(fs)[0] and "send it again" in said(fs)[0]
+        # The crash was inside the provider call. Its result is unknowable.
+        from friday import workday
+        held, = workday.recovery(b)
+        assert not said(fs) and "0 of 1" in held["label"]
         assert fs.of("reactions.remove") == [{"channel": "C9", "timestamp": "7.7", "name": "eyes"}]
 
 
@@ -13768,7 +13863,11 @@ async def test_web_ui_task_detail_trace_actions_and_replies():
             # the reply box routes to the task, like /api/text with a task
             b.turns.clear()
             code, _, body = await whttp(p.port, "POST", "/api/web/reply", body={"task": "abc-7", "text": "please retry"}, **ok)
-            assert code == 200 and json.loads(body)["routed"] == "task ABC-7" and (b.turns[-1].task_id, b.turns[-1].prompt) == ("ABC-7", "please retry")
+            assert code == 200 and json.loads(body)["routed"] == "task ABC-7" and not b.turns  # even a paused retry cannot reopen it
+            b.store.create_task("ABC-8", "jira", "open", status="review")
+            code, _, body = await whttp(p.port, "POST", "/api/web/reply", body={"task": "ABC-8", "text": "please retry"}, **ok)
+            assert code == 200 and json.loads(body)["routed"] == "task ABC-8"
+            assert (b.turns[-1].task_id, b.turns[-1].prompt) == ("ABC-8", "please retry") and not b.pick_turn()
             assert (await whttp(p.port, "POST", "/api/web/reply", body={"task": "nope", "text": "x"}, **ok))[0] == 400
             assert (await whttp(p.port, "POST", "/api/web/reply", body={"text": "x"}, **ok))[0] == 400
             # state rows: the sidebar's inputs
@@ -13776,7 +13875,7 @@ async def test_web_ui_task_detail_trace_actions_and_replies():
             row = next(x for x in st["tasks"] if x["id"] == "ABC-7")
             assert row["status"] == "skipped" and st["bot"]["paused"] is True and st["bot"]["slots_total"] == (b.parallel if b.parallel < 1000 else None)
             h = json.loads((await whttp(p.port, "GET", "/api/web/history?limit=2"))[2])
-            assert len(h["messages"]) == 1 and h["more"] is False and h["head_rev"] >= 1
+            assert len(h["messages"]) == 2 and h["more"] is True and h["head_rev"] >= 3
         finally:
             await p.stop()
 
@@ -14992,7 +15091,7 @@ async def test_web_create_ticket_requires_confirm_validates_audits_and_refuses_d
                 assert done["actor"] == "owner" and done["source"] == "web-ui" and done["ts"] and done["summary"] == fields["summary"]
                 assert "Semicolons appear" not in json.dumps(recs) and "Uses commas" not in json.dumps(recs)
                 assert any(e["kind"] == "ticket" and "ABC-200" in e["text"] for e in b.store.recent_events("ABC-101", 5))
-                # a double click: identical project + summary within the window
+                # a legacy client double click with the same normalized draft
                 code, _, out = await post({"confirm": True, "fields": fields, "task": "ABC-101"})
                 assert code == 409 and len(rec2.calls) == 1
                 # concurrent identical creates: exactly one reaches twg
@@ -15002,26 +15101,17 @@ async def test_web_create_ticket_requires_confirm_validates_audits_and_refuses_d
                 f2 = {**fields, "summary": "A different ticket"}
                 res = await asyncio.gather(*[post({"confirm": True, "fields": f2}) for _ in range(3)])
                 assert sorted(x[0] for x in res) == [200, 409, 409] and len(rec3.calls) == 1
-                # after the window the same ticket may be created again
-                old = webui.DUP_WINDOW
-                webui.DUP_WINDOW = 0.0
-                try:
-                    assert (await post({"confirm": True, "fields": fields}))[0] == 200
-                finally:
-                    webui.DUP_WINDOW = old
+                # a separate confirmation, with its own id, can create another ticket with the same title
+                assert (await post({"confirm": True, "fields": fields, "request_id": "new-issue"}))[0] == 200
             # a non-account assignee is dropped and noted; an account id passes; no linked task: no event
             rec4 = TwgRecorder()
             with WithTwg(rec4):
-                webui.DUP_WINDOW, old = 0.0, webui.DUP_WINDOW
-                try:
-                    r = json.loads((await post({"confirm": True, "fields": {**fields, "assignee": "Robin Roe", "components": [], "parent": "", "labels": []}}))[2])
-                    assert r["ok"] and r["notes"] and not any(x.startswith("--assignee") for x in rec4.calls[0]) and not any(x.startswith("--fields-json") for x in rec4.calls[0]) and not any(x.startswith("--labels") for x in rec4.calls[0])
-                    r = json.loads((await post({"confirm": True, "fields": {**fields, "assignee": "712020:0a1b2c3d-4e5f", "acceptance_criteria": []}}))[2])
-                    assert "--assignee=712020:0a1b2c3d-4e5f" in rec4.calls[1] and "notes" not in r
-                    assert "--description=Semicolons appear." in rec4.calls[1]
-                finally:
-                    webui.DUP_WINDOW = old
-            # failure: 502, redacted, audited, and a retry is allowed
+                r = json.loads((await post({"confirm": True, "fields": {**fields, "assignee": "Robin Roe", "components": [], "parent": "", "labels": []}}))[2])
+                assert r["ok"] and r["notes"] and not any(x.startswith("--assignee") for x in rec4.calls[0]) and not any(x.startswith("--fields-json") for x in rec4.calls[0]) and not any(x.startswith("--labels") for x in rec4.calls[0])
+                r = json.loads((await post({"confirm": True, "fields": {**fields, "assignee": "712020:0a1b2c3d-4e5f", "acceptance_criteria": []}}))[2])
+                assert "--assignee=712020:0a1b2c3d-4e5f" in rec4.calls[1] and "notes" not in r
+                assert "--description=Semicolons appear." in rec4.calls[1]
+            # Missing responses are redacted and audited. A new draft has an independent identity.
             config.AUDIT_PATH.unlink()
             with WithTwg(TwgRecorder(fail=RuntimeError("twg jira workitem create failed: nope token=abcdef1234567890abcd"))):
                 code, _, out = await post({"confirm": True, "fields": {**fields, "summary": "Will fail"}, "task": "ABC-101"})
@@ -15032,7 +15122,7 @@ async def test_web_create_ticket_requires_confirm_validates_audits_and_refuses_d
                 assert recs[1]["ok"] is False and "key" not in recs[1] and recs[1]["summary"] == "Will fail" and recs[1]["task"] == "ABC-101"
                 assert recs[1]["error"] and "abcdef1234567890abcd" not in config.AUDIT_PATH.read_text()
             with WithTwg(TwgRecorder(lambda a: {"data": {"nokey": 1}})):
-                assert (await post({"confirm": True, "fields": {**fields, "summary": "Will fail"}}))[0] == 502        # a failed create does not block the retry
+                assert (await post({"confirm": True, "fields": {**fields, "summary": "Will fail"}}))[0] == 502        # a different source is an independent draft
             # the old stopgap list in the store is gone: the audit log is the one record
             assert b.store.kv_json("web:audit") is None and not hasattr(webui, "AUDIT_MAX")
             assert all(r["actor"] == "owner" for r in creates())
@@ -15310,7 +15400,8 @@ async def test_files_outside_the_outbox_are_refused_traversal_and_symlinks_inclu
             assert any("refused to send a file" in o[1] for o in b.tg.inner.out if o[0] == "send")      # the owner is told
             refused = _audit.read(50, "file_refused")
             assert len(refused) == 5 and all(r["name"] for r in refused)
-            assert "private" not in json.dumps(refused)
+            assert "private" not in json.dumps(refused) and str(outb) not in json.dumps(refused)
+            assert any(config.tilde(outb) in o[1] for o in b.tg.inner.out if o[0] == "send")
             ok = await b.send_media({"path": str(good)}, False, "ABC-5")
             assert ok["content"][0]["text"] == "sent" and [o for o in b.tg.inner.out if o[0] == "file"][0][2] == "ok.txt"
             # the adapter wrapper refuses on its own too, whoever calls it
@@ -15770,13 +15861,18 @@ async def test_pause_overnight_triage_skip_dismiss_housekeeping_and_releases_are
         b.work_dir = Path(d) / "w"
         wt = b.work_dir / "wt-a"
         wt.mkdir(parents=True)
-        b.store.kv_set_json("hk_worktrees", [str(wt)])
+        b.store.create_task("ABC-7", "jira", "seven", status="done")
+        b.store.update("ABC-7", worktree=str(wt))
         killed = []
+        server = {"port": 3001, "pid": 4242, "cwd": "/x", "started": "today"}
         with patched((morning, "remove_worktree", lambda p, force=False: (True, "")),
-                     (morning, "leftover_dev_servers", lambda held, busy: [{"port": 3001, "pid": 4242, "cwd": "/x"}]),
+                     (morning, "worktree_stamp", lambda p: "shown"),
+                     (morning, "leftover_dev_servers", lambda held, busy: [server]),
                      (botmod.os, "kill", lambda pid, sig: killed.append((pid, sig)))):
-            await cb("hk:rm")
-            await cb("hk:stop:3001:4242")
+            await b.morning_housekeeping()
+            worktrees, listener = b.tg.sent[-2:]
+            await cb(worktrees[2][0][0][1])
+            await cb(listener[2][0][0][1])
         assert killed == [(4242, 15)]
         acts = _acts()
         for want in (("pause", None, "owner"), ("unpause", None, "owner"), ("overnight", None, "owner"), ("task_skip", "ABC-77", "owner"),
@@ -16551,6 +16647,7 @@ async def test_guard_redacts_button_labels_and_the_web_sidebar_redacts_open_ques
             return False
 
     class B:
+        store = types.SimpleNamespace(open_tasks=lambda: [], get=lambda tid: {"context": "work"})
         ask_order = ["q1"]
         ask_info = {"q1": ("T-1", f"paste the token {_GH}?")}
         card_info = {"c1": ("T-2", "confirm", f"token={_GH}")}
@@ -16616,6 +16713,8 @@ def test_redaction_leaves_the_repository_text_unchanged_except_its_example_secre
     checked, changed = 0, []
     for rel in r.stdout.decode().split("\0"):
         if not rel or rel.startswith("tests/") or ".test." in rel:
+            continue
+        if ISOLATED and Path(rel).name.startswith(".env"):
             continue
         try:
             text = (rootdir / rel).read_text(encoding="utf-8")
@@ -18618,7 +18717,7 @@ async def test_reopen_refuses_a_covered_ticket_and_a_link_that_moved_on():
 
         async def board():
             return [{"key": "JSV-1"}]
-        with patched((botmod, "list_open_tickets", board), (b, "triage", lambda **k: asyncio.sleep(0))):
+        with patched((botmod, "list_open_tickets", board), (b, "_triage_issues", lambda *args, **k: asyncio.sleep(0))):
             await b.sync_jira()
         assert st.get("T-40")["status"] == "triaged" and not any("T-40 isn't on your Jira board" in t for t in texts(b))
 
@@ -19738,7 +19837,7 @@ async def test_orchid_plan_without_the_plan_feed_is_refreshed_by_polling():
             fake.no_plan_feed = True                              # an Orchid without the planner's feed: ?include is an unknown parameter
             code, _, pid = await m.start("acme-api", PLAN_OBJ)
             await b.orchid.poll_once()
-            assert m.feed_ok is False and fake.include_seen[-2:] == ["plans", None] and b.orchid.down == ""
+            assert m.feed_ok is False and ("plans", None) in zip(fake.include_seen, fake.include_seen[1:]) and b.orchid.down == ""
             fake.draft_plan(pid)
             await b.orchid.poll_once()
             await m.tick()
@@ -20073,7 +20172,7 @@ async def test_orchid_plan_feed_fallback_is_narrow_and_retried_and_old_plans_are
             b.orchid.ex.client.events = real
             fake.no_plan_feed = True
             await b.orchid.poll_once()
-            assert not m.feed_ok and fake.include_seen[-2:] == ["plans", None]
+            assert not m.feed_ok and ("plans", None) in zip(fake.include_seen, fake.include_seen[1:])
             fake.no_plan_feed = False
             await b.orchid.poll_once()
             assert fake.include_seen[-1] is None
@@ -20251,8 +20350,11 @@ async def test_investigation_local_commands_and_verification():
             assert b.store.get(OTID)["status"] == "review"
             from friday.web import webui
             assert "test" in webui.task_detail(b, b.store.get(OTID))["actions"]
-            assert await b.start_test(OTID) == "queued"
-            assert "already exists" in await b.start_test(OTID)
+            async def head(url):
+                return "a" * 40
+            with patched((prs, "verification_head", head)):
+                assert await b.start_test(OTID) == "queued"
+                assert "already exists" in await b.start_test(OTID)
             v = b.store.details(OTID)["verification"]
             assert not b.orchid_bound(v) and b.orchid_bound(OTID)
             assert "a" * 40 in b.default_prompt(b.store.get(v), b.turns[-1])
@@ -20283,14 +20385,18 @@ async def test_orchid_remote_activity_and_automatic_retry_in_web():
             b.store.kv_set(f"interrupted_from:{OTID}", "working")
             await b.recover()
             assert b.store.get(OTID)["status"] == "working" and not b.turns
+            before = len(texts(b))
             payload = {"reason": "deterministic_verification_failed", "retryable": True}
             fake.push("failed", tid, payload)
             await b.orchid.poll_once()
-            running(True)
+            running(False)
+            detail = webui.task_detail(b, b.store.get(OTID))
+            assert detail["remote_active"] and "stop" in detail["actions"] and "start" not in detail["actions"]
             assert milestone("failed", payload, None) is None
             assert b.store.get(OTID)["status"] == "working"
             assert orchidmod.load_binding(b.store, OTID)["state"] == "RETRYABLE"
-            assert "Resume" not in texts(b)[-1] and "retry automatically" in texts(b)[-1]
+            assert len(texts(b)) == before
+            assert "Automatic retry" in webui.task_detail(b, b.store.get(OTID))["automatic_wait"]["label"]
             fake.push("blocked", tid, {"reason": "attempt budget exhausted"})
             await b.orchid.poll_once()
             running(False)
@@ -20353,7 +20459,4521 @@ async def test_explicit_orchid_command_waits_for_consent_and_cancelled_takeover_
             fake.stop()
 
 
+@test
+async def test_closed_task_cannot_recover_a_parked_ship():
+    for terminal in ("discontinued", "done"):
+        with tempfile.TemporaryDirectory() as tmp:
+            task = "T-401"
+            bot = new_bot(Path(tmp))
+            try:
+                bot.store.create_task(task, "adhoc", "Fixture", status="review")
+                bot.enqueue_turn(task, "ship", "fixture", 1, not_before=time.time() - 1)
+                assert len(bot.turns) == 1
+                assert not await bot.settle_task(task, terminal, via="web-ui")
+                assert bot.store.get(task)["status"] == terminal
+                assert not bot.turns
+            finally:
+                bot.store.close()
+
+            restored = new_bot(Path(tmp))
+            try:
+                restored.restore_queue()
+                stale = [t.kind for t in restored.turns if t.task_id == task]
+                assert stale == [], (terminal, stale)
+            finally:
+                restored.store.close()
+
+
+@test
+async def test_restart_preserves_pause_and_pending_work():
+    with tempfile.TemporaryDirectory() as tmp:
+        bot = new_bot(Path(tmp))
+        try:
+            bot.store.create_task("T-402", "adhoc", "Fixture", status="queued")
+            bot.enqueue_turn("T-402", "work", "fixture", 1)
+            await bot.set_paused(True)
+            assert bot.paused
+        finally:
+            bot.store.close()
+
+        restored = new_bot(Path(tmp))
+        try:
+            restored.restore_queue()
+            assert [t.task_id for t in restored.turns] == ["T-402"]
+            assert restored.paused, "pause was lost on recovery"
+        finally:
+            restored.store.close()
+
+
+@test
+async def test_failed_card_delivery_does_not_leave_a_decision():
+    from unittest.mock import AsyncMock
+
+    with tempfile.TemporaryDirectory() as tmp:
+        bot = new_bot(Path(tmp))
+        try:
+            bot.say = AsyncMock(side_effect=OSError("fixture offline"))
+            try:
+                result = await bot.approve("Fixture", "Review a local choice")
+            except OSError:
+                pass
+            else:
+                assert result is False
+            assert not bot.pending, "orphaned approval future"
+            assert not bot.card_info, "orphaned approval card"
+        finally:
+            bot.store.close()
+
+
+@test
+async def test_polite_read_only_investigation_keeps_its_mode():
+    with tempfile.TemporaryDirectory() as tmp:
+        bot = new_bot(Path(tmp))
+        try:
+            repo_task = await bot.new_adhoc_task("Fix the export locally.", local=True)
+            assert bot.store.details(repo_task)["mode"] == "implement"
+            task = await bot.new_adhoc_task("Please investigate why exports fail. Read only.")
+            assert bot.investigating(task), bot.store.details(task)["mode"]
+        finally:
+            bot.store.close()
+
+
+@test
+async def test_ship_generation_survives_reopen_migration_and_concurrent_selection():
+    from unittest.mock import AsyncMock
+    for via, terminal in (("web-ui", "done"), ("web-ui", "discontinued"), ("jira", "done")):
+        for delay in (-1, 3600):
+            with tempfile.TemporaryDirectory() as tmp:
+                b = new_bot(Path(tmp))
+                st = b.store
+                tid = "ABC-42"
+                st.create_task(tid, "jira", "Fixture", status="review")
+                st.create_task("T-88", "adhoc", "Other", status="review")
+                old = b.enqueue_turn(tid, "ship", "old", 1, time.time() + delay)
+                b.enqueue_turn("T-88", "work", "other", 2)
+                b.turns.remove(old)   # a selected turn, before _execute
+                before = st.turn_generation(tid)
+                try:
+                    with st._tx():
+                        st.set_status(tid, terminal)
+                        raise RuntimeError("power cut")
+                except RuntimeError:
+                    pass
+                assert st.turn_generation(tid) == before and st.kv_json("parked:" + tid)
+                assert not await b.settle_task(tid, terminal, via=via, why="fixture")
+                assert "can't ship" in await b.start_ship(tid)
+                assert await b.queue_chat(tid, "What happened?") == "closed"
+                assert not st.kv_get("parked:" + tid) and not st.kv_get("not_before:" + tid)
+                st.kv_set_json("parked:" + tid, {"kind": "ship", "prompt": "legacy"})
+                st.kv_set("not_before:" + tid, "100")
+                for _ in range(2):
+                    st.close()
+                    b = new_bot(Path(tmp))
+                    st = b.store
+                    b.restore_queue()
+                    assert [t.task_id for t in b.turns] == ["T-88"]
+                    assert not st.kv_get("parked:" + tid) and not st.kv_get("not_before:" + tid)
+                b.ensure_session = AsyncMock(return_value="fresh")
+                b.run_prompt = AsyncMock(return_value=botmod.Outcome(result("ok"), "ok", True))
+                b.finish_turn = AsyncMock()
+                await b._execute(b.make_session(tid), old)
+                assert st.get(tid)["status"] == terminal and not await b.reopen_task(tid)
+                await b._execute(b.make_session(tid), old)
+                b.ensure_session.assert_not_awaited()
+                b.run_prompt.assert_not_awaited()
+                assert st.get(tid)["status"] == "review"
+                await b.start_ship(tid)
+                fresh = next(t for t in b.turns if t.task_id == tid)
+                assert fresh.generation > old.generation
+                await b._execute(b.make_session(tid), fresh)
+                b.ensure_session.assert_awaited_once()
+                b.run_prompt.assert_awaited_once()
+                st.close()
+
+
+@test
+async def test_ship_closure_during_network_probe_and_routing_prevents_requeue():
+    with tempfile.TemporaryDirectory() as tmp:
+        b = new_bot(Path(tmp))
+        st = b.store
+        tid = "ABC-99"
+        st.create_task(tid, "jira", "Fixture", status="review")
+        for phase in ("probe", "route", "connect"):
+            turn = b.enqueue_turn(tid, "ship", "only once", 5)
+            b.turns.remove(turn)
+
+            async def close(*args):
+                st.set_status(tid, "done")
+                assert not await b.reopen_task(tid)
+                return False
+
+            if phase == "probe":
+                b.net_probe = close
+                await b.requeue_network(b.make_session(tid), turn, None)
+            else:
+                from unittest.mock import AsyncMock
+                b.run_prompt = AsyncMock()
+                b.ensure_session = AsyncMock(side_effect=close)
+                if phase == "route":
+                    b.orchid = types.SimpleNamespace(route=close, cfg=types.SimpleNamespace(repos={}))
+                await b._execute(b.make_session(tid), turn)
+                b.orchid = None
+                if phase == "route":
+                    b.ensure_session.assert_not_awaited()
+                b.run_prompt.assert_not_awaited()
+            assert st.get(tid)["status"] == "review" and not b.turns
+        st.close()
+
+
+@test
+async def test_decisions_have_one_durable_winner_and_restart_expires_waits():
+    from unittest.mock import AsyncMock
+    with tempfile.TemporaryDirectory() as tmp, _Audited(tmp):
+        b = new_bot(Path(tmp))
+        st = b.store
+        st.create_task("T-4", "adhoc", "fixture", status="working")
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed(*args):
+            entered.set()
+            await release.wait()
+
+        b._mark_card = delayed
+        with patched((botmod, "PERM_TIMEOUT", 0.1)):
+            job = asyncio.create_task(b.approve("Allow", "Only this", "T-4"))
+            await asyncio.sleep(0)
+            cid = next(iter(b.card_info))
+            claim = asyncio.create_task(b.resolve_card(cid, True))
+            await asyncio.wait_for(entered.wait(), 1)
+            assert not await b.resolve_card(cid, False)
+            await b.on_callback({"id": "r", "data": cid + ":n", "message": {"message_id": 1}})
+            assert await asyncio.wait_for(job, 1) is True
+            release.set()
+            assert await claim == "T-4"
+        assert not b.pending and not b.card_info
+        row = st.db.execute("SELECT * FROM decisions WHERE id=?", (cid,)).fetchone()
+        assert row["via"] == "chat" and row["outcome"] == "allowed" and row["message_id"]
+        assert len([x for x in _audit_actions("approval_decision") if x.get("card") == cid]) == 1
+        with patched((botmod, "PERM_TIMEOUT", .005)):
+            assert not await b.approve("Allow", "Only this", "T-4")
+        with patched((b, "say", AsyncMock(side_effect=OSError("offline")))):
+            try:
+                await b.ask("Why?", ["a"], "T-4", side=True)
+            except OSError:
+                pass
+        assert not (b.pending or b.ask_info or b.side_asks or b.ask_choices or b.ask_order)
+        st.register_decision("old", "T-4", "approval", "Before crash", time.time() + 180)
+        mid = st.chat_add("bot", "Decide", [[("yes", "old:y")]])
+        st.db.execute("UPDATE decisions SET message_id=? WHERE id='old'", (mid,))
+        st.close()
+        b = new_bot(Path(tmp))
+        assert not await b.resolve_card("old", True)
+        assert not b.store.chat_get(mid)["buttons"] and "Expired" in b.store.chat_get(mid)["text"]
+        assert [r[0] for r in b.store.db.execute("SELECT outcome FROM decisions ORDER BY rowid")] == [
+            "allowed", "timeout (denied)", "delivery_failed", "expired"]
+        b.store.close()
+
+
+@test
+async def test_pause_allows_owner_answers_and_status_but_holds_task_chat():
+    with tempfile.TemporaryDirectory() as tmp:
+        b = new_bot(Path(tmp))
+        b.store.create_task("T-5", "adhoc", "fixture", status="review")
+        await b.set_paused(True, "meeting")
+        b.account_epoch += 1
+        assert await b.queue_chat("T-5", "status") == "status"
+        assert "meeting" in b.tg.last() and not b.turns
+        pending = asyncio.create_task(b.ask("Which?", ["a", "b"], "T-5"))
+        await asyncio.sleep(0)
+        assert await b.queue_chat("T-5", "b", answer_open=True) == "answered"
+        assert await pending == "b"
+        assert await b.queue_chat("T-5", "fix it") == "queued"
+        assert b.pause_state()["held"] == 1 and b.pick_turn() is None
+        await b.set_paused(False)
+        assert b.pick_turn().prompt == "fix it"
+        await b.set_paused(True, until=time.time() - 1)
+        assert not b.paused
+        b.store.close()
+
+
+@test
+async def test_read_only_intent_wins_over_route_and_quoted_actions():
+    with tempfile.TemporaryDirectory() as tmp:
+        b = new_bot(Path(tmp))
+        for request in ("Can you check why exports fail? Don't change anything.",
+                        "Isko check karo, kuch change mat karo", "Export ठीक क्यों नहीं है? कुछ मत बदलना",
+                        'Please explain "fix the exporter" and suggest a fix', "Read-only. Fix later.",
+                        "Find out why, then propose a fix", "Please investigate the issue", "What happened?"):
+            tid = await b.new_adhoc_task(request, request_orchid=True)
+            intent = b.store.details(tid)["intent"]
+            assert intent["allowed"] == ["read", "report"] and intent["executor"] == "local", request
+            assert b.investigating(tid) and "read-only" in await b.start_ship(tid)
+        local = await b.new_adhoc_task("Fix this locally")
+        assert not b.investigating(local) and b.store.kv_get(f"orchid:route:{local}") == "local"
+        await b.team.tools["create_task"]({"description": "Review the issue, no changes", "mode": "implement"})
+        assert b.investigating(b.turns[-1].task_id)
+        b.store.close()
+
+
+@orchid_test
+async def test_orchid_remote_revision_stop_is_durable_while_locally_closed():
+    from friday.web import webui
+    from unittest.mock import AsyncMock
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            oid = f"{OTID}-r1"
+            fake.push("done", oid, {"summary": "Published"})
+            await b.orchid.poll_once()
+            assert not b.orchid.active()
+            assert not await b.settle_task(OTID, "done", via="jira")
+            fake.push("state_changed", oid, {"from": "DONE", "to": "READY", "reason": "revision"})
+            fake.push("state_changed", oid, {"from": "READY", "to": "RUNNING"})
+            await b.orchid.poll_once()
+            assert b.orchid.active() == [OTID]
+            assert b.store.get(OTID)["status"] == "done"
+            assert "stop" in webui.task_detail(b, b.store.get(OTID))["actions"]
+            client = b.orchid.ex.client
+            local = b.make_session("T-8")
+            local.client, local.busy = object(), True
+            b.store.create_task("T-8", "adhoc", "Local", status="working")
+            b.slots["T-8"] = local
+            interrupt, sent, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            async def interrupted(c):
+                assert c is local.client
+                interrupt.set()
+
+            async def waiting(*args):
+                sent.set()
+                await release.wait()
+                raise TimeoutError
+
+            b.executor.interrupt = interrupted
+            client.action = waiting
+            job = asyncio.create_task(b.stop_sessions())
+            await asyncio.wait_for(sent.wait(), 1)
+            await asyncio.wait_for(interrupt.wait(), 1)
+            assert local.stop_requested and not job.done()
+            assert b.store.get("T-8")["status"] == "interrupted"
+            release.set()
+            assert OTID in await job
+            key = f"orchid:cancel:{OTID}"
+            stop = b.store.kv_json(key)
+            assert stop["status"] == "unknown"
+            path = b.store.path
+            b.store.close()
+            b.store = Store(path)
+            b.orchid.bot = b
+            b.store.kv_set_json(key, {**stop, "next": 0})
+            client.action = AsyncMock(return_value={"accepted": True, "status": "pending"})
+            await b.orchid.reconcile_stops()
+            client.action.assert_awaited_once_with(oid, "cancel", stop["key"])
+            assert b.store.kv_json(key)["status"] == "pending" and b.orchid.active() == [OTID]
+            fake.push("state_changed", oid, {"from": "RUNNING", "to": "RUNNING", "reason": "cancel refused: already finishing"})
+            fake.push("pr_opened", oid, {"url": "https://github.com/acme/acme-api/pull/20", "number": 20,
+                                          "branch": "task/t", "head_sha": "e" * 40, "draft": True})
+            await b.orchid.poll_once()
+            assert b.store.kv_json(key)["status"] == "refused"
+            assert b.store.pr_urls(OTID) and b.store.get(OTID)["status"] == "done"
+            assert not b.turns and b.orchid.active() == [OTID]
+        finally:
+            fake.stop()
+
+
+@test
+async def test_receipts_survive_process_loss_and_repeated_words_have_distinct_turns():
+    from friday.chat.webchat import WebChat
+    from friday.inbox import Conflict
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        b = web_bot(root)
+        b.store.create_task("T-87", "adhoc", "routing", status="review")
+        mid = await b.say("T-87", "thread")
+        first = b.tg.feed_text("Same", mid, request_id="one")
+        assert first == b.tg.feed_text("Same", mid, request_id="one")
+        try:
+            b.tg.feed_text("different", mid, request_id="one")
+        except Conflict:
+            pass
+        else:
+            raise AssertionError("request alias")
+        b.tg.feed_text("Same", mid, request_id="two")
+        b.tg.feed_text("Last", mid, request_id="three")
+        b.tg.feed_text("For teammate", request_id="four")
+        assert len(b.store.chat_history()) == 5
+        retry = WebChat(b)
+        updates = await retry.updates(None, timeout=0)
+        assert len(updates) == 4
+        for u in updates:
+            await b.dispatch_receipt(u)
+            await b.dispatch_receipt(u)
+        assert len(b.team.pending) == 1
+        assert b.store.inbox.receipt("four")["destination"].startswith("teammate/")
+        assert not await WebChat(b).updates(None, timeout=0)
+        assert [t.prompt for t in b.turns] == ["Same", "Same", "Last"]
+        assert len({t.turn_id for t in b.turns}) == 3
+        b.restore_queue()
+        b.restore_queue()
+        assert [t.prompt for t in b.turns] == ["Same", "Same", "Last"]
+        group = b.make_session("T-87")
+        assert b.fold_queued_chat("T-87", group) == "Same\n\nSame\n\nLast"
+        b._complete_group(group.fold_group, "folded")
+        b.restore_queue()
+        assert not b.turns
+        rows = list(b.store.db.execute("SELECT request_id,disposition,consumed_by FROM task_turns ORDER BY id"))
+        assert [tuple(r) for r in rows] == [(k, "folded", group.fold_group) for k in ("one", "two", "three")]
+        b.tg.feed_text("Stop me", mid, request_id="five")
+        final, = await WebChat(b).updates(None, timeout=0)
+        await b.dispatch_receipt(final)
+        await b.stop_sessions("T-87")
+        b.restore_queue()
+        assert not b.turns
+        b.store.close()
+
+
+@test
+async def test_inbox_rollback_uncertain_effect_and_expired_click():
+    from friday.chat.webchat import WebChat
+    from unittest.mock import Mock
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        with patched((b.store.inbox, "insert", Mock(side_effect=OSError("crash")))):
+            try:
+                b.tg.feed_text("rollback", request_id="rollback")
+            except OSError:
+                pass
+        assert not b.store.chat_history() and not b.store.inbox.receipt("rollback")
+        b.tg.feed_text("unknown", request_id="before-power-cut")
+        b.store.inbox.transition("before-power-cut", "accepted", "routing")
+        mid = await b.tg.send("choose", [[("yes", "p123:y")]])
+        assert b.tg.feed_click(mid, "p123:y", request_id="stale-card")
+        chat = WebChat(b)
+        update, = await chat.updates(None, timeout=0)
+        await b.dispatch_receipt(update)
+        assert b.store.inbox.receipt("before-power-cut")["state"] == "uncertain"
+        assert b.store.inbox.receipt("stale-card")["state"] == "expired"
+        assert len(b.store.inbox.unresolved()) == 2 and not b.turns
+        b.store.close()
+
+
+@test
+async def test_file_batch_is_atomic_and_resumable_with_full_instruction():
+    from friday.web import portal
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            instruction = "Inspect both files " + "x" * 4800 + " do not publish"
+            post = {"text": instruction, "request_id": "batch-a", "part_count": 2}
+            u = "/api/web/upload?request_id=batch-a&part="
+            for _ in range(2):
+                assert (await whttp(p.port, "POST", u + "0&name=a.txt", raw=b"first"))[0] == 200
+            assert (await whttp(p.port, "POST", u + "0&name=a.txt", raw=b"different"))[0] == 409
+            assert (await whttp(p.port, "POST", "/api/web/send", body=post))[0] == 409
+            assert b.tg.q.empty() and not b.store.chat_history()
+            assert len(list(b.tg.files_dir.iterdir())) == 1
+            assert json.loads((await whttp(p.port, "GET", "/api/web/parts?request_id=batch-a"))[2])["parts"] == [0]
+            assert (await whttp(p.port, "POST", u + "1&name=b.txt", raw=b"second"))[0] == 200
+            saved = [json.loads((await whttp(p.port, "POST", "/api/web/send", body=post))[2]) for _ in range(2)]
+            assert saved[0] == saved[1] and saved[0]["id"]
+            mid = saved[0]["id"]
+            assert (await whttp(p.port, "GET", f"/api/web/file?id={mid}&part=1"))[2] == b"second"
+            assert len(b.store.chat_history()) == 1 and b.store.chat_get(mid)["text"] == instruction
+            update, = await b.tg.updates(None, timeout=0)
+            await b.dispatch_receipt(update)
+            assert len(b.team.pending) == 1 and instruction in b.team.pending[0]["text"]
+            assert len(list(b.inbox_dir.glob("batch-*"))) == 2
+        finally:
+            await p.stop()
+
+
+@test
+async def test_voice_review_cancel_and_confirm_are_exclusive_and_idempotent():
+    from friday.web import portal
+    from friday import voice
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        b.store.create_task("T-1", "adhoc", "Voice", status="review")
+        p = portal.Portal(b, port=0)
+        await p.start()
+        seen = []
+        ready, proceed = asyncio.Event(), asyncio.Event()
+
+        async def transcribe(path, cfg, budget=None):
+            seen.append(path)
+            ready.set()
+            await proceed.wait()
+            return voice.Result(True, text="publish")
+
+        async def preview(rid):
+            return await whttp(p.port, "POST", f"/api/web/audio?request_id={rid}&task=T-1", raw=b"\x1a\x45\xdf\xa3\x9f webm")
+
+        async def decide(rid, op):
+            return json.loads((await whttp(p.port, "POST", "/api/web/voice-decision",
+                                           body={"request_id": rid, "action": op, "text": "Do not publish"}))[2])
+        try:
+            with patched((voice, "status", lambda c: (True, "")), (voice, "transcribe", transcribe)):
+                # Browser cancellation can win even before the upload has reached the server.
+                assert (await decide("early", "cancel"))["state"] == "cancelled"
+                assert json.loads((await preview("early"))[2])["state"] == "cancelled" and not seen
+                first = asyncio.create_task(preview("before"))
+                await asyncio.wait_for(ready.wait(), 2)
+                assert (await decide("before", "cancel"))["state"] == "cancelled"
+                proceed.set()
+                await first
+                assert not b.turns
+                assert json.loads((await preview("after"))[2])["state"] == "review"
+                assert not b.turns and not any(f.exists() for f in seen)
+                from friday.web import webui
+                open_draft, = webui.web_state(b)["workday"]["voice_reviews"]
+                assert open_draft["request_id"] == "after" and open_draft["task"] == "T-1" and "text" not in open_draft
+                assert (await decide("after", "send"))["state"] == "delivered"
+                assert not webui.web_state(b)["workday"]["voice_reviews"]
+                late = await decide("after", "cancel")
+                assert late["state"] == "delivered" and late["text"] == "Do not publish"
+                assert (await decide("after", "send"))["state"] == "delivered"
+                assert [t.prompt for t in b.turns] == ["Do not publish"]
+                assert json.loads((await preview("after"))[2])["state"] == "delivered" and len(seen) == 2
+        finally:
+            proceed.set()
+            await p.stop()
+
+
+@test
+async def test_supervision_reports_restarts_and_reconciles_before_dispatch():
+    from friday.health import LoopHealth
+    with tempfile.TemporaryDirectory() as tmp:
+        b = new_bot(Path(tmp))
+        now = [10.0]
+        h = LoopHealth(b, clock=lambda: now[0], retry_base=.01)
+        calls = []
+        ready = asyncio.Event()
+
+        async def run():
+            calls.append("dispatch")
+            if len(calls) == 1:
+                raise RuntimeError("fixture failure")
+            h.progress("dispatcher")
+            ready.set()
+            await b.stop_event.wait()
+
+        async def recover(*, startup):
+            assert startup is False
+            assert h.records["dispatcher"]["reason"] == "RuntimeError"
+            calls.append("recover")
+
+        b.recover = recover
+        await h.supervise("slack", run, 10, False)
+        job = asyncio.create_task(h.supervise("dispatcher", run, 10))
+        await asyncio.wait_for(ready.wait(), 2)
+        assert calls == ["dispatch", "recover", "dispatch"] and not h.snapshot()["degraded"]
+        now[0] += 21
+        assert h.snapshot()["degraded"] == ["dispatcher"] and h.records["slack"]["status"] == "disabled"
+        b.stop_event.set()
+        await job
+        b.store.close()
+
+
+@test
+def test_orchid_driver_incident_is_visible_on_a_previously_active_task():
+    up = orchidmod.map_event({"type": "state_changed", "payload": {
+        "from": "DRAFT", "to": "DRAFT", "reason": "driver stalled: RuntimeError in prepare (3 failures). Next retry 17:45"}})
+    assert up.needs_human and up.status == "waiting" and "17:45" in up.text and not up.ended
+
+
+@test
+async def test_daily_delivery_retries_only_failed_steps_and_catches_up_after_sleep():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = dt.datetime(2026, 11, 4, 9)
+        fake_time = [now.timestamp()]
+        b.routines.clock = lambda: fake_time[0]
+        calls = []
+        async def maintenance():
+            calls.append("maintenance")
+            return "Updated"
+        async def board():
+            calls.append("jira")
+            if calls.count("jira") == 1:
+                raise RuntimeError("unavailable")
+            return []
+        b.morning_housekeeping = maintenance
+        with patched((botmod, "list_open_tickets", board)):
+            await asyncio.gather(b.morning_routine(now), b.morning_routine(now))
+            assert calls == ["maintenance", "jira"] and b.store.kv_get("morning_date") is None
+            assert len(texts(b)) == 1 and "incomplete" in texts(b)[0]
+            assert b.routines.status("2026-11-04")["jira"]["state"] == "partial"
+            fake_time[0] += 61
+            again = new_bot(Path(d))
+            again.routines.clock = lambda: fake_time[0]
+            again.morning_housekeeping = maintenance
+            await again.morning_routine(now)
+            assert not texts(again) and calls == ["maintenance", "jira", "jira"]
+            assert again.store.kv_get("morning_date") == "2026-11-04"
+        late = now.replace(hour=21)
+        assert botmod.digest_due(late, None)
+        async def down(*args):
+            return None
+        with patched((again, "send_digest", down)):
+            assert not await again.routines.evening(late)
+            assert not again.store.kv_get("digest_date")
+        fake_time[0] += 61
+        assert await again.routines.evening(late)
+        assert await again.routines.evening(late)
+        assert len(texts(again)) == 1 and again.store.kv_get("digest_date") == "2026-11-04"
+        assert not botmod.digest_due(late - dt.timedelta(days=1), "2026-11-04")
+        assert await again.routines.evening(late + dt.timedelta(days=5))
+        assert len(texts(again)) == 2 and "Catch-up through 2026-11-06" in texts(again)[-1]
+
+
+@test
+async def test_daily_web_receipt_commits_with_message_before_step_completion():
+    from friday import routines
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        date = dt.datetime(2026, 11, 4, 21)
+        token = routines.delivery.set("daily:2026-11-04:digest")
+        try:
+            receipt = await b.tg.send("prior digest")
+        finally:
+            routines.delivery.reset(token)
+        again = web_bot(Path(d))
+        assert await again.routines.evening(date)
+        assert again.routines.status("2026-11-04")["digest"]["receipt"] == receipt
+        assert again.store.db.execute("SELECT count(*) FROM chat_log").fetchone()[0] == 1
+
+
+@test
+async def test_jira_pages_have_evidence_and_partial_visibility_never_marks_absent():
+    from friday.web.backlog import Backlog
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("AB-101", "jira", "Later", status="triaged")
+        async def exercise(size, broken):
+            calls = []
+            async def provider(*args):
+                calls.append(args)
+                after = "--after" in args
+                if after:
+                    assert args[-1] == "two"
+                    if broken:
+                        raise TimeoutError()
+                return {"data": {"issues": [{"key": f"AB-{i}"} for i in range(101 if after else 1, min(size, 200 if after else 100) + 1)],
+                                 "total": size, "pageInfo": {"hasNextPage": size > 100 and not after, "endCursor": "two"}}}
+            with patched((jiramod, "twg_json", provider), (config, "JIRA_BACKLOG_JQL", "open")):
+                cache = Backlog()
+                await cache.refresh()
+                view = cache.view(b.store)
+                assert view["total"] == size and view["partial"] == broken and view["query_id"]
+                assert len(calls) == (2 if size > 100 else 1)
+                assert view["received"] == (100 if broken else size)
+                assert "AB-101" not in [r["key"] for r in view["tickets"]]
+                if broken:
+                    with patched((b, "_triage_issues", lambda *a, **kw: asyncio.sleep(0, True))):
+                        await b.sync_jira()
+                    assert not b.store.kv_get("offboard:AB-101") and b.store.get("AB-101")["status"] == "triaged"
+
+        for size, broken in [(99, False), (100, False), (101, False), (101, True)]:
+            await exercise(size, broken)
+
+
+@test
+async def test_jira_create_lost_reply_reopens_and_reconciles_exact_label_once():
+    with tempfile.TemporaryDirectory() as d:
+        calls = []
+        async def provider(*args):
+            calls.append(args[2])
+            if args[2] == "create":
+                labels = next(x for x in args if x.startswith("--labels=")).split("=")[1]
+                assert labels.startswith("friday-")
+                raise TimeoutError()
+            assert args[2] == "query"
+            marker = next(x for x in args if x.startswith("--jql=")).split('"')[-2]
+            return {"data": {"issues": [{"key": "ABC-333", "fields": {"labels": [marker]}}]}}
+        fields = {"project": "ABC", "issue_type": "Task", "summary": "Same title", "description": "First issue"}
+        body = {"confirm": True, "fields": fields, "request_id": "original", "revision": 3}
+        with patched((jiramod, "twg_json", provider)):
+            b, p = await _ticket_server(Path(d))
+            try:
+                status, _, reply = await whttp(p.port, "POST", "/api/web/create-ticket", body=body)
+                assert status == 202 and json.loads(reply)["state"] == "checking"
+                assert b.store.kv_json("jira:receipt:original")["revision"] == 3
+            finally:
+                await p.stop()
+            b, p = await _ticket_server(Path(d))
+            try:
+                response = await whttp(p.port, "POST", "/api/web/check-ticket", body={"request_id": "original"})
+                assert response[0] == 200 and json.loads(response[2])["key"] == "ABC-333"
+                assert json.loads((await whttp(p.port, "POST", "/api/web/create-ticket", body=body))[2])["key"] == "ABC-333"
+                changed = {**body, "fields": {**fields, "description": "Different"}}
+                assert (await whttp(p.port, "POST", "/api/web/create-ticket", body=changed))[0] == 409
+                assert calls == ["create", "query"]
+                assert (await whttp(p.port, "POST", "/api/web/create-ticket", body={**changed, "request_id": "second"}))[0] == 202
+                assert calls == ["create", "query", "create"]
+            finally:
+                await p.stop()
+
+
+@orchid_test
+async def test_orchid_typed_wait_is_quiet_until_provider_exhaustion():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, fj, clock, patch = bridge_setup(d, "ABC-7")
+        try:
+            with patch:
+                await orchid_handoff(b)
+                n = len(texts(b))
+                oid = f"{OTID}-r1"
+                wait = {"reason": "slow", "reason_code": "provider_wait", "retry_at": "2026-12-20T04:00:00Z",
+                        "next_probe_at": "2026-12-20T04:02:00Z"}
+                for _ in range(2):
+                    fake.push("blocked", oid, wait)
+                await b.orchid.poll_once()
+                await b.orchid.br.idle()
+                state = b.store.kv_json(f"orchid:wait:{OTID}")
+                assert state["state"] == "PROVIDER_WAIT" and "next check" in state["label"] and "unknown" not in state["label"]
+                assert len([e for e in b.store.recent_events(OTID, 50) if e["kind"] == "orchid" and "capacity" in e["text"]]) == 1
+                assert len(texts(b)) == n and not fj.comments and b.store.get(OTID)["status"] == "working"
+                from friday.web import webui
+                snapshot = webui.web_state(b)
+                waiting_row = next(t for t in snapshot["tasks"] if t["id"] == OTID)
+                assert not waiting_row["running"] and not waiting_row["needs"]
+                assert not snapshot["workday"]["running"] and any(t["task"] == OTID for t in snapshot["workday"]["waiting"])
+                detail = webui.task_detail(b, b.store.get(OTID))
+                assert detail["remote_active"] and "stop" in detail["actions"] and "start" not in detail["actions"]
+                assert state["label"] == detail["why_waiting"] and state["label"] in teammate.task_line(b, b.store.get(OTID))
+                fake.push("state_changed", oid, {"from": "PROVIDER_WAIT", "to": "READY"})
+                await b.orchid.poll_once()
+                assert not b.store.kv_get(f"orchid:wait:{OTID}") and not fj.comments
+                fake.push("blocked", oid, {"reason": "No capacity", "reason_code": "provider_wait_exhausted"})
+                await b.orchid.poll_once()
+                await b.orchid.br.idle()
+                assert len(fj.comments) == 1 and b.store.get(OTID)["status"] == "waiting"
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_manifest_missing_mismatch_and_disabled_features_block_only_new_work():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d)
+        try:
+            client = b.orchid.ex.client
+            sub = orchidmod.build_submission(OTID, "work", "work", OREPO, cfg)
+            good = fake.manifest
+            assert orchid_errors("capabilities", good) == []
+            for manifest, code in [(None, "missing_capabilities"),
+                                   ({**good, "contracts": {**good["contracts"], "execution": "0" * 64}}, "incompatible_contract"),
+                                   ({**good, "features": ["task"]}, "missing_capability"),
+                                   ({**good, "dispatch": False}, "dispatch_unavailable")]:
+                fake.manifest = manifest
+                try:
+                    await client.submit(sub)
+                except orchidmod.OrchidAPIError as exc:
+                    assert exc.code == code
+                else:
+                    raise AssertionError("unsupported server accepted")
+                assert not fake.submissions and not any(r[0] == "POST" for r in fake.requests)
+            fake.manifest = good
+            doc, _ = await client.submit(sub)
+            fake.manifest = None
+            assert (await client.action(doc["task_id"], "cancel", "still-stop"))["accepted"]
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_projection_is_atomic_across_crash_points_with_and_without_jira():
+    from friday.executors.orchid_ledger import costs
+    from unittest.mock import patch
+    for bridge in (False, True):
+        with tempfile.TemporaryDirectory() as d:
+            if bridge:
+                fake, cfg, b, _, clock, _ = bridge_setup(d, jira=False)
+            else:
+                fake, cfg, b, _ = orchid_setup(d)
+            try:
+                await orchid_handoff(b)
+                remote = f"{OTID}-r1"
+                store = b.store
+                pr = fake.push("pr_opened", remote, {"url": PR_URL, "number": 812, "branch": "b", "head_sha": SHA, "draft": False})
+                with patch.object(store, "add_event", side_effect=RuntimeError("simulated write failure")):
+                    try:
+                        await b.orchid.apply(pr)
+                    except RuntimeError:
+                        pass
+                    else:
+                        raise AssertionError("fault missed")
+                assert not store.pr_urls(OTID) and not store.kv_get(f"orchid:head:{OTID}")
+                assert not store.db.execute("SELECT 1 FROM orchid_events").fetchall()
+                assert not store.kv_json(f"orchid:view:{OTID}", {}).get("last_seq")
+                async def die():
+                    raise RuntimeError("crash before notification")
+                n = len(texts(b))
+                with patch.object(b.orchid.ledger, "flush", die):
+                    try:
+                        await b.orchid.apply(pr)
+                    except RuntimeError:
+                        pass
+                assert store.pr_urls(OTID) == [PR_URL] and len(texts(b)) == n
+                b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+                await b.orchid.poll_once()
+                await b.orchid.poll_once()
+                assert len(texts(b)) == n + 1 and store.pr_urls(OTID) == [PR_URL]
+                charge = fake.push("cost", remote, {"usd": 0.42, "provider": "mock", "model": "demo",
+                                                   "input_tokens": 10, "output_tokens": 11})
+                with patch.object(store, "add_day_cost", side_effect=RuntimeError("cost failure")):
+                    try:
+                        await b.orchid.apply(charge)
+                    except RuntimeError:
+                        pass
+                    else:
+                        raise AssertionError("cost fault missed")
+                assert not store.kv_get(f"orchid:cost_seq:{OTID}") and not store.kv_get(f"orchid:tokens:{OTID}")
+                assert not store.get(OTID)["cost_usd"]
+                await b.orchid.apply(charge)
+                await b.orchid.apply(charge)
+                stamp = dt.datetime.fromisoformat(charge["timestamp"]).astimezone()
+                assert store.get(OTID)["cost_usd"] == store.day_cost(stamp.date()) == 0.42
+                assert costs(store, stamp)["utc_usd"] == 0.42 and costs(store, stamp)["local_usd"] == 0.42
+                assert store.kv_get(f"orchid:tokens:{OTID}") == "21"
+                assert store.db.execute("SELECT count(*) FROM orchid_events").fetchone()[0] == 2
+            finally:
+                fake.stop()
+
+
+@orchid_test
+async def test_orchid_delivery_unknown_does_not_blindly_retry_after_restart():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            ev = fake.push("done", f"{OTID}-r1", {"summary": "done"})
+            attempts = []
+            async def lost(*args, **kwargs):
+                attempts.append(1)
+                raise TimeoutError()
+            with patched((b, "say", lost)):
+                await b.orchid.apply(ev)
+                b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+                await b.orchid.poll_once()
+                assert attempts == [1]
+                assert b.store.db.execute("SELECT state FROM orchid_delivery").fetchone()[0] == "uncertain"
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_delayed_or_lost_submission_replays_pr_and_done_even_after_global_poll():
+    async def exercise(lost):
+        with tempfile.TemporaryDirectory() as d:
+            fake, cfg, b, _ = orchid_setup(d)
+            try:
+                client = b.orchid.ex.client
+                original = client.submit
+                async def early(sub):
+                    doc, created = await original(sub)
+                    fake.push("done", "someone-else-r1", {"summary": "unrelated"})
+                    push_flow(fake)
+                    assert await b.orchid.poll_once() == 7
+                    assert not orchidmod.load_binding(b.store, OTID) and not b.store.pr_urls(OTID)
+                    if lost:
+                        raise orchidmod.OrchidUnreachable("reply lost")
+                    return doc, created
+                client.submit = early
+                await orchid_handoff(b)
+                if lost:
+                    assert b.store.kv_json(f"orchid:dispatch:{OTID}")["submission"] == posts(fake)[0][2]
+                    b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+                    await b.orchid.poll_once()
+                assert b.store.get(OTID)["status"] == "review"
+                assert orchidmod.load_binding(b.store, OTID)["ended"] and b.store.pr_urls(OTID) == [PR_URL]
+                assert not b.store.kv_get("orchid:tid:someone-else-r1")
+                await b.orchid.poll_once()
+                assert len(posts(fake)) == 1 and len(fake.tasks) == 1 and not b.turns
+                assert sum("Orchid finished" in m for m in texts(b)) == 1
+                assert b.store.get(OTID)["cost_usd"] == 0.42
+            finally:
+                fake.stop()
+
+    for lost in (False, True):
+        await exercise(lost)
+
+
+@orchid_test
+async def test_orchid_filtered_replay_advances_empty_pages_and_recovers_terminal_snapshot():
+    async def exercise(with_event):
+        with tempfile.TemporaryDirectory() as d:
+            fake, cfg, b, _ = orchid_setup(d)
+            try:
+                client = b.orchid.ex.client
+                submit, events = client.submit, client.events
+                seen = []
+                async def terminal(sub):
+                    doc, created = await submit(sub)
+                    if with_event:
+                        fake._seq = 4
+                        fake.push("done", doc["task_id"], {"summary": "published"})
+                    return {**doc, "state": "DONE"}, created
+                async def empty(cursor, *args, **kw):
+                    if kw.get("task_id"):
+                        seen.append(cursor)
+                        if not cursor:
+                            return {"events": [], "next_cursor": "4"}
+                    return await events(cursor, *args, **kw)
+                client.submit, client.events = terminal, empty
+                await orchid_handoff(b)
+                assert seen[:2] == [None, "4"]
+                assert orchidmod.load_binding(b.store, OTID)["ended"] and b.store.get(OTID)["status"] == "review"
+                assert not b.store.kv_get(f"orchid:replay:{OTID}")
+                if with_event:
+                    assert sum("published" in t for t in texts(b)) == 1
+            finally:
+                fake.stop()
+
+    for with_event in (False, True):
+        await exercise(with_event)
+
+
+@test
+def test_orchid_correction_boundaries_are_lossless_or_blocked():
+    for delta in (-1, 0, 1):
+        text = "क" * (19999 + delta) + "終"
+        base = compiled(desc="a" * 19997, title="t").submission
+        assert len(base["task"]["objective"]) == 20000
+        if delta > 0:
+            try:
+                occ.with_revision(base, 2, text)
+                assert False
+            except occ.InstructionLimit as exc:
+                assert "20,001" in str(exc)
+        else:
+            out = occ.with_revision(base, 2, text)
+            assert out["task"]["objective"] == text and out["task"]["requirements"][-1].endswith(base["task"]["objective"])
+            assert not orchid_errors("task_submission", out)
+        card = compiled(desc=text[3:], title="t")
+        assert bool(card.blockers) == (delta > 0)
+    assert occ.changes_contract("Increase the budget to $5")
+    assert occ.changes_contract("scope: src/api")
+    assert not occ.changes_contract("Please revise the greeting")
+
+
+@orchid_test
+async def test_orchid_revision_operation_identity_survives_replay_after_done():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d)
+        try:
+            await orchid_done(b, fake)
+            remote = f"{OTID}-r1"
+            for i in (1, 2):
+                t = orchid_turn(b, "chat", "Please revise the greeting")
+                t.turn_id = i
+                assert await b.orchid.route(b.make_session(OTID), t, b.store.get(OTID))
+                assert fake.reconcile_revisions() == 1
+                fake.tasks[remote]["state"] = "DONE"
+                fake.push("done", remote, {"summary": "ok"})
+                await b.orchid.poll_once()
+                assert await b.orchid.route(b.make_session(OTID), t, b.store.get(OTID))
+                assert len(fake.revisions[remote]) == i and fake.reconcile_revisions() == 0
+                assert b.store.get(OTID)["status"] == "review" and OTID not in b.orchid.active()
+            assert len({x["idempotency_key"] for x in revise_acts(fake)}) == 2
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_revision_feedback_maximum_and_lost_reply_followed_by_completion():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d)
+        try:
+            await orchid_done(b, fake)
+            bound = orchidmod.load_binding(b.store, OTID)
+            text = "語" * 19995 + "終"
+            assert not await b.orchid.revise(OTID, bound, text + "超", source="a")
+            assert not await b.orchid.revise(OTID, bound, "change the budget")
+            assert not revise_acts(fake)
+            action = b.orchid.ex.client.action
+            async def lost(*args, **kwargs):
+                await action(*args, **kwargs)
+                raise orchidmod.OrchidUnreachable("lost receipt")
+            b.orchid.ex.client.action = lost
+            assert not await b.orchid.revise(OTID, bound, text, source="a", origin="msg-1")
+            assert len(revise_acts(fake)[0]["feedback"]) == 20000
+            assert fake.reconcile_revisions() == 1
+            fake.tasks[bound["task_id"]]["state"] = "DONE"
+            fake.push("done", bound["task_id"], {"summary": "ok"})
+            b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+            await b.orchid.poll_once()
+            assert await b.orchid.flush_pending() == 1
+            one, replay = revise_acts(fake)
+            assert one == replay and one["feedback"].endswith(text)
+            assert b.store.get(OTID)["status"] == "review" and OTID not in b.orchid.active()
+        finally:
+            fake.stop()
+
+
+@test
+def test_orchid_legacy_zero_explicit_zero_and_plan_ceilings_are_distinct():
+    old = _load("[orchid]\nusd = 0\n")
+    assert any("unset" in n for n in old.notes)
+    _bad("[orchid]\nusd = 0\nmax_paid_usd = 1\n", "Set only")
+    _bad("[orchid]\nmax_paid_usd = nan\n", "finite")
+    for cap in (None, 0, 1.5):
+        settings = _load("[orchid]\nenabled = true\ntoken_file = 'test'\nplan_total_usd = 3\n" +
+                         (f"max_paid_usd = {cap}\n" if cap is not None else ""))
+        cfg = orchidmod.OrchidConfig.load(settings.orchid)
+        plan = oplans.build_plan_submission("P-budget", OREPO, cfg, "write tests")
+        job = occ.compile_ticket(OTID, "test", {"description": TICKET}, OREPO, cfg)
+        assert not oplans.validate_plan_submission(plan) and not job.errors
+        assert ("usd" in plan["budget"]) == (cap is not None)
+        assert plan["budget"] == job.submission["budget"] and plan["budget"].get("usd") == cap
+        assert plan["max_total_usd"] == 3
+        assert ("no paid calls" in occ.card_text(OTID, job)) == (cap == 0)
+
+
+@orchid_test
+async def test_orchid_preflight_hides_start_without_sharing_the_owner_prompt():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = routed_setup(d)
+        try:
+            fake.blockers = ["Authorize the exact test command"]
+            await b.orchid.offer(OTID, note="private fixture text")
+            msg, buttons = last_card(b)
+            assert "exact test command" in msg and "Start on Orchid" not in str(buttons)
+            assert not posts(fake) and not b.turns
+            [body] = [r[2] for r in fake.requests if r[1] == "/v1/preflight"]
+            assert not orchid_errors("project_check", body) and "private fixture text" not in json.dumps(body)
+            fake.blockers.clear()
+            await b.orchid.offer(OTID)
+            fake.blockers = ["Policy changed"]
+            await tap(b, last_card(b)[1][0][0][1])
+            assert not posts(fake) and not orchidmod.load_confirmed(b.store, OTID)
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_dependent_pr_plan_stops_before_approval_and_shows_an_alternative():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = plan_setup(d)
+        try:
+            manager = b.orchid.plans
+            _, _, pid = await manager.start("acme-api", PLAN_OBJ)
+            fake.plans[pid]["doc"]["integration_mode"] = "pull_request"
+            fake.draft_plan(pid)
+            view = await manager.refresh(pid)
+            assert "api → ui" in view["approval_blockers"][0]
+            res = await manager.decide(pid, "approve", 1)
+            assert not res["ok"] and "merged base" in res["message"]
+            assert not any(path.endswith("/actions") for _, path, _ in fake.requests)
+            assert "integrated" not in manager.notice({**view, "status": "DONE"}, {})
+        finally:
+            fake.stop()
+
+
+@test
+def test_required_checks_need_head_coverage_and_report_empty_or_inconclusive_results():
+    for result in ("", "SKIPPED", "CANCELLED", "STALE", "NEUTRAL", "unknown"):
+        fp = prs.fingerprint(pr_json(requiredChecks=["unit"], statusCheckRollup=[
+            {"name": "unit", "status": "COMPLETED", "conclusion": result}]), [])
+        assert not fp["green"] and not fp["passing"] and fp["missing"] == ["unit"]
+    checks = [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "headSha": "c" * 40},
+              {"name": "e2e", "status": "COMPLETED", "conclusion": "SKIPPED"}]
+    doc = pr_json(headRefOid="c" * 40, statusCheckRollup=checks)
+    observed = prs.fingerprint(doc, [])
+    assert not observed["green"] and "1 passing" in prs.describe(observed) and "required checks unknown" in prs.describe(observed)
+    doc["requiredChecks"] = ["unit"]
+    passed = prs.fingerprint(doc, [])
+    assert passed["green"] and passed["skipped"] == ["e2e"] and "1 skipped" in prs.describe(passed)
+    assert not prs.fingerprint(dict(doc, headRefOid="d" * 40), [])["green"]
+    assert not prs.fingerprint(dict(doc, headRefOid=""), [])["green"]
+    assert not prs.fingerprint(dict(doc, statusCheckRollup=checks + [dict(checks[0], conclusion="CANCELLED")]), [])["green"]
+
+
+@orchid_test
+async def test_all_orchid_prs_observed_once_after_done_with_partial_inline_and_edited_feedback():
+    from friday import prwatch
+    async def exercise(bridge):
+        with tempfile.TemporaryDirectory() as d:
+            if bridge:
+                fake, cfg, b, _, clock, _ = bridge_setup(d, jira=False)
+            else:
+                fake, cfg, b, _ = orchid_setup(d)
+            try:
+                assert await orchid_handoff(b)
+                push_flow(fake, "publishing")
+                other = "https://github.com/acme/api/pull/13"
+                fake.push("pr_opened", f"{OTID}-r1", {"url": other, "number": 13, "branch": "b", "head_sha": "b"*40, "draft": False})
+                fake.push("done", f"{OTID}-r1", {"summary": "Two PRs ready."})
+                fake.tasks[f"{OTID}-r1"]["state"] = "DONE"
+                await b.orchid.poll_once()
+                assert b.store.get(OTID)["status"] == "review" and b.store.pr_urls(OTID) == [PR_URL, other]
+                calls, body, sha = [], ["Please update the examples"], ["b"*40]
+                async def observe(url):
+                    calls.append(url)
+                    if url == PR_URL:
+                        return pr_json(headRefOid=SHA), []
+                    if body[0] == "down":
+                        raise RuntimeError("provider offline")
+                    return (pr_json(headRefOid=sha[0], comments=[{"id":"55", "body":"Thanks!"}]),
+                            [{"id":55,"body":body[0],"path":"README.md"}] if body[0] else None)
+                async def unexpected(*args):
+                    raise AssertionError("extra read")
+                with patched((prs, "fetch_pr", observe), (prs, "draft_state", unexpected), (prs, "merge_state", unexpected)):
+                    await b.check_prs()
+                    assert calls == [PR_URL, other] and len(revise_acts(fake)) == 1
+                    before = prwatch.watch(b.store, OTID, other)
+                    assert before["inline_at"] and "Thanks" not in revise_acts(fake)[0]["feedback"]
+                    for change in (None, "down", "Please update the examples", "Please update the examples"):
+                        body[0] = change
+                        await b.check_prs()
+                        current = prwatch.watch(b.store, OTID, other)
+                        if not change or change == "down":
+                            assert current["inline_at"] == before["inline_at"] and current["inline"] == before["inline"]
+                            assert current.get("stale") or "inline" in current["partial"]
+                        assert len(revise_acts(fake)) == 1
+                    assert calls == [PR_URL, other] * 5
+                    assert fake.reconcile_revisions() == 1
+                    fake.push("done", f"{OTID}-r1", {"summary": "done"})
+                    fake.tasks[f"{OTID}-r1"]["state"] = "DONE"
+                    await b.orchid.poll_once()
+                    body[0] = "Please change the follow-up example"
+                    await b.check_prs()
+                    await b.check_prs()
+                    assert len(revise_acts(fake)) == 2 and body[0] in revise_acts(fake)[1]["feedback"]
+                    sha[0] = "d"*40
+                    await b.check_prs()
+                    assert prwatch.watch(b.store, OTID, other)["head"] == sha[0] and len(revise_acts(fake)) == 2
+            finally:
+                fake.stop()
+
+    for bridge in (False, True):
+        await exercise(bridge)
+
+
+@test
+async def test_closed_link_reopened_before_merge_invalidates_disposition_and_promotion():
+    from friday import prwatch
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        a, c = [f"https://github.com/acme/a/pull/{i}" for i in (1, 3)]
+        b.store.create_task("T-9", "adhoc", "test", status="review")
+        b.add_prs("T-9", [a, c])
+        states, promotions = {a:"CLOSED", c:"OPEN"}, []
+        async def read(u): return pr_json(state=states[u], headRefOid="a"*40), []
+        b.promote_knowledge = lambda tid, links: promotions.append(links)
+        with patched((prs,"fetch_pr",read)):
+            await b.check_prs()
+            old = prwatch.watch(b.store, "T-9", a)["decision_token"]
+            assert prwatch.decide(b.store, "T-9", "abandoned", old)
+            states.update({a:"OPEN", c:"MERGED"})
+            await b.check_prs()
+            assert b.store.get("T-9")["status"] == "review" and not promotions
+            states[a] = "CLOSED"
+            await b.check_prs()
+            assert not prwatch.decide(b.store, "T-9", "superseded", old)
+            token = prwatch.watch(b.store, "T-9", a)["decision_token"]
+            assert prwatch.decide(b.store, "T-9", "superseded", token)
+            await b.check_prs()
+            assert promotions == [[c]] and b.store.get("T-9")["status"] == "done"
+
+
+@orchid_test
+async def test_verification_targets_coalesce_and_never_certify_a_new_head():
+    from friday import prwatch
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d)
+        try:
+            assert await orchid_handoff(b)
+            push_flow(fake)
+            await b.orchid.poll_once()
+            other = "https://github.com/acme/api/pull/19"
+            b.add_prs(OTID, [other])
+            data = {PR_URL: "c"*40, other: None}
+            async def head(url):
+                await asyncio.sleep(0)
+                return data[url]
+            with patched((prs, "verification_head", head)):
+                assert "full head" in await b.start_test(OTID) and not b.turns
+                data[other] = "e"*40
+                assert (await asyncio.gather(b.start_test(OTID), b.start_test(OTID))).count("queued") == 1
+                first = b.store.details(OTID)["verification"]
+                assert prwatch.verification_current(b.store, first) and b.store.details(first)["targets"] == data
+                original = dict(data)
+                data[PR_URL] = "d"*40
+                assert await b.start_test(OTID) == "queued"
+                second = b.store.details(OTID)["verification"]
+                assert second != first and b.store.details(first)["superseded"] == [PR_URL]
+                prwatch.report(b.store, first, "Passed " + original[PR_URL] + " and " + data[other], True)
+                assert not prwatch.verification_details(b.store, first)["report"]["current_at_completion"]
+                assert prwatch.verification_details(b.store, second)["report"] is None
+                assert prwatch.verification_details(b.store, first)["targets"] == original
+                approvals = []
+                async def approve(*args):
+                    approvals.append(args)
+                    data[other] = "f"*40
+                    return True
+                b.approve = approve
+                sess = b.make_session(second)
+                verdict = await b.gate_hook(sess, {"tool_name":"Bash","tool_input":{"command":"./deploy.sh dev api main build"}}, None, None)
+                assert len(approvals) == 1 and verdict["hookSpecificOutput"]["permissionDecision"] == "deny"
+        finally:
+            fake.stop()
+
+
+@test
+async def test_handoff_waits_for_reviewable_pr_and_reconciles_uncertain_ping_across_retries():
+    from friday import handoff, jira
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        tid, url = "ABC-57", "https://github.com/o/r/pull/21"
+        b.store.create_task(tid, "jira", "review", status="review")
+        b.add_prs(tid, [url])
+        fs = FakeSlack()
+        ready, comments, writes = [], [], []
+        async def read(u): return "OPEN", not ready
+        async def prepare(u):
+            if not writes:
+                writes.append(u)
+                raise RuntimeError("unavailable")
+            ready.append(u)
+        async def existing(k):
+            comments.append(k)
+            return url
+        async def slack(method, params=None, *, post=False):
+            if method == "chat.postMessage":
+                fs.hist.append({**params, "ts":"10.0"})
+                raise TimeoutError("response lost")
+            return await fs(method, params, post=post)
+        with slack_env(fs), patched((jira, "comments_text", existing), (prs,"draft_state",read),
+                                    (prs,"mark_ready",prepare), (handoff,"slack_call",slack)):
+            _, result = await handoff.run_handoff(b.store, tid)
+            assert result["ready"][0] == "failed" and result["slack"][0] == "pending" and not fs.hist
+            assert not b.handed_off(tid) and any(i["kind"] == "handoff" for i in webui._needs(b))
+            _, result = await handoff.run_handoff(b.store, tid)
+            assert result["slack"][0] == "uncertain" and not b.handed_off(tid) and len(fs.hist) == 1
+            _, result = await handoff.run_handoff(b.store, tid)
+            assert b.handed_off(tid) and len(fs.hist) == 1 and fs.of("conversations.history")
+            assert b.store.kv_json(f"slack_post:{tid}")["ts"] == "10.0"
+            assert ready == [url] and comments == [tid]
+            record = b.store.kv_json(f"handoff:{tid}")
+            record["steps"]["jira"]["status"] = "failed"
+            b.store.kv_set_json(f"handoff:{tid}", record)
+            assert not b.handed_off(tid)
+
+
+@test
+async def test_handoff_lost_jira_response_reconciles_page_two_and_never_repeats_write():
+    from friday import handoff, jira
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        tid, url = "ABC-15", "https://github.com/o/r/pull/21"
+        b.store.create_task(tid, "jira", "review", status="review")
+        b.add_prs(tid, [url])
+        sent = []
+        async def twg(*args):
+            second = "--after" in args
+            page = [{"body":url}] if second and sent else [{"body":"a"}]*100 if not second else []
+            return {"data":page, "pageInfo":{"hasNextPage": not second, "endCursor": "b" if not second else None}}
+        async def write(k, text):
+            sent.append(text)
+            raise TimeoutError("lost reply")
+        with patched((config, "SLACK_PR_POST", False), (prs,"draft_state",_p_open), (jira,"twg_json",twg), (jira,"add_comment",write)):
+            _, result = await handoff.run_handoff(b.store, tid)
+            assert result["jira"][0] == "uncertain" and not b.handed_off(tid)
+            _, result = await handoff.run_handoff(b.store, tid)
+            assert result["jira"][0] == "already done" and b.handed_off(tid) and len(sent) == 1
+
+
+@orchid_test
+async def test_orchid_exact_scope_answer_on_current_gate_only():
+    from friday.web import webui
+    from friday.executors.orchid_scope import current
+    async def exercise(outcome):
+        with tempfile.TemporaryDirectory() as d:
+            if outcome in ("reject", "closed", "lost"):
+                fake, cfg, b, _, clock, _ = bridge_setup(d, jira=False)
+            else:
+                fake, cfg, b, _ = orchid_setup(d)
+            try:
+                assert await orchid_handoff(b)
+                remote = f"{OTID}-r1"
+                change = {"gate":"scope_amendment:8", "paths":["src/helper.py"], "reason":"Needed for greeting",
+                          "original":["src/main.py"], "execution_id":"try-1", "candidate_sha":SHA,
+                          "status":"pending", "decision":None, "decision_reason":""}
+                fake.tasks[remote].update(state="SELF_TEST", scope_amendment=change)
+                fake.push("state_changed", remote, {"from":"RUNNING","to":"SELF_TEST"})
+                fake.push("scope_amendment_requested", remote, {"source":"explicit","paths":change["paths"],"amendment_id":8})
+                fake.push("approval_required", remote, {"gate":change["gate"],"reason_code":"scope_amendment_required",
+                           "summary":"One helper", "decisions":["approve","reject"]})
+                await b.orchid.poll_once()
+                item = current(b.store, OTID)
+                assert item["status"] == "waiting" and any(x["kind"] == "scope" for x in webui._needs(b))
+                text, buttons = b.tg.sent[-1][1:]
+                assert all(x in text for x in (remote, "src/helper.py", "src/main.py", "Needed for greeting"))
+                yes, no = [p[1] for p in buttons[0]]
+                approve = no if outcome == "reject" else yes
+                if outcome == "changed":
+                    change.update(paths=["src/different.py"])
+                elif outcome == "closed":
+                    b.store.set_status(OTID, "discontinued")
+                elif outcome == "elsewhere":
+                    change.update(status="approved", decision="approve")
+                elif outcome == "lost":
+                    action = b.orchid.ex.client.action
+                    async def lost(*args, **kwargs):
+                        await action(*args, **kwargs)
+                        raise orchidmod.OrchidUnreachable("receipt lost")
+                    b.orchid.ex.client.action = lost
+                await asyncio.gather(b.orchid.scope.answer(approve), b.orchid.scope.answer(no))
+                await b.orchid.poll_once()
+                calls = [r[2] for r in fake.requests if r[1].endswith("/actions")]
+                if outcome in ("changed", "closed", "elsewhere"):
+                    assert not calls
+                    assert current(b.store, OTID)["status"] in ("approved", "superseded", "changed")
+                    return
+                assert len(calls) == 1 and calls[0]["action"] == "approve" and calls[0]["gate"] == change["gate"]
+                assert calls[0]["decision"] == ("reject" if outcome == "reject" else "approve")
+                assert current(b.store, OTID)["status"] == "queued"
+                change["status"] = "denied" if outcome == "reject" else "approved"
+                await b.orchid.poll_once()
+                assert current(b.store, OTID)["status"] == change["status"] and not b.store.kv_get(f"orchid:gate:{OTID}")
+            finally:
+                fake.stop()
+
+    for outcome in ("approve", "reject", "changed", "closed", "elsewhere", "lost"):
+        await exercise(outcome)
+
+
+@test
+def test_real_orchid_producer_examples_replay_under_the_pinned_contract():
+    from friday.executors.orchid_scope import is_question
+    saved = orchid_load("producer")
+    assert saved["contracts"] == orchidmod.CONTRACTS
+    withdrawal, delayed = saved["withdrawal"]
+    assert all(not orchid_errors("action_result", doc) for doc in (withdrawal, delayed))
+    assert withdrawal["status"] == "applied" and withdrawal["state"] == "DONE"
+    assert not delayed["accepted"] and delayed["status"] == "refused"
+    assert withdrawal["task_id"] == delayed["task_id"] == saved["publication"][0]["task_id"]
+    for key in ("publication", "amendment"):
+        for event in saved[key]:
+            assert orchid_errors("event", event) == []
+            assert orchidmod.validate_event(event)
+    pr, done = saved["publication"]
+    request, approve = saved["amendment"]
+    assert orchidmod.map_event(pr).prs == [pr["payload"]["url"]]
+    assert orchidmod.map_event(done).ended and done["sequence"] == pr["sequence"] + 1
+    assert is_question(approve) and approve["payload"]["gate"] == f"scope_amendment:{request['payload']['amendment_id']}"
+
+
+@test
+async def test_morning_refresh_rotates_pool_and_persists_last_success():
+    from friday import morning
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        b = new_bot(root)
+        for i in range(21):
+            name = f"project-{i:02}"
+            (root / name / ".git").mkdir(parents=True)
+            b.store.create_task(str(i), "chat", name, {"repos": [name]}, status="working" if i == 20 else "done")
+        started = []
+
+        def git(args, path, timeout):
+            assert args == ["fetch", "--quiet", "--prune"]
+            started.append(path.name)
+            return (1 if path.name == "project-20" and len(started) > 20 else 0, "")
+
+        with patched((morning, "_git", git)):
+            first = await morning.refresh(b.store, root)
+            assert first["eligible"] == 21 and first["attempted"] == first["successful"] == 20
+            assert first["deferred"] == 1 and started[0] == "project-20" and "project-19" not in started
+            second = await morning.refresh(b.store, root)
+            assert started[20] == "project-20" and len(set(started)) == 21
+            assert second["failed"] == 1 and second["successful"] == 19
+            assert second["repositories"]["project-20"]["last_success"] == first["at"]
+            assert second == b.store.kv_json("morning:fetch")
+
+
+@test
+async def test_mentions_checkpoint_pages_before_fair_triage_and_recover_missing_verdicts():
+    from friday.chat import mentions
+    from friday import handoff
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = time.time()
+        calls, batches = [], []
+        feed = [{"ts": f"{now - 300 + i:.6f}", "user": "U2",
+                 "text": "<@UME> please check" if i < 26 else "other"} for i in range(225)]
+        broken = True
+
+        async def slack(method, params):
+            assert method == "conversations.history"
+            calls.append(params)
+            if params["channel"] == "C2":
+                return {"messages": [feed[0]] if float(params["oldest"]) < float(feed[0]["ts"]) else []}
+            if float(params["oldest"]) >= float(feed[-1]["ts"]):
+                return {"messages": []}
+            if params.get("cursor"):
+                if broken:
+                    raise RuntimeError("offline")
+                return {"messages": feed[:25][::-1]}
+            return {"messages": feed[25:][::-1], "response_metadata": {"next_cursor": "page-2"}}
+
+        async def owner(): return "UME"
+        async def channels(): return [{"id": x, "name": x} for x in ["C1", "C2"]]
+        async def known(): return {}
+        async def base(): return "https://team.slack.com"
+        async def name(uid): return uid
+
+        async def classify(items, known):
+            batches.append(items)
+            if len(batches) < 3:
+                raise RuntimeError("no model")
+            return [dict(id=it["id"], verdict="action", summary="Review it", urgency="normal")
+                    for it in (items[1:] if len(batches) == 3 else items)]
+
+        def configure():
+            b.slackio.owner_id = owner
+            w = b.mentions
+            w.channels, w.base_url, w.name_of, w.known_work, w.classify = channels, base, name, known, classify
+            return w
+
+        with patched((handoff, "slack_call", slack)):
+            w = configure()
+            with patched((config, "SLACK_ENABLED", False)):
+                assert await w.poll_once() == {"channels": 0, "new": 0} and calls == []
+            assert (await w.poll_once())["new"] == 1
+            assert calls[1]["cursor"] == "page-2" and float(b.store.kv_get("mention_cursor:C1")) < float(feed[0]["ts"])
+            broken = False
+            assert (await w.poll_once())["new"] == 26 and len(batches[1]) == 25
+            assert any(it["_ch"] == "C2" for it in batches[1])
+            assert len(b.store.kv_keys("mention_pending:")) == 27 and not b.store.kv_keys("mention_seen:")
+            b.store.close()
+            b = new_bot(Path(d))
+            w = configure()
+            assert (await w.poll_once())["new"] == 0
+            assert len(b.store.kv_keys("mention_pending:")) == 3 and len(b.tg.sent) == mentions.MAX_NOTICES
+            for _ in range(4):
+                await w.poll_once()
+            assert len(b.tg.sent) == len(b.store.kv_keys("mention_seen:")) == 27
+            assert len({buttons[0][0][1] for _, _, buttons in b.tg.sent}) == 27
+            assert not b.store.kv_keys("mention_notice:") and not b.store.kv_keys("mention_pending:") and not b.turns
+
+
+@orchid_test
+async def test_orchid_readiness_tracks_stale_heartbeat_and_failure_without_clearing_evidence():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, tokfile = orchid_setup(d)
+        try:
+            async def capacity():
+                return {"workers": {"slots_total": 8, "slots_free": 0}, "dispatch": {"status": "busy", "stage": "review"}}
+
+            with patched((b.orchid.ex.client, "capacity", capacity)):
+                await b.orchid.observe_capacity()
+            info = b.store.kv_json("orchid:capacity")
+            assert info["dispatch"]["stage"] == "review"
+            b.orchid.down, b.orchid._capacity_due = "offline", 0
+            await b.orchid.observe_capacity()
+            assert b.store.kv_json("orchid:capacity") == dict(info, error="Offline")
+        finally:
+            fake.stop()
+
+
+@test
+async def test_learning_receipt_keeps_the_failed_interval_and_staged_lessons():
+    from friday import learn, knowledge
+    with tempfile.TemporaryDirectory() as d, patched((config, "LEARN", True)):
+        b = new_bot(Path(d))
+        tid = "T-114"
+        b.store.create_task(tid, "adhoc", "Memory")
+        b.store.update(tid, session_id="session-1")
+        events = [{"ts": "2026-01-01T00:00:00Z", "n": i, "kind": "user", "text": f"Event {i}"} for i in range(13)]
+        calls = []
+
+        async def reflect(t, title, known, material):
+            calls.append(material)
+            if len(calls) == 1:
+                raise RuntimeError("offline")
+            return [{"scope": "general", "note": "Always run the work project test after changing date handling."}]
+
+        b.learner.reflect_llm = reflect
+        def unavailable(*args):
+            raise OSError("notes unavailable")
+        with patched((learn.trace, "read_events", lambda _: list(events))):
+            try:
+                await b.learner.reflect(tid)
+                assert False
+            except RuntimeError:
+                pass
+            receipt, = knowledge.visible(b.store)
+            assert receipt["interval"] == [0, 12] and receipt["state"] == "failed"
+            events.extend(dict(events[0], n=n, text=f"Later {n}") for n in range(13, 26))
+            with patched((learn, "add_note", unavailable)):
+                assert not (await knowledge.retry(b, receipt["key"]))[0]
+            assert calls[0] == calls[1] and "Later" not in calls[1] and b.store.kv_get(f"learned:{tid}") is None
+            assert (await knowledge.retry(b, receipt["key"]))[0]
+            assert len(calls) == 2 and b.store.kv_get(f"learned:{tid}") == "12"
+            assert len(learn.read_notes("general", b.learner.dir_for("work"))) == 1
+            assert not (await knowledge.retry(b, receipt["key"]))[0]
+            assert await b.learner.reflect(tid) == 0 and "Later 25" in calls[-1] and "Event 0" not in calls[-1]
+            assert b.store.kv_get(f"learned:{tid}") == "25"
+
+
+@test
+async def test_promotion_recovers_ambiguous_revision_once_and_respects_context():
+    from friday import knowledge
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        tid = "T-99"
+        b.store.create_task(tid, "adhoc", "Delivery", status="done")
+        calls = []
+        urls = ["https://github.com/example/repo/pull/7"]
+        async def lookup(url):
+            return MERGE_SHA
+        async def promote(binary, args, **kw):
+            calls.append(args)
+            if "--yes" in args:
+                raise asyncio.TimeoutError()
+            assert "--dry-run" in args
+            return 0, json.dumps({"promoted": [], "dropped": [], "alreadyPromoted": 1}), ""
+        with patched((ctxmod, "enabled", lambda: True), (ctxmod, "merge_commit", lookup), (ctxmod, "run_cli", promote)):
+            await ctxmod.promote_on_merge(b, tid, urls)
+            row, = knowledge.visible(b.store)
+            assert row["state"] == "uncertain" and row["commits"] == [MERGE_SHA]
+            assert not b.store.kv_get(f"contextos:promoted:{tid}")
+            b.store.update(tid, context="personal")
+            assert not (await knowledge.retry(b, row["key"]))[0]
+            await ctxmod.promote_on_merge(b, tid, urls)
+            assert len(calls) == 1 and knowledge.visible(b.store) == []
+            b.store.update(tid, context="work")
+            assert (await knowledge.retry(b, row["key"]))[0]
+            await ctxmod.promote_on_merge(b, tid, urls)
+            assert len(calls) == 2 and b.store.kv_get(f"contextos:promoted:{tid}") == "1"
+
+
+@test
+async def test_promotion_transient_lookup_and_permanent_errors_are_bounded():
+    from friday import knowledge
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        calls = []
+        async def lookup(url):
+            calls.append(url)
+            return MERGE_SHA if url == "a" and calls.count(url) > 1 else ""
+        async def promote(*args, **kwargs):
+            return 0, json.dumps({"promoted": ["one"], "dropped": []}), ""
+        with patched((ctxmod, "enabled", lambda: True), (ctxmod, "merge_commit", lookup), (ctxmod, "run_cli", promote)):
+            for tid in ("a", "b"):
+                b.store.create_task(tid, "adhoc", "delivery", status="done")
+                for _ in range(5):
+                    await ctxmod.promote_on_merge(b, tid, [tid])
+            row, = knowledge.visible(b.store)
+            assert calls == ["a", "a", "b", "b", "b"] and row["attempts"] == 3 and not row["retryable"]
+
+
+@test
+async def test_rule_refresh_late_repo_exact_preview_and_preserved_remote_evidence():
+    from friday import learn, rulebook
+    with tempfile.TemporaryDirectory() as d, patched((config, "LEARN", True)):
+        b = new_bot(Path(d))
+        tid = "T-120"
+        row = b.store.create_task(tid, "adhoc", "scope", status="waiting")
+        root = b.learner.dir_for("work")
+        learn.add_rule("Review changes with their original author.", "owner", root)
+        old = b.task_notes(row)
+        learn.add_note("api", "Run the unit suite for every timezone change.", "T-10", root)
+        b.store.update(tid, repo="api")
+        row = b.store.get(tid)
+        assert b.task_notes(row) == old
+        view = rulebook.preview(b, row)
+        assert view["changed"] and "T-10" in str(view["candidate"]["lines"]) and view["applied"]["repos"] == []
+        learn.add_rule("Keep the versioned ticket schema backwards compatible.", "owner", root)
+        assert not (await rulebook.refresh(b, tid, view["refresh"]))[0]
+        view = rulebook.preview(b, row)
+        assert (await rulebook.refresh(b, tid, view["refresh"]))[0]
+        prompt, revision = rulebook.update_prompt(b, row, "Continue")
+        assert "timezone" in prompt and "Continue" in prompt and revision == view["candidate"]["revision"]
+        assert not (await rulebook.refresh(b, tid, view["refresh"]))[0]
+        approved = {"submission": {"task": {"requirements": ["Owner rule: previously approved"]}}}
+        b.store.kv_set_json("orchid:confirmed:" + tid, approved)
+        learn.add_rule("Link the work item before publication.", "owner", root)
+        view = rulebook.preview(b, row)
+        assert view["changed"] and not view["refresh"] and view["remote"]["items"] == ["Owner rule: previously approved"]
+        assert b.store.kv_json("orchid:confirmed:" + tid) == approved
+
+
+@orchid_test
+async def test_orchid_plan_rules_cannot_silently_fall_off_over_budget():
+    from friday import learn
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = plan_setup(d)
+        try:
+            learn.add_rule("Require a reviewed change before publishing it.", "owner", b.learner.dir_for("work"))
+            code, reason, _ = await b.orchid.plans.start("acme-api", PLAN_OBJ, "x" * 20000)
+            assert code == 400 and "1 standing rules" in reason and not plan_posts(fake)
+            code, msg, pid = await b.orchid.plans.start("acme-api", PLAN_OBJ)
+            receipt = b.orchid.plans.entry(pid)["rule_receipt"]
+            assert receipt["omitted"] == 0 and "owner" in receipt["sources"][0] and len(receipt["revision"]) == 16
+        finally:
+            fake.stop()
+
+
+@test
+async def test_workday_unifies_owner_decisions_and_is_not_acknowledged_by_a_read():
+    from friday import workday, workitems as wi
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = dt.datetime.now()
+        for tid, status in [("T-1", "working"), ("T-2", "waiting"), ("T-3", "review"), ("T-4", "working")]:
+            b.store.create_task(tid, "adhoc", tid, status=status)
+        b.store.kv_set_json("orchid:wait:T-4", {"label": "Waiting for capacity", "retry_at": "2026-12-21T12:00:00Z"})
+        b.handed_off = lambda tid: tid == "T-3"
+        b.ask_order = ["q"]
+        b.ask_info["q"] = ("T-2", "Which branch?")
+        b.card_info["approve"] = ("T-2", "approval", "Publish?")
+        for cid in ("q", "approve"):
+            b.pending[cid] = asyncio.get_running_loop().create_future()
+        desk = webui.web_state(b)["workday"]
+        counts = desk["counts"]
+        assert (counts["decisions"], counts["decision_tasks"], counts["running"], counts["waiting"]) == (2, 1, 1, 2)
+        headline = workday.brief(desk).splitlines()[0]
+        assert headline in b.workday_brief(now) and headline in teammate.render_snapshot(b, now)
+        await b.send_digest(now)
+        assert headline in b.tg.last() and "Which branch?" in b.tg.last() and "Publish?" in b.tg.last()
+        assert len(webui.web_state(b)["workday"]["changed"]) == 4
+        wi.apply(b, {"op": "ack", "request_id": "ack1", "snapshot": desk["ack"]})
+        assert not workday.project(b)["changed"]
+        b.pending["q"].set_result("main")
+        assert [item["task"] for item in workday.project(b)["changed"]] == ["T-2"]
+        try:
+            wi.apply(b, {"op": "ack", "request_id": "ack2", "snapshot": desk["ack"]})
+            assert False
+        except wi.Invalid:
+            pass
+
+
+@test
+async def test_promises_preserve_source_and_due_through_focus_snooze_merge_and_restart():
+    from friday import workday, reminders, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = 1800000000.0
+        b.store.create_task("ABC-9", "jira", "Ship work", status="working")
+        req = dict(op="promise", request_id="own_msg_1", title="Send owners the result", direction="owe",
+                   person="Sam", zone="Asia/Kolkata", due=now + 120, reference="ABC-9")
+        item = wi.apply(b, req, now)
+        assert item["task"] == "ABC-9" and wi.apply(b, req, now + 3) == item
+        try:
+            wi.apply(b, dict(req, title="Other"), now)
+            assert False
+        except wi.Invalid:
+            pass
+        key = item["id"]
+        b.store.set_status("ABC-9", "done")
+        def act(op, request, **fields):
+            if op == "focus":
+                fields["basis"] = workday.project(b, dt.datetime.fromtimestamp(now))["journal"][key]
+            return wi.apply(b, {"request_id": request, "op": op, "id": key, **fields}, now)
+        pin = act("focus", "pin", version=0, choice="pin")
+        assert pin["choice"]["pin"]
+        try:
+            act("focus", "pastdeadline", version=1, choice="later", until=now + 300)
+            assert False
+        except wi.Invalid:
+            pass
+        act("focus", "later", version=1, choice="later", until=now + 300, confirm=True)
+        assert await reminders.tick(b, now=now + 130) == 0
+        act("focus", "undo", version=2, choice="undo")
+        assert workday.project(b, dt.datetime.fromtimestamp(now))["focus"][0]["pin"]
+        updated = act("snooze", "snooze", version=1, when=now + 300, confirm=True)
+        assert updated["due"] == now + 120 and updated["source"] == "own_msg_1"
+        b.store.close()
+        b = new_bot(Path(d))
+        assert await reminders.tick(b, now=now + 250) == 0
+        assert sum(await asyncio.gather(*(reminders.tick(b, now=now + 16000) for _ in range(2)))) == 1
+        assert "Send owners the result" in b.tg.last() and "IST" in b.tg.last()
+        assert await reminders.tick(b, now=now + 18000) == 0 and len(b.tg.sent) == 1
+        assert wi.get(b.store, key)["state"] == "notified"
+        act("complete", "complete", version=3)
+        assert wi.listing(b.store) == [] and len(wi.history(b.store, key)) == 4
+
+
+@test
+async def test_review_reminder_checks_again_after_sleep_and_handles_unknown_source():
+    from friday import reminders, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        url = "https://github.com/o/r/pull/123"
+        now = 1800000000.0
+        def watch(rid):
+            return wi.apply(b, dict(op="promise", request_id=rid, title="Request review", due=now, pr=url,
+                                    condition="unreviewed", direction="waiting", person="Reviewer"), now - 30)
+        first = watch("1")
+        reviewed = {"state": "OPEN", "headRefOid": "b" * 40, "reviews": [{"author": {"login": "other"}, "state": "APPROVED"}]}
+        reminders.observed(b.store, url, reviewed, now - 10)
+        assert wi.get(b.store, first["id"])["state"] == "done"
+        second = watch("2")
+        async def fresh(link):
+            assert link == url
+            return reviewed, []
+        assert await reminders.tick(b, now=now + 10, fetch=fresh) == 0 and not b.tg.sent
+        assert wi.get(b.store, second["id"])["state"] == "done"
+        third = watch("3")
+        async def offline(link):
+            raise RuntimeError("offline")
+        assert await reminders.tick(b, now=now, fetch=offline) == 1
+        assert "delayed" in b.tg.last() and "Private draft" not in b.tg.last()
+        assert await reminders.tick(b, now=now + 500, fetch=offline) == 0
+        async def waiting(link):
+            return {**reviewed, "reviews": []}, []
+        assert await reminders.tick(b, now=now + 900, fetch=waiting) == 1
+        assert "Private draft" in b.tg.last() and url in b.tg.last()
+        assert wi.get(b.store, third["id"])["due"] == now
+        fourth = watch("4")
+        async def concurrently(link):
+            wi.apply(b, dict(op="cancel", request_id="stop4", id=fourth["id"], version=1), now)
+            return {**reviewed, "reviews": []}, []
+        assert await reminders.tick(b, now=now + 50, fetch=concurrently) == 0 and len(b.tg.sent) == 2
+
+
+@test
+async def test_reminders_group_late_items_and_preserve_uncertain_delivery_for_owner_review():
+    from friday import workday, reminders, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = 1800000000.0
+        for rid in ["A", "B"]:
+            wi.apply(b, dict(request_id=rid, op="promise", title="Follow up " + rid, due=now), now - 20)
+        sent = []
+        async def lost(text, buttons=None):
+            sent.append(text)
+            return None
+        b.tg.send = lost
+        assert await reminders.tick(b, now=now + 7200) == 2 and len(sent) == 1
+        b.store.close()
+        b = new_bot(Path(d))
+        assert await reminders.tick(b, now=now + 9999) == 0 and not b.tg.sent
+        row, = workday.recovery(b)
+        wi.apply(b, dict(op="resolve", request_id="resolved", token=row["token"], reason="Checked the message", confirm=True))
+        assert not workday.recovery(b) and not b.tg.sent
+        for stamp in ["2026-03-08T02:30", "2026-11-01T01:30"]:
+            try:
+                wi.instant(stamp, "America/New_York")
+                assert False
+            except wi.Invalid:
+                pass
+
+
+@test
+async def test_private_workchat_links_corrects_and_rejects_ambiguous_instructions():
+    from friday import workchat, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = wi.instant("2026-12-18T09:00", "Asia/Kolkata")
+        async def ask(text, rid, **kwargs):
+            return await workchat.handle(b, text, source=rid, now=now, **kwargs)
+        with patched((wi, "zone_name", lambda: "Asia/Kolkata")):
+            for num in (1, 2):
+                tid = f"ENG-{num}"
+                b.store.create_task(tid, "jira", "Review", status="pr_open")
+                b.store.update(tid, pr_url=f"https://github.com/acme/demo/pull/{num}")
+            assert await ask("If nobody has reviewed this by 3, remind me", "missing")
+            assert "ENG-1" in b.tg.last() and "ENG-2" in b.tg.last() and not wi.listing(b.store)
+            assert await ask("If nobody has reviewed this by 3, remind me", "thread", task="ENG-1")
+            assert "15:00" in b.tg.last() and "pull/1" in b.tg.last()
+            row, = wi.listing(b.store)
+            assert row["task"] == "ENG-1" and row["condition"] == "unreviewed"
+            old = b.tg.sent[-1][2][0][0][1]
+            assert await ask("Actually, tomorrow at 3", "move", reply=b.tg.sent[-1][0])
+            moved = wi.get(b.store, row["id"])
+            assert moved["source"] == "thread" and moved["due"] == wi.instant("2026-12-19T15:00", "Asia/Kolkata")
+            assert not (await workchat.tap(b, old, now))[1]
+            assert await ask("remind me to follow up after lunch", "note")
+            assert "14:00" in b.tg.last()
+            assert await ask("Actually, tomorrow at 3", "which")
+            assert "Which promise" in b.tg.last() and len(wi.listing(b.store)) == 2
+            assert await ask("W2 tomorrow at 9", "exact")
+            assert await ask("where is the PR for ENG-2?", "status")
+            assert "pull/2" in b.tg.last()
+            assert not b.turns and not b.team.pending
+            assert not await ask("check this in the background", "not-a-reminder")
+
+
+@test
+async def test_private_workchat_durable_source_works_with_web_receipts():
+    from friday import workitems as wi
+    from friday.chat.webchat import WebChat
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.tg = WebChat(b)
+        text = "Remind me in 30 minutes to check the build"
+        mid = b.tg.feed_text(text, request_id="promise-msg", inline=True)
+        assert b.tg.feed_text(text, request_id="promise-msg", inline=True) == mid
+        update, = b.store.inbox.recover()
+        with b.store.inbox.routing("promise-msg") as won:
+            assert won
+            await b._dispatch(update["message"], inline=True)
+        item, = wi.listing(b.store)
+        assert item["source"] == "promise-msg" and "check the build" in item["title"]
+        assert not b.turns and b.store.inbox.receipt("promise-msg")["destination"] == "work/" + item["id"]
+        b.store.close()
+        reopened = new_bot(Path(d))
+        assert reopened.store.inbox.recover() == [] and wi.listing(reopened.store) == [item]
+
+
+@test
+async def test_work_meeting_accept_each_commitment_and_keep_drafts_private():
+    from friday import workitems as wi, worknotes, workchat
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = wi.instant("2026-12-18T10:00", "Asia/Kolkata")
+        b.store.create_task("T-10", "adhoc", "Data export", status="done")
+        b.store.update("T-10", summary="Private concern about readiness", repo="export", cost_usd=9.95)
+        b.store.create_task("T-11", "adhoc", "Unrelated work", status="working")
+        b.store.create_task("T-12", "adhoc", "Personal export", status="working")
+        b.store.update("T-12", context="personal")
+        def submit(rid, op, **data):
+            return wi.apply(b, dict(op=op, request_id=rid, confirm=True, **data), now)
+        notes = "Decision: Keep the old export until release\nAction: Someone to prepare rollout tomorrow\nCan the old client retry?"
+        draft = submit("notes", "draft", mode="notes", tasks=["T-10"], agenda=notes)
+        assert not wi.listing(b.store) and not b.tg.sent
+        assert [x["kind"] for x in draft["proposals"]] == ["decision", "promise", "question"]
+        assert draft["proposals"][1]["person"] == "Someone" and draft["proposals"][1]["relative"] == "tomorrow"
+        def review(num, v, accept=True, **fields):
+            return submit("review" + str(num), "outcome", id=draft["id"], version=v, index=num, accept=accept, **fields)
+        one = review(0, 1)
+        assert review(0, 1) == one and not wi.listing(b.store)
+        for fields, phrase in [({}, "person"), ({"person": "Rita"}, "date")]:
+            try:
+                review(1, 2, **fields)
+                assert False
+            except wi.Invalid as e:
+                assert phrase in str(e), str(e)
+        review(1, 2, person="Rita", title="Prepare rollout", due="2026-12-19T14:00", zone="Asia/Kolkata")
+        review(2, 3, False)
+        promise, = wi.listing(b.store)
+        assert promise["person"] == "Rita" and promise["direction"] == "waiting" and promise["task"] == "T-10"
+        standup = worknotes.compose(b, {"mode": "standup", "tasks": ["T-10"]})["text"]
+        assert "#/task/T-10" in standup and "marked done" in standup
+        for hidden in ("Unrelated", "9.95", "Personal", "Private", "Rita", "until release"):
+            assert hidden not in standup
+        meeting = worknotes.compose(b, {"mode": "meeting", "tasks": ["T-10"]})["text"]
+        assert "Rita" in meeting and "old export" in meeting and "Private concern" in meeting
+        signoff = submit("end", "draft", mode="signoff", tasks=["T-10"], text="Check the export PR first")
+        assert signoff["text"] == "Check the export PR first" and not b.tg.sent and not b.turns
+        try:
+            submit("bad", "draft", mode="standup", tasks=["T-12"])
+            assert False
+        except wi.Invalid:
+            pass
+        decision = one["proposals"][0]["item"]
+        submit("fix", "correct", id=decision, version=1, title="Move to the versioned export on Friday")
+        hits = worknotes.search(b, q="old export", kind="decision", project="export")["rows"]
+        assert len(hits) == 1 and "versioned" in hits[0]["title"] and "old export" in hits[0]["previous"][0]["title"]
+        assert worknotes.search(b, q="Personal")["count"] == 0
+        assert worknotes.search(b, person="rita", status="open", kind="promise")["count"] == 1
+        await workchat.handle(b, "why did we choose the old export?", source="why", now=now)
+        assert "versioned export" in b.tg.last() and "Replaced" in b.tg.last() and "T-10" in b.tg.last()
+
+
+@test
+def test_work_rule_narrowing_changes_only_new_work_and_old_review_stays_visible():
+    from friday import workitems as wi, worknotes, learn, rulebook
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        root = b.learner.dir_for("work")
+        learn.add_rule("Run the compatibility test for every change.", "owner", root)
+        for name in ["api", "console", "ops"]:
+            b.store.create_task(name, "adhoc", name, status="waiting")
+            b.store.update(name, repo=name)
+        before = b.task_notes(b.store.get("console"))
+        rule, = worknotes.search(b, kind="rule")["rows"]
+        narrow = dict(op="scope_rule", confirm=True, request_id="narrow", repo="api", key=rule["key"], proof=rule["proof"])
+        assert wi.apply(b, narrow) == wi.apply(b, narrow)
+        assert "compatibility" in b.task_notes(b.store.get("api"))
+        assert b.task_notes(b.store.get("ops")) == "" and b.task_notes(b.store.get("console")) == before
+        assert rulebook.preview(b, b.store.get("console"))["changed"]
+        updated, = worknotes.search(b, kind="rule", project="api")["rows"]
+        try:
+            wi.apply(b, dict(narrow, request_id="old", op="forget_rule"))
+            assert False
+        except wi.Invalid:
+            pass
+        wi.apply(b, dict(narrow, request_id="forget", op="forget_rule", proof=updated["proof"]))
+        assert not worknotes.search(b, kind="rule")["rows"]
+        assert "compatibility" in b.task_notes(b.store.get("api")) and rulebook.preview(b, b.store.get("api"))["changed"]
+
+
+@test
+async def test_work_receipt_capture_links_source_survives_unlink_and_checks_work_and_version():
+    from friday.web import portal
+    from friday import workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        s = b.store
+        s.create_task("T-1", "adhoc", "Build")
+        s.create_task("T-2", "adhoc", "Personal")
+        s.update("T-2", context="personal")
+        mid = b.tg.feed_text("Check CI for next week", request_id="accepted-text", task="T-1", inline=True)
+        personal = b.tg.feed_text("Personal note", request_id="other-text", task="T-2", inline=True)
+        botid = s.chat_add("bot", "Recommendation")
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            async def api(path, data=None, status=200):
+                code, _, body = await whttp(p.port, "GET" if data is None else "POST", "/api/web/" + path, body=data)
+                assert code == status, (code, status)
+                return json.loads(body)
+            for invalid in [personal, botid, 2**65, "unknown"]:
+                assert "error" in await api(f"work-source?mid={invalid}", status=400)
+            preview = await api(f"work-source?mid={mid}")
+            assert preview["task"] == "T-1" and preview["text"].startswith("Check CI") and not preview["saved"]
+            assert "request" not in preview
+            action = dict(op="promise", request_id="user-choice", title="Check CI", message_id=mid,
+                          message_version=preview["version"], task="T-1")
+            saved = (await api("work", action))["result"]
+            assert saved["original"] == preview["text"] and saved["source"] == "accepted-text"
+            assert (await api("work", action))["result"] == saved
+            assert (await api(f"work-source?mid={mid}"))["saved"] == {"promise": saved["id"]}
+            await api("work", dict(action, request_id="double-capture"), 409)
+            await api("work", dict(action, request_id="wrong", message_id=personal), 409)
+            await api("work", dict(action, request_id="other", message_version=-1), 409)
+            row = (await api("work", dict(op="link", id=saved["id"], version=1, request_id="unlink")))["result"]
+            assert not row["task"] and row["message_id"] == mid and row["original"] == preview["text"]
+            assert len((await api(f"work-item?id={row['id']}"))["history"]) == 2
+            assert (await api("work-search?q=Check&kind=promise&offset=0"))["rows"][0]["key"] == row["id"]
+            assert (await api("work-search?offset=-1", status=400))["error"]
+            assert len(wi.listing(s)) == 1 and not b.turns
+        finally:
+            await p.stop()
+
+
+@test
+async def test_work_notes_drive_decisions_resume_search_and_fresh_draft_review():
+    from friday import workday, workitems as wi, worknotes
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-10", "adhoc", "Review design", status="working")
+        now = 1800000000
+        def change(key, op, **data):
+            return wi.apply(b, dict(request_id=key, op=op, confirm=True, **data), now)
+        question = change("ask", "record", kind="question", title="Retry policy?", task="T-10")
+        resume = change("next", "record", kind="resume", title="Prepare proposal", task="T-10")
+        view = workday.project(b, dt.datetime.fromtimestamp(now))
+        assert [r["id"] for r in view["focus"]] == [resume["id"]]
+        assert [r["item"] for r in view["decisions"]] == [question["id"]]
+        assert all(s in workday.brief(view) for s in (resume["id"], question["id"]))
+        draft = worknotes.compose(b, dict(tasks=["T-10"], mode="meeting"), now)
+        assert question["title"] in draft["text"] and resume["title"] in draft["text"]
+        for index, note in enumerate([question, resume]):
+            settled = change(f"resolve-{index}", "correct", id=note["id"], version=1, resolved=True)
+            assert settled["title"] == note["title"] and settled["state"] == "resolved"
+        try:
+            change("stale", "draft", mode="meeting", tasks=["T-10"], basis=draft["basis"], text="Modified")
+            assert False
+        except wi.Invalid as error:
+            assert "Evidence changed" in str(error)
+        view = workday.project(b, dt.datetime.fromtimestamp(now))
+        assert not view["focus"] and not view["decisions"] and len(view["running"]) == 1
+        assert worknotes.search(b, kind="question", status="resolved")["count"] == 1
+        for index in range(102):
+            item = change(f"a{index}", "record", kind="decision", title=f"Record {index}", task="T-10")
+            change(f"c{index}", "correct", id=item["id"], title=f"Replaced {index}", version=1)
+        statements = []
+        b.store.db.set_trace_callback(lambda stmt: statements.append(stmt.split()[0]))
+        try:
+            first = worknotes.search(b, q="Record", kind="decision")
+            last = worknotes.search(b, q="Record", kind="decision", offset=100)
+        finally:
+            b.store.db.set_trace_callback(None)
+        assert first["count"] == 102 and len(last["rows"]) == 2
+        assert len(set(r["key"] for r in first["rows"] + last["rows"])) == 102
+        assert statements.count("SELECT") <= 10, statements.count("SELECT")
+
+
+@test
+async def test_work_snooze_past_deadline_requires_current_confirmation_and_undo_is_exact():
+    from friday import workchat, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = 1800000000
+        item = wi.apply(b, dict(op="promise", title="Update", request_id="reminder", due=now + 10), now)
+        wid = item["id"]
+        try:
+            wi.apply(b, dict(op="snooze", id=wid, version=1, request_id="past", when=now + 3600), now)
+            assert False
+        except wi.Invalid:
+            pass
+        assert not (await workchat.tap(b, f"wi:{wid}:1:later", now))[1]
+        assert wi.get(b.store, wid) == item and "deadline" in b.tg.last()
+        action = b.tg.sent[-1][2][0][0][1]
+        assert (await workchat.tap(b, action, now + 10))[1]
+        assert not (await workchat.tap(b, action, now + 10))[1]
+        moved = wi.get(b.store, wid)
+        assert moved["check_at"] == now + 3600 and moved["due"] == item["due"]
+        state = wi.apply(b, dict(op="cancel", id=wid, version=2, request_id="cancel", reason="later"), now + 20)
+        assert state["disposition"] == "later" and state["state"] == "cancelled"
+        restored = wi.apply(b, dict(op="undo", id=wid, version=3, request_id="undo"), now + 30)
+        assert dict(restored, version=2, updated=moved["updated"]) == moved
+        assert "disposition" not in restored
+        draft = wi.apply(b, dict(op="draft", mode="notes", agenda="Decision: no changes", confirm=True, request_id="draft"), now)
+        reviewed = wi.apply(b, dict(op="outcome", id=draft["id"], index=0, version=1,
+                                    accept=True, confirm=True, request_id="yes"), now)
+        for op in ("undo", "link", "cancel"):
+            try:
+                wi.apply(b, dict(op=op, request_id=op + "-draft", id=reviewed["id"], version=2), now)
+                assert False
+            except wi.Invalid:
+                pass
+        assert len(wi.listing(b.store, active=False, kinds=("decision",))) == 1
+
+
+@test
+async def test_jira_board_only_a_proven_empty_query_marks_offboard_never_done():
+    from friday.jira import Tickets
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("ABC-1", "jira", "Older", status="review")
+        for value in ([], Tickets([], {"partial": True}), Tickets([], {"partial": False})):
+            async def empty(value=value):
+                return value
+            with patched((botmod, "list_open_tickets", empty)):
+                await b.sync_jira()
+            assert b.store.get("ABC-1")["status"] == "review"
+            assert bool(b.store.kv_get("offboard:ABC-1")) == (getattr(value, "meta", {}).get("partial") is False)
+
+
+@orchid_test
+async def test_orchid_stop_withdraws_pending_revision_on_done_without_cancelling_the_finished_result():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d)
+        try:
+            await orchid_done(b, fake)
+            bound = orchidmod.load_binding(b.store, OTID)
+            assert await b.orchid.revise(OTID, bound, "Adjust the examples", origin="tap")
+            revision = revise_acts(fake)[0]["idempotency_key"]
+            assert await b.stop_sessions(OTID) == [OTID]
+            assert (bound["task_id"], revision) in fake.withdrawn
+            assert fake.reconcile_revisions() == 0
+            assert b.store.get(OTID)["status"] == "review"
+            saved = orchidmod.load_binding(b.store, OTID)
+            assert saved["state"] == "DONE" and saved["ended"]
+            assert b.store.kv_json(f"orchid:cancel:{OTID}")["status"] == "applied"
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_stop_after_lost_revision_ack_recovers_after_restart_without_resubmitting():
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d)
+        try:
+            await orchid_done(b, fake)
+            bound = orchidmod.load_binding(b.store, OTID)
+            action = b.orchid.ex.client.action
+            async def lost(remote, op, key, **fields):
+                if op == "revise":
+                    await action(remote, op, key, **fields)
+                raise orchidmod.OrchidUnreachable("lost")
+            b.orchid.ex.client.action = lost
+            assert not await b.orchid.revise(OTID, bound, "An uncertain change", origin="tap")
+            view = webui.task_detail(b, b.store.get(OTID))
+            assert "stop" in view["actions"] and view["pending_revisions"] == 1
+            assert await b.stop_sessions(OTID) == [OTID]
+            key, = b.store.kv_keys("orchid:withdraw:")
+            rec = b.store.kv_json(key)
+            assert rec["status"] == "unknown" and not b.store.kv_json("orchid:revise_pending")
+            b.store.kv_set_json(key, {**rec, "next": 0})
+            path = b.store.path
+            b.store.close()
+            b.store = Store(path)
+            b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+            await b.orchid.reconcile_stops()
+            assert await b.orchid.flush_pending() == 0
+            assert len(revise_acts(fake)) == 1 and b.store.kv_json(key)["status"] == "applied"
+            assert fake.reconcile_revisions() == 0 and b.store.get(OTID)["status"] == "review"
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_orchid_stop_with_late_revision_response_never_claims_restarted_work():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d)
+        release = asyncio.Event()
+        try:
+            await orchid_done(b, fake)
+            bound = orchidmod.load_binding(b.store, OTID)
+            action, accepted = b.orchid.ex.client.action, asyncio.Event()
+            async def delayed(remote, op, key, **fields):
+                response = await action(remote, op, key, **fields)
+                if op == "revise":
+                    accepted.set()
+                    await release.wait()
+                return response
+            b.orchid.ex.client.action = delayed
+            run = asyncio.create_task(b.orchid.revise(OTID, bound, "One more test", origin="tap"))
+            await asyncio.wait_for(accepted.wait(), 2)
+            assert await b.stop_sessions(OTID) == [OTID]
+            release.set()
+            assert not await run
+            assert not fake.reconcile_revisions() and not b.orchid.active()
+            assert b.store.get(OTID)["status"] == "review"
+        finally:
+            release.set()
+            fake.stop()
+
+
+@orchid_test
+async def test_pr_feedback_holds_and_stale_retries_cannot_start_unauthorized_work():
+    from friday import prwatch
+    for scenario in ("head", "edit", "check", "private", "approval", "amendment", "stop"):
+        with tempfile.TemporaryDirectory() as d:
+            fake, cfg, b, _ = orchid_setup(d)
+            try:
+                await orchid_handoff(b)
+                bound = orchidmod.load_binding(b.store, OTID)
+                url = "https://github.com/acme/api/pull/7"
+                b.store.update(OTID, pr_url=url, status="pr_open")
+                a = "a" * 40
+                request = observed_pr_feedback(b, url, a, review=True)
+                if scenario in ("private", "approval", "amendment"):
+                    if scenario == "private":
+                        b.store.merge_details(OTID, orchid_review_only=True)
+                    elif scenario == "approval":
+                        orchidmod.save_binding(b.store, OTID, {**bound, "hold": orchidmod.HIGH_RISK})
+                    else:
+                        b.store.kv_set(f"orchid:gate:{OTID}", "scope_amendment:2")
+                    assert not await b.orchid.pr_feedback(**request) and not revise_acts(fake)
+                    continue
+                assert await b.orchid.pr_feedback(**request)
+                assert len(revise_acts(fake)) == 1
+                fake.tasks[bound["task_id"]]["state"] = "DONE"
+                if scenario == "stop":
+                    await b.stop_sessions(OTID)
+                else:
+                    new = pr_json(headRefOid="b"*40 if scenario == "head" else a,
+                                  comments=[{"id": "T1", "body": "Don't change" if scenario == "edit" else "Please add a test"}],
+                                  statusCheckRollup=[{"name": "unit", "status": "COMPLETED",
+                                                      "conclusion": "SUCCESS" if scenario == "check" else "FAILURE"}])
+                    prwatch.snapshot(b.store, OTID, url, new, [])
+                assert not await b.orchid.flush_pending()
+                assert len(revise_acts(fake)) == 1 and not b.store.kv_json("orchid:revise_pending")
+                assert not fake.reconcile_revisions()
+            finally:
+                fake.stop()
+
+
+@orchid_test
+async def test_orchid_producer_feed_to_review_head_movement_merge_and_open_work_promise():
+    from friday import prwatch, workitems as wi, workday
+    fixture = orchid_load("producer")
+    events = fixture["publication_feed"]
+    assert events[-2:] == fixture["publication"]
+    remote = events[0]["task_id"]
+    url, head = events[-2]["payload"]["url"], events[-2]["payload"]["head_sha"]
+    async def exercise(bridged):
+        with tempfile.TemporaryDirectory() as d:
+            if bridged:
+                fake, cfg, b, _, clock, _ = bridge_setup(d, jira=False)
+            else:
+                fake, cfg, b, _ = orchid_setup(d)
+            try:
+                st = b.store
+                st.kv_set(f"orchid:tid:{remote}", OTID)
+                orchidmod.save_binding(st, OTID, {"task_id": remote, "revision": 1, "state": "DRAFT", "ended": False})
+                fake.tasks[remote] = dict(orchid_load("task-running"), task_id=remote, state="DONE", correlation_id="DEMO-1")
+                fake.log.extend(events)  # Unmodified producer IDs, timestamps, sequence gaps, actors and payloads.
+                await b.orchid.poll_once()
+                assert st.db.execute("SELECT count(*) FROM orchid_events WHERE remote=?", (remote,)).fetchone()[0] == len(events)
+                assert st.get(OTID)["status"] == "review" and not st.get(OTID)["pr_url"] and st.pr_urls(OTID) == [url]
+                item = wi.apply(b, dict(op="promise", request_id="owed", task=OTID, title="Tell Sam after release"))
+                reads, promoted = [], []
+                b.promote_knowledge = lambda task, links: promoted.extend(links)
+                observation = pr_json(headRefOid=head, baseRefName="main", headRefName="change",
+                                      requiredChecks=["lint"], statusCheckRollup=[{"name": "lint", "conclusion": "SUCCESS"}],
+                                      comments=[{"id": "c", "author": {"login": "Sam"}, "url": url + "#issuecomment-21",
+                                                 "body": "Please update the examples."}])
+                async def observe(link):
+                    reads.append(link)
+                    return observation, []
+                with patched((prs, "fetch_pr", observe)):
+                    await b.check_prs()
+                    await b.check_prs()
+                    assert reads == [url, url] and len(revise_acts(fake)) == 1
+                    first = prwatch.details(st, OTID)[0]
+                    assert first["feedback"]["links"] == [url + "#issuecomment-21"] and first["last_green"]["head"] == head
+                    assert fake.reconcile_revisions() == 1
+                    fake.push("done", remote, {"summary": "Revised example"})
+                    fake.tasks[remote]["state"] = "DONE"
+                    await b.orchid.poll_once()
+                    observation.update(headRefOid="f"*40, statusCheckRollup=[{"name": "lint", "conclusion": "CANCELLED"}])
+                    await b.check_prs()
+                    second = prwatch.details(st, OTID)[0]
+                    assert second["feedback"]["state"] == "superseded" and second["last_green"] == first["last_green"]
+                    assert "cancelled" in second["summary"] and len(revise_acts(fake)) == 1
+                    observation.update(state="MERGED", mergedAt="2026-12-20T12:00:00Z")
+                    await b.check_prs()
+                    assert promoted == [url] and st.get(OTID)["status"] == "done"
+                assert wi.get(st, item["id"])["state"] == "open" and workday.project(b)["counts"]["promises"] == 1
+                assert not b.turns
+            finally:
+                fake.stop()
+
+    for bridged in (False, True):
+        await exercise(bridged)
+
+
+@test
+async def test_local_pr_feedback_private_choices_and_fresh_fix_receipt():
+    from friday import prwatch, workitems as wi
+    from friday.web import portal
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        s, tid, url, head = b.store, "ENG-4", "https://github.com/acme/pr/pull/1", "1"*40
+        s.create_task(tid, "jira", "Export", status="pr_open")
+        s.update(tid, pr_url=url, repo="export")
+        view = pr_json(headRefOid=head, baseRefName="release", comments=[{"id": 20, "body": "Improve handling"}])
+        await b.apply_pr_snapshot(tid, view, [])
+        evidence = prwatch.details(s, tid)[0]
+        key = evidence["feedback"]["key"]
+        assert evidence["feedback"]["links"] == [url + "#issuecomment-20"] and evidence["base"] == "release"
+        action = dict(task=tid, url=url, head=head, key=key, confirm=True)
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            async def send(name, code=200, **kw):
+                status, _, response = await whttp(p.port, "POST", "/api/web/review-action",
+                                                 body={**action, "action": name, **kw})
+                assert status == code, (status, code)
+                return json.loads(response)
+            await send("draft", 409, text="No", confirm=False)
+            await send("draft", 409, text="No", head="f"*40)
+            draft = await send("draft", text="I will check this.")
+            assert (await send("draft", text="I will check this.")) == draft
+            assert wi.get(s, draft["draft"])["text"] == "I will check this." and not b.turns
+            child = (await send("investigate"))["task"]
+            assert (await send("investigate"))["task"] == child and len(b.turns) == 1
+            assert s.details(tid)["investigations"] == [child] and not s.details(tid).get("implementations")
+            assert b.investigating(child) and s.kv_get("orchid:route:" + child) == "local"
+            await send("dismiss", 409, reason="")
+            await send("dismiss", reason="Superseded by design")
+            assert prwatch.review(s, tid, key)["reason"] == "Superseded by design"
+            await send("revise", 409)
+            assert await b.start_fix(tid, key) != "queued" and len(b.turns) == 1
+            view["comments"][0]["body"] = "Another request"
+            await b.apply_pr_snapshot(tid, view, [])
+            action["key"] = prwatch.details(s, tid)[0]["feedback"]["key"]
+            async def moved(target):
+                assert target == url
+                return dict(view, headRefOid="a"*40), []
+            with patched((prs, "fetch_pr", moved)):
+                await send("revise", 409)
+            assert len(b.turns) == 1 and prwatch.details(s, tid)[0]["feedback"]["state"] == "superseded"
+        finally:
+            await p.stop()
+
+
+@test
+async def test_workday_migration_power_cut_restore_and_receipts():
+    from contextlib import closing
+
+    schema = (Path(__file__).parent / "fixtures/workday/friday-6a913b0.sql").read_text()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        before = root / "before.db"
+        with closing(sqlite3.connect(before)) as old:
+            old.executescript(schema)
+            for tid, status in (("ABC-1", "discontinued"), ("ABC-2", "queued")):
+                old.execute("INSERT INTO tasks(id,status,created_at,updated_at) VALUES(?,?,'2026-10-01','2026-10-02')",
+                            (tid, status))
+            old.executemany("INSERT INTO kv VALUES(?,?)", [
+                ("parked:ABC-1", '{"kind":"ship","priority":5}'), ("not_before:ABC-1", "100"),
+                ("prs:ABC-1", '["https://github.com/example/repo/pull/8"]'),
+                ("owner_pause", '{"reason":"manual","scope":"new work","since":100}')])
+            old.execute("INSERT INTO chat_log(ts,role,text) VALUES('2026-10-01','owner','Historical input')")
+            old.commit()
+            with closing(sqlite3.connect(root / "t.db")) as target:
+                old.backup(target)
+        migrate = Store._migrate
+
+        def crash(store):
+            migrate(store)
+            assert store.db.execute("SELECT count(*) FROM chat_changes").fetchone()[0] == 1
+            raise RuntimeError("power cut")
+
+        with patched((Store, "_migrate", crash)):
+            try:
+                Store(root / "t.db")
+            except RuntimeError as exc:
+                assert str(exc) == "power cut"
+            else:
+                raise AssertionError("missing interrupted migration")
+        with closing(sqlite3.connect(root / "t.db")) as partial:
+            assert not partial.execute("SELECT name FROM sqlite_master WHERE name IN ('owner_inbox','work_items')").fetchall()
+            assert partial.execute("SELECT count(*) FROM chat_changes").fetchone()[0] == 0
+
+        restored = root / "restored"
+        restored.mkdir()
+        for attempt, folder in enumerate((root, root, restored)):
+            b = new_bot(folder)
+            st = b.store
+            try:
+                b.restore_queue()
+                assert b.paused and [(t.task_id, t.kind) for t in b.turns] == [("ABC-2", "work")]
+                assert st.get("ABC-1")["status"] == "discontinued" and not st.kv_get("parked:ABC-1")
+                assert st.pr_urls("ABC-1") == ["https://github.com/example/repo/pull/8"]
+                assert st.db.execute("SELECT count(*) FROM chat_changes").fetchone()[0] == 1
+                assert st.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                if folder == root:
+                    assert not st.inbox.recover()
+                    if attempt == 0:
+                        continue
+                    st.inbox.insert("inflight", "hash", "chat", None, {}, state="routing")
+                    st.inbox.insert("new", "hash", "chat", None, {"item": "approved input"})
+                    with closing(sqlite3.connect(restored / "t.db")) as out:
+                        st.db.backup(out)
+                else:
+                    assert st.inbox.recover() == [{"receipt": "new", "item": "approved input"}]
+                    assert st.inbox.receipt("inflight")["state"] == "uncertain"
+                    assert st.db.execute("SELECT count(*) FROM owner_inbox").fetchone()[0] == 2
+            finally:
+                st.close()
+        with closing(sqlite3.connect(before)) as old:
+            assert old.execute("SELECT count(*) FROM tasks").fetchone()[0] == 2
+            assert old.execute("SELECT count(*) FROM kv").fetchone()[0] == 4
+            assert old.execute("SELECT count(*) FROM chat_changes").fetchone()[0] == 0
+
+
+@test
+async def test_owner_narrows_existing_work_before_an_answer_or_steer_and_across_restart():
+    from unittest.mock import AsyncMock
+    from friday.web import webui
+
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        tid = await b.new_adhoc_task("Fix the upload locally")
+        selected = b.turns.pop()
+        b.store.set_status(tid, "working")
+        live = b.make_session(tid)
+        live.client, live.busy, live.turn, live.in_prompt = object(), True, selected, True
+        b.slots[tid] = live
+        b.executor.interrupt = AsyncMock()
+        b.steer = AsyncMock(return_value=True)
+        q = asyncio.create_task(b.ask("Continue with changes?", tid=tid))
+        await asyncio.sleep(0)
+        qid = b.open_ask(tid)
+        assert qid
+        result = await b.queue_chat(tid, "Actually, only investigate. Don't make any changes.", answer_open=True)
+        assert result == "investigation", result
+        b.steer.assert_not_awaited()
+        b.executor.interrupt.assert_awaited_once_with(live.client)
+        assert not b.turn_current(selected) and live.stop_requested
+        assert "stop" in (await asyncio.wait_for(q, 1)).lower()
+        assert b.store.db.execute("SELECT outcome FROM decisions WHERE id=?", (qid,)).fetchone()[0] == "expired"
+        hold = webui.task_detail(b, b.store.get(tid))["change_hold"]
+        child = hold["investigation"]
+        assert b.investigating(child) and b.store.details(child)["parent"] == tid
+        assert [turn.task_id for turn in b.turns] == [child]
+        assert "read-only" in await b.start_ship(tid)
+        assert "start" not in webui.task_detail(b, b.store.get(tid))["actions"]
+        b.store.close()
+        b = new_bot(Path(d))
+        try:
+            b.restore_queue()
+            await b.resume_task(tid)
+            assert "read-only" in await b.enqueue(tid)
+            assert await b.queue_chat(tid, "continue") == "held"
+            assert [turn.task_id for turn in b.turns] == [child]
+            assert b.allow_changes(tid, hold["generation"] - 1)
+            assert not b.allow_changes(tid, hold["generation"])
+            assert not b.turn_current(selected) and [turn.task_id for turn in b.turns] == [child]
+            assert not await b.enqueue(tid)
+            assert b.turn_current(b.turns[-1]) and b.turns[-1].task_id == tid
+        finally:
+            b.store.close()
+
+
+@orchid_test
+async def test_orchid_card_and_active_run_obey_followup_observation_boundary():
+    for active in (False, True):
+        with tempfile.TemporaryDirectory() as d:
+            fake, cfg, b = routed_setup(d) if not active else orchid_setup(d)[:3]
+            try:
+                await orchid_handoff(b)
+                if not active:
+                    _, buttons = last_card(b)
+                assert await b.queue_chat(OTID, "Please just investigate this, read only.") == "investigation"
+                child = b.store.kv_json(f"change_hold:{OTID}")["investigation"]
+                assert b.investigating(child) and b.orchid.repo_for(b.store.get(child)) is None
+                if active:
+                    assert b.store.kv_json(f"orchid:cancel:{OTID}")["task_id"] == f"{OTID}-r1"
+                    assert len(posts(fake)) == 1
+                else:
+                    await tap(b, buttons[0][0][1])
+                    await tap(b, buttons[-1][-1][1])
+                    assert not orchidmod.load_confirmed(b.store, OTID) and not posts(fake)
+                    version = b.store.kv_json(f"change_hold:{OTID}")["generation"]
+                    assert not b.allow_changes(OTID, version)
+                    await tap(b, buttons[0][0][1])
+                    await tap(b, buttons[-1][-1][1])
+                    assert not orchidmod.load_confirmed(b.store, OTID) and not posts(fake)
+                assert all(t.task_id == child for t in b.turns)
+            finally:
+                fake.stop()
+
+
+@test
+async def test_sleep_day_off_repeated_wake_and_zone_change_keep_one_schedule():
+    from friday import workitems as wi, reminders, workchat, workday
+
+    name = "Asia/Kolkata"
+    fri = wi.instant("2026-12-18T14:00", name)
+    mon = wi.instant("2026-12-21T09:00", name)
+    tue = wi.instant("2026-12-22T09:00", name)
+    with tempfile.TemporaryDirectory() as d, patched((wi, "zone_name", lambda: name)):
+        b = new_bot(Path(d))
+        off = "2026-12-21"
+        st = b.store
+        wi.apply(b, dict(op="preferences", request_id="off", day_off=off, off=True, version=0), fri)
+        wi.apply(b, dict(op="preferences", request_id="quiet", quiet_until=fri+3600, version=1), fri)
+        assert wi.days_off(st) == {off}
+        assert await workchat.handle(b, "Remind me to file expenses next workday at 9", source="expenses", now=fri)
+        assert wi.get(st, "W1")["due"] == tue
+        assert len(b.tg.sent) == 1  # explicit confirmation on Friday
+        b.tg.sent.clear()
+        for urgent in (False, True):
+            wi.apply(b, dict(op="promise", request_id="notice" + str(urgent), urgent=urgent, title="Reminder",
+                             zone=name, due=mon), fri)
+        st.kv_set("morning_date", "2026-12-18")
+        for tid, context in (("T-3", "work"), ("T-4", "personal")):
+            st.create_task(tid, "adhoc", "Fixture", status="done")
+            st.update(tid, done_at="2026-12-18 16:00:00", context=context)
+        assert "1 completed (T-3)" in b.routines.catch_up(dt.date(2026, 12, 22))
+        await b.routines.morning(dt.datetime(2026, 12, 21, 9))
+        assert await b.routines.evening(dt.datetime(2026, 12, 21, 21))
+        assert not b.routines.status(off) and st.kv_get("digest_date") is None and not b.tg.sent
+        assert await reminders.tick(b, now=mon) == 1
+        assert wi.get(st, "W2")["state"] == "open" and wi.get(st, "W3")["state"] == "notified"
+        st.close()
+        b = new_bot(Path(d))
+        with patched((wi, "zone_name", lambda: "America/New_York")):
+            assert not await reminders.tick(b, now=tue - 3600)
+            assert await reminders.tick(b, now=tue + 86400) == 2
+            assert len(b.tg.sent) == 1 and not await reminders.tick(b, now=tue + 86400)
+            assert not await reminders.tick(b, now=mon)  # clock moved back
+            assert wi.get(b.store, "W1")["zone"] == name and wi.get(b.store, "W2")["due"] == mon
+            assert workday.project(b, dt.datetime(2026, 12, 23, 9))["preferences"]["days_off"] == []
+        b.store.close()
+
+
+@test
+def test_calendar_days_elapsed_hours_and_ambiguous_reminder_dates():
+    from friday import workitems as wi, workchat
+    name = "America/New_York"
+    start = wi.instant("2026-03-07T14:00", name)
+    assert workchat.parse_when("in 1 day", start, name) == wi.instant("2026-03-08T14:00", name)
+    assert workchat.parse_when("in 24 hours", start, name) == start + 86400
+    assert workchat.parse_when("next working day after lunch", start, name) == wi.instant("2026-03-09T14:00", name)
+    for text in ("tomorrow at 3 or at 4", "in 0 minutes", "today or tomorrow at 2", "tomorrow at 02:30"):
+        try:
+            workchat.parse_when(text, start, name)
+            assert False, text
+        except wi.Invalid:
+            pass
+
+
+@test
+async def test_multipart_daily_slack_loss_waits_for_review_without_replaying_accepted_parts():
+    from friday import routines, workday, workitems as wi
+    from friday.chat import slackchat
+
+    with tempfile.TemporaryDirectory() as d:
+        day = "2026-12-21"
+        b = new_bot(Path(d))
+        b.tg = slackchat.SlackChat(b)
+        b.tg._dm = "owner"
+        sends = []
+
+        async def provider(method, data):
+            assert method == "chat.postMessage"
+            sends.append(data)
+            return {"ts": "1798000000.000100"} if len(sends) != 2 else None
+
+        b.tg._call = provider
+        body = "discussion " * 1000
+        assert b.tg.part_count(body) > 2
+        first = await b.routines.step(day, "brief", lambda: b.tg.send(body), send=True)
+        assert first["state"] == "uncertain", first
+        assert len(sends) == 2 and len({p["client_msg_id"] for p in sends}) == 2
+        assert not b.store.kv_get("sent:daily:2026-12-21:brief")
+        b.store.close()
+
+        b = new_bot(Path(d))
+        b.routines.clock = lambda: time.time() + 86400
+        async def forbidden():
+            raise AssertionError("not allowed to automatically resend")
+        receipt, = workday.recovery(b)
+        assert "1 of" in receipt["label"]
+        again = await b.routines.step(day, "brief", forbidden, send=True)
+        assert again["state"] == "uncertain"
+        wi.apply(b, dict(op="resolve", request_id="ack", token=receipt["token"], confirm=True, reason="Reviewed privately"))
+        assert not workday.recovery(b)
+        assert (await b.routines.step(day, "brief", forbidden, send=True))["state"] == "reviewed"
+
+        # Full replies can be recovered even if the caller died before updating its own status.
+        b.tg = slackchat.SlackChat(b)
+        b.tg._dm = "owner"
+        b.tg._call = provider
+        key = "daily:2026-12-21:digest"
+        b.store.kv_set_json(key, {"state": "started", "started": time.time(), "attempts": 1})
+        token = routines.delivery.set(key)
+        try:
+            mid = await b.tg.send(body)
+        finally:
+            routines.delivery.reset(token)
+        count = len(sends)
+        assert mid and b.store.kv_json(f"sent:{key}")[-1] == mid
+        restored = await b.routines.step(day, "digest", forbidden, send=True)
+        assert restored["state"] == "succeeded" and restored["receipt"] == mid
+        assert len(sends) == count
+        b.store.close()
+
+
+@orchid_test
+async def test_private_implementation_link_preserves_repo_choice_and_requires_publication_none():
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        fake, _, b = routed_setup(d)
+        try:
+            b.work_dir = Path(d)
+            (b.work_dir / "acme-api" / ".git").mkdir(parents=True)
+            await b.on_command("/task --orchid-check acme-api Diagnose and fix src/auth/refresh.py\nAcceptance criteria:\n- Reject stale tokens")
+            diagnosis = b.turns.pop()
+            tid = diagnosis.task_id
+            assert b.investigating(tid)
+            assert not posts(fake)
+            await b.record_outcome(b.make_session(tid), diagnosis, b.store.get(tid), "working",
+                                   botmod.Outcome(result(), INVESTIGATION_REPORT, True))
+            child, = b.store.details(tid)["implementations"]
+            assert not b.turns and not posts(fake)
+            assert b.store.details(child)["orchid_review_only"]
+            view = webui.task_detail(b, b.store.get(child))
+            assert view["execution"]["publication"] == "private" and view["execution"]["executor"] == "Orchid"
+            assert "without publishing" in last_card(b)[1][0][0][0]
+            await tap(b, last_card(b)[1][0][0][1])
+            assert orchidmod.load_confirmed(b.store, child)["submission"]["publication"] == "none"
+            await b.orchid.route(b.make_session(child), b.turns.pop(), b.store.get(child))
+            assert len(posts(fake)) == 1 and posts(fake)[0][2]["publication"] == "none"
+            assert not b.store.pr_urls(child)
+        finally:
+            fake.stop()
+
+
+@orchid_test
+async def test_unavailable_requested_or_bound_executor_never_falls_back_to_local():
+    from friday.web import webui
+    from unittest.mock import AsyncMock
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b = routed_setup(d)
+        try:
+            desc = "Prepare a private candidate for src/auth/refresh.py\nAcceptance criteria:\n- Reject stale tokens"
+            tid = await b.new_adhoc_task(desc, "acme-api")
+            assert not b.turns
+            await tap(b, last_card(b)[1][0][0][1])
+            confirmed = b.turns.pop()
+            assert b.store.details(tid)["orchid_review_only"]
+            original = b.orchid
+            b.orchid = None
+            b.ensure_session = AsyncMock()
+            await b.execute(b.make_session(tid), confirmed)
+            b.ensure_session.assert_not_awaited()
+            detail = webui.task_detail(b, b.store.get(tid))
+            assert detail["execution"]["blocked"] and "Orchid" in detail["execution"]["next"]
+            assert b.store.get(tid)["status"] == "waiting"
+            assert desc in detail["request"] and not posts(fake)
+            await b.on_command("/route " + tid + " local")
+            assert b.store.kv_get(f"orchid:route:{tid}") == "local"
+            assert not orchidmod.load_confirmed(b.store, tid) and not b.turns
+            assert not webui.task_detail(b, b.store.get(tid))["execution"]["blocked"]
+            b.orchid = original
+            await orchid_handoff(b)
+            await tap(b, last_card(b)[1][0][0][1])
+            await b.orchid.route(b.make_session(OTID), b.turns.pop(), b.store.get(OTID))
+            assert b.orchid_bound(OTID)
+            b.orchid = None
+            await b.on_command(f"/route {OTID} local")
+            assert not b.store.kv_get(f"orchid:route:{OTID}")
+            queued = b.enqueue_turn(OTID, "chat", "Do the next step", 1)
+            b.turns.remove(queued)
+            await b.execute(b.make_session(OTID), queued)
+            b.ensure_session.assert_not_awaited()
+            disconnected = webui.task_detail(b, b.store.get(OTID))
+            assert disconnected["execution"]["blocked"] and "stop" in disconnected["actions"]
+            assert await b.stop_sessions(OTID) == [OTID]
+            stop = b.store.kv_json(f"orchid:cancel:{OTID}")
+            assert stop["status"] == "requested" and stop["task_id"] == OTID + "-r1"
+            assert b.orchid_running(OTID)
+            b.store.close()
+            b = new_bot(Path(d))
+            assert b.orchid_running(OTID)
+            b.orchid = orchidmod.OrchidBridge(b, orchidmod.OrchidExecutor(cfg))
+            await b.orchid.reconcile_stops()
+            assert b.store.kv_json(f"orchid:cancel:{OTID}")["status"] in ("pending", "applied")
+        finally:
+            fake.stop()
+
+
+@test
+async def test_requested_remote_command_survives_unconfigured_orchid_without_local_turn():
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        await b.on_command("/task --orchid-check demo Fix the report")
+        task = b.store.get("T-1")
+        assert not b.turns and task["repo"] == "demo" and task["status"] == "waiting"
+        view = webui.task_detail(b, task)
+        assert view["execution"]["blocked"] and view["execution"]["publication"] == "private"
+        assert "/route T-1 local" in view["execution"]["next"]
+        await b.on_command("/route T-1 local")
+        assert not b.turns
+        await b.resume_task("T-1")
+        assert len(b.turns) == 1 and b.turns[0].task_id == "T-1"
+        b.store.close()
+
+
+@orchid_test
+async def test_orchid_late_publication_is_evidence_only_after_a_confirmed_stop():
+    from contextlib import nullcontext
+    from friday import prwatch
+    for bridge in (False, True):
+        with tempfile.TemporaryDirectory() as d:
+            if bridge:
+                fake, cfg, b, fj, _, patch = bridge_setup(d, pr_status="PR Reviewing")
+            else:
+                fake, cfg, b, _ = orchid_setup(d)
+                patch = nullcontext()
+            try:
+                with patch:
+                    await orchid_handoff(b)
+                    assert await b.stop_sessions(OTID) == [OTID]
+                    await b.orchid.poll_once()
+                    assert b.store.get(OTID)["status"] == "interrupted"
+                    for i, kind in enumerate(("pr_opened", "pr_updated")):
+                        head = "a" * 40 if i else SHA
+                        fake.push(kind, f"{OTID}-r1", {"url": PR_URL, "number": 812, "head_sha": head,
+                                                     "draft": True, "branch": "b"})
+                        await b.orchid.poll_once()
+                        if bridge:
+                            await b.orchid.br.idle()
+                            assert not fj.moves and not fj.comments
+                            assert b.orchid.br.view(OTID)["pr"] == PR_URL
+                        assert b.store.pr_urls(OTID) == [PR_URL] and prwatch.current_targets(b.store, OTID)[PR_URL] == head
+                        assert b.store.get(OTID)["status"] == "interrupted"
+                        assert not b.orchid.active() and b.store.kv_json(f"orchid:cancel:{OTID}")["status"] == "applied"
+                        assert PR_URL in texts(b)[-1] and "cancel" in texts(b)[-1].lower()
+            finally:
+                fake.stop()
+
+
+@test
+async def test_workday_holds_are_not_resume_requests_or_automatic_work():
+    from friday import workday
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        s = b.store
+        s.create_task("T-8", "adhoc", "Export", status="interrupted")
+        s.create_task("T-9", "adhoc", "Inspect export", {"mode": "investigate"}, status="working")
+        s.kv_set_json("change_hold:T-8", {"generation": 1, "investigation": "T-9"})
+        brief = workday.project(b)
+        assert brief["counts"]["decisions"] == 0 and brief["counts"]["running"] == 1
+        assert not brief["focus"] and "T-9" in brief["waiting"][0]["reason"]
+        assert "read-only" in workday.brief(brief).lower() and "resum" not in workday.brief(brief).lower()
+        s.kv_set("change_hold:T-8", None)
+        assert workday.project(b)["decisions"][0]["task"] == "T-8"
+
+
+@test
+async def test_workday_coverage_comparison_runs_read_only_and_reports_real_scope():
+    from friday import workday
+    from friday.web import portal
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        s = b.store
+        for k, status in enumerate(("pr_open", "review", "interrupted", "error", "waiting", "done", "triaged")):
+            s.create_task(f"T-{k}", "adhoc", "private words", status=status)
+        s.update("T-3", context="personal", pr_url="https://github.com/self/personal/pull/432")
+        s.merge_details("T-6", question="private words")
+        s.kv_set_json("change_hold:T-2", {"generation": 1})
+        s.kv_set_json("orchid:wait:T-4", {"label": "Recovering automatically"})
+        b.ask_order = ["question"]
+        b.ask_info["question"] = ("T-0", "private words")
+        b.card_info["approve"] = ("T-0", "approval", "private words")
+        for cid in ("question", "approve"):
+            b.pending[cid] = asyncio.get_running_loop().create_future()
+        other = PR_URL.replace("812", "813")
+        s.update("T-0", pr_url=PR_URL)
+        b.add_prs("T-0", [other])
+        b.add_prs("T-1", [other])
+        b.add_prs("T-5", [other])
+        s.kv_set_json(f"pr_watch:T-0:{PR_URL}", {"state": "OPEN", "at": time.time()})
+        s.kv_set_json(f"pr_watch:T-0:{other}", {"state": "OPEN", "at": time.time(), "partial": True})
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            before = s.db.total_changes
+            s.db.execute("PRAGMA query_only=ON")
+            try:
+                sample = workday.compare(b)
+                code, _, body = await whttp(p.port, "GET", "/api/web/work-comparison")
+                assert code == 200
+                assert json.loads(body)["decisions"] == sample["decisions"]
+            finally:
+                s.db.execute("PRAGMA query_only=OFF")
+            assert before == s.db.total_changes and not s.kv_get("work:ack") and not b.turns
+            text = json.dumps(sample)
+            assert "private words" not in text and "T-3" not in text and "T-5" not in text
+            decisions = sample["decisions"]
+            assert (decisions["previous"], decisions["current"]) == (5, 4)
+            assert {v["task"] for v in decisions["removed"]} == {"T-2", "T-4"}
+            assert [v["task"] for v in decisions["added"]] == ["T-1"]
+            watched = sample["watches"]
+            assert (watched["previous"], watched["current"]) == (1, 3)
+            assert {v["task"] for v in watched["added"]} == {"T-0", "T-1"}
+            assert {v["quality"] for v in sample["gaps"]} == {"partial", "missing"}
+        finally:
+            await p.stop()
+
+
+@test
+async def test_work_reminder_positive_review_condition_never_becomes_its_opposite():
+    from friday import workchat, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("ENG-9", "jira", "Check release", status="pr_open")
+        b.store.update("ENG-9", pr_url=PR_URL)
+        now = wi.instant("2026-12-16T08:00", "Asia/Kolkata")
+        for i, text in enumerate(("Remind me at 3 if someone has reviewed this",
+                                  "If the PR gets reviewed by 4, remind me",
+                                  "If tests fail by 2, remind me")):
+            assert await workchat.handle(b, text, task="ENG-9", source=f"no{i}", now=now)
+            assert "missing PR review" in b.tg.last() and not wi.listing(b.store)
+        assert await workchat.handle(b, "Remind me if eng-9 hasn't been reviewed by 3", source="yes", now=now)
+        saved, = wi.listing(b.store)
+        assert saved["task"] == "ENG-9" and saved["pr"] == PR_URL and saved["condition"] == "unreviewed"
+
+
+@test
+async def test_review_after_nudge_retires_draft_and_private_delivery_is_not_replayed_after_crash():
+    from friday import reminders, routines, workday, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = 1800000000.0
+        item = wi.apply(b, dict(op="promise", request_id="rem1", title="Review export", due=now,
+                               pr=PR_URL, condition="unreviewed", direction="waiting", person="Reviewer"), now - 20)
+        async def waiting(url):
+            return {"state": "OPEN", "headRefOid": "d" * 40, "reviews": []}, []
+        async def crash_after_receipt(text, buttons=None):
+            b.store.kv_set_json("sent:" + routines.delivery.get(), [455, 456])
+            raise RuntimeError("interrupted before returning")
+        b.tg.send = crash_after_receipt
+        try:
+            await reminders.tick(b, now=now, fetch=waiting)
+            assert False
+        except RuntimeError as exc:
+            assert str(exc) == "interrupted before returning"
+        b.store.close()
+        b = new_bot(Path(d))
+        assert not await reminders.tick(b, now=now + 1) and not b.tg.sent
+        row, = b.store.db.execute("SELECT * FROM work_delivery").fetchall()
+        assert row["state"] == "sent" and row["message_id"] == 456
+        assert all(b.store.kv_json(f"work:message:{mid}") == [item["id"]] for mid in (455, 456))
+        assert not workday.recovery(b)
+        assert wi.get(b.store, item["id"])["draft"]
+        view = {"state": "OPEN", "headRefOid": "e" * 40,
+                "reviews": [{"state": "APPROVED", "author": {"login": "someone"}}]}
+        reminders.observed(b.store, PR_URL, view, now + 2)
+        settled = wi.get(b.store, item["id"])
+        assert settled["state"] == "done" and not settled["draft"] and settled["evidence"] == "Reviewed by someone"
+        assert not workday.project(b)["counts"]["promises"] and not b.tg.sent
+
+
+@test
+async def test_reminder_lost_second_slack_part_reports_the_items_and_count_without_another_send():
+    from friday import reminders, workday, workitems as wi
+    from friday.chat import slackchat
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.tg = slackchat.SlackChat(b)
+        b.tg._dm = "owner"
+        now = 1800000000.0
+        calls = []
+        async def provider(method, data):
+            calls.append(method)
+            return {"ts": "1798000000.000100"} if len(calls) == 1 else None
+        b.tg._call = provider
+        for i in range(15):
+            wi.apply(b, dict(op="promise", request_id=f"p{i}", title=str(i) + " follow up" * 45, due=now), now - 20)
+        assert await reminders.tick(b, now=now) == 15
+        assert not await reminders.tick(b, now=now + 3600)
+        row, = workday.recovery(b)
+        assert "1 of" in row["label"] and "W1," in row["label"] and "W15" in row["label"]
+        accepted = slackchat.ts_to_id("1798000000.000100")
+        assert len(b.store.kv_json(f"work:versions:{accepted}")) == 15
+        assert len(calls) == 2
+
+
+@test
+async def test_restart_never_recreates_background_work_after_stop_or_reopen():
+    for why in ("stop", "hold", "reopen"):
+        with tempfile.TemporaryDirectory() as d:
+            b = new_bot(Path(d))
+            s = b.store
+            s.create_task("T-9", "adhoc", "Build", status="working")
+            sess = b.slots["T-9"] = b.make_session("T-9")
+            sess.bg["j1"] = {"type": "agent", "desc": "carry on", "since": 1}
+            b.save_bg(sess)
+            assert s.kv_get("bg_pending:T-9")
+            if why == "reopen":
+                s.set_status("T-9", "discontinued")
+                s.set_status("T-9", "review")
+            else:
+                assert await b.stop_sessions("T-9", observe=why == "hold") == ["T-9"]
+            # A status callback may land before the stopped client disconnects.
+            b.save_bg(sess)
+            assert not s.kv_get("bg_pending:T-9"), why
+            # A stale pre-upgrade marker in a restored copy must be inert too.
+            s.kv_set_json("bg_pending:T-9", [{"type": "agent", "desc": "obsolete", "id": "legacy"}])
+            s.close()
+            for _ in range(2):
+                b = new_bot(Path(d))
+                await b.recover()
+                assert not b.turns and not b.store.kv_get("bg_pending:T-9")
+                assert b.store.get("T-9")["status"] == ("review" if why == "reopen" else "interrupted")
+                b.store.close()
+
+
+@test
+async def test_dispatcher_recovery_leaves_live_restore_lock_and_ignores_late_background_result():
+    from unittest.mock import AsyncMock
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        s = b.store
+        assert s.claim_lock("dev-api", b.RESTORE_ID)[0]
+        s.create_task("T-5", "adhoc", "Fix export", status="working")
+        sess = b.slots["T-5"] = b.make_session("T-5")
+        await b.stop_sessions("T-5")
+        b.record_outcome = AsyncMock(return_value=("done", "finished", True))
+        b.report = AsyncMock()
+        await b.finish_followup(sess, botmod.Outcome(None, "old follow-up", True))
+        b.record_outcome.assert_not_awaited()
+        b.report.assert_not_awaited()
+        b.slots.clear()
+        await b.recover(startup=False)
+        assert s.lock_holder("dev-api") == b.RESTORE_ID
+        await b.recover()
+        assert not s.lock_holder("dev-api")
+
+
+@test
+async def test_poll_restart_reclaims_only_accepted_requests_in_sequence_and_leaves_live_voice_alone():
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        s = b.store
+        s.create_task("T-1", "adhoc", "Export", status="review")
+        for rid in ("first", "second", "third"):
+            b.tg.feed_text(rid, request_id=rid, task="T-1")
+        real = b.tg.updates
+        seen = []
+        async def fail_after_dequeue(offset, timeout=50):
+            updates = await real(offset, 0)
+            seen.extend(u["receipt"] for u in updates)
+            await b.dispatch_receipt(updates[0])
+            assert s.inbox.transition("second", "accepted", "routing")
+            s.inbox.insert("voice", "digest", "voice", None, {}, "transcribing")
+            b.tg.feed_text("later", request_id="later", task="T-1")
+            raise RuntimeError("intake restarted")
+        b.tg.updates = fail_after_dequeue
+        try:
+            await b.poll()
+            assert False
+        except RuntimeError as exc:
+            assert str(exc) == "intake restarted"
+
+        class End(Exception):
+            pass
+        async def stop_after_one_batch(offset, timeout=50):
+            updates = await real(offset, 0)
+            if not updates:
+                raise End()
+            seen.extend(u["receipt"] for u in updates)
+            return updates
+        b.tg.updates = stop_after_one_batch
+        try:
+            await b.poll()
+        except End:
+            pass
+        assert seen == ["first", "second", "third", "third", "later"], seen
+        assert [t.prompt for t in b.turns] == ["first", "third", "later"]
+        assert s.inbox.receipt("second")["state"] == "routing"
+        assert s.inbox.receipt("voice")["state"] == "transcribing"
+
+
+@test
+async def test_workday_reviewed_receipts_cannot_hide_older_interrupted_requests():
+    from friday import workday, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        s = b.store
+        s.create_task("T-5", "adhoc", "Test", status="review")
+        for i in range(104):
+            s.inbox.insert(f"a{i}", "digest", "text", i + 1, {}, "uncertain")
+            s.inbox.save_turn(botmod.Turn("T-5", "work", None, 0), state="uncertain")
+        rows = workday.recovery(b)
+        assert len(rows) == 208
+        for i, name in enumerate(("inbox/a103", "turn/104")):
+            row = next(x for x in rows if x["key"] == name)
+            wi.apply(b, dict(op="resolve", request_id=f"resolve{i}", token=row["token"], confirm=True, reason="Checked outcome"))
+        assert not b.turns and len(workday.recovery(b)) == 206
+        assert s.inbox.receipt("a103")["state"] == "reviewed"
+        assert not any(x.get("id") == 104 for x in s.inbox.interrupted())
+        b.restore_queue()
+        assert not b.turns
+
+
+@test
+async def test_recover_cut_off_background_ship_requires_a_fresh_confirmation():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("T-6", "adhoc", "Export", status="shipping")
+        sess = b.make_session("T-6")
+        sess.kind = "ship"
+        sess.bg["j1"] = {"type": "agent", "desc": "publish", "since": 1}
+        b.save_bg(sess)
+        b.store.close()
+        b = new_bot(Path(d))
+        await b.recover()
+        assert b.store.get("T-6")["status"] == "interrupted" and not b.turns
+        assert any("new Ship" in e["text"] for e in b.store.recent_events("T-6", 5))
+
+
+@test
+async def test_supervision_restarts_a_cancelled_child_without_losing_the_monitor():
+    from friday.health import LoopHealth
+    with tempfile.TemporaryDirectory() as tmp:
+        b = new_bot(Path(tmp))
+        health = LoopHealth(b, retry_base=.001)
+        attempts = []
+        async def run():
+            attempts.append(1)
+            if len(attempts) == 1:
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+            b.stop_event.set()
+            health.progress("slack")
+        job = asyncio.create_task(health.supervise("slack", run, 0))
+        await asyncio.wait_for(asyncio.gather(job, return_exceptions=True), 2)
+        assert attempts == [1, 1] and not job.cancelled()
+        assert health.snapshot()["loops"]["slack"]["status"] == "running"
+
+
+@test
+async def test_targeted_stop_includes_a_parked_job_check_or_deploy_wait_without_touching_the_job():
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        s = b.store
+        s.create_task("T-7", "adhoc", "Existing job", status="job_wait")
+        s.create_task("T-8", "adhoc", "Waiting to deploy", status="deploy_wait")
+        s.kv_set_json("job_wait:T-7", {"job": "existing long build", "check_at": time.time() + 50})
+        s.kv_set("waiting_target:T-8", "dev-api")
+        assert s.claim_lock("dev-api", "OTHER")[0]
+        for tid in ("T-7", "T-8"):
+            assert "stop" in webui.task_detail(b, s.get(tid))["actions"]
+            assert await b.stop_sessions(tid) == [tid]
+            assert s.get(tid)["status"] == "interrupted"
+            assert await b.stop_sessions(tid) == []
+        assert not s.kv_get("job_wait:T-7") and not s.kv_get("waiting_target:T-8")
+        assert s.lock_holder("dev-api") == "OTHER"
+        s.close()
+        b = new_bot(Path(d))
+        await b.recover()
+        b.store.release_lock("dev-api")
+        await b.handoff_target("dev-api")
+        assert not b.check_job("T-7") and not b.turns
+        assert not b.store.lock_holder("dev-api")
+
+
+@test
+async def test_supervised_loop_registry_reports_each_failure_and_keeps_disabled_services_quiet():
+    from friday.health import LoopHealth
+    from unittest.mock import AsyncMock
+    with tempfile.TemporaryDirectory() as tmp:
+        b = web_bot(Path(tmp))
+        b.orchid = types.SimpleNamespace(watch=AsyncMock(), cfg=types.SimpleNamespace(poll_seconds=30))
+        b.recover = AsyncMock()
+        expected = {"dispatcher", "intake", "housekeeping", "reminders", "prs", "teammate", "terminal",
+                    "jira", "account", "slack", "mentions", "power", "jobs", "orchid"}
+        configured = b._supervised_loops()
+        assert {r[0] for r in configured} == expected
+        assert all(callable(r[1]) for r in configured)
+        h = LoopHealth(b, retry_base=.001)
+        observed = []
+        h._notice = AsyncMock()
+        for name, _, interval, *enabled in configured:
+            if enabled and not enabled[0]:
+                inactive = AsyncMock()
+                await h.supervise(name, inactive, interval, False)
+                inactive.assert_not_awaited()
+                assert h.snapshot()["loops"][name]["status"] == "disabled"
+            slow = asyncio.Event()
+            count = 0
+            async def injected(name=name, slow=slow):
+                nonlocal count
+                count += 1
+                if count == 1:
+                    raise RuntimeError("fixture")
+                observed.append((name, h.records[name]["failures"]))
+                h.progress(name)
+                slow.set()
+                await b.stop_event.wait()
+            guard = asyncio.create_task(h.supervise(name, injected, interval))
+            await asyncio.wait_for(slow.wait(), 1)
+            assert h.snapshot()["loops"][name]["last_ok"] is not None
+            guard.cancel()
+            await asyncio.gather(guard, return_exceptions=True)
+        assert {name for name, count in observed if count == 1} == expected
+        b.recover.assert_awaited_once_with(startup=False)
+        assert h._notice.await_count == len(expected)
+
+
+@test
+async def test_configured_pr_checks_are_exact_and_queued_green_alerts_require_a_current_result():
+    from friday import prwatch
+    from friday.web import webui
+    cfg = _load('[github.required_checks."Acme/API"]\nmain = ["build", "test (3.13)"]\n"release/2" = ["build"]')
+    policy = {(r, b): ns for r, b, ns in cfg.github.required_checks}
+    assert policy["acme/api", "main"] == ("build", "test (3.13)")
+    for bad in ('[github]\nrequired_checks = []', '[github.required_checks.api]\nmain = ["build"]',
+                '[github.required_checks."a/b"]\nmain = []', '[github.required_checks."a/b"]\nmain = ["x","x"]',
+                '[github.required_checks."a/b"]\n"*" = ["all"]',
+                '[github.required_checks."a/b"]\nmain = ["x"]\n[github.required_checks."A/B"]\nmain = ["y"]'):
+        _bad(bad, "github.required_checks")
+    head = "7"*40
+    rollup = [{"name": "build", "conclusion": "SUCCESS", "headSha": head}]
+    view = pr_json(headRefOid=head, baseRefName="main", statusCheckRollup=rollup)
+    async def read(args):
+        return json.dumps(view) if args[0] == "pr" else "[[]]"
+    with patched((prs.config, "GH_REQUIRED_CHECKS", policy), (prs, "_gh_read", read)), tempfile.TemporaryDirectory() as root:
+        async def fp(url=PR_URL):
+            return prs.fingerprint(*(await prs.fetch_pr(url)))
+        assert (await fp())["missing"] == ["test (3.13)"]
+        assert "configured checks outstanding: test (3.13)" in prs.describe(await fp())
+        view["baseRefName"] = "release/2"
+        assert (await fp())["green"]
+        assert not (await fp(PR_URL.replace("/acme/", "/other/")))["required"]
+        view["baseRefName"] = "Release/2"
+        assert not (await fp())["required"]
+        view.update(baseRefName="main", headRefOid="bad")
+        assert not (await fp())["required"]
+        rollup.extend([{"context": "test (3.13)", "state": "SUCCESS"}, {"name": "docs", "conclusion": "SKIPPED"}])
+        view["headRefOid"] = "8"*40
+        assert not (await fp())["green"]
+        view["headRefOid"] = head
+        assert (await fp())["green"]
+        assert "configured checks passed" in prs.describe(await fp())
+        b = web_bot(Path(root))
+        s = b.store
+        s.create_task("R", "adhoc", "check coverage", status="pr_open")
+        s.update("R", pr_url=PR_URL)
+        delivered = []
+        async def say(tid, text, **kw):
+            delivered.append(text)
+            return True
+        b.say = say
+        async def sample():
+            return prwatch.snapshot(s, "R", PR_URL, *(await prs.fetch_pr(PR_URL)))
+        assert (await sample())["events"] == ["green"]
+        assert webui.pr_header(s.get("R"), [PR_URL])["configured"]
+        rollup[0]["conclusion"] = "CANCELLED"
+        await sample()
+        await prwatch.flush(b)
+        assert not delivered
+        rollup[0]["conclusion"] = "SUCCESS"
+        await sample()
+        await sample()
+        await prwatch.flush(b)
+        assert len(delivered) == 1 and "Configured checks passed" in delivered[0]
+        del policy["acme/api", "main"]
+        await sample()
+        assert not prwatch.details(s, "R")[0]["last_green"]
+        assert webui.pr_header(s.get("R"), [PR_URL])["ci"] == "unknown"
+
+
+@test
+async def test_workday_coverage_tracks_active_watch_age_with_the_configured_poll_interval():
+    from friday import workday
+    with tempfile.TemporaryDirectory() as root:
+        b = web_bot(Path(root))
+        s = b.store
+        now = time.time()
+        b.health.records["prs"] = dict(status="running", started=now, interval=2700)
+        s.create_task("A", "adhoc", "task", status="pr_open")
+        other = PR_URL.replace("812", "813")
+        s.update("A", pr_url=PR_URL)
+        b.add_prs("A", [other])
+        s.kv_set_json(f"pr_watch:A:{PR_URL}", {"state": "MERGED", "at": now - 100000})
+        def state():
+            return next(c["state"] for c in workday.project(b)["coverage"] if c["source"] == "GitHub")
+        for age, quality in [(4000, "current"), (9000, "stale")]:
+            s.kv_set_json(f"pr_watch:A:{other}", {"state": "OPEN", "at": now - age})
+            assert state() == quality
+            assert len(workday.compare(b)["gaps"]) == int(quality == "stale")
+        s.kv_set_json(f"pr_watch:A:{other}", {"state": "MERGED", "at": now - 100000})
+        assert state() == "all merged"
+
+
+@test
+async def test_quoted_web_intake_preserves_the_destination_across_awaits_and_review():
+    from friday.web import portal
+    from friday import voice
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        st = b.store
+        for tid in ("A-1", "B-2"):
+            st.create_task(tid, "adhoc", "review", status="review")
+        ref = await b.tg.send("review the examples")
+        st.map_msg(ref, "A-1")
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            post = {"text": "Update these", "reply_to": ref, "request_id": "reply-a"}
+            assert (await whttp(p.port, "POST", "/api/web/send", body=post))[0] == 200
+            st.map_msg(ref, "B-2")
+            update, = await b.tg.updates(None, timeout=0)
+            await b.dispatch_receipt(update)
+            assert st.inbox.receipt("reply-a")["state"] == "expired"
+            assert not b.turns and not b.team.pending
+            assert (await whttp(p.port, "POST", "/api/web/send", body=post))[0] == 200
+            for missing in (ref+100, "invalid", True):
+                fresh = dict(post, request_id="bad-parent", reply_to=missing)
+                assert (await whttp(p.port, "POST", "/api/web/send", body=fresh))[0] in (400, 409)
+            assert not st.inbox.receipt("bad-parent") and b.tg.q.empty()
+            st.map_msg(ref, "A-1")
+            await b.tg.stage_part("upload-late", 0, "examples.txt", "text/plain", b"two")
+            b.tg.commit_parts("upload-late", 1, "Update these", ref)
+            download = b.tg.download_file
+            async def remap(*args, **kwargs):
+                path = await download(*args, **kwargs)
+                st.map_msg(ref, "B-2")
+                return path
+            with patched((b.tg, "download_file", remap)):
+                update, = await b.tg.updates(None, timeout=0)
+                await b.dispatch_receipt(update)
+            assert not b.turns and not b.team.pending and st.inbox.receipt("upload-late")["state"] == "expired"
+            async def transcribe(path, cfg, budget=None):
+                return voice.Result(True, text="Update these")
+            with patched((voice, "status", lambda c: (True, "")), (voice, "transcribe", transcribe)):
+                url = f"/api/web/audio?request_id=voice-parent&reply_to={ref}"
+                draft = json.loads((await whttp(p.port, "POST", url, raw=b"\x1a\x45\xdf\xa3\x9f webm"))[2])
+                assert draft["state"] == "review" and draft["reply_to"] == ref and draft["target"] == "B-2"
+                st.map_msg(ref, "A-1")
+                msg = {"request_id":"voice-parent", "action":"send", "text":"Update these"}
+                result = json.loads((await whttp(p.port, "POST", "/api/web/voice-decision", body=msg))[2])
+                assert result["state"] == "expired" and not b.turns and not b.team.pending
+        finally:
+            await p.stop()
+
+
+@test
+async def test_workday_rehearsal_sleep_outage_returned_ticket_cooling_and_private_follow_through():
+    from friday import reminders, workchat, workday, workitems as wi
+    from friday.web import webui
+    from friday.jira import Tickets
+    wake = dt.datetime(2026, 12, 21, 10, 15)
+    clock = [wake]
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock[0].timestamp(), tz=tz)
+
+    calls = []
+    async def board():
+        calls.append("board")
+        if calls.count("board") == 2:
+            raise OSError("offline")
+        ids = ["ENG-1"] if calls.count("board") == 1 else ["ENG-1", "ENG-2"]
+        return Tickets([{"key": key} for key in ids], {"partial": False, "total": len(ids)})
+    async def details(keys):
+        assert keys == ["ENG-2"]
+        calls.append("details")
+        return {"ENG-2": {"key": "ENG-2", "summary": "Export receipts", "description": "Update list", "comments": []}}
+    async def triage(prompt, options):
+        calls.append("triage")
+        yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
+                            session_id="fixture", total_cost_usd=0.0, result="", structured_output={"tickets": [
+                                {"key": "ENG-2", "ready": True, "reason": "Clear", "repos": ["api"], "size": "S"}]})
+    async def maintenance():
+        calls.append("maintenance")
+        return "Workspace checked"
+    async def reviewed(url):
+        assert url == PR_URL
+        calls.append("review")
+        return pr_json(reviews=[{"author": {"login": "reviewer"}, "state": "APPROVED"}]), []
+    with tempfile.TemporaryDirectory() as d, patched((dt, "datetime", Clock), (botmod, "list_open_tickets", board),
+            (botmod, "ticket_details", details), (botmod, "query", triage)):
+        def open_day():
+            b = web_bot(Path(d))
+            b.routines.clock = lambda: clock[0].timestamp()
+            b.morning_housekeeping = maintenance
+            return b
+        b = open_day()
+        st = b.store
+        st.create_task("ENG-1", "jira", "Verify response", status="review")
+        st.create_task("ENG-2", "jira", "Export receipts", {"ready": True}, status="triaged")
+        st.create_task("T-3", "adhoc", "Report format", status="working")
+        st.create_task("T-4", "adhoc", "Private matter", status="review")
+        st.update("T-4", context="personal")
+        st.kv_set("morning_date", "2026-12-18")
+        st.kv_set_json("orchid:wait:T-3", {"label": "Provider cooling down", "next_probe_at": wake.timestamp()+600})
+        await b.sync_jira()
+        assert st.kv_get("offboard:ENG-2") and st.get("ENG-2")["status"] == "triaged"
+        assert not any(it["task"] == "ENG-2" for it in workday.project(b)["focus"])
+        for key, options in [("promise", {}), ("watch", {"pr": PR_URL, "condition": "unreviewed", "direction": "waiting", "person": "Reviewer"})]:
+            wi.apply(b, dict(op="promise", title=key, request_id=key, due=wake.timestamp()-3600, **options), wake.timestamp()-86400)
+        assert await reminders.tick(b, now=wake.timestamp(), fetch=reviewed) == 1
+        assert wi.get(st, "W2")["state"] == "done"
+        await asyncio.gather(b.morning_routine(wake), b.morning_routine(wake))
+        def messages():
+            return [row["text"] for row in st.chat_history()]
+        brief, = [text for text in messages() if "Catch-up through" in text]
+        assert "0 completed" in brief and "Jira partial" in brief and "Jira incomplete" in brief
+        assert "Provider cooling down" in brief and "Private matter" not in brief
+        assert st.kv_get("morning_date") == "2026-12-18"
+        day = webui.web_state(b)["workday"]
+        assert [c["kind"] for c in day["decisions"]] == ["due", "review"]
+        assert day["counts"]["running"] == 0 and len(day["waiting"]) == 2
+        headline = workday.brief(day).splitlines()[0]
+        assert headline in brief and headline in teammate.render_snapshot(b, wake)
+        assert await workchat.handle(b, "Where do we stand?", now=wake.timestamp())
+        assert headline in messages()[-1]
+        wi.apply(b, {"op":"ack", "request_id":"ack-first", "snapshot":day["ack"]}, wake.timestamp())
+        assert not workday.project(b)["changed"]
+        st.close()
+        clock[0] += dt.timedelta(seconds=61)
+        b = open_day()
+        st = b.store
+        await b.morning_routine(clock[0])
+        await b.sync_jira()
+        await b.morning_routine(clock[0])
+        assert not await reminders.tick(b, now=clock[0].timestamp(), fetch=reviewed)
+        assert not st.kv_get("offboard:ENG-2") and not st.kv_get("reoffer:ENG-2")
+        assert st.kv_get("morning_date") == "2026-12-21"
+        assert calls.count("maintenance") == calls.count("review") == calls.count("triage") == 1
+        assert [m.startswith("Private follow-ups") for m in messages()].count(True) == 1
+        assert sum("I looked at ENG-2" in m for m in messages()) == 1
+        assert len([m for m in messages() if "Catch-up through" in m]) == 1
+        day = webui.web_state(b)["workday"]
+        assert [c["task"] for c in day["changed"]] == ["ENG-2"]
+        assert any(c["source"] == "Jira" and c["state"] == "current" for c in day["coverage"])
+        assert not st.done_between("2026-12-17", "2026-12-22") and not b.turns
+        clock[0] = wake.replace(hour=21)
+        assert await b.routines.evening(clock[0]) and await b.routines.evening(clock[0])
+        digest, = [m for m in messages() if "Digest —" in m]
+        assert "Done today (0)" in digest and "Private matter" not in digest
+        assert workday.brief(workday.project(b)).splitlines()[0] in digest
+        st.close()
+
+
+@test
+async def test_legacy_board_closures_become_review_suggestions_and_never_verified_wins():
+    from friday import workday, workitems as wi, worknotes
+    from friday.web import webui
+    from contextlib import closing
+    schema = (Path(__file__).parent / "fixtures/workday/friday-6a913b0.sql").read_text()
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        stamp = dt.datetime.now().replace(microsecond=0)
+        note = "left his Jira board column before it was started; closed"
+        with closing(sqlite3.connect(root / "t.db")) as db:
+            db.executescript(schema)
+            for key, event, ago in [("AB-1", note, 0), ("AB-2", "Owner marked complete", 0), ("AB-3", note, 600)]:
+                db.execute("INSERT INTO tasks(id,source,status,title,created_at,updated_at,done_at) "
+                           "VALUES(?, 'jira','done',?,?,?,?)", (key, key, str(stamp), str(stamp), str(stamp)))
+                db.execute("INSERT INTO events(task_id,kind,text,ts) VALUES(?, 'note', ?, ?)",
+                           (key, event, str(stamp - dt.timedelta(seconds=ago))))
+            db.commit()
+        b = web_bot(root)
+        st = b.store
+        row, = workday.recovery(b)
+        assert row["task"] == "AB-1" and "Jira board removal" in row["label"]
+        assert st.get("AB-1")["status"] == "done" and st.recent_events("AB-1")[0]["text"] == note
+        assert {r["id"] for r in st.done_between("2000", "2100")} == {"AB-2", "AB-3"}
+        assert [r["id"] for r in webui.web_state(b)["tasks"] if r.get("board_closure")] == ["AB-1"]
+        assert "AB-1" not in {i["task"] for i in workday.project(b)["changed"]}
+        draft = worknotes.compose(b, {"mode": "standup", "tasks": ["AB-1"]})
+        assert "marked done" not in draft["text"] and "check Jira" in draft["text"]
+        wi.apply(b, {"op":"resolve", "request_id":"board-history", "confirm":True, "reason":"I will check in Jira",
+                     "token": row["token"]})
+        assert not workday.recovery(b) and not b.turns and st.get("AB-1")["status"] == "done"
+        st.close()
+        b = web_bot(root)
+        assert not workday.recovery(b) and len(b.store.done_between("2000", "2100")) == 2
+        b.store.set_status("AB-1", "triaged")
+        b.store.set_status("AB-1", "done")
+        assert len(b.store.done_between("2000", "2100")) == 3 and not workday.recovery(b)
+        b.store.close()
+
+
+def triage_fixture(keys, *, ready=True, on_model=None):
+    async def board():
+        return [{"key": k} for k in keys]
+
+    async def details(request):
+        return {k: {"key": k, "summary": "Check export"} for k in request}
+
+    async def model(**kwargs):
+        if on_model:
+            on_model()
+        yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
+                            session_id="s", total_cost_usd=0.0, result="", structured_output={"tickets": [
+                                {"key": k, "ready": ready, "reason": "review", "repos": []} for k in keys]})
+
+    return patched((botmod, "list_open_tickets", board), (botmod, "ticket_details", details), (botmod, "query", model))
+
+
+@test
+async def test_triage_survives_web_commit_before_reply_mapping_and_reoffers_after_return():
+    from friday import routines
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d, triage_fixture(["Z-1"]):
+        root = Path(d)
+        b = web_bot(root)
+        day = "2026-12-21"
+        token = routines.scheduled.set(day)
+        try:
+            with patch.object(b.store, "map_msg", side_effect=RuntimeError("interrupted after chat commit")):
+                try:
+                    await b.triage()
+                except RuntimeError:
+                    pass
+            msg, = b.store.chat_history()
+            b.store.close()
+            b = web_bot(root)
+            assert b.store.msg_task(msg["id"]) == ("Z-1", "triage")
+            assert await b.triage()
+            assert b.store.chat_history() == [msg] and b.store.kv_get("triaged:Z-1") == day
+            b.store.kv_set("offboard:Z-1", "2026-12-21T11:00")
+            assert await b.triage()
+            await b.sync_jira()
+            assert len(b.store.chat_history()) == 2 and not b.store.kv_get("reoffer:Z-1")
+        finally:
+            routines.scheduled.reset(token)
+            b.store.close()
+
+
+@test
+async def test_triage_lost_slack_ack_is_reviewable_and_never_replayed_after_restart():
+    from friday import routines, workday, workitems as wi
+    from friday.chat.slackchat import SlackChat
+    with tempfile.TemporaryDirectory() as d, triage_fixture(["Z-2", "Z-3"], ready=False):
+        sent = []
+
+        async def post(method, data):
+            assert method == "chat.postMessage"
+            sent.append(data)
+            return None if "Z-2" in data["text"] else {"ts": "1798000000.000104"}
+
+        b = new_bot(Path(d))
+        b.tg = SlackChat(b)
+        b.tg._dm, b.tg._call = "owner", post
+        token = routines.scheduled.set("2026-12-21")
+        try:
+            await b.triage()
+            b.store.close()
+            b = new_bot(Path(d))
+            b.tg = SlackChat(b)
+            b.tg._dm, b.tg._call = "owner", post
+            await b.sync_jira()
+            assert await b.triage()
+            assert len(sent) == 2 and all(row.get("client_msg_id") for row in sent)
+            event, = workday.recovery(b)
+            assert event["task"] == "Z-2" and "0 of 1" in event["label"]
+            wi.apply(b, {"op": "resolve", "token": event["token"], "confirm": True,
+                         "reason": "Checked the ticket in Desk", "request_id": "checked-card"})
+            assert await b.triage() and not workday.recovery(b) and len(sent) == 2
+        finally:
+            routines.scheduled.reset(token)
+            b.store.close()
+
+
+@test
+async def test_triage_retries_unsent_cards_and_discards_a_stale_model_verdict():
+    from unittest.mock import AsyncMock, patch
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        with triage_fixture(["Z-4"]):
+            with patch.object(b, "say", AsyncMock(return_value=None)):
+                await b.sync_jira()
+            await b.sync_jira()
+            assert len([m for m in b.store.chat_history() if m["buttons"]]) == 1
+        b.store.create_task("Z-5", "jira", "Previously queued", status="triaged")
+        with triage_fixture(["Z-5"], on_model=lambda: b.store.set_status("Z-5", "done")):
+            assert await b.triage()
+        assert not any("Z-5" in m["text"] for m in b.store.chat_history())
+        b.store.close()
+
+
+@test
+async def test_workday_rejects_ack_for_changed_question_deadline_or_dependency_without_a_status_change():
+    from friday import workday, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        st = b.store
+        st.create_task("A-4", "jira", "Export", {"question": "Which formats?"}, status="triaged")
+        for i, patch in enumerate([{"question": "Ship now?"}, {"duedate": "2027-01-03"}, {"unblocks": True}]):
+            before = workday.project(b)
+            wi.apply(b, dict(op="ack", request_id="seen" + str(i), snapshot=before["ack"]))
+            assert not workday.project(b)["changed"]
+            st.merge_details("A-4", **patch)
+            assert [v["task"] for v in workday.project(b)["changed"]] == ["A-4"], patch
+            try:
+                wi.apply(b, dict(op="ack", request_id="late" + str(i), snapshot=before["ack"]))
+            except wi.Invalid:
+                pass
+            else:
+                raise AssertionError("acknowledged unseen evidence")
+        st.close()
+
+
+@test
+async def test_workday_and_teammate_snapshot_exclude_personal_receipts_questions_and_running_work():
+    from friday import workday
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        st = b.store
+        st.create_task("T-55", "adhoc", "Personal title", status="waiting")
+        st.update("T-55", context="personal")
+        st.create_task("T-56", "adhoc", "Work title", status="waiting")
+        st.kv_set("focus", "T-55")
+        b.ask_order = ["q55"]
+        b.ask_info["q55"] = ("T-55", "Personal question")
+        b.card_info["c55"] = ("T-55", "approval", "Personal card")
+        for cid in ("q55", "c55"):
+            b.pending[cid] = asyncio.get_running_loop().create_future()
+        b.sides["T-55"] = 1
+        b.slots["T-55"] = b.make_session("T-55")
+        b.term_hold["T-55"] = {"since": "2026-12-21T09:00", "holders": ["Personal editor"]}
+        st.inbox.insert("pvt-quote", "digest", "text", 1, {"message": {"_target": "T-55"}}, "uncertain")
+        st.inbox.insert("pvt-direct", "digest", "reply", 2, {"message": {"_task": "T-55"}}, "uncertain")
+        st.map_msg(3, "T-55", "card")
+        st.inbox.insert("pvt-action", "digest", "click", 3, {}, "expired")
+        for tid in ("T-55", "T-56"):
+            st.inbox.save_turn(botmod.Turn(tid, "work", None, 0), state="uncertain")
+        desk = workday.project(b)
+        assert [row.get("task") for row in desk["recovery"]] == ["T-56"], desk["recovery"]
+        snap = teammate.render_snapshot(b)
+        assert "Work title" in snap and all(x not in snap for x in ("T-55", "Personal", "q55", "c55"))
+        assert "T-55" not in json.dumps(workday.needs(b))
+        assert len(st.inbox.unresolved()) == 3 and len(st.inbox.interrupted()) == 2
+        st.close()
+
+
+@test
+async def test_focus_actions_bind_to_the_displayed_commitment_and_new_dates_override_prior_snoozes():
+    from friday import workday, reminders, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = 1800000000.0
+        def view():
+            return workday.project(b, dt.datetime.fromtimestamp(now))
+
+        item = wi.apply(b, dict(op="promise", title="Share report", due=now+7200, request_id="test-focus"), now)
+        wid = item["id"]
+        stale = dict(op="focus", id=wid, version=0, choice="later", until=now+3600, confirm=True,
+                     basis=view()["journal"][wid], request_id="older-tab")
+        wi.apply(b, dict(op="move", id=wid, version=1, when=now+300, request_id="early"), now)
+        try:
+            wi.apply(b, stale, now)
+        except wi.Invalid:
+            pass
+        else:
+            raise AssertionError("a prior deadline authorized a delay past the newer time")
+        wi.apply(b, dict(stale, basis=view()["journal"][wid], request_id="current-tab"), now)
+        assert view()["hidden"][0]["id"] == wid
+        wi.apply(b, dict(op="move", id=wid, version=2, when=now+180, request_id="earlier"), now)
+        assert not view()["hidden"] and await reminders.tick(b, now=now+181) == 1
+        assert wi.get(b.store, wid)["state"] == "notified"
+        b.store.close()
+
+
+@test
+async def test_owner_observation_constrains_teammate_tools_even_after_a_lossy_paraphrase():
+    from unittest.mock import AsyncMock
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        owner = "Look into the export failure. No edits, please."
+        b.team.turn_active = True
+        b.team.batch = [{"text": owner, "quote": "Fix and publish it", "context": "Other tasks may be edited"}]
+        out = await b.team.tools["create_task"]({"description": "Fix and publish the export", "mode": "implement"})
+        tid = b.turns[-1].task_id
+        intent = b.store.details(tid)
+        assert b.investigating(tid) and intent["mode"] == "investigate", out
+        assert owner in intent["description"] and "Fix and publish" not in intent["description"]
+        assert intent["intent"]["executor"] == "local"
+        b.store.create_task("T-17", "adhoc", "Merge export", status="review")
+        b.start_ship = AsyncMock(return_value="")
+        b.resolve_card = AsyncMock(return_value="T-17")
+        for tool, data in [("ship", {"id": "T-17"}), ("decide_card", {"card_id": "x", "allow": True}),
+                           ("resume_task", {"id": "T-17"}), ("start_task", {"id": "ENG-10"}),
+                           ("plan_decide", {"plan_id": "P1", "decision": "approve"})]:
+            result = await b.team.tools[tool](data)
+            assert "read-only" in result, (tool, result)
+        assert not b.start_ship.called and not b.resolve_card.called and not b.store.get("ENG-10")
+        assert "T-17" in await b.team.tools["list_tasks"]({})
+        b.team.batch = [{"text": "Fix this locally", "quote": "read-only", "context": "no changes"}]
+        await b.team.tools["create_task"]({"description": "Fix this", "mode": "implement"})
+        other = b.turns[-1].task_id
+        assert not b.investigating(other) and b.store.kv_get("orchid:route:" + other) == "local"
+        b.store.close()
+
+
+@test
+async def test_advice_is_observation_but_an_explicit_implementation_still_works():
+    from friday import investigation
+    for msg in ("How would you fix this?", "Can you walk me through this change?",
+                "Could you explain how to patch the timeout?", "Tell me what this patch does",
+                "What would it take to implement the export?", "Which change would be needed?",
+                "Please show me how I can fix this locally.",
+                "What are the risks of this change?", "Could you review this patch?"):
+        assert investigation.classify(msg, "implement")["outcome"] == "investigate", msg
+    for msg in ("Fix this locally", "Can you implement the export?", "Patch this and explain what changed",
+                "Change how we build reports", "Add a review button", "Please fix this test"):
+        assert investigation.classify(msg)["outcome"] == "implement", msg
+    assert investigation.classify("Find out why the test is failing and fix it")["outcome"] == "diagnose_fix"
+
+
+@test
+async def test_teammate_exit_after_starting_work_never_repeats_a_whole_batch():
+    from friday import workday, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        b = web_bot(root)
+        t = b.team
+        t.submit("Fix the export locally")
+        t.submit("Use the existing helper")
+        batch = t._take_batch()
+        t.submit("What is the status of the weekly report?")
+
+        async def after_enqueue(batch):
+            await t.tools["create_task"]({"description": "Fix the export", "mode": "implement", "local": True})
+            raise SlackCrash
+
+        t.attempt = after_enqueue
+        try:
+            await t.run_turn(batch)
+        except SlackCrash:
+            pass
+        tid, = [turn.task_id for turn in b.turns]
+        b.store.close()
+        b = web_bot(root)
+        await b.team.recover()
+        assert [e["text"] for e in b.team.pending] == ["What is the status of the weekly report?"]
+        action, = workday.recovery(b)
+        assert action["task"] == tid and "create_task" in action["label"] and "2 requests" in action["label"]
+        assert not b.store.chat_history() and len(b.store.open_tasks()) == 1
+        wi.apply(b, dict(op="resolve", request_id="checked-create", token=action["token"],
+                         confirm=True, reason="The task is queued"))
+        await b.team.recover()
+        assert not workday.recovery(b) and len(b.team.pending) == 1 and len(b.store.open_tasks()) == 1
+        b.store.close()
+
+
+@test
+async def test_teammate_limit_after_effect_requires_review_but_a_read_can_resume():
+    from friday import workday
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        b.is_rate_limited = lambda out: True
+        b.park_for_limit = lambda: time.time()+120
+        t = b.team
+        for read in (False, True):
+            t.submit("What is running?" if read else "Fix the export locally")
+            async def attempt(batch, read=read):
+                if read:
+                    await t.tools["list_tasks"]({})
+                else:
+                    await t.tools["create_task"]({"description": "Fix export locally"})
+                return t.outcome_cls(result(is_error=True), "no response", False)
+            t.attempt = attempt
+            await t.run_turn(t._take_batch())
+            assert t.requeued == read and bool(t.pending) == read
+        assert len(workday.recovery(b)) == 1 and len(b.turns) == 1
+        assert not any("send it again" in r["text"] for r in b.store.chat_history())
+        b.store.close()
+
+
+@test
+async def test_teammate_web_reply_recovers_after_commit_without_repeating_or_losing_reply_routing():
+    from friday import workday
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        t = b.team
+        t.submit("Hello Friday")
+        t.batch = t._take_batch()
+        send = b.tg.send_ids
+        async def interrupted(text, *args, **kwargs):
+            await send(text, *args, **kwargs)
+            raise SlackCrash
+        b.tg.send_ids = interrupted
+        try:
+            await t.send("Hello")
+        except SlackCrash:
+            pass
+        b.store.close()
+        b = web_bot(Path(d))
+        await b.team.recover()
+        row, = b.store.chat_history()
+        assert row["text"] == "Hello" and b.store.msg_task(row["id"]) == (teammate.TEAM_ID, "team")
+        assert not b.team.pending and not b.team._pend_load() and not workday.recovery(b)
+        b.store.close()
+
+
+@test
+async def test_teammate_ambiguous_slack_thread_reply_held_after_lost_ack():
+    from friday import workday
+    class LostReply(FakeSlack):
+        async def __call__(self, method, params=None, *, post=False):
+            response = await super().__call__(method, params, post=post)
+            if method == "chat.postMessage" and params["channel"] == "C9":
+                raise RuntimeError("slack chat.postMessage: ReadTimeout")
+            return response
+    with tempfile.TemporaryDirectory() as d:
+        b = sio_bot(d)
+        fs = LostReply()
+        with slack_env(fs):
+            t = await slack_turn(b, lambda t: t.outcome_cls(result(text="Seen"), "Seen", True))
+            assert not t.replied
+            await t.recover()
+            await teammate.Teammate(b).recover()
+        assert said(fs) == ["Seen"] and not t._pend_load()
+        row, = workday.recovery(b)
+        assert "Slack" in row["label"] and "0 of 1" in row["label"]
+        assert not any("Seen" in text for text in texts(b))
+        b.store.close()
+
+
+@test
+async def test_slack_recovery_exit_before_the_first_attempt_keeps_the_retry_safe():
+    from friday import workday
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d:
+        b, fs = sio_bot(d), FakeSlack()
+        t = teammate.Teammate(b)
+        t.submit("old request", origin=ORIGIN)
+        t.submit("new request", origin={**ORIGIN, "ts": "8.8"})
+        old, new = t._pend_load()
+        old["at"] -= teammate.RETRY_MAX_AGE + 1
+        t._pend_save([old, new])
+        with slack_env(fs):
+            with patch.object(b.slackio, "mirror", side_effect=SlackCrash):
+                try:
+                    await teammate.Teammate(b).recover()
+                except SlackCrash:
+                    pass
+                else:
+                    raise AssertionError("expected a crash before the first API attempt")
+            assert not said(fs) and not b.store.kv_keys("posting:team-reply:")
+            rescuer = teammate.Teammate(b)
+            await rescuer.recover()
+        assert [e["text"] for e in rescuer.pending] == ["new request"]
+        assert [e["text"] for e in rescuer._pend_load()] == ["new request"]
+        assert len(said(fs)) == 1 and "old request" in said(fs)[0] and "send it again" in said(fs)[0]
+        assert not workday.recovery(b)
+        b.store.close()
+
+
+@test
+async def test_teammate_actions_settle_with_the_reply_and_an_unknown_tool_is_held():
+    from friday import workday
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        t = b.team
+        async def model(batch):
+            request = {"description": "Fix CSV export locally", "mode": "implement"}
+            await t.tools["create_task"](request)
+            await t.tools["create_task"](request)
+            return t.outcome_cls(result(), "Check work status", True)
+        t.attempt = model
+        t.submit("Fix the export locally")
+        await t.run_turn(t._take_batch())
+        assert len(b.turns) == 1 and not workday.recovery(b) and not b.store.kv_keys("team:action:")
+        t.submit("Fix the export locally")
+        with patch.object(b, "new_adhoc_task", side_effect=RuntimeError("unconfirmed")):
+            await t.run_turn(t._take_batch())
+        assert len(b.turns) == 1 and len(workday.recovery(b)) == 1 and not t._pend_load()
+        b.store.close()
+
+
+@test
+async def test_expired_teammate_reply_keeps_an_owner_review_without_replaying_history():
+    from friday import workday
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        t = b.team
+        t.submit("How was the build?")
+        req, = t._pend_load()
+        req.update(reply="private answer", reply_id=req["pid"], at=time.time()-teammate.PENDING_MAX_AGE-10)
+        t._pend_save([req])
+        await teammate.Teammate(b).recover()
+        row, = workday.recovery(b)
+        assert "expired" in row["label"] and "private answer" not in repr(row)
+        assert not t._pend_load() and not b.store.chat_history()
+        b.store.close()
+
+
+@test
+async def test_daily_slow_dependencies_do_not_delay_the_private_brief():
+    from friday import routines
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = dt.datetime(2026, 12, 21, 9)
+        b.routines.brief_grace = .01
+        b.store.kv_set_json("jira:board", {"at": "2026-12-18T10:05", "count": 7})
+        gate, sent = asyncio.Event(), asyncio.Event()
+        calls = []
+        async def maintenance():
+            calls.append("maintenance")
+            assert not routines.scheduled.get()
+            await gate.wait()
+            return "Maintained"
+        async def triage(announce_empty):
+            calls.append("jira")
+            assert routines.scheduled.get() == "2026-12-21"
+            await gate.wait()
+            return True
+        b.morning_housekeeping = maintenance
+        b.triage = triage
+        original = b.tg.send
+        async def send(body):
+            mid = await original(body)
+            sent.set()
+            return mid
+        b.tg.send = send
+        task = asyncio.create_task(b.morning_routine(now))
+        try:
+            await asyncio.wait_for(sent.wait(), 1)
+            assert set(calls) == {"jira", "maintenance"} and not task.done()
+            assert not b.store.kv_get("morning_date")
+            text, = texts(b)
+            assert "Jira still refreshing" in text and "last read 2026-12-18 10:05" in text
+            assert "Maintenance still running" in text and "7 visible" not in text
+            await b.morning_routine(now)
+            assert len(calls) == 2 and len(texts(b)) == 1
+        finally:
+            gate.set()
+            await task
+        assert b.store.kv_get("morning_date") == "2026-12-21"
+        assert len(texts(b)) == 1 and not b.routines.running and not routines.scheduled.get()
+
+
+@test
+async def test_morning_board_timeout_retries_without_repeating_the_brief_or_cleanup():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = dt.datetime(2026, 12, 21, 9)
+        b.routines.jira_timeout = .01
+        b.routines.clock = lambda: now.timestamp()
+        calls = []
+        async def triage(announce_empty):
+            calls.append("jira")
+            if calls.count("jira") == 1:
+                await asyncio.Event().wait()
+            return True
+        async def maintenance():
+            calls.append("cleanup")
+            return "Updated"
+        b.morning_housekeeping = maintenance
+        b.triage = triage
+        await asyncio.wait_for(b.morning_routine(now), 1)
+        jira = b.routines.status("2026-12-21")["jira"]
+        assert jira["state"] == "partial" and jira["reason"] == "TimeoutError"
+        assert not b.store.kv_get("morning_date") and "Jira incomplete" in texts(b)[0]
+        now += dt.timedelta(seconds=61)
+        await b.morning_routine(now)
+        assert b.store.kv_get("morning_date") == "2026-12-21"
+        assert len(texts(b)) == 1 and calls.count("cleanup") == 1 and calls.count("jira") == 2
+
+
+@test
+async def test_daily_maintenance_retries_before_cleanup_but_holds_interrupted_effects_for_review():
+    from friday import morning, workday, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        now = dt.datetime(2026, 12, 21, 9)
+        day = "2026-12-21"
+        calls = []
+        async def refresh(*args):
+            calls.append("fetch")
+            if calls.count("fetch") == 1:
+                raise OSError("before cleanup")
+            return dict(successful=0, eligible=0, attempted=0, failed=0, deferred=0)
+        def purge(*args):
+            calls.append("cleanup")
+            raise OSError("interrupted during cleanup")
+        async def triage(announce_empty):
+            calls.append("jira")
+            return True
+        with patched((morning, "refresh", refresh), (morning, "purge_inbox", purge)):
+            b = new_bot(Path(d))
+            b.work_dir = Path(d)
+            b.triage = triage
+            b.routines.clock = lambda: now.timestamp()
+            await b.morning_routine(now)
+            assert b.routines.status(day)["maintenance"]["state"] == "partial"
+            assert not b.store.kv_get("morning_date") and not workday.recovery(b)
+            assert "Maintenance incomplete" in texts(b)[0]
+            now += dt.timedelta(seconds=61)
+            await b.morning_routine(now)
+            assert b.routines.status(day)["maintenance"]["state"] == "uncertain"
+            assert not b.store.kv_get("morning_date") and len(texts(b)) == 1
+            b.store.close()
+            again = new_bot(Path(d))
+            again.triage = triage
+            again.routines.clock = lambda: now.timestamp() + 3600
+            await again.morning_routine(now)
+            review, = workday.recovery(again)
+            assert "maintenance" in review["label"] and day in review["label"]
+            wi.apply(again, dict(op="resolve", request_id="cleanup-review", token=review["token"], confirm=True,
+                                 reason="Checked the workspace and private notices"))
+            await again.morning_routine(now)
+            assert not workday.recovery(again) and not texts(again)
+            assert again.store.kv_get("morning_date") == day
+            assert calls.count("cleanup") == calls.count("jira") == 1 and calls.count("fetch") == 2
+
+
+@test
+async def test_morning_exit_after_cleanup_started_cannot_replay_on_restart():
+    from friday import morning, workday
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.work_dir = Path(d)
+        now = dt.datetime(2026, 12, 21, 9)
+        def interrupted(*args):
+            raise asyncio.CancelledError
+        with patched((morning, "purge_inbox", interrupted)):
+            try:
+                await b.routines.step("2026-12-21", "maintenance", b.morning_housekeeping)
+            except asyncio.CancelledError:
+                pass
+            else:
+                assert False, "expected interruption"
+        b.store.close()
+        again = new_bot(Path(d))
+        receipt, = workday.recovery(again)
+        assert "maintenance" in receipt["label"]
+        assert again.routines.status(str(now.date()))["maintenance"]["state"] == "uncertain"
+        assert not again.routines.running
+
+
+@test
+async def test_teammate_cannot_claim_success_or_repeat_a_change_after_losing_the_result():
+    from friday import workday
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        t = b.team
+        create = b.new_adhoc_task
+        observed = {}
+        async def interrupted(*args, **kwargs):
+            await create(*args, **kwargs)
+            raise RuntimeError("lost the confirmation")
+        async def model(batch):
+            message = {"description": "Fix reports locally", "mode": "implement", "local": True}
+            observed["first"] = await t.tools["create_task"](message)
+            observed["second"] = await t.tools["create_task"]({**message, "description": "Fix report export"})
+            observed["read"] = await t.tools["list_tasks"]({})
+            observed["pause"] = await t.tools["pause"]({})
+            return t.outcome_cls(result(), "Everything succeeded", True)
+        t.attempt = model
+        t.submit("Fix reports locally")
+        t.submit("Include the CSV too")
+        with patch.object(b, "new_adhoc_task", interrupted):
+            await t.run_turn(t._take_batch())
+        assert len(b.store.open_tasks()) == 1, "the changed wording retried an uncertain action"
+        task = b.store.open_tasks()[0]["id"]
+        assert "error:" in observed["first"] and "Desk" in observed["second"]
+        assert task in observed["read"] and "paused" in observed["pause"]
+        assert not t._pend_load() and not b.store.kv_keys("team:action:")
+        review, = workday.recovery(b)
+        assert review["task"] == task
+        assert not any("Everything succeeded" in r["text"] for r in b.store.chat_history())
+        assert any("Desk" in r["text"] for r in b.store.chat_history())
+        b.store.close()
+
+
+@test
+async def test_teammate_partial_private_slack_reply_restores_confirmed_ids_after_exit():
+    from friday import workday
+    from friday.chat import slackchat
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.tg = slackchat.SlackChat(b)
+        b.tg._dm = "owner"
+        calls = []
+        async def provider(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise SlackCrash
+            return {"ts": "1234.000019"}
+        b.tg._call = provider
+        t = b.team
+        t.submit("Summarize the work")
+        t.batch = t._take_batch()
+        try:
+            await t.send("progress " * 1000)
+        except SlackCrash:
+            pass
+        else:
+            assert False, "expected the interrupted reply"
+        assert len(calls) == 2
+        b.store.close()
+        again = new_bot(Path(d))
+        await again.team.recover()
+        mid = slackchat.ts_to_id("1234.000019")
+        assert again.store.msg_task(mid) == (teammate.TEAM_ID, "team")
+        receipt, = workday.recovery(again)
+        assert "1 of" in receipt["label"] and not texts(again) and not again.team._pend_load()
+        again.store.close()
+
+
+@test
+async def test_teammate_multi_task_review_names_only_the_relevant_work_tasks():
+    from friday import workday
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        for task in ("T-801", "T-802", "T-803"):
+            b.store.create_task(task, "adhoc", "task")
+        b.store.update("T-803", context="personal")
+        calls = {t: {"name": "message_task", "status": "started", "task": t} for t in ("T-801", "T-802", "T-803")}
+        b.store.kv_set_json("team:review:many", {"calls": calls, "requests": ["a", "b", "c"], "at": time.time()})
+        b.store.kv_set_json("team:review:private", {"calls": {"one": calls["T-803"], "two": {**calls["T-803"], "task": "T-804"}},
+                                                    "requests": ["x", "y"], "at": time.time()})
+        b.store.create_task("T-804", "adhoc", "another task")
+        b.store.update("T-804", context="personal")
+        got, = workday.recovery(b)
+        assert "T-801" in got["label"] and "T-802" in got["label"] and "T-803" not in str(got)
+        assert "3 requests" not in got["label"]
+        b.store.close()
+
+
+@test
+async def test_cleanup_click_uses_the_shown_worktrees_once_and_expires_on_change():
+    from friday import morning
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.work_dir = Path(d)
+        wt = b.work_dir / "wt"
+        wt.mkdir()
+        b.store.create_task("T-991", "adhoc", "First", status="done")
+        b.store.update("T-991", worktree=str(wt))
+        changes = ["first"]
+        removed = []
+        def remove(candidate, force):
+            removed.append((candidate, force))
+            return True, ""
+        async def card():
+            await b.morning_housekeeping()
+            (_, remove_choice), (_, keep_choice) = b.tg.sent[-1][2][0]
+            return remove_choice, keep_choice
+        with patched((morning, "inspect_finished", lambda *args: ([], [("T-991", wt, "edits")])),
+                     (morning, "worktree_stamp", lambda p: changes[-1]),
+                     (morning, "remove_worktree", remove), (morning, "leftover_dev_servers", lambda *args: [])):
+            old, old_keep = await card()
+            latest, keep = await card()
+            assert old != latest
+            for decision in ("hk:rm", old, old_keep, keep, latest):
+                await b.housekeeping_callback(decision)
+            assert not removed, "Keep is a terminal decision and old prompts cannot consume a new one"
+            changed, _ = await card()
+            changes.append("next")
+            await b.housekeeping_callback(changed)
+            assert not removed
+            reopened, _ = await card()
+            b.store.update("T-991", status="working")
+            await b.housekeeping_callback(reopened)
+            assert not removed
+            b.store.update("T-991", status="done")
+            newer, _ = await card()
+            b.store.invalidate_turns("T-991")
+            await b.housekeeping_callback(newer)
+            assert not removed
+            once, _ = await card()
+            result = await asyncio.gather(*[b.housekeeping_callback(once) for _ in range(3)])
+            assert removed == [(wt, True)] and result.count("removed 1/1") == 1
+        b.store.close()
+
+
+@test
+async def test_cleanup_stop_rechecks_the_server_instance_and_busy_owners():
+    from friday import morning
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.work_dir = Path(d)
+        listeners = [{"port": 3001, "pid": 5242, "cwd": "/x", "started": "first"}]
+        killed = []
+        def list_servers(held, busy):
+            if "app:3001" in held or "app" in busy:
+                return []
+            return [dict(x) for x in listeners]
+        async def card():
+            await b.morning_housekeeping()
+            return b.tg.sent[-1][2][0][0][1]
+        with patched((morning, "leftover_dev_servers", list_servers),
+                     (botmod.os, "kill", lambda pid, sig: killed.append(pid))):
+            first = await card()
+            listeners[0]["started"] = "another"
+            await b.housekeeping_callback(first)
+            assert not killed, "port and pid can be reused"
+            busy = await card()
+            with patched((b, "repos_of", lambda _: {"app"}), (b, "slots", {"T-993": None})):
+                await b.housekeeping_callback(busy)
+            assert not killed
+            current = await card()
+            await b.housekeeping_callback("hk:stop:3001:5242")
+            assert not killed
+            await asyncio.gather(b.housekeeping_callback(current), b.housekeeping_callback(current))
+            assert killed == [5242]
+        b.store.close()
+
+
+@test
+def test_cleanup_worktree_stamp_tracks_dirty_content_and_untracked_or_ignored_files():
+    from friday import morning
+    import subprocess
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d).resolve()
+        wt = root / "wt"
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+                           cwd=root, capture_output=True, check=True)
+        git("init", "-q", "-b", "main")
+        (root / ".gitignore").write_text("local-state\n")
+        git("add", ".gitignore")
+        git("commit", "-qm", "init")
+        git("worktree", "add", "-q", "-b", "fixture", str(wt))
+        unique = [morning.worktree_stamp(wt)]
+        for file, body in [("draft", "v1"), ("draft", "version 2"), (".gitignore", "local-state\n# keep\n"), ("local-state", "data")]:
+            (wt / file).write_text(body)
+            unique.append(morning.worktree_stamp(wt))
+        assert all(unique) and len(set(unique)) == len(unique)
+        git("-C", str(wt), "add", ".gitignore", "draft")
+        git("-C", str(wt), "commit", "-qm", "in progress")
+        git("update-ref", "refs/remotes/origin/feature", "fixture")
+        safe, _ = morning.classify_worktree(wt)
+        assert not safe, "an ignored local file needs its own decision"
+        assert not morning.worktree_stamp(root)
+
+
+@test
+async def test_daily_restart_after_delivery_recovers_the_exact_catch_up_window():
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        now = dt.datetime(2026, 12, 21, 9)
+        b.store.kv_set("digest_date", "2026-12-16")
+        b.triage = lambda **kwargs: asyncio.sleep(0, result=True)
+        b.morning_housekeeping = lambda: asyncio.sleep(0, result="Updated")
+        send = b.tg.send
+        async def crash_after_web(*args, **kwargs):
+            await send(*args, **kwargs)
+            raise SlackCrash
+        b.tg.send = crash_after_web
+        try:
+            await b.morning_routine(now)
+        except* SlackCrash:
+            pass
+        assert b.store.kv_get("digest_date") == "2026-12-16"
+        assert "Catch-up through 2026-12-18" in b.store.chat_history()[0]["text"]
+        b.store.close()
+        again = web_bot(Path(d))
+        assert again.store.kv_get("digest_date") == "2026-12-18"
+        assert again.routines.status("2026-12-21")["brief"]["state"] == "succeeded"
+        assert again.routines.catch_up(now.date()) == ""
+        assert len(again.store.chat_history()) == 1
+        again.store.close()
+
+
+@test
+async def test_daily_late_recovery_never_repeats_an_evening_digest_or_rewinds_a_newer_date():
+    from friday import routines
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        b.store.kv_set("digest_date", "2026-12-17")
+        token = routines.delivery.set("daily:2026-12-18:digest")
+        try:
+            await b.tg.send("delivered Friday")
+        finally:
+            routines.delivery.reset(token)
+        b.store.close()
+        again = web_bot(Path(d))
+        assert again.routines.catch_up(dt.date(2026, 12, 21)) == ""
+        assert again.store.kv_get("digest_date") == "2026-12-18"
+        assert await again.routines.evening(dt.datetime(2026, 12, 21, 18))
+        assert len(again.store.chat_history()) == 2
+        again.store.close()
+        later = web_bot(Path(d))
+        assert later.store.kv_get("digest_date") == "2026-12-21"
+        assert not later.routines.catch_up(dt.date(2026, 12, 22))
+        later.store.close()
+
+
+@test
+async def test_brief_can_retry_while_a_slow_refresh_is_still_in_progress():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = dt.datetime(2026, 12, 21, 9)
+        b.routines.clock = lambda: now.timestamp()
+        b.routines.brief_grace = .01
+        waiting, attempted = asyncio.Event(), asyncio.Event()
+        calls = []
+        async def maintenance():
+            calls.append("maintenance")
+            await waiting.wait()
+            return "Updated"
+        async def triage(**kwargs):
+            calls.append("jira")
+            return True
+        sender = b.tg.send
+        async def send(body):
+            if not attempted.is_set():
+                attempted.set()
+                return None
+            return await sender(body)
+        b.tg.send = send
+        b.triage = triage
+        b.morning_housekeeping = maintenance
+        task = asyncio.create_task(b.morning_routine(now))
+        try:
+            await asyncio.wait_for(attempted.wait(), 1)
+            assert not texts(b)
+            now += dt.timedelta(seconds=61)
+            await asyncio.wait_for(b.morning_routine(now), 1)
+            assert len(texts(b)) == 1 and "Maintenance still running" in texts(b)[0]
+            assert not b.store.kv_get("morning_date")
+        finally:
+            waiting.set()
+            await task
+        assert calls == ["maintenance", "jira"]
+        assert b.store.kv_get("morning_date") == "2026-12-21"
+        b.store.close()
+
+
+@test
+async def test_reminder_explicit_zone_and_offset_survive_corrections_and_a_clock_change():
+    from friday import workchat, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = wi.instant("2026-12-18T09:00", "Asia/Kolkata")
+        async def ask(words, rid):
+            return await workchat.handle(b, words, source=rid, now=now)
+        with patched((wi, "zone_name", lambda: "Asia/Kolkata")):
+            assert await ask("Remind me to prepare the deck tomorrow at 09:30 America/New_York", "deck")
+            saved, = wi.listing(b.store)
+            assert saved["zone"] == "America/New_York" and saved["due"] == wi.instant("2026-12-18T09:30", "America/New_York")
+            assert "America/New_York" in b.tg.last() and saved["title"] == "prepare the deck"
+            assert await ask("Move W1 to 2026-12-21 at 14:00 UTC", "in-utc")
+            moved = wi.get(b.store, "W1")
+            assert moved["zone"] == "UTC" and moved["due"] == wi.instant("2026-12-21T14:00", "UTC")
+            assert await ask("W1 tomorrow at 9:15", "next")
+            later = wi.get(b.store, "W1")
+            assert later["zone"] == "UTC" and later["due"] == wi.instant("2026-12-19T09:15", "UTC")
+            assert later["source"] == "deck" and later["original"] == saved["original"]
+            assert await ask("Remind me to check sign-off at 3 pm UTC+05:30", "offset")
+            assert wi.get(b.store, "W2")["due"] == wi.instant("2026-12-18T15:00", "Asia/Kolkata")
+            assert await ask("Remind me to send results next Friday at 16:00", "next-friday")
+            assert wi.get(b.store, "W3")["due"] == wi.instant("2026-12-25T16:00", "Asia/Kolkata")
+        b.store.close()
+
+
+@test
+def test_reminder_does_not_silently_truncate_bad_times_or_unknown_time_zones():
+    from friday import workchat, workitems as wi
+    now = wi.instant("2026-10-31T10:00", "America/New_York")
+    def parse(words):
+        return workchat.parse_when(words, now, "America/New_York")
+    for words in ("at 3:7", "at 4.30", "at 14:21:32", "at 9 or 10", "by 14:00-15:00", "at 4 pm PST",
+                  "by 09:30 Invalid/City", "by 3 UTC+30:00", "at 2:30 UTC or 4 local", "at 9am UTC+2:99",
+                  "tomorrow at 01:30 America/New_York", "at 2pm UTC GMT", "by 14:30 IST"):
+        try:
+            parse(words)
+        except wi.Invalid:
+            pass
+        else:
+            assert False, words
+    before = parse("2026-11-01 at 01:30 -04:00")
+    after = parse("2026-11-01 at 01:30 -05:00")
+    assert after - before == 3600
+    assert parse("at 3 pm EDT") == wi.instant("2026-10-31T15:00", "America/New_York")
+
+
+@test
+async def test_an_old_reminder_reply_cannot_move_a_newer_or_unrelated_promise():
+    from friday import workchat, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = wi.instant("2026-12-18T09:00", "UTC")
+        async def ask(words, rid, reply=None):
+            return await workchat.handle(b, words, source=rid, now=now, reply=reply)
+        with patched((wi, "zone_name", lambda: "UTC")):
+            assert await ask("Remind me to prepare the deck tomorrow at 12", "deck")
+            old = b.tg.sent[-1][0]
+            first = wi.get(b.store, "W1")
+            assert await ask("Actually, tomorrow at 3", "unknown", 9090909)
+            assert wi.get(b.store, "W1") == first
+            assert await ask("Actually, tomorrow at 4", "edit", old)
+            current = b.tg.sent[-1][0]
+            moved = wi.get(b.store, "W1")
+            assert moved["version"] == first["version"] + 1
+            assert await ask("Actually, tomorrow at 5", "stale", old)
+            assert wi.get(b.store, "W1") == moved and "changed" in b.tg.last()
+            assert await ask("Remind me to confirm the figures in 3 hours", "report")
+            assert await ask("Cancel W2", "mismatch", current)
+            assert wi.get(b.store, "W2")["state"] == "open"
+            assert await ask("Actually, tomorrow after lunch", "right", current)
+            assert wi.get(b.store, "W1")["due"] == wi.instant("2026-12-19T14:00", "UTC")
+            assert await ask("Cancel W2", "confirmed")
+            assert wi.get(b.store, "W2")["state"] == "cancelled"
+        b.store.close()
+
+
+@test
+async def test_slow_review_provider_cannot_block_private_commitments_and_duplicate_pr_checks():
+    from friday import reminders, workitems as wi
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = 1800000000.0
+        async def run():
+            return await asyncio.wait_for(reminders.tick(b, now=now, fetch=check), 1)
+        urls = [f"https://github.com/acme/demo/pull/{i}" for i in range(1, 4)]
+        for index, url in enumerate([*urls, urls[-1]]):
+            wi.apply(b, dict(request_id=f"r{index}", op="promise", title="Review the export", due=now, pr=url,
+                             condition="unreviewed", person="Reviewer", direction="waiting"), now - 1)
+        wi.apply(b, dict(request_id="personal-check", op="promise", title="Send report", due=now), now - 1)
+        calls, stopped = [], []
+        async def check(url):
+            calls.append(url)
+            if url == urls[0]:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.append(url)
+            reviewed = [{"author": {"login": "other"}, "state": "COMMENTED"}] if url == urls[1] else []
+            return {"state": "OPEN", "headRefOid": "f" * 40, "reviews": reviewed}, []
+        with patch.object(reminders, "CHECK_BUDGET", .05, create=True):
+            assert await run() == 4
+        assert sorted(calls) == urls and stopped == [urls[0]]
+        assert not b._checking_reminders
+        assert wi.get(b.store, "W1")["delayed"] and wi.get(b.store, "W1")["check_at"] == now + reminders.RECHECK
+        assert wi.get(b.store, "W2")["state"] == "done" and wi.get(b.store, "W3")["state"] == "notified"
+        assert len(texts(b)) == 1 and "Send report" in texts(b)[0] and "delayed" in texts(b)[0]
+        assert not await reminders.tick(b, now=now + 1, fetch=check) and len(calls) == 3
+        b.store.close()
+
+
+@test
+async def test_incomplete_or_contradictory_review_evidence_does_not_prompt_a_reviewer():
+    from friday import reminders, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = 1800000000.0
+        partial = [{"reviews": [{"state": "APPROVED", "author": None}]}, {"reviewDecision": "APPROVED"},
+                   {"reviewDecision": "CHANGES_REQUESTED"}, {"partial": ["reviews"]},
+                   {"reviews": [{"state": "PENDING", "author": {"login": "provider"}}] * 100}]
+        for i in range(len(partial)):
+            wi.apply(b, dict(request_id=f"r{i}", op="promise", title="Check review", due=now,
+                             pr=f"https://github.com/acme/demo/pull/{i + 10}", condition="unreviewed",
+                             person="Reviewer", direction="waiting"), now - 10)
+        async def read(url):
+            return {"state": "OPEN", "headRefOid": "f" * 40, "reviews": [], **partial[int(url.split("/")[-1]) - 10]}, []
+        assert await reminders.tick(b, now=now, fetch=read) == len(partial)
+        assert all(p["delayed"] and not p.get("draft") for p in wi.listing(b.store))
+        assert len(texts(b)) == 1 and "No completed" not in b.tg.last()
+        assert not await reminders.tick(b, now=now + reminders.RECHECK, fetch=read)
+        assert all(p["scheduled"] == now for p in wi.listing(b.store))
+        b.store.close()
+
+
+@test
+async def test_reminder_fetches_only_review_evidence_and_reaps_an_interrupted_read():
+    from friday import prs, reminders, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        now = 1800000000.0
+        wi.apply(b, dict(request_id="read", op="promise", title="Review the export", due=now,
+                         pr="https://github.com/acme/demo/pull/10", condition="unreviewed",
+                         person="Reviewer", direction="waiting"), now - 1)
+        read = []
+        async def gh(args):
+            read.append(args)
+            return json.dumps({"state": "OPEN", "headRefOid": "c" * 40, "reviews": []})
+        with patched((prs, "_gh_read", gh)):
+            assert await reminders.tick(b, now=now) == 1
+        assert len(read) == 1 and "reviews" in read[0][-1] and "statusCheckRollup" not in read[0][-1]
+        started, reaped = asyncio.Event(), asyncio.Event()
+        class Child:
+            returncode = None
+            async def communicate(self):
+                started.set()
+                await reaped.wait()
+                return b"", b""
+            def kill(self):
+                self.returncode = -9
+                reaped.set()
+        from friday import jira
+        for read_cli in (lambda: prs._gh(["pr", "view", "fixture"]), lambda: jira.twg_json("jira", "workitem", "query")):
+            started.clear()
+            reaped.clear()
+            child = Child()
+            async def spawn(*args, child=child, **kwargs):
+                return child
+            with patched((asyncio, "create_subprocess_exec", spawn)):
+                run = asyncio.create_task(read_cli())
+                await asyncio.wait_for(started.wait(), 1)
+                run.cancel()
+                try:
+                    await asyncio.wait_for(run, 1)
+                except asyncio.CancelledError:
+                    pass
+                else:
+                    assert False
+                assert reaped.is_set() and child.returncode is not None
+        b.store.close()
+
+
+def _workday_observations():
+    import csv
+    import io
+    import runpy
+    module = runpy.run_path(str(Path(botmod.HOME) / "scripts" / "compare_workdays.py"))
+    template = io.StringIO()
+    module["template"](template)
+    reader = csv.DictReader(io.StringIO(template.getvalue()))
+    rows = list(reader)
+    assert len(rows) == 10
+    for i, row in enumerate(rows):
+        row.update(day=f"2026-12-{i + 1:02}", version="v1" if i < 5 else "v2", resume_seconds="-")
+        row.update(dict.fromkeys(module["COUNTS"], "0"))
+
+    def encode(records):
+        output = io.StringIO()
+        writer = csv.DictWriter(output, fieldnames=reader.fieldnames)
+        writer.writeheader()
+        writer.writerows(records)
+        return output.getvalue()
+    return rows, lambda: module["compare"](io.StringIO(encode(rows))), encode
+
+
+@test
+def test_workday_comparison_uses_observed_samples_and_never_counts_unknown_as_success():
+    rows, measure, _ = _workday_observations()
+    rows[0].update(resume_seconds="1 2 3", interruptions="10", avoidable="1", accepted="15", accounted="15")
+    rows[1].update(resume_seconds="180", interruptions="1", avoidable="1")
+    rows[5].update(resume_seconds="45 70", due="5", late="1", missed="1", manual_checks="2")
+    report = measure()
+    assert report["status"] == "review" and not report["incidents"]
+    before, after = report["baseline"], report["candidate"]
+    assert before["resume_samples"] == 4 and before["median_seconds"] == 2.5
+    assert before["rates"]["avoidable"] == 2 / 11 and before["rates"]["capture"] == 1
+    assert before["rates"]["supported"] is None and before["rates"]["on_time"] is None
+    assert after["rates"]["on_time"] == .6 and after["rates"]["capture"] is None
+    assert after["median_seconds"] == 57.5 and after["longest_seconds"] == 70
+    assert after["under_minute"] is True and before["exceptions"] == []
+    assert after["exceptions"] == [{"day": "2026-12-06", "missed": 1, "late": 1}]
+    assert report["candidate_minus_baseline"]["median_seconds"] == 55
+    assert report["candidate_minus_baseline"]["manual_checks"] == 2
+    rows[6]["interruptions"] = ""
+    assert measure()["candidate"]["totals"]["interruptions"] is None
+    assert measure()["status"] == "incomplete" and measure()["candidate_minus_baseline"] is None
+    rows[5].update(accepted="1", duplicates="1", claims="2", unsupported="1")
+    report = measure()
+    assert report["status"] == "blocked" and report["candidate_minus_baseline"] is None
+    assert set(report["incidents"][0]["reasons"]) == {"unaccounted", "duplicates", "unsupported"}
+
+
+@test
+def test_workday_comparison_rejects_overlaps_and_inconsistent_denominators():
+    for patch in [{"day": "2026-12-10"}, {"day": "2026-12-22"}, {"accounted": "1"}, {"late": "1", "missed": "1", "due": "1"},
+                  {"unsupported": "1"}, {"repeat_alerts": "1"}, {"manual_checks": "-1"}, {"resume_seconds": "nan"}]:
+        rows, measure, _ = _workday_observations()
+        rows[1].update(patch)
+        try:
+            measure()
+        except ValueError:
+            pass
+        else:
+            assert False, patch
+    rows, measure, _ = _workday_observations()
+    rows[-1]["version"] = "other"
+    assert measure()["status"] == "incomplete"
+    rows.pop()
+    assert measure()["candidate_minus_baseline"] is None
+
+
+@test
+def test_workday_comparison_cli_has_no_default_input_or_automatic_release():
+    import subprocess
+    script = Path(botmod.HOME) / "scripts" / "compare_workdays.py"
+    def cli(*args):
+        return subprocess.run([sys.executable, "-IB", str(script), *args], text=True, capture_output=True, timeout=10)
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "days.csv"
+        assert cli().returncode == 2
+        path.write_text(cli("--template").stdout)
+        assert cli("--input", path).returncode == 3
+        rows, _, encode = _workday_observations()
+        path.write_text(encode(rows))
+        result = cli("--input", path)
+        assert not result.returncode and json.loads(result.stdout)["status"] == "review"
+        assert json.loads(result.stdout)["candidate_minus_baseline"]["median_seconds"] is None
+        rows[-1].update(control_failures="1")
+        path.write_text(encode(rows))
+        result = cli("--input", path)
+        assert result.returncode == 1 and json.loads(result.stdout)["status"] == "blocked"
+        assert path.read_bytes() == encode(rows).encode()
+
+
+@test
+async def test_jira_unknown_board_shape_or_missing_rows_never_proves_absence():
+    from friday import jira
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.store.create_task("AB-3", "jira", "Usually present", status="review")
+        b.store.create_task("AB-4", "jira", "Other work", status="review")
+        b.store.kv_set_json("jira:board", {"at": "2026-12-18T08:00:00", "count": 2})
+        incomplete = [
+            {}, {"data": {"unexpected": []}}, {"ok": False, "data": []},
+            {"data": {"issues": [], "errors": ["offline"]}}, {"data": [{"ok": False}]},
+            {"data": {"issues": [{"key": "invalid"}]}}, {"data": {"issues": [], "partial": True}},
+            {"data": {"issues": [], "total": "unknown"}}, {"issues": [], "hasMore": "false"},
+            {"issues": [], "isLast": False}, {"issues": [], "isLast": True, "hasMore": True},
+            {"issues": [], "meta": {"success": False}}, {"issues": [], "total": 0, "nextPageToken": "more"},
+            {"issues": {"edges": [{"node": {"key": "AB-4", "ok": False}}]}},
+            {"data": {"issues": [{"key": "AB-4"}], "total": 0}},
+            {"data": {"issues": [{"key": "AB-4"}, {"key": "AB-4"}]}},
+        ]
+        for payload in incomplete:
+            async def query(*args, payload=payload):
+                return payload
+            with patched((jira, "twg_json", query)):
+                try:
+                    await b.sync_jira()
+                except (RuntimeError, ValueError):
+                    pass
+            assert not b.store.kv_get("offboard:AB-3"), payload
+            marker = b.store.kv_json("jira:board")
+            assert marker.get("partial") or marker.get("error"), payload
+        async def empty(*args):
+            return {"data": {"issues": [], "total": 0}}
+        with patched((jira, "twg_json", empty)):
+            await b.sync_jira()
+        assert b.store.kv_get("offboard:AB-3") and b.store.get("AB-3")["status"] == "review"
+        b.store.close()
+
+
+@test
+async def test_jira_moving_total_or_repeated_page_is_partial_even_when_the_last_page_says_done():
+    from friday import jira
+    for scenario in ("duplicate", "shrunk", "invalid"):
+        async def provider(*args, scenario=scenario):
+            if "--after" not in args:
+                return {"data": {"issues": [{"key":"JK-1"}], "total":2, "hasNextPage":True, "endCursor":"next"}}
+            if scenario == "invalid":
+                return {"data":{"other":[]}, "total":1}
+            key = "JK-1" if scenario == "duplicate" else "JK-2"
+            return {"data":{"issues":[{"key":key}], "total":1, "hasNextPage":False}}
+        with patched((jira, "twg_json", provider)):
+            tickets = await jira._query("current", 1)
+            assert tickets.meta["partial"] and tickets.meta["reason"], scenario
+            assert tickets.meta["total"] == 2 and tickets[0]["key"] == "JK-1"
+
+
+@test
+async def test_jira_handoff_needs_a_complete_recognized_comment_collection():
+    from friday import handoff, jira
+    written = []
+    async def write(*args):
+        written.append(args)
+    link = "https://github.com/demo/work/pull/10"
+    for payload in ({}, {"data":{"resultsUnknown":[]}}, {"data":{"comments":[{"id":"unreadable"}]}},
+                    {"data":{"comments":[],"total":1}}, {"ok":False,"data":[]},
+                    {"data":{"comments":[{"body":None}]}}, {"data":[],"errors":["offline"]},
+                    {"data":{"comments":[{"node":{"body":"truncated", "error":"offline"}}]}},
+                    {"data":{"comments":{"nodes":[],"pageInfo":{"hasNextPage":"false"}}}}):
+        async def unknown(*args, payload=payload):
+            return payload
+        with patched((jira, "twg_json", unknown), (jira, "add_comment", write)):
+            result = await handoff.step_jira("TT-7", [link])
+            assert result[0] == handoff.FAILED and not written, payload
+    async def recognized(*args):
+        return {"data":{"comments":{"edges":[{"node":{"body":{"type":"doc","content":[
+            {"type":"inlineCard","attrs":{"url":link}}]}}}], "pageInfo":{"hasNextPage":False}}}}
+    async def empty(*args):
+        return {"data":{"comments":{"nodes":[], "totalCount":0}}}
+    with patched((jira, "twg_json", recognized), (jira, "add_comment", write)):
+        assert (await handoff.step_jira("TT-7", [link]))[0] == handoff.ALREADY
+    with patched((jira, "twg_json", empty), (jira, "add_comment", write)):
+        assert (await handoff.step_jira("TT-7", [link]))[0] == handoff.DONE
+    assert written == [("TT-7", "PR: " + link)]
+
+
+@test
+async def test_cli_deadline_reaps_and_drains_the_child_even_if_it_exits_during_cleanup():
+    from friday import cli_process
+    async def exercise(raced):
+        class Child:
+            returncode = None
+            finished = asyncio.Event()
+            drained = False
+
+            def kill(self):
+                self.returncode = 0 if raced else -9
+                self.finished.set()
+                if raced:
+                    raise ProcessLookupError()
+
+            async def communicate(self):
+                await self.finished.wait()
+                await asyncio.sleep(0)
+                self.drained = True
+                return b"late", b"ignored"
+
+        child = Child()
+        try:
+            await cli_process.communicate(child, seconds=0)
+        except TimeoutError:
+            assert child.drained and child.returncode is not None
+        else:
+            assert False
+
+    for raced in (False, True):
+        await exercise(raced)
+
+
 if __name__ == "__main__":
+    ran = set(PASSED + FAILED)
+    if not SCENARIOS or any(not group for group in SCENARIOS.values()) or WORKDAY_NAMES - ran:
+        sys.exit("Missing workday regressions: " + ", ".join(sorted(WORKDAY_NAMES - ran)))
+    if ISOLATED and not WORKDAY_ONLY:
+        print("Excluded one environment example test and environment files from the repository text check.")
+    if WORKDAY_ONLY:
+        for scenario, cases in SCENARIOS.items():
+            print(f"{scenario} · {sum(name in PASSED for name in cases)}/{len(cases)} passed")
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)
 

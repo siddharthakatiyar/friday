@@ -51,11 +51,84 @@ def ready_repo(fields: dict, report: str) -> str:
     return ""
 
 
+# Language hints can narrow a request. They never transfer permission from quoted evidence.
+_READ_ONLY = re.compile(
+    r"\b(?:read[ -]?only|(?:no|without)(?: any)? (?:code )?(?:changes?|edits?|writes?|modifications?)|"
+    r"(?:do not|don't|dont|never|must not|without|avoid|please don't)\s+(?:make (?:any )?|touch|change|edit|modify|"
+    r"implement|fix|write|patch|changing|editing|modifying|writing|fixing)\w*|"
+    r"(?:just|only) (?:inspect|review|look|read|report|check|explain|investigate)|"
+    r"(?:propose|recommend|suggest|outline|describe|plan|explain) (?:a |the |an )?(?:fix|change|solution|patch|implementation)|"
+    r"(?:kuch|change|changes|edit|fix) (?:bhi )?(?:mat|nahi|nahin)\b|sirf (?:dekh|check|bata))"
+    r"|(?:मत (?:कर|बदल)|सिर्फ (?:देख|बत)|नहीं बदल)", re.I)
+_DIAGNOSIS = re.compile(
+    r"\b(?:investigat(?:e|ion)|diagnos(?:e|is)|debug|troubleshoot|trace|root cause|find (?:out )?(?:the )?cause|"
+    r"why|what happened|look into|figure out|pata karo|kyun|kyon)\b|क्यों", re.I)
+_ACTION = re.compile(
+    r"\b(?:fix|implement|update|add|build|create|change|modify|edit|remove|replace|rename|make|write|refactor|"
+    r"tweak|repair|patch|deploy|smoke[- ]?test|verify on dev|upgrade|migrate|ship|revert|port|set up|install)\b", re.I)
+
+
+def _directions(description: str) -> str:
+    """Quoted task examples and attachments are evidence, not the owner's instructions."""
+    text = description.partition("\n\nFindings from ")[0].partition("\n\n(attached ")[0].replace("’", "'").lower()
+    return re.sub(r'''(?ms)^\s*>[^\n]*|~~~.*?~~~|\x60{3}.*?\x60{3}|"[^"]*"|“[^”]*”|(?<!\w)'[^'\n]+'(?!\w)|\x60[^\x60]*\x60''', " ", text)
+
+
+def observation_only(description: str) -> bool:
+    """An explicit narrowing takes precedence over steering, unblocking a worker or requesting a revision."""
+    direct = _directions(description)
+    return bool(_READ_ONLY.search(direct) or re.search(
+        r"\b(?:investigation|diagnosis|observation|inspection|report|analysis|research|investigate|review) only\b"
+        r"|\b(?:just|only) (?:diagnose|analy[sz]e|research|observe)\b"
+        r"|\b(?:no|without) (?:implementation|coding|fixes|patches)\b", direct))
+
+
+_ADVICE = re.compile(
+    r"^(?:(?:can|could|will|would) you (?:please )?|(?:please|hey|friday)[, ]+)*"
+    r"(?:how (?:would|should|could|do|can|to|did)|what (?:would|are the risks|is the impact|does|should|could|is the fix)|"
+    r"which (?:change|patch|fix)|explain|walk me through|tell me (?:how|what|why)|show me how|review (?:this|the|my))\b", re.I)
+
+
+def asks_for_advice(description: str) -> bool:
+    """A question about a proposed action is distinct from asking Friday to perform it."""
+    direct = _directions(description).strip()
+    return bool(_ADVICE.match(direct) and not re.search(
+        r"\b(?:and|then) (?:please )?(?:go ahead and )?(?:fix|implement|repair|patch|apply|make|update)\b", direct))
+
+
+def classify(description: str, mode: str = "", *, local: bool = False, remote: bool = False,
+             parent: str = "") -> dict:
+    """Resolve owner directions independently of routing. Unknown requests start with observation."""
+    direct = _directions(description)
+    private = bool(re.search(r"\b(?:private candidate|candidate without publish(?:ing)?|unpublished candidate)\b", direct))
+    if parent and mode == "implement":
+        direct = "fix" if direct.startswith(f"fix from {parent.lower()}:") else direct.split("\n\n", 1)[0]
+    if mode == "verify":
+        reason = "linked verification"
+    elif observation_only(direct) or asks_for_advice(direct) or incident_alert(description):
+        mode, reason = "investigate", "explicit observation or incident"
+    elif mode in ("investigate", "diagnose_fix"):
+        reason = "requested diagnosis"
+    elif _DIAGNOSIS.search(direct):
+        combined = re.search(r"\b(?:and|then|&)\s+(?:please\s+)?(?:fix|implement|repair|patch)\b", direct)
+        mode, reason = ("diagnose_fix" if combined else "investigate"), "diagnosis first"
+    elif mode == "implement" or _ACTION.search(direct) or private:
+        mode, reason = "implement", "requested change"
+    else:
+        mode, reason = "investigate", "scope unclear, observe first"
+    observe = mode in ("investigate", "diagnose_fix")
+    local = local or bool(re.search(r"\b(?:locally|keep (?:it )?local|local only|on this mac)\b", direct))
+    requested = "local" if local else "orchid" if remote or private else "auto"
+    route = "local" if observe or mode == "verify" else requested
+    return {"outcome": mode, "allowed": ["read", "report"] if observe else
+            ["read", "verify", "report"] if mode == "verify" else ["read", "edit", "test", "report"],
+            "executor": route, "reason": reason, "parent": parent, "local_requested": local,
+            "implementation_executor": requested, "private_candidate": private}
+
+
 def infer_mode(description: str) -> str:
-    """Fallback for plain /task and old clients. Never infer permission to fix an incident."""
-    if incident_alert(description) or re.search(r"(?i)^\s*(?:investigate|diagnose|debug|troubleshoot|trace|find out why|check why|why\b|look into)\b", description):
-        return "investigate"
-    return "implement"
+    return classify(description)["outcome"]
+
 
 def incident_alert(text: str) -> bool:
     """Unambiguous owner incident reports. Leave discussion, commands and follow-ups to the teammate."""

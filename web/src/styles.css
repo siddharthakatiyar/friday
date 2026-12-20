@@ -728,3 +728,43 @@ body { font-size: 13px; }
   .review-row { align-items: end; }
   .review-row button { margin-bottom: 14px; }
 }
+
+
+.review-evidence { margin: 6px 0; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.review-evidence summary { cursor: pointer; font-weight: 600; }
+.review-evidence > div { margin-block: 6px; }
+.review-evidence code { font: 11px var(--mono); }
+.review-incomplete strong { color: var(--err); }
+
+
+.run-evidence { margin: 10px 0; padding: 10px 14px; max-height: min(48vh, 36rem); overflow: auto; border: 1px solid var(--line-2); border-radius: 10px; font-size: 13px; line-height: 1.55; color: var(--text-2); overflow-wrap: anywhere; }
+.run-evidence summary { cursor: pointer; font-weight: 600; }
+.run-evidence h4 { margin: 10px 0 2px; }
+.run-evidence p { margin: 6px 0; }
+.run-evidence ul { padding-left: 20px; }
+.run-evidence section + section { border-top: 1px solid var(--line); margin-top: 10px; }
+.run-evidence > button { margin: 8px 0; }
+
+
+.work-rail .tklink { font: 500 13px/1.5 var(--sans); text-align: left; color: var(--text); overflow-wrap: anywhere; }
+.work-rail .tklink:hover { text-decoration: underline; text-underline-offset: 3px; }
+.work-rail .desk-h p { font-size: 12px; margin-top: 6px; color: var(--text-2); }
+.acts .open-work { display: none; }
+/* Keep the compact grid in sync with the rails hidden by the media queries above. */
+@media (max-width: 1180px) {
+  .app.with-desk { grid-template-columns: 264px minmax(0, 1fr); }
+  .acts .open-work { display: inline-flex; }
+  .acts .toggle-rail { display: none; }
+}
+@media (max-width: 900px) {
+  .app, .app.with-desk { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 600px) {
+  .top { padding-inline: 12px; }
+  .top .crumb { gap: 6px; font-size: 12px; }
+  .acts .palbtn span, .acts .palbtn kbd { display: none; }
+}
+@media (hover: none), (max-width: 600px) {
+  .msg .tools { opacity: 1; position: static; flex-wrap: wrap; grid-column: 2; margin-top: 6px; }
+  .msg .tools button { min-height: 32px; }
+}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react";
 import { api } from "./api";
-import { Composer, type Quote } from "./Composer";
+import { Composer } from "./Composer";
+import { useComposerDraft } from "./composerDraft";
 import { EMPTY } from "./copy";
 import { dayLabel, parseLocal, size } from "./format";
 import { Masthead } from "./Masthead";
@@ -24,8 +25,7 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
   const notify = useNotify();
   const list = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
-  const [files, setFiles] = useState<File[]>([]);
-  const [quote, setQuote] = useState<Quote | null>(null);
+  const { draft: { files, quote }, read, update } = useComposerDraft();
   const [drag, setDrag] = useState(false);
   const byId = new Map(messages.map((m) => [m.id, m]));
 
@@ -40,24 +40,25 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
       if (f.size > maxUpload) notify(`${f.name} is ${size(f.size)}; the limit is ${size(maxUpload)}.`, "error");
       else ok.push(f);
     }
-    if (ok.length) setFiles((cur) => [...cur, ...ok]);
-  }, [maxUpload, notify]);
+    if (ok.length) update({ files: [...read().files, ...ok] });
+  }, [maxUpload, notify, read, update]);
 
   useEffect(() => {
-    const onKey = (e: globalThis.KeyboardEvent) => { if (e.key === "Escape") setQuote(null); };
+    const onKey = (e: globalThis.KeyboardEvent) => { if (e.key === "Escape") update({ quote: null }); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [update]);
 
-  async function send(text: string, fs: File[]) {
-    const rt = quote?.id;
+  async function send(text: string, fs: File[], request: string, rt?: number) {
     if (fs.length) {
-      let cap = text;
-      for (const f of fs) { await api.upload(f, f.name || "file", cap.slice(0, 2000), rt); cap = ""; }
-    } else {
-      await api.send(text, rt);
+      const known = await api.parts(request);
+      if (!known.receipt) {
+        for (const [i, f] of fs.entries()) {
+          if (!known.parts.includes(i)) await api.stage(request, i, f);
+        }
+      }
     }
-    setQuote(null);
+    await api.send(text, rt, request, fs.length || undefined);
     stick.current = true;
   }
 
@@ -85,7 +86,7 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
           return (
             <div key={m.id}>
               {head}
-              <Message m={m} byId={byId} onReply={setQuote} onClick={onClick} />
+              <Message m={m} byId={byId} onReply={(quote) => update({ quote })} onClick={onClick} />
             </div>
           );
         })}
@@ -93,8 +94,8 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
         {thinking && <Thinking />}
       </div>
       {enabled ? (
-        <Composer placeholder="Tell me what you need…" suggest={SUGGEST} onSend={send} onVoice={async (b) => { await api.audio(b, quote?.id); setQuote(null); }}
-          files={files} setFiles={setFiles} addFiles={addFiles} quote={quote} onClearQuote={() => setQuote(null)} focusKey="chat" />
+        <Composer placeholder="Tell me what you need…" suggest={SUGGEST} onSend={send} onVoice={() => { stick.current = true; }}
+          files={files} setFiles={(files) => update({ files })} addFiles={addFiles} quote={quote} onClearQuote={() => update({ quote: null })} focusKey="chat" />
       ) : (
         <p className="notice">The chat is not served here. Set <code>chat.adapter = "web"</code> in friday.toml and restart; tasks still work.</p>
       )}

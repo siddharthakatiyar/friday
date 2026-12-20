@@ -7,6 +7,8 @@ import { useShell } from "./shellctx";
 import { useNotify } from "./ui";
 import type { VoiceInfo } from "./types";
 import { useVoice, voiceSupported } from "./useVoice";
+import { useTaskVoice } from "./taskVoice";
+import { useComposerDraft, type Quote, type Snapshot } from "./composerDraft";
 
 function Thumb({ file }: { file: File }) {
   const url = useMemo(() => URL.createObjectURL(file), [file]);
@@ -14,12 +16,12 @@ function Thumb({ file }: { file: File }) {
   return <img src={url} alt="" />;
 }
 
-export interface Quote { id: number; text: string }
+export type { Quote } from "./composerDraft";
 
 interface Props {
   placeholder: string;
-  onSend: (text: string, files: File[]) => Promise<void>;
-  onVoice?: (blob: Blob) => Promise<void>;
+  onSend: (text: string, files: File[], request: string, replyTo?: number) => Promise<void>;
+  onVoice?: (text: string) => void;
   files?: File[];
   setFiles?: (f: File[]) => void;
   addFiles?: (f: FileList | File[]) => void;
@@ -35,11 +37,11 @@ interface Props {
 let uid = 0;
 
 export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, addFiles, quote, onClearQuote, focusKey, suggest, scope }: Props) {
-  const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { draft: { text, retry, busy }, read, update } = useComposerDraft(scope);
   const area = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const voice = useVoice();
+  const hear = useTaskVoice(scope ?? "", (t) => onVoice?.(t), quote?.id);
   const notify = useNotify();
   const shellVoice = useShell().voice;
   const [rechecked, setRechecked] = useState<VoiceInfo | null>(null);   // set up since the page loaded? asked again on a tap
@@ -47,7 +49,8 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
   const me = useRef(`composer-${++uid}`);
   const [focused, setFocused] = useState(false);
 
-  useEffect(() => { area.current?.focus(); }, [focusKey, quote]);
+  useEffect(() => { area.current?.focus(); }, [focusKey]);
+  useEffect(() => { if (quote) area.current?.focus(); }, [quote]);
   useEffect(() => {
     const a = area.current;
     if (a) { a.style.height = "auto"; a.style.height = `${Math.min(a.scrollHeight, 180)}px`; }
@@ -58,17 +61,38 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
   useEffect(() => { setListening(`${me.current}:focus`, focused && text.length > 0); }, [focused, text]);
   useEffect(() => { const id = me.current; return () => { setListening(`${id}:focus`, false); setListening(`${id}:mic`, false); }; }, []);
 
+  async function deliver(draft: Snapshot) {
+    if (read().busy) return;
+    update({ busy: true });
+    try {
+      await onSend(draft.text, draft.files, draft.id, draft.replyTo);
+      update({ retry: read().retry.filter((x) => x.id !== draft.id) });
+    } catch (e) {
+      const old = read().retry;
+      if (!old.includes(draft)) update({ retry: [...old, draft] });
+      notify(e instanceof Error ? e.message : String(e), "error");
+    } finally {
+      update({ busy: false });
+    }
+  }
+
   async function send() {
     const t = text.trim();
     if ((!t && !files.length) || busy) return;
-    setBusy(true);
-    try { await onSend(t, files); setText(""); setFiles?.([]); } catch (e) { notify(e instanceof Error ? e.message : String(e), "error"); } finally { setBusy(false); area.current?.focus(); }
+    if (files.length > 32 || t.length > 20000) {
+      notify("Use up to 32 files and 20,000 characters per message.", "error");
+      return;
+    }
+    // Detach exactly this snapshot. Completion of this request cannot clear a later draft.
+    const snapshot = { id: crypto.randomUUID(), text: t, files: [...files], replyTo: quote?.id };
+    update({ text: "" });
+    setFiles?.([]);
+    if (quote) onClearQuote?.();
+    await deliver(snapshot);
   }
 
   async function suggested(s: string) {
-    if (busy) return;
-    setBusy(true);
-    try { await onSend(s, []); } catch (e) { notify(e instanceof Error ? e.message : String(e), "error"); } finally { setBusy(false); }
+    if (!busy) await deliver({ id: crypto.randomUUID(), text: s, files: [], replyTo: quote?.id });
   }
 
   function key(e: KeyboardEvent<HTMLTextAreaElement>) {
@@ -83,7 +107,12 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
   async function toggleRecording() {
     if (voice.recording) {
       const blob = await voice.stop();
-      if (blob && onVoice) { setBusy(true); try { await onVoice(blob); } catch (e) { notify(e instanceof Error ? e.message : String(e), "error"); } finally { setBusy(false); } }
+      if (blob && onVoice) {
+        update({ busy: true });
+        try { await hear.send(blob); }
+        catch (e) { notify(e instanceof Error ? e.message : String(e), "error"); }
+        finally { update({ busy: false }); }
+      }
       return;
     }
     if (stt && !stt.ready) {
@@ -104,6 +133,30 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
   const canSend = !busy && (!!text.trim() || files.length > 0);
   return (
     <div className="dock">
+      {hear.phase === "transcribing" && <div role="status" className="quote-bar">Transcribing voice note…
+        <button type="button" className="mini" onClick={() => void hear.cancel()}>Cancel transcription</button></div>}
+      {hear.phase === "review" && <div className="voice-review">
+        {hear.destination && <p>{hear.destination}</p>}
+        <label>Review the transcript before sending<textarea value={hear.text} onChange={(e) => hear.edit(e.target.value)} /></label>
+        <button type="button" className="mini" disabled={!hear.text.trim()} onClick={() => void hear.confirm()}>Send transcript</button>
+        <button type="button" className="mini" onClick={() => void hear.cancel()}>Discard recording</button>
+      </div>}
+      {hear.phase === "expired" && <div role="status" className="voice-review">
+        The task or reply target changed. This instruction expired. Check its receipt on Desk.
+        {hear.text && <textarea aria-label="Expired transcript" readOnly value={hear.text} />}
+        <button type="button" className="mini" onClick={hear.closeExpired}>Close transcript</button>
+      </div>}
+      {(hear.phase === "checking" || hear.phase === "uncertain") && <div role="status" className="quote-bar">
+        {hear.phase === "checking" ? "Checking delivery…" : "Delivery unresolved. Check the receipt before sending again."}
+        <button type="button" className="mini" onClick={() => void hear.check()}>Check receipt</button>
+      </div>}
+      {retry.map((previous) => (
+        <div className="quote-bar" role="status" key={previous.id}>
+          <span>Unsent · {previous.text.slice(0, 100)} {previous.files.map((f) => f.name).join(", ")}</span>
+          <button type="button" className="mini" disabled={busy} onClick={() => void deliver(previous)}>Retry send</button>
+          <button type="button" className="mini" disabled={busy} onClick={() => update({ retry: read().retry.filter((d) => d !== previous) })}>Dismiss</button>
+        </div>
+      ))}
       {suggest && suggest.length > 0 && !voice.recording && <div className="sugs" aria-label="Suggestions">{suggest.map((s) => <button type="button" key={s} onClick={() => void suggested(s)} disabled={busy}>{s.toLowerCase()}</button>)}</div>}
       <div className={`comp ${scope ? "scoped" : ""}`}>
         {scope && <div className="replyto"><Icon name="chat" size={12} />To <b>{scope}</b> only<span className="sp" />nothing else sees this</div>}
@@ -124,7 +177,7 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
         {voice.recording ? (
           <div className="rec" role="status"><span className="tmr">Recording {mm}</span><span className="lbl">{limit > 0 && voice.seconds >= limit - 15 ? `Stops at ${Math.floor(limit / 60)}:${String(limit % 60).padStart(2, "0")}.` : "Say it the way you’d say it to me."}</span></div>
         ) : (
-          <textarea ref={area} value={text} onChange={(e) => setText(e.target.value)} onKeyDown={key} onPaste={paste} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} rows={1} placeholder={placeholder} aria-label={placeholder} />
+          <textarea ref={area} value={text} onChange={(e) => update({ text: e.target.value })} onKeyDown={key} onPaste={paste} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} rows={1} placeholder={placeholder} aria-label={placeholder} />
         )}
         <div className="ctools">
           {addFiles && (
@@ -136,7 +189,7 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
           {onVoice && voiceSupported() && (
             <>
               {voice.recording && <button type="button" className="ibtn" onClick={voice.cancel} title="Discard the recording" aria-label="Discard the recording"><Icon name="close" size={16} /></button>}
-              <button type="button" className={`ibtn ${voice.recording ? "on" : ""}`} onClick={() => void toggleRecording()} disabled={busy && !voice.recording} title={voice.recording ? "Stop and send the voice note" : stt && !stt.ready ? "Voice notes aren’t set up on this Mac" : "Record a voice note"} aria-label={voice.recording ? "Stop and send the voice note" : "Record a voice note"}><Icon name={voice.recording ? "stop" : "mic"} size={17} /></button>
+              <button type="button" className={`ibtn ${voice.recording ? "on" : ""}`} onClick={() => void toggleRecording()} disabled={(busy || hear.phase !== "idle") && !voice.recording} title={voice.recording ? "Stop and review the voice note" : stt && !stt.ready ? "Voice notes aren’t set up on this Mac" : "Record a voice note"} aria-label={voice.recording ? "Stop and review the voice note" : "Record a voice note"}><Icon name={voice.recording ? "stop" : "mic"} size={17} /></button>
             </>
           )}
           <span className="sp" />

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
+import { WorkDesk } from "./WorkDesk";
 import { ChatLog } from "./chatlog";
 import { ChatView } from "./ChatView";
 import { HistorySync } from "./historysync";
@@ -13,6 +14,8 @@ import type { ChatMessage, Me, Route, State } from "./types";
 import { ConfirmHost, errText, NotifyCtx, Toasts } from "./ui";
 
 const parseRoute = (): Route => {
+  const desk = /^#\/desk(?:\/([\w.-]+))?$/.exec(location.hash);
+  if (desk) return { kind: "desk", section: desk[1] };
   if (location.hash === "#/settings") return { kind: "settings" };
   if (location.hash === "#/lessons") return { kind: "lessons" };
   const plan = /^#\/plan\/([\w.-]+)$/.exec(location.hash);
@@ -21,7 +24,7 @@ const parseRoute = (): Route => {
   return m ? { kind: "task", id: decodeURIComponent(m[1]) } : { kind: "chat" };
 };
 const hashOf = (r: Route): string =>
-  r.kind === "chat" ? "#/chat" : r.kind === "settings" ? "#/settings" : r.kind === "lessons" ? "#/lessons" : r.kind === "plan" ? `#/plan/${encodeURIComponent(r.id)}` : `#/task/${encodeURIComponent(r.id)}`;
+  r.kind === "desk" ? "#/desk" + (r.section ? "/" + r.section : "") : r.kind === "chat" ? "#/chat" : r.kind === "settings" ? "#/settings" : r.kind === "lessons" ? "#/lessons" : r.kind === "plan" ? `#/plan/${encodeURIComponent(r.id)}` : `#/task/${encodeURIComponent(r.id)}`;
 
 const THINK_MS = 7000;
 
@@ -123,10 +126,20 @@ export function App() {
   useEffect(() => { const h = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(h); }, []);
   const thinking = (typingAt > 0 && now - typingAt < THINK_MS) || state?.bot.teammate === "thinking";
 
-  const needsCount = state?.needs.length ?? 0;
+  const needsCount = state?.workday?.counts.decisions ?? state?.needs.length ?? 0;
   useEffect(() => { document.title = `${needsCount ? `(${needsCount}) ` : ""}F.R.I.D.A.Y.`; }, [needsCount]);
 
-  const task = useMemo(() => (route.kind === "task" ? state?.tasks.find((t) => t.id === route.id) ?? null : null), [route, state]);
+  const [saved, setSaved] = useState<State["tasks"][number] | null>(null);
+  const routeId = route.kind === "task" ? route.id : "";
+  const visible = state?.tasks.find(t => t.id === routeId);
+  const fromHistory = !visible && state && routeId ? routeId : "";
+  useEffect(() => {
+    let stale = false;
+    setSaved(null);
+    if (fromHistory) api.savedTask(fromHistory).then(t => { if (!stale) setSaved(t); }).catch(() => {});
+    return () => { stale = true; };
+  }, [fromHistory]);
+  const task = visible ?? (saved && saved.id === routeId ? saved : null);
   const rowKey = useMemo(() => (task ? JSON.stringify({ ...task, rev: 0 }) : ""), [task]);
   const planRow = useMemo(() => (route.kind === "plan" ? state?.plans?.find((p) => p.id === route.id) ?? null : null), [route, state]);
   const planKey = planRow ? JSON.stringify(planRow) : "";
@@ -152,7 +165,8 @@ export function App() {
     <NotifyCtx.Provider value={notify}>
       <ConfirmHost>
       <Shell me={me} state={state} route={route} go={go} unread={unread} live={live} thinking={thinking} theme={effTheme} toggleTheme={toggleTheme} notify={notify} onPause={() => void pause()}>
-        {route.kind === "settings" ? <SettingsView /> : route.kind === "lessons" ? (
+        {route.kind === "desk" ? <WorkDesk key={route.section || "brief"} section={route.section ?? "brief"} refresh={async () => setState(await api.state())} />
+        : route.kind === "settings" ? <SettingsView /> : route.kind === "lessons" ? (
           <LessonsView />
         ) : route.kind === "plan" ? (
           <PlanView key={route.id} id={route.id} rowKey={planKey} go={go} />

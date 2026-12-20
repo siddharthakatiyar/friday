@@ -29,9 +29,9 @@ from claude_agent_sdk import (
 )
 
 from friday import attach as attach_mod
-from friday import audit, compaction, config, layers
+from friday import audit, compaction, config, layers, routines, team_actions
 from friday import prs
-from friday.db import ticket_key_of
+from friday.db import CLOSED, ticket_key_of
 from friday.executors.orchid_plan_tools import held_label, node_notice, plan_child, team_tools as plan_tools
 from friday.chat import archive
 from friday.config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
@@ -228,7 +228,9 @@ def _first_line(text: str | None, n: int = 110) -> str:
 def task_line(bot: Any, t: Any, with_last: bool = True) -> str:
     live = bot.slots.get(t["id"])
     linked = ticket_key_of(t)
-    bits = [f"{t['id']}" + (f" (Jira {linked})" if linked and linked != t["id"] else "") + f" {t['status']}" + (f" (RUNNING {live.kind} now)" if live and (live.turn or live.busy) else
+    automatic = bot.store.kv_json(f"orchid:wait:{t['id']}", {}) if t["status"] not in CLOSED else {}
+    state = automatic.get("label") or t["status"]
+    bits = [f"{t['id']}" + (f" (Jira {linked})" if linked and linked != t["id"] else "") + f" {state}" + (f" (RUNNING {live.kind} now)" if live and (live.turn or live.busy) else
                                           " (waiting on background jobs)" if live and live.bg_waiting else "")]
     details = bot.store.details(t["id"])
     if details.get("mode") in ("investigate", "diagnose_fix"):
@@ -266,65 +268,86 @@ def render_snapshot(bot: Any, now: dt.datetime | None = None) -> str:
     now = now or dt.datetime.now()
     st = bot.store
     L = [f'<workbot_state as_of="{now:%a %d %b %Y %H:%M}">']
+    from friday import workday
+    work = workday.project(bot, now)
+    summary = workday.brief(work).splitlines()
+    # The full task rows below already carry the changing titles. Repeating
+    # the top row would undo the benefit of the delta when the order changes.
+    L.extend((summary[0], summary[-1]))
+    for item in [it for group in ("focus", "waiting") for it in work[group] if it["type"] == "promise"][:6]:
+        L.append(f"Private follow-up {item['id']} · {item['title']} · {item['reason']}")
+    def visible(tid):
+        row = st.get(tid) if tid else None
+        return not row or row["context"] == "work"
+
+    focus = bot.focus
+    sides = {t: n for t, n in bot.sides.items() if visible(t)}
+    slots = [slot for t, slot in bot.slots.items() if visible(t)]
+    held_terms = {t: h for t, h in bot.term_hold.items() if visible(t)}
     wh = bot.working_hours(now)
     L.append(f"Now: {now:%A %d %b %H:%M}. Working hours {START_HOUR:02d}:00-{QUIT_HOUR:02d}:00 Mon-Fri: "
              f"{'inside' if wh else 'outside'}. Bot signs off {"never (running 24x7)" if bot.always_on else f"{bot.quit_at:%a %H:%M}"}. On the home network: "
              f"{'yes' if bot.home_ok() else 'NO (new work is on hold)'}.")
     L.append(f"Mode: {'PAUSED (no new work starts)' if bot.paused else 'running'} | overnight: "
              f"{'always on (24x7)' if bot.always_on else 'on' if bot.overnight else 'off'} | usage limit: {bot.rl_text()} | spent today: ${bot.cost_today:.2f} | "
-             f"focus: {bot.focus or '-'} (the task he last focused or tapped Follow-up on)")
-    if bot.sides:
-        L.append("Parallel side jobs: " + ", ".join(f"{t} ({n})" for t, n in bot.sides.items()))
-    L.append(f"Running ({len(bot.slots)}" + (f"/{bot.parallel}" if bot.parallel < 1000 else ", no limit") + " at once):" + ("" if bot.slots else " nothing"))
-    for o in bot.slots.values():
+             f"focus: {focus if focus and visible(focus) else '-'} (the task he last focused or tapped Follow-up on)")
+    if sides:
+        L.append("Parallel side jobs: " + ", ".join(f"{t} ({n})" for t, n in sides.items()))
+    L.append(f"Running ({len(slots)}" + (f"/{bot.parallel}" if bot.parallel < 1000 else ", no limit") + " at once):" + ("" if slots else " nothing"))
+    for o in slots:
         ago = f"{int(time.time() - o.last_activity_at)}s ago" if o.last_activity_at else "just started"
         bgw = o.blocking_bg()
         L.append(f"  {o.tid} ({o.kind}{'' if o.busy else ', idle'}) now: {o.last_activity or '-'} ({ago})"
                  + (f" | waiting on {len(bgw)} background job(s): {'; '.join(t['desc'] for t in bgw[:3])}" if bgw else ""))
-    if bot.term_hold:
+    if held_terms:
         L.append("HELD because you have the session open in a terminal (a held message/turn is waiting; send_anyway overrides):")
-        for tid, h in bot.term_hold.items():
+        for tid, h in held_terms.items():
             L.append(f"  {tid} since {h['since'][11:16]} ({short(h['holders'][0], 70)})")
-    q = [t for t in bot.ordered_turns() if t.kind != "chat"]
+    q = [t for t in bot.ordered_turns() if t.kind != "chat" and visible(t.task_id)]
     if q:
         L.append("Queue (next first):")
         for t in q[:8]:
             why = bot.wait_reason(t.task_id)
             L.append(f"  {t.task_id} ({t.kind})" + (f" waiting: {why}" if why else ""))
-    locks = bot.lock_summary()
+    locks = bot.lock_summary(visible=visible)
     if locks:
         L.append("Dev deploy slots held:\n" + "\n".join("  " + x for x in locks.splitlines()))
-    if bot.ask_order:
+    questions = [(qid, bot.ask_info[qid]) for qid in bot.ask_order if qid in bot.ask_info and qid in bot.pending
+                 and not bot.pending[qid].done() and visible(bot.ask_info[qid][0])]
+    if questions:
         L.append("Questions waiting for his answer (answer_question id):")
-        for qid in bot.ask_order:
-            if qid in bot.ask_info and qid in bot.pending and not bot.pending[qid].done():
-                tid, text = bot.ask_info[qid]
-                ch = bot.ask_choices.get(qid)
-                L.append(f"  id={qid} from {tid}: {short(text, 220)}" + (f" | choices: {' / '.join(ch)}" if ch else ""))
-    cards = [(cid, v) for cid, v in bot.card_info.items() if cid in bot.pending and not bot.pending[cid].done()]
+        for qid, (tid, text) in questions:
+            ch = bot.ask_choices.get(qid)
+            L.append(f"  id={qid} from {tid}: {short(text, 220)}" + (f" | choices: {' / '.join(ch)}" if ch else ""))
+    cards = [(cid, v) for cid, v in bot.card_info.items() if cid in bot.pending and not bot.pending[cid].done() and visible(v[0])]
     if cards:
         L.append("Cards waiting for his tap (decide_card id):")
         for cid, (tid, kind, text) in cards:
             L.append(f"  id={cid} from {tid} [{kind}]: {short(text, 220)}")
-    tri = st.by_status("triaged")
+    tri = [t for t in st.by_status("triaged") if t["context"] == "work"]
     held = [t for t in tri if plan_child(st, t["id"])]
     tri = [t for t in tri if not plan_child(st, t["id"])]
-    openish = (list(st.open_tasks()) + held)[:15]
+    openish = [t for t in list(st.open_tasks()) + held if t["context"] == "work"]
     L.append(f"Open tasks ({len(openish)}):" + ("" if openish else " none"))
-    for t in openish:
+    for t in openish[:15]:
         c = plan_child(st, t["id"]) if t["status"] == "triaged" else None
         L.append("  " + task_line(bot, t) + (f" - {held_label(c)}" if c else ""))
     if tri:
         L.append(f"Triaged tickets not started ({len(tri)}):")
         for t in tri[:8]:
+            if st.kv_get(f"offboard:{t['id']}"):
+                L.append(f"  {t['id']} off the Jira board, completion unconfirmed")
+                continue
             d = st.details(t["id"])
             L.append(f"  {t['id']} \"{short(t['title'], 60)}\" {'ready to start' if d.get('ready') else 'needs input'}"
                      f"{' - ' + short(d.get('reason') or d.get('question') or '', 80) if d.get('reason') or d.get('question') else ''}")
     start = (now - dt.timedelta(hours=24)).isoformat(sep=" ", timespec="seconds")
     recent = [t for t in st.db.execute(
-        "SELECT * FROM tasks WHERE status IN ('done','skipped','discontinued') AND updated_at >= ? ORDER BY updated_at DESC LIMIT 5", (start,))]
+        "SELECT * FROM tasks WHERE context='work' AND status IN ('done','skipped','discontinued') AND updated_at >= ? ORDER BY updated_at DESC LIMIT 5", (start,))]
     if recent:
-        L.append("Closed in the last 24h: " + "; ".join(f"{t['id']} {t['status']} {short(t['title'], 40)}" for t in recent))
+        L.append("Closed in the last 24h: " + "; ".join(
+            f"{t['id']} {'board removal only' if st.kv_get('board_closure:' + t['id']) else t['status']} {short(t['title'], 40)}"
+            for t in recent))
     L.append("</workbot_state>")
     text = "\n".join(L)
     return text if len(text) <= SNAPSHOT_MAX else text[:SNAPSHOT_MAX - 20] + "\n…(truncated)\n</workbot_state>"
@@ -368,8 +391,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         return row, (None if row else f"error: no task called {tid or '(none given)'}. list_tasks shows the real ids.")
 
     async def list_tasks(a: dict) -> str:
-        rows = st.open_tasks() if not a.get("include_closed") else st.db.execute(
-            "SELECT * FROM tasks WHERE status NOT IN ('triaged') ORDER BY updated_at DESC LIMIT 25").fetchall()
+        rows = [t for t in st.open_tasks() if t["context"] == "work"] if not a.get("include_closed") else st.db.execute(
+            "SELECT * FROM tasks WHERE context='work' AND status != 'triaged' ORDER BY updated_at DESC LIMIT 25").fetchall()
         return "\n".join(task_line(bot, t) for t in rows[:25]) or "no open tasks"
 
     async def task_detail(a: dict) -> str:
@@ -434,7 +457,7 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         if row and (c := plan_child(st, key)):
             return node_notice(key, c)
         skip = a.get("skip_testing")
-        why = await bot.enqueue(key, (a.get("notes") or "").strip(), local=a.get("local") is True, skip_testing=bool(skip) if isinstance(skip, bool) else None)
+        why = await bot.enqueue(key, (a.get("notes") or "").strip(), followup=bool(row and row["status"] == "skipped"), local=a.get("local") is True, skip_testing=bool(skip) if isinstance(skip, bool) else None)
         if why:
             return f"not started: {why}"
         return f"queued {key}." + testing_note(key, skip is True) + wait_note(key)
@@ -457,7 +480,14 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                     return f"Already linked to {child}. Check task_detail before starting more work."
             desc += "\n\nFindings from " + parent + ":\n" + (st.kv_get(f"lastreport:{parent}") or "")[:8000]
         tid = await bot.new_adhoc_task(desc, repo, skip_testing=a.get("skip_testing") is True,
-                                       mode=mode, local=a.get("local") is True, parent=parent)
+                                       mode=mode, local=a.get("local") is True, parent=parent,
+                                       review_only=a.get("review_only") is True)
+        state = st.get(tid)["status"]
+        if state in ("triaged", "waiting"):
+            return f"saved {tid}. " + ("Waiting for the Orchid confirmation." if state == "triaged" else
+                                       "Orchid cannot take it yet. No work started. Offer to keep local or review the route.")
+        if st.details(tid).get("mode") == "investigate":
+            return f"created and queued {tid} for a local read-only investigation." + wait_note(tid)
         return f"created and queued {tid}." + testing_note(tid, a.get("skip_testing") is True) + wait_note(tid)
 
     def testing_note(tid: str, asked: bool) -> str:
@@ -505,6 +535,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                 return f"not started: {why}"
             return f"{tid} had not started yet, so I queued it to start with that note." + wait_note(tid)
         how = await bot.queue_chat(tid, text, parallel=bool(a.get("parallel")))
+        if how in ("held", "investigation"):
+            return bot.change_hold(tid) or "An investigation was requested. No implementation started."
         if how == "steered":
             return f"passed straight into {tid}'s running step (it sees it at its next tool call); nothing was queued."
         if how == "side":
@@ -594,6 +626,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
     async def stop(a: dict) -> str:
         want = _tid(a) or None
         hit = await bot.stop_sessions(want)
+        if not bot.orchid and any(bot.orchid_bound(tid) for tid in hit):
+            return f"Stop recorded for {', '.join(hit)}. Orchid must reconnect before remote cancellation can be confirmed."
         return f"interrupt sent to {', '.join(hit)}." if hit else ("nothing is running." if not want else f"{want} is not running.")
 
     async def pause(a: dict) -> str:
@@ -618,7 +652,7 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
 
     async def digest(a: dict) -> str:
         from friday.digest import render_digest
-        text = render_digest(st, open_questions=bot.open_questions())
+        text = render_digest(st, bot=bot)
         if a.get("send"):
             await bot.send_digest()
             return "sent the digest card to him."
@@ -789,7 +823,46 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
     }
 
 
-def build_team_mcp(bot: Any):
+def _owner_tool_request(team, name, args):
+    """A tool's paraphrase can narrow the live owner's request, never enlarge it.
+
+    Only the actual owner text contributes directions. A quoted ticket, Slack
+    thread context or attachment cannot turn a diagnosis into a change request.
+    """
+    from friday import investigation
+
+    batch = team.batch if team.turn_active else []
+    if not batch or name in {"stop", "pause"} or team_actions.read_only(name, args):
+        return args
+    requests = [m["text"] for m in batch if m.get("text")]
+    intents = [investigation.classify(text) for text in requests]
+    restricted = [text for text, choice in zip(requests, intents)
+                  if choice["outcome"] == "investigate" and choice["reason"] != "scope unclear, observe first"]
+    if restricted:
+        if len(batch) != 1:
+            raise ValueError("The batch includes a read-only request. Separate the instructions before changing work.")
+        original = restricted[0]
+        if name == "create_task":
+            if path := batch[0].get("path"):
+                original += f"\n\n(attached file: {path})"
+            return {"description": original, "mode": "investigate", "local": True,
+                    "repo_hint": args.get("repo_hint") or ""}
+        if (name == "message_task" and investigation.observation_only(original) and _tid(args)
+                and re.search(r"(?<![\w-])" + re.escape(_tid(args)) + r"(?![\w-])", original, re.I)):
+            return {"id": _tid(args), "text": original, "parallel": False}
+        raise ValueError("The owner requested a read-only check. Inspect the current evidence or use create_task for diagnosis.")
+    if name in ("create_task", "start_task") and any(c["local_requested"] for c in intents):
+        args = {**args, "local": True}
+    if name == "create_task" and len(intents) == 1:
+        choice = intents[0]
+        if choice["outcome"] == "diagnose_fix" and args.get("mode") != "investigate":
+            args = {**args, "mode": "diagnose_fix"}
+        if choice["private_candidate"]:
+            args = {**args, "review_only": True}
+    return args
+
+
+def build_team_mcp(bot: Any, team=None):
     """The in-process `team` MCP server, plus name -> async fn(args) -> text. Each call runs with bot output captured:
     the plain status lines the existing functions would have sent come back in the result, so the teammate words them
     itself instead of the owner getting two messages."""
@@ -801,7 +874,13 @@ def build_team_mcp(bot: Any):
             async def run(args: dict) -> str:
                 try:
                     with audit.as_actor("model"), bot.capture_output() as buf:    # the owner's behalf, but chosen by the model
-                        out = await fn(args or {})
+                        owner = team or bot.team
+                        try:
+                            request = _owner_tool_request(owner, name, args or {})
+                            with team_actions.record(owner, name, request):
+                                out = await fn(request)
+                        except ValueError as exc:
+                            return f"error: {exc}"
                 except Exception as e:
                     log.exception("team tool %s failed", name)
                     return f"error: {type(e).__name__}: {short(e, 200)}"
@@ -882,7 +961,7 @@ class Teammate:
         self.bot = bot
         self.pending: list[dict] = []     # messages waiting for the next turn
         self.wake = asyncio.Event()
-        self.mcp, self.tools = build_team_mcp(bot)   # tools: name -> async fn(args) -> text (what the MCP handlers call)
+        self.mcp, self.tools = build_team_mcp(bot, self)   # tools: name -> async fn(args) -> text (what the MCP handlers call)
         self.sess = Session(bot, TEAM_ID, mcp=self.mcp)
         self.sess.calls = []              # (tool name, input) of every tool use, for tests/selftest
         self.turn_active = False
@@ -912,11 +991,19 @@ class Teammate:
         """Persist the request separately from the bounded Slack context and keep its reply destination."""
         known = self._pend_load()
         if len(known) >= PENDING_MAX:
+            from friday.inbox import current
+            if rid := current.get():
+                self.bot.store.inbox.transition(rid, "routing", "uncertain", "queue full")
             self.bot.spawn(self._deliver("😕 My queue is full. Please send this again later.", [{"origin": origin}]))
             return
         entry = {"pid": uuid.uuid4().hex, "via": via, "origin": origin, "text": text, "at": time.time(), "tries": 0,
                  "quote": quote, "path": path, "context": context}
-        self._pend_save([*known, entry])
+        from friday.inbox import current
+        if rid := current.get():
+            entry["request_id"] = rid
+        with self.bot.store._tx():
+            self._pend_save([*known, entry])
+            self.bot.store.inbox.delivered(f"teammate/{entry['pid']}")
         self._queue_entry(entry)
         if _private(entry):
             archive.append("owner", text, via=via, attachment=path or "")
@@ -951,7 +1038,17 @@ class Teammate:
             self._pend_save([e for e in self._pend_load() if e["pid"] not in pids])
 
     def _save_reply(self, batch: list[dict], text: str) -> None:
-        self._pend_update(batch, reply=text, reply_id=batch[0]["pid"])
+        with self.bot.store._tx():
+            self._pend_update(batch, reply=text, reply_id=batch[0]["pid"])
+            team_actions.settle(self, batch)
+
+    async def _interrupted(self, batch) -> None:
+        with self.bot.store._tx():
+            team_actions.settle(self, batch, interrupted=True)
+            self._pend_drop(batch)
+        if _private(batch[0]):
+            await self._send_chat("I started an action before my reply was interrupted. Check its outcome on Desk. "
+                                  "I won't repeat it automatically.")
 
     async def _flush_replies(self, *, recover: bool = False) -> None:
         """Retry prepared replies without running the model or its tools again."""
@@ -960,9 +1057,13 @@ class Teammate:
             if "reply" in entry:
                 groups.setdefault(entry["reply_id"], []).append(entry)
         for batch in groups.values():
-            if time.time() - max(e["at"] for e in batch) >= PENDING_MAX_AGE:
+            st = self.bot.store
+            receipt = "team-reply:" + batch[0]["pid"]
+            if st.kv_get("posting:" + receipt) or st.kv_get("sent:" + receipt):
+                await self._deliver(batch[0]["reply"], batch)
+            elif time.time() - max(e["at"] for e in batch) >= PENDING_MAX_AGE:
                 log.warning("pending reply expired before delivery")
-                self._pend_drop(batch)
+                team_actions.expire(self, batch)
             else:
                 await self._deliver(batch[0]["reply"], batch)
             if recover:
@@ -970,6 +1071,7 @@ class Teammate:
 
     async def recover(self) -> None:
         """Resume recent unanswered work once and handle old requests one entry at a time."""
+        team_actions.recover(self)
         await self._flush_replies(recover=True)
         now = time.time()
         queued = {e["pid"] for e in self.pending}
@@ -1011,8 +1113,11 @@ class Teammate:
         self.replied = delivered
         where = destination(self.batch[0])
         if not delivered and where and not where[2]:
-            # The channel still has a reply owed. Tell the owner privately without copying the answer.
-            await self._send_chat("😕 I couldn't post my reply in the Slack thread. I'll retry there.")
+            # Never copy a public reply into another destination.
+            if self.bot.store.kv_get("team:review:team-reply:" + self.batch[0]["pid"]):
+                await self._send_chat("Slack didn't confirm the thread reply. Check its receipt on Desk before sending again.")
+            else:
+                await self._send_chat("😕 I couldn't post my reply in the Slack thread. I'll retry there.")
 
     async def _send_chat(self, text: str) -> list[int]:
         try:
@@ -1023,6 +1128,19 @@ class Teammate:
 
     async def _deliver(self, text: str, batch: list[dict], *, settle: bool = True) -> bool:
         """Post to one destination and settle its entries before any further asynchronous work."""
+        receipt = "team-reply:" + batch[0]["pid"] if settle and batch[0].get("pid") else ""
+        if receipt and team_actions.review_reply(self, batch, receipt, TEAM_ID):
+            return False
+        token = routines.delivery.set(receipt)
+        try:
+            complete = await self._deliver_parts(text, batch, settle, receipt)
+        finally:
+            routines.delivery.reset(token)
+        if receipt and not complete:
+            team_actions.review_reply(self, batch, receipt, TEAM_ID)
+        return complete
+
+    async def _deliver_parts(self, text, batch, settle, receipt):
         origin = batch[0].get("origin")
         sio = getattr(self.bot, "slackio", None)
         if origin:
@@ -1035,13 +1153,18 @@ class Teammate:
             return bool(sio) and await sio.mirror(
                 origin, text, sent_parts=batch[0].get("sent_parts", 0), on_post=posted if settle else None,
             )
-        ids = await self._send_chat(text)
+        st = self.bot.store
+        saved = st.kv_json("sent:" + receipt) if receipt else None
+        ids = saved or await self._send_chat(text)
         counter = getattr(self.bot.tg, "part_count", None)
-        complete = bool(ids) and len(ids) >= (int(counter(text)) if callable(counter) else 1)
-        if settle and complete:                              # a partly sent reply stays queued, so the retry sends it all again
-            self._pend_drop(batch)
-        for mid in ids:
-            self.bot.store.map_msg(mid, TEAM_ID, "team")
+        complete = bool(ids) and (bool(saved) or len(ids) >= (int(counter(text)) if callable(counter) else 1))
+        with st._tx():
+            for mid in ids:
+                st.map_msg(mid, TEAM_ID, "team")
+            if settle and complete:
+                self._pend_drop(batch)
+                if receipt:
+                    st.kv_set("sent:" + receipt, None)
         return complete
 
     async def _clear_reactions(self, batch: list[dict], *, recover: bool = False) -> None:
@@ -1049,7 +1172,7 @@ class Teammate:
             # Slack is off: a stale Slack-origin pending entry can never be delivered or have its 👀 cleared. Drop it
             # quietly so a restart doesn't retry it (and its reactions.remove) forever.
             if recover:
-                self._pend_drop([e for e in batch if e.get("origin")])
+                team_actions.expire(self, [e for e in batch if e.get("origin")])
             return
         if sio := getattr(self.bot, "slackio", None):
             for message in batch:
@@ -1190,7 +1313,7 @@ class Teammate:
                 if mode == "lost" else "")
         self.last_prompt = prompt = self.build_prompt(batch, note, full=mode != "reuse")
         out = await self._query(prompt)
-        if mode == "resumed" and bot.resume_failed(out):
+        if mode == "resumed" and bot.resume_failed(out) and not team_actions.pending(self, batch):
             log.warning("resumed teammate session unusable; retrying fresh")
             await self._drop()
             new_id = str(uuid.uuid4())
@@ -1201,7 +1324,7 @@ class Teammate:
                 batch, "(Your earlier conversation could not be restored, so you start fresh: rely on the state block and your memory.)",
                 full=True)
             out = await self._query(prompt)
-        if bot.is_empty(out):                         # the CLI answered with nothing: try once more before giving up
+        if bot.is_empty(out) and not team_actions.pending(self, batch):
             log.warning("empty teammate turn (%s); retrying once", bot.diag(out))
             self.last_prompt = prompt = "(Your previous attempt at this produced no output. Please answer now.)\n\n" + prompt
             out = await self._query(prompt)
@@ -1275,6 +1398,14 @@ class Teammate:
             await self._drop()
             return self.outcome_cls(None, "that took too long", False)
 
+    async def _hold_failed_action(self, batch, out) -> bool:
+        if team_actions.pending(self, batch) and (
+                team_actions.uncertain(self, batch) or not out.result or out.result.is_error or self.bot.is_auth_failed(out)
+                or self.bot.is_rate_limited(out) or self.bot.is_empty(out)):
+            await self._interrupted(batch)
+            return True
+        return False
+
     async def run_turn(self, batch: list[dict]) -> None:
         bot = self.bot
         where = destination(batch[0])
@@ -1293,12 +1424,16 @@ class Teammate:
             await self._wait_rate_limit()
             typing = asyncio.create_task(self._typing_loop())
             out = await self.attempt(batch)
+            if await self._hold_failed_action(batch, out):
+                return
             if bot.is_auth_failed(out):
                 # the login under this CLI process went stale (an account switch, or an expired token): a fresh process
                 # reads the current one, so reconnect and try once more before giving up
                 log.warning("teammate: Claude login failed; reconnecting and retrying once")
                 await self._drop()
                 out = await self.attempt(batch)
+                if await self._hold_failed_action(batch, out):
+                    return
                 if bot.is_auth_failed(out):
                     self.pending[:0] = batch
                     self.requeued = True
@@ -1345,7 +1480,9 @@ class Teammate:
                 await self.send(UNANSWERED)
         except Exception as e:
             log.exception("teammate turn crashed")
-            if not self.replied and not self.no_reply and not self.requeued:
+            if team_actions.pending(self, batch):
+                await self._interrupted(batch)
+            elif not self.replied and not self.no_reply and not self.requeued:
                 await self.send(f"😕 Something broke on my side ({type(e).__name__}). Can you send that again?")
         finally:
             if typing:
@@ -1365,6 +1502,7 @@ class Teammate:
             await self.recover()
             next_delivery = time.monotonic() + DELIVERY_RETRY
             while not bot.stop_event.is_set():
+                bot.health.progress("teammate")
                 if self.reset_requested:
                     self.reset_requested = False
                     self.idle_compact_at = None

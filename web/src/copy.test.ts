@@ -46,6 +46,15 @@ describe("what is on her desk", () => {
     expect(d.running.map((r) => [r.task, r.percent])).toEqual([["ABC-1", 60]]);
     expect(d.review.map((r) => r.task)).toEqual(["ABC-3"]);
   });
+  it("keeps private work, provider cooldowns and invented decisions off the work rail", () => {
+    const s = state([
+      t({ id: "A-1", context: "personal", running: true }),
+      t({ id: "A-2", status: "working", running: true, automatic_wait: { label: "Waiting for capacity" } }),
+      t({ id: "A-3", status: "waiting" }),
+    ], [{ task: "A-1", kind: "approval", text: "Personal" }]);
+    s.workday = {} as NonNullable<State["workday"]>;
+    expect(deskOf(s)).toEqual({ calls: [], running: [], review: [] });
+  });
   it("keeps a waiting task on the desk even without a pending card", () => {
     expect(deskOf(state([t({ id: "ABC-9", status: "error", needs: true })])).calls[0]).toMatchObject({ task: "ABC-9", kind: "error" });
     expect(deskOf(null)).toEqual({ calls: [], running: [], review: [] });
@@ -62,4 +71,17 @@ describe("what is on her desk", () => {
     expect(d.calls.map((c) => c.task)).toContain("A-5");
     expect(d.review.find((r) => r.task === "A-3")?.handedOff).toBe(true);
   });
+});
+
+
+it("keeps board visibility and capacity waits separate from owner actions", () => {
+  const away = t({ status: "triaged", board: { present: false, at: "2026-12-11" } });
+  expect(railVoice(away)).toMatch(/off the Jira board/);
+  expect(taskVoice(away, null, false)).toContain("next sync");
+  const closed = t({ status: "done", board_closure: true });
+  expect(railVoice(closed)).toContain("unconfirmed");
+  expect(taskVoice(closed, null, false)).toContain("confirm completion");
+  const wait = t({ automatic_wait: { label: "Waiting for provider capacity" } });
+  expect(taskVoice(wait, null, false)).toMatch(/capacity/);
+  expect(railVoice(wait)).toMatch(/capacity/);
 });

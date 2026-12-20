@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { cacheHit, tokens } from "./format";
 import { CacheBreakdown, cacheTileTitle, providerSummary } from "./Masthead";
-import { PrCell, prCellLabel, prLabel, TokensCell } from "./TaskMeta";
+import { ExecutionChoice, PrCell, prCellLabel, prLabel, ReviewEvidence, TokensCell } from "./TaskMeta";
 import type { PrHeader, ProviderCache } from "./types";
 
 const urls = ["acme-backend/pull/11", "acme-frontend/pull/22", "worker-service/pull/33", "filesvc/pull/44", "deploy-scripts/pull/55", "acme-docs/pull/66"]
@@ -79,4 +79,29 @@ describe("token visibility", () => {
     expect(tip).toContain("anthropic/claude-haiku-4-5: 80% (3 calls)");
     expect(tip).toContain("google/gemini-flash: — (1 call)");
   });
+});
+
+
+it("surfaces stale reviews and incomplete hand-offs beside exact superseded verification targets", () => {
+  const html = renderToStaticMarkup(<ReviewEvidence select={() => {}} detail={{
+    handed_off: false, handoff: [{ name: "Slack message", status: "uncertain", detail: "Check the channel" }],
+    pr_evidence: [{ url: urls[1], stale: true, summary: "PR data stale", head: "a".repeat(40) }],
+    verification: { current: false, parent: "T-1", environment: "dev", targets: { [urls[1]]: "b".repeat(40) }, superseded: [urls[1]] },
+  }} />);
+  for (const item of ["stale PR data", "incomplete hand-off", "uncertain", "changed", "b".repeat(40), "Superseded"]) expect(html).toContain(item);
+});
+
+
+it("distinguishes original directions, actual route, approved bounds and the next safe action", () => {
+  const html = renderToStaticMarkup(<ExecutionChoice detail={{
+    intent: { outcome: "implement", reason: "requested change", allowed: ["edit", "test"], executor: "auto", parent: "T-8" },
+    request: "Change only the export",
+    execution: { executor: "Orchid", reason: "Linked run T-9-r1", next: "Reconnect Orchid", blocked: true,
+      publication: "private", repo: "demo", base: "main", files: ["src/export"], tests: ["unit"], related: ["T-8"],
+      budget: { attempts: 2, usd: 0, wall_clock_seconds: 60 } },
+  }} select={() => undefined} />);
+  for (const value of ["Orchid · unavailable", "Reconnect Orchid", "Publication · private", "Open T-8", "demo @ main",
+    "Change only the export", "edit, test", "src/export", "unit", "$0 paid ceiling", "60 seconds from first attempt"]) {
+    expect(html).toContain(value);
+  }
 });

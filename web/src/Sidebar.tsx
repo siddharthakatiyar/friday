@@ -142,6 +142,9 @@ export function Sidebar({ tasks, plans = [], route, go, unread, bot, live, theme
           </label>
         </div>
         <button type="button" className="newbtn" onClick={onNewTicket}><Icon name="plus" size={15} /><span>New ticket</span><kbd>N</kbd></button>
+        <button type="button" className={`navbtn ${route.kind === "desk" ? "sel" : ""}`} onClick={() => go({ kind: "desk" })} aria-current={route.kind === "desk" ? "page" : undefined}>
+          <Icon name="desk" size={14} /><span>My workday</span>
+        </button>
         <button type="button" className={`navbtn ${route.kind === "settings" ? "sel" : ""}`} onClick={() => go({ kind: "settings" })} aria-current={route.kind === "settings" ? "page" : undefined}>
           <Icon name="settings" size={14} /><span>Settings</span>
         </button>

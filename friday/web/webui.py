@@ -71,9 +71,10 @@ from friday import audit
 from friday import claudetrace as trace
 from friday import config, harden
 from friday import contextos
-from friday import jira, learn, prompts
-from friday import voice
+from friday import handoff, inbox, jira, knowledge, learn, prompts, prwatch, rulebook
+from friday import voice, workday, workitems
 from friday.config import short
+from friday.executors.orchid_ledger import costs as orchid_costs
 from friday.db import CLOSED, LINK_RELEASED, ticket_key_of
 from friday.web import portal, ticketdraft
 from friday.web.backlog import Backlog
@@ -96,7 +97,6 @@ SWEEP_EVERY = 3600.0                # orphan uploads, expired attachments
 WATCH_EVERY = 2.0                   # seconds between task-change checks while a tab is connected (server side; the tabs do not poll)
 SETTLED_DAYS = 30
 SETTLED_MAX = 80
-DUP_WINDOW = 10.0                   # an identical (project, summary) create within this many seconds is a double-click: refused with 409
 DRAFT_TIMEOUT = 75.0
 LESSONS_TTL = 30.0                  # seconds a /lessons answer is reused (each one runs the ContextOS CLI); refresh=1 and every review skip it
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; "
@@ -123,32 +123,7 @@ def cli(argv: list[str]) -> int:
 # ───────────── task rows for the sidebar ─────────────
 
 def _needs(bot: Any) -> list[dict]:
-    """Open questions and cards for the sidebar; their text is redacted like everything else the page shows."""
-    out = []
-    for qid in bot.ask_order:
-        if qid in bot.ask_info and qid in bot.pending and not bot.pending[qid].done():
-            tid, text = bot.ask_info[qid]
-            out.append({"task": tid, "kind": "question", "text": short(trace.redact(text or ""), 200)})
-    for cid, (tid, kind, text) in bot.card_info.items():
-        if cid in bot.pending and not bot.pending[cid].done():
-            out.append({"task": tid, "kind": kind or "card", "text": short(trace.redact(text or ""), 200)})
-    for tid, urls in _stuck(bot).items():             # PRs whose merge conflicts I gave up on wait on the owner too
-        for u in urls:
-            out.append({"task": tid, "kind": "conflict", "text": short(trace.redact(f"Merge conflicts on {u} need a look from you."), 200)})
-    return out
-
-
-def _stuck(bot: Any) -> dict[str, list[str]]:
-    """{open task id: PRs whose merge conflicts I gave up on} (Bot.stuck_conflicts), read once per state build."""
-    fn = getattr(bot, "stuck_conflicts", None)
-    if fn is None:
-        return {}
-    out = {}
-    for row in bot.store.open_tasks():
-        urls = fn(row["id"])
-        if urls:
-            out[row["id"]] = urls
-    return out
+    return workday.needs(bot)
 
 
 def _fp(row: Any) -> dict:
@@ -163,18 +138,22 @@ def pr_header(row: Any, urls: list[str]) -> dict | None:
     if not urls:
         return None
     fp = _fp(row)
-    ci = "failing" if fp.get("failing") else "pending" if fp.get("pending") else "passing" if fp.get("green") else "unknown"
+    ci = ("unknown" if fp.get("stale") else "failing" if fp.get("failing")
+          else "passing" if fp.get("green") and fp.get("head") and fp.get("required")
+          else "pending" if fp.get("pending") else "unknown")
     dec = (fp.get("decision") or "").lower()
     review = {"approved": "approved", "changes_requested": "changes requested", "review_required": "review required"}.get(dec, "none yet")
     return {"url": urls[0], "more": urls[1:], "state": (fp.get("state") or "").lower() or "open", "ci": ci,
-            "failing": list(fp.get("failing") or [])[:8], "review": review}
+            "failing": list(fp.get("failing") or [])[:8], "review": review,
+            **({"configured": True} if fp.get("required_source") == "owner" else {})}
 
 
 def light_task(bot: Any, row: Any, needs: set[str], stuck: set[str] | None = None) -> dict:
     st, tid = bot.store, row["id"]
     prog = st.kv_json(f"progress:{tid}", None) or {}
     sess = bot.slots.get(tid)
-    d = st.details(tid) if row["status"] == "triaged" else {}
+    triage = row["status"] == "triaged" and not st.kv_get(f"offboard:{tid}")
+    d = st.details(tid) if triage else {}
     rev = 0
     if sess is not None and row["session_id"]:
         try:
@@ -182,8 +161,10 @@ def light_task(bot: Any, row: Any, needs: set[str], stuck: set[str] | None = Non
         except OSError:
             rev = 0
     return {"id": tid, "title": row["title"] or d.get("summary") or "", "status": row["status"], "source": row["source"],
-            "context": learn.context_of(row), "ticket": ticket_key_of(row), "running": portal.task_running(bot, row), "conflict": tid in (stuck or ()), "needs": tid in needs or (row["status"] == "triaged" and bool(d.get("question")) and not d.get("ready")),
-            "ready": bool(d.get("ready")) if row["status"] == "triaged" else None,
+            "automatic_wait": st.kv_json(f"orchid:wait:{tid}") if row["status"] not in CLOSED else None, "board": st.kv_json(f"board:{tid}"),
+            "board_closure": row["status"] == "done" and bool(st.kv_get(f"board_closure:{tid}")),
+            "context": learn.context_of(row), "ticket": ticket_key_of(row), "running": portal.task_running(bot, row), "conflict": tid in (stuck or ()), "needs": tid in needs or (triage and bool(d.get("question")) and not d.get("ready")),
+            "ready": bool(d.get("ready")) if triage else None,
             "percent": prog.get("percent") if isinstance(prog.get("percent"), int) else None, "repo": row["repo"] or "", "branch": row["branch"] or "",
             "updated": row["updated_at"] or "", "prs": len(st.pr_urls(tid)), "rev": rev, "testing": not row["skip_testing"],
             "handed_off": bot.handed_off(tid)}
@@ -203,15 +184,24 @@ def web_state(bot: Any) -> dict:
     """Everything the sidebar needs, as light rows (grouping is the UI's job). Open tasks, ready/blocked triaged ones, recent settled ones.
     `slots_total` is None when the bot runs any number of tasks at once."""
     st = bot.store
-    needs = _needs(bot)
+    view = workday.project(bot)
+    view.pop("journal")
+    needs = [d for d in view["decisions"] if d["task"] and not d.get("plan") and not d.get("item")]
     nset = {n["task"] for n in needs}
     cutoff = (dt.datetime.now() - dt.timedelta(days=SETTLED_DAYS)).isoformat(sep=" ", timespec="seconds")
     rows = list(st.open_tasks()) + list(st.by_status("triaged")) + st.db.execute(
         "SELECT * FROM tasks WHERE status IN ('done','skipped','discontinued') AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?", (cutoff, SETTLED_MAX)).fetchall()
     day_tok = st.day_tokens()
     stuck = {n["task"] for n in needs if n["kind"] == "conflict"}
-    return {"tasks": [light_task(bot, r, nset, stuck) for r in rows], "needs": needs, "plans": plan_rows(bot),
-            "bot": {"state": portal.bot_state_label(bot), "paused": bool(bot.paused), "spend_today": round(bot.cost_today, 2),
+    return {"workday": view, "tasks": [light_task(bot, r, nset, stuck) for r in rows], "needs": needs, "plans": plan_rows(bot),
+            "learning": knowledge.visible(st), "mentions": st.kv_json("mentions:status", {}) if config.SLACK_ENABLED else None,
+            "orchid_costs": orchid_costs(st), "refresh": st.kv_json("morning:fetch", {}),
+            "orchid_capacity": st.kv_json("orchid:capacity", {}) if getattr(bot, "orchid", None) else None,
+            "uncertain_deliveries": [dict(r) for r in st.db.execute(
+                "SELECT operation,task,created FROM orchid_delivery WHERE state='uncertain' ORDER BY seq")],
+            "daily": bot.routines.status(dt.date.today().isoformat()), "board": st.kv_json("jira:board", {}),
+            "health": bot.health.snapshot(), "inbox": st.inbox.unresolved(), "interrupted_turns": st.inbox.interrupted(),
+            "bot": {"state": portal.bot_state_label(bot), "paused": bool(bot.paused), "pause": bot.pause_state(), "spend_today": round(bot.cost_today, 2),
                     "tokens_today": day_tok["total"],
                     "cache_hit_today": round(day_tok["cache_hit"], 4) if day_tok["cache_hit"] is not None else None,
                     "cache_by_provider": _api_cache_today(st),
@@ -245,9 +235,10 @@ def plan_links(bot: Any, tid: str) -> dict:
     return out
 
 
-def actions_for(row: Any, running: bool, has_pr: bool, handed_off: bool = False, orchid: bool = False) -> list[str]:
+def actions_for(row: Any, running: bool, has_pr: bool, handed_off: bool = False, orchid: bool = False, remote: bool = False) -> list[str]:
     if row["status"] in CLOSED:
-        return ["reopen"]
+        return ["stop", "reopen"] if remote else ["reopen"]
+    running = running or remote
     out = ["stop", "done", "discontinue"] if running else ["start", "done", "skip", "discontinue"]
     if prompts.testing_off(row) and not orchid and not running and row["status"] in ("review", "pr_open", "waiting") and (row["session_id"] or row["started_at"]):
         out.insert(0, "test")                               # built with testing off: the 🧪 Test button (bot.start_test)
@@ -288,18 +279,43 @@ def _epoch(ts: str | None) -> int:
 
 
 def task_detail(bot: Any, row: Any) -> dict:
+    from friday import execution
     st, tid = bot.store, row["id"]
     view = portal.task_view(bot, row, dt.datetime.now(), events=0)
     urls = view["prs"]
     binding = st.kv_json(f"orchid:task:{tid}", {}) or {}
+    pending_revisions = sum(item.get("generation") == st.turn_generation(tid)
+                            for item in st.kv_json(f"orchid:revise_pending:{tid}", []))
+    route = execution.detail(bot, row)
+    hold = st.kv_json(f"change_hold:{tid}")
+    actions = actions_for(row, view["running"], bool(urls), view["handed_off"], bot.orchid_bound(tid),
+                          bot.orchid_running(tid) or bool(pending_revisions))
+    if "stop" not in actions and (row["status"] in ("queued", "job_wait", "deploy_wait")
+            or any(t.task_id == tid for t in bot.turns)
+            or st.kv_json(f"orchid:dispatch:{tid}", {}).get("phase") == "sent"):
+        actions.insert(0, "stop")
+    if hold or route["blocked"]:
+        actions = [a for a in actions if a in ("stop", "done", "discontinue", "reopen", "skip")]
     ev = st.db.execute("SELECT ts, kind, text FROM events WHERE task_id = ? ORDER BY id DESC LIMIT 200", (tid,)).fetchall()[::-1]
     msgs = [{**m, "t": _epoch(m["ts"]), "text": trace.redact(m["text"])} for m in st.chat_for_task(tid)]
     return {"id": tid, "title": row["title"] or "", "status": row["status"], "running": view["running"], "source": row["source"],
+            "automatic_wait": st.kv_json(f"orchid:wait:{tid}") if row["status"] not in CLOSED else None, "board": st.kv_json(f"board:{tid}"),
+            "board_closure": row["status"] == "done" and bool(st.kv_get(f"board_closure:{tid}")),
             "context": learn.context_of(row), "ticket": ticket_key_of(row), "repo": row["repo"] or "", "branch": row["branch"] or "", "pr": pr_header(row, urls), "prs": urls,
             "percent": view["percent"], "note": view["note"], "why_waiting": view["why_waiting"], "spent": view["spent"], "cost": view["cost"],
             "summary": trace.redact(view["summary"]), "steps": view["steps"], "handed_off": view["handed_off"],
-            "actions": actions_for(row, view["running"], bool(urls), view["handed_off"], bot.orchid_bound(tid)), "events": clean_events(ev), "messages": msgs,
+            "actions": actions, "change_hold": hold, "execution": route, "events": clean_events(ev), "messages": msgs,
             "session": bool(row["session_id"]), "tokens": task_tokens(bot, tid), "testing": not row["skip_testing"],
+            "scope": st.kv_json(f"orchid:scope:{tid}"),
+            "pending_revisions": pending_revisions,
+            "remote_active": bot.orchid_running(tid), "remote_stop": (st.kv_json(f"orchid:cancel:{tid}", {}) or {}).get("status"),
+            "intent": st.details(tid).get("intent"), "request": trace.redact(st.details(tid).get("description") or "")[:20000],
+            "rules": rulebook.preview(bot, row), "learning": knowledge.visible(st, tid),
+            "handoff": [{"name": handoff.STEP_NAMES.get(name, name), "status": step.get("status"),
+                         "detail": trace.redact(step.get("detail", ""))}
+                        for name, step in (st.kv_json(f"handoff:{tid}") or {}).get("steps", {}).items()],
+            "pr_evidence": prwatch.details(st, tid), "verification": prwatch.verification_details(st, tid),
+            "verifications": st.details(tid).get("verifications", []),
             "orchid": bot.orchid_bound(tid), "orchid_state": "Reviewed privately" if binding.get("private_review") else binding.get("state"),
             "orchid_snapshot": st.kv_json(f"orchid:snapshot:{tid}", None) if bot.orchid_bound(tid) else None,
             "orchid_tokens": int(st.kv_get(f"orchid:tokens:{tid}", "0") or 0) or None,
@@ -438,7 +454,6 @@ class WebUI:
         self.lingering: set[EventStream] = set()          # handler finished, socket possibly still flushing
         self.stopping = False                             # stop() began: new streams are refused
         self._create_lock = asyncio.Lock()
-        self._recent_creates: dict[tuple[str, str], float] = {}
         self.backlog = Backlog()
         self._lessons_lock = asyncio.Lock()               # one ContextOS review command at a time
         self._lessons: tuple[float, dict] | None = None    # (monotonic time, the last /lessons answer)
@@ -507,10 +522,12 @@ class WebUI:
         ctype = CTYPES.get(f.suffix.lower(), "application/octet-stream")
         return self.portal._resp(200, f.read_bytes(), ctype, extra=HARDEN)
 
-    def _file(self, mid: int) -> bytes:
+    def _file(self, mid: int, part: int = 0) -> bytes:
         chat = self.chat
         row = self.bot.store.chat_get(mid) if chat else None
         a = (row or {}).get("attach") or {}
+        if a.get("kind") == "batch":
+            a = a["files"][part] if 0 <= part < len(a.get("files", [])) else {}
         p = chat.file_path(a.get("file", "")) if chat else None
         if not p:
             return self._json(404, {"error": "no such file"})
@@ -536,7 +553,11 @@ class WebUI:
         if method == "GET":
             return await self._get(path, q, headers, sess)
         if method == "POST":
-            return await self._post(path, q, body, headers, sess)
+            from friday.inbox import Conflict
+            try:
+                return await self._post(path, q, body, headers, sess)
+            except Conflict as exc:
+                return self._json(409, {"error": str(exc)})
         return self._json(405, {"error": "method not allowed"})
 
     @staticmethod
@@ -552,6 +573,13 @@ class WebUI:
         def arg(k: str, d: str = "") -> str:
             return (q.get(k) or [d])[0]
         bot = self.bot
+        if path == "/api/web/parts" and self.chat is not None:
+            rid = arg("request_id")
+            return self._json(200, {"parts": [i for i, a in self.chat.parts(rid).items() if self.chat.file_path(a["file"])],
+                                    "receipt": bot.store.inbox.receipt(rid)})
+        if path == "/api/web/receipt":
+            rec = self._voice_info(arg("request_id"))
+            return self._json(200 if rec else 404, rec or {"error": "unknown request"})
         if path == "/api/web/me":
             chat = self.chat
             ready, hint = voice.status(config.VOICE)
@@ -559,6 +587,34 @@ class WebUI:
                                     "owner": config.OWNER_NAME, "adapter": config.CHAT, "jira_site": config.JIRA_SITE or "",
                                     "voice": {"ready": ready, "hint": hint, "max_seconds": config.VOICE.max_seconds},
                                     "orchid_plans": {"enabled": _plans(bot) is not None, "repos": _plans(bot).plannable() if _plans(bot) else []}})
+        if path == "/api/web/saved-task":
+            row = bot.store.get(arg("id"))
+            if not row or row["context"] != "work":
+                return self._json(404, {"error": "No saved work task matches."})
+            return self._json(200, light_task(bot, row, set()))
+        if path == "/api/web/work-source":
+            try:
+                item = workitems.from_chat(bot.store, int(arg("mid")))
+                item.pop("request")
+                return self._json(200, item)
+            except (TypeError, ValueError):
+                return self._json(400, {"error": "Choose a saved owner message in a work thread."})
+        if path == "/api/web/work-comparison":
+            return self._json(200, workday.compare(bot))
+        if path == "/api/web/work-search":
+            from friday import worknotes
+            try:
+                return self._json(200, worknotes.search(bot, offset=arg("offset") or 0, **{k: arg(k) for k in ("q", "project", "person", "status", "date", "kind")}))
+            except workitems.Invalid as exc:
+                return self._json(400, {"error": str(exc)})
+        if path == "/api/web/work-item":
+            try:
+                item = workitems.get(bot.store, arg("id"))
+                for tid in item.get("tasks") or []:
+                    workitems.work_task(bot.store, tid)
+                return self._json(200, {"item": item, "history": workitems.history(bot.store, item["id"])})
+            except workitems.Invalid as exc:
+                return self._json(404, {"error": str(exc)})
         if path == "/api/web/state":
             return self._json(200, web_state(bot))
         if path == "/api/web/task":
@@ -570,6 +626,22 @@ class WebUI:
             return self._json(200, self.portal.trace_api(q))
         if path == "/api/web/audit":
             return self._audit_read(q)
+        if path == "/api/web/orchid-evidence":
+            from friday.executors.orchid import load_binding, OrchidError
+            row = bot.store.resolve(arg("id"))
+            bound = load_binding(bot.store, row["id"]) if row and bot.orchid else None
+            if not bound:
+                return self._json(404, {"error": "No linked Orchid task."})
+            try:
+                doc = await bot.orchid.ex.client.task(bound["task_id"], history=True)
+            except OrchidError:
+                return self._json(503, {"error": "Orchid evidence is unavailable. Retry when connected."})
+            if doc.get("task_id") != bound["task_id"] or load_binding(bot.store, row["id"]) != bound:
+                return self._json(409, {"error": "The remote run changed. Refresh before reviewing."})
+            if not isinstance(doc.get("history"), list):
+                return self._json(409, {"error": "The connected version does not provide attempt evidence."})
+            return self._json(200, {key: doc.get(key) for key in (
+                "task_id", "candidate_status", "candidate", "last_verified", "allowance", "budget_status", "history")})
         if path == "/api/web/orchid-settings":
             return await self._worker_settings()
         if path == "/api/web/lessons":
@@ -587,7 +659,7 @@ class WebUI:
             rows = bot.store.chat_history(before, lim + 1)
             return self._json(200, {"messages": rows[-lim:], "more": len(rows) > lim, "head_rev": head, "epoch": self.hub.epoch})
         if path == "/api/web/file":
-            return self._file(int(arg("id")) if arg("id").isdigit() else 0)
+            return self._file(int(arg("id")) if arg("id").isdigit() else 0, int(arg("part")) if arg("part").isdigit() else 0)
         if path == "/api/web/events":
             if self.stopping:
                 return self._json(503, {"error": "shutting down"})
@@ -628,14 +700,41 @@ class WebUI:
             if set(data) != {"previous", "settings"}:
                 return self._json(400, {"error": "Expected previous and new worker settings"})
             return await self._worker_settings(data)
+        if path == "/api/web/review-action":
+            try:
+                return self._json(200, await prwatch.owner_action(bot, data))
+            except workitems.Invalid as exc:
+                return self._json(409, {"error": str(exc)})
+        if path in ("/api/web/work", "/api/web/work-preview"):
+            from friday import worknotes
+            try:
+                result = workitems.apply(bot, data) if path == "/api/web/work" else worknotes.compose(bot, data)
+                return self._json(200, {"result": result})
+            except workitems.Ambiguous as exc:
+                return self._json(409, {"error": str(exc), "choices": exc.choices})
+            except (workitems.Invalid, inbox.Conflict) as exc:
+                return self._json(409, {"error": str(exc)})
+        if path in ("/api/web/rules-refresh", "/api/web/learning-retry"):
+            if data.get("confirm") is not True:
+                return self._json(400, {"error": "Review and confirm the change first."})
+            if path == "/api/web/rules-refresh":
+                ok, msg = await rulebook.refresh(bot, str(data.get("task") or ""), str(data.get("preview") or ""))
+            else:
+                ok, msg = await knowledge.retry(bot, str(data.get("key") or ""))
+            return self._json(200 if ok else 409, {"ok": ok, "message" if ok else "error": msg})
+        if path == "/api/web/voice-decision":
+            return await self._voice_decision(data)
         if path == "/api/web/act":
             return self._json(200, await self.portal.act(data))
         if path == "/api/web/reply":                                  # a reply box on a task: routes to that task like /api/text
-            return await self.portal.text({"task": data.get("task"), "text": data.get("text")}) if data.get("task") else self._json(400, {"error": "task required"})
+            return await self.portal.text(data) if data.get("task") else self._json(400, {"error": "task required"})
         if path == "/api/web/draft-ticket":
             return await self._draft_ticket(data)
         if path == "/api/web/create-ticket":
             return await self._create_ticket(data)
+        if path == "/api/web/check-ticket":
+            async with self._create_lock:
+                return await self._check_ticket(inbox.key(data.get("request_id") or ""))
         if path == "/api/web/backlog-start":
             if data.get("confirm") is not True:
                 return self._json(400, {"error": "confirm required"})
@@ -657,14 +756,21 @@ class WebUI:
             return self._json(409, {"error": "the chat is not served here: set chat.adapter = \"web\" in friday.toml"})
         if path == "/api/web/send":
             text = str(data.get("text") or "").strip()
-            if not text:
-                return self._json(400, {"error": "text required"})
+            from friday.inbox import key
+            rid = key(data.get("request_id"))
             rt = data.get("reply_to")
-            mid = chat.feed_text(text, rt if isinstance(rt, int) else None)
-            return self._json(200, {"ok": True, "id": mid})
+            if rt is not None and type(rt) is not int:
+                return self._json(400, {"error": "Choose a valid reply target."})
+            if "part_count" in data:
+                mid = chat.commit_parts(rid, data["part_count"], text, rt)
+            elif text:
+                mid = chat.feed_text(text, rt, request_id=rid)
+            else:
+                return self._json(400, {"error": "text required"})
+            return self._json(200, {"ok": True, "id": mid, "request_id": rid})
         if path == "/api/web/click":
             mid, d = data.get("message_id"), data.get("data")
-            ok = isinstance(mid, int) and isinstance(d, str) and chat.feed_click(mid, d)
+            ok = isinstance(mid, int) and isinstance(d, str) and chat.feed_click(mid, d, request_id=data.get("request_id"))
             return self._json(200 if ok else 400, {"ok": ok})
         return self._json(404, {"error": "not found"})
 
@@ -714,7 +820,7 @@ class WebUI:
         e = m.entry(pid.strip()) or e
         from friday.executors.orchid_plans import unverified as unverified_of
         u = unverified_of(e)
-        return self._json(200, {"plan": e["doc"], "stale": view is None, "repo": e.get("repo") or "", "task": e.get("task") or "",
+        return self._json(200, {"plan": e["doc"], "rule_receipt": e.get("rule_receipt"), "stale": view is None, "repo": e.get("repo") or "", "task": e.get("task") or "",
                                 "children": e.get("children") or {}, "gone": bool(e.get("gone")), "unverified": u})
 
     async def _plan_start(self, data: dict) -> bytes:
@@ -740,7 +846,7 @@ class WebUI:
             repo = Path(str(self.bot.store.get(tid)["repo"] or "")).name
         if not repo and len(m.plannable()) == 1:
             repo = m.plannable()[0]
-        code, msg, pid = await m.start(repo, objective, str(data.get("notes") or ""), task=tid, via="web-ui")
+        code, msg, pid = await m.start(repo, objective, str(data.get("notes") or ""), task=tid, via="web-ui", draft=data.get("draft"))
         ok = code == 200
         return self._json(code, {"ok": ok, "message": msg, "plan": pid, **({} if ok else {"error": msg})})
 
@@ -929,26 +1035,80 @@ class WebUI:
         tk = data.get("task")
         row = self.bot.store.resolve(tk) if isinstance(tk, str) and tk.strip() else None
         linked = row["id"] if row else ""
+        revision = data.get("revision", 1)
+        if type(revision) is not int or revision < 1:
+            return self._json(400, {"error": "Invalid draft revision"})
+        digest = inbox.fingerprint([project, itype, summary, desc, prio, sorted(labels), assignee,
+                                    sorted(comps), parent, linked, revision])
+        legacy = "request_id" not in data
+        rid = "legacy-" + digest if legacy else inbox.key(data.get("request_id") or "")
+        marker = "" if legacy else "friday-" + inbox.fingerprint(rid)[:24]
+        key = f"jira:receipt:{rid}"
+        st = self.bot.store
         async with self._create_lock:
-            now = time.monotonic()
-            self._recent_creates = {k: t for k, t in self._recent_creates.items() if now - t < DUP_WINDOW}
-            if (project, summary) in self._recent_creates:
-                return self._json(409, {"ok": False, "error": "an identical ticket was just created: not creating it twice"})
+            with st._tx():
+                prior = st.kv_json(key)
+                if not prior:
+                    receipt = {"digest": digest, "revision": revision, "confirmed_at": time.time(), "state": "checking",
+                               "project": project, "task": linked, "marker": marker, "notes": notes}
+                    st.kv_set_json(key, receipt)
+            if prior:
+                if prior["digest"] != digest:
+                    return self._json(409, {"error": "The confirmed draft changed. Review a new draft before creating another ticket."})
+                if legacy and prior["state"] == "created":
+                    return self._json(409, {"error": "This draft has already been filed.", "key": prior["key"]})
+                return await self._check_ticket(rid)
             self._audit("jira_create_ticket_attempt", linked, project=project, issue_type=itype, summary=trace.redact(short(summary, 120)))
+            if marker:
+                labels = [*labels, marker]
             try:
                 made = await jira.create_ticket(project, itype, summary, desc, prio, labels, assignee, comps, parent or None)
-            except Exception as e:  # noqa: BLE001  (twg failures and ValueErrors alike: a short redacted 502, audited)
-                msg = self._err(e)
-                self._audit("jira_create_ticket", linked, ok=False, project=project, summary=trace.redact(short(summary, 120)), error=short(msg, 200))
-                return self._json(502, {"ok": False, "error": msg})
-            self._recent_creates[(project, summary)] = time.monotonic()
-        key = made["key"]
-        self._audit("jira_create_ticket", linked, ok=True, key=key, project=project, summary=trace.redact(short(summary, 120)))
-        if linked:
-            self.bot.store.add_event(linked, "ticket", f"created {key} from the web UI")
-        out: dict[str, Any] = {"ok": True, "key": key, "url": jira.jira_url(key, made.get("url") or "")}
-        if notes:
-            out["notes"] = notes
+            except Exception as exc:
+                self._audit("jira_create_ticket", linked, ok=False, project=project, summary=trace.redact(short(summary, 120)),
+                            error=type(exc).__name__)
+                # A missing response cannot distinguish a rejected write from a lost acknowledgement.
+                return self._ticket_pending(rid, receipt, legacy=legacy)
+            return self._record_ticket(rid, receipt, made["key"], made.get("url", ""), summary=summary)
+
+    def _ticket_pending(self, rid: str, receipt: dict, *, legacy: bool = False) -> bytes:
+        return self._json(502 if legacy else 202, {"ok": False, "state": "checking", "request_id": rid,
+                          "marker": receipt["marker"], "error": "Checking whether Jira created this. No second issue was sent."})
+
+    async def _check_ticket(self, rid: str) -> bytes:
+        receipt = self.bot.store.kv_json(f"jira:receipt:{rid}")
+        if not receipt:
+            return self._json(404, {"error": "No confirmed Jira request found."})
+        if receipt["state"] == "created":
+            return self._ticket_response(rid, receipt)
+        if marker := receipt["marker"]:
+            try:
+                match = await jira.find_created_ticket(receipt["project"], marker)
+            except Exception:
+                match = None
+            if match:
+                return self._record_ticket(rid, receipt, match, "")
+        return self._ticket_pending(rid, receipt)
+
+    def _record_ticket(self, rid: str, receipt: dict, key: str, url: str, *, summary: str = "") -> bytes:
+        linked = receipt["task"]
+        st = self.bot.store
+        with st._tx():
+            existing = st.kv_json(f"jira:receipt:{rid}")
+            if existing["state"] == "created":
+                return self._ticket_response(rid, existing)
+            receipt.update(state="created", key=key, url=jira.jira_url(key, url or ""), completed_at=time.time())
+            st.kv_set_json(f"jira:receipt:{rid}", receipt)
+            if linked:
+                st.add_event(linked, "ticket", f"created {key} from the web UI")
+        self._audit("jira_create_ticket", linked, ok=True, key=key, project=receipt["project"], summary=trace.redact(short(summary, 120)))
+        return self._ticket_response(rid, receipt)
+
+    def _ticket_response(self, rid: str, receipt: dict) -> bytes:
+        out = {"ok": True, "key": receipt["key"], "url": receipt["url"]}
+        if receipt["notes"]:
+            out["notes"] = receipt["notes"]
+        if receipt["marker"]:
+            out.update(state="created", request_id=rid, task=receipt["task"])
         return self._json(200, out)
 
     async def _upload(self, path: str, q: dict, body: bytes) -> bytes:
@@ -957,6 +1117,8 @@ class WebUI:
             if len(body) > cap:
                 return self._json(413, {"error": f"that voice note is too big (limit {cap / 1048576:.1f} MB, about {config.VOICE.max_seconds} s)"})
             task = (q.get("task") or [""])[0]
+            if "request_id" in q:
+                return await self._review_voice(task, (q.get("reply_to") or [""])[0], q["request_id"][0], body)
             if task:
                 return await self._task_voice(task, body)
         chat = self.chat
@@ -969,10 +1131,120 @@ class WebUI:
 
         def arg(k: str) -> str:
             return (q.get(k) or [""])[0]
+        if "part" in q:
+            from friday.inbox import key
+            rid = key(arg("request_id"))
+            part = int(arg("part")) if arg("part").isdigit() else -1
+            await chat.stage_part(rid, part, arg("name"), arg("mime"), body)
+            return self._json(200, {"ok": True, "part": part, "request_id": rid})
         token = await asyncio.to_thread(chat.stage_upload, body)
         rt = int(arg("reply_to")) if arg("reply_to").isdigit() else None
-        mid = chat.feed_file(token, arg("name"), arg("mime") or "application/octet-stream", arg("caption")[:4000], rt, voice=path.endswith("/audio"))
+        mid = chat.feed_file(token, arg("name"), arg("mime") or "application/octet-stream", arg("caption"), rt, voice=path.endswith("/audio"))
         return self._json(200 if mid else 400, {"ok": bool(mid), "id": mid})
+
+    def _voice_info(self, rid: str) -> dict:
+        st = self.bot.store
+        rec = st.inbox.receipt(rid) or {}
+        if rec.get("kind") == "voice_review" and rec.get("state") in ("review", "delivered"):
+            saved = json.loads(st.db.execute("SELECT payload FROM owner_inbox WHERE request_id=?", (rid,)).fetchone()[0])
+            if rec["state"] == "review":
+                rec.update(text=saved["text"], task=saved["task"], reply_to=saved["reply"], target=saved["target"])
+            else:
+                msg = saved.get("message", {})
+                rec.update(text=trace.redact(msg.get("text", "")), task=msg.get("_task", ""))
+        return rec
+
+    async def _review_voice(self, task: str, reply: str, rid: str, body: bytes) -> bytes:
+        """Reserve the receipt before transcription. Only the reviewed text can reach dispatch."""
+        from friday.chat.webchat import sniff_audio
+        from friday.inbox import key, fingerprint
+        rid = key(rid)
+        tid = self.portal.resolve(task) if task else ""
+        if task and not tid:
+            return self._json(404, {"error": "no task matches"})
+        if not body or not sniff_audio(body[:16]):
+            return self._json(400, {"error": "that is not an audio recording"})
+        st = self.bot.store
+        digest = fingerprint(["voice", tid, reply, fingerprint(body)])
+        old = st.inbox.receipt(rid)
+        if old and old["kind"] == "voice_review" and old["state"] == "cancelled":
+            return self._json(200, old)
+        if st.inbox.receipt(rid, digest):
+            return self._json(200, self._voice_info(rid))
+        ready, hint = voice.status(config.VOICE)
+        if not ready:
+            return self._json(503, {"error": hint})
+        rt = int(reply) if re.fullmatch(r"[0-9]{1,19}", reply) else None
+        if reply and (tid or not rt or rt >= 2**63 or not st.chat_get(rt)):
+            return self._json(409, {"error": "Choose a current reply target before recording."})
+        parent, kind = st.msg_task(rt) or ("", "")
+        target = tid or parent
+        draft = {"task": tid, "reply": rt, "target": target, "reply_kind": kind, "generation": st.turn_generation(target)}
+        st.inbox.insert(rid, digest, "voice_review", None, draft, "transcribing")
+        tmp = self.bot.inbox_dir / f"voice-task-{uuid.uuid4().hex}.audio"
+        try:
+            harden.ensure_dir(self.bot.inbox_dir, self.bot.inbox_dir)
+            await voice.write_private(tmp, body)
+            started = portal.REQUEST_START.get(None) or time.monotonic()
+            budget = portal.UPLOAD_TIMEOUT - TASK_VOICE_MARGIN - (time.monotonic() - started)
+            res = await voice.transcribe(tmp, config.VOICE, budget=budget)
+            if not res.ok:
+                st.inbox.transition(rid, "transcribing", "failed")
+                return self._json(503 if res.error in ("off", "missing", "busy") else 422, {"error": voice.explain(res)})
+            st.db.execute("UPDATE owner_inbox SET payload=?, state='review', updated=? WHERE request_id=? AND state='transcribing'",
+                          (json.dumps({**draft, "text": res.text}), time.time(), rid))
+            return self._json(200, self._voice_info(rid))
+        finally:
+            tmp.unlink(missing_ok=True)
+            st.inbox.transition(rid, "transcribing", "cancelled")
+
+    async def _voice_decision(self, data: dict) -> bytes:
+        from friday.db import CHAT_TEXT_MAX
+        from friday.inbox import key
+        rid, st = key(data.get("request_id", "")), self.bot.store
+        rec = st.inbox.receipt(rid)
+        if rec is None and data.get("action") == "cancel":
+            # The Cancel request can arrive first on a second connection. Keep its
+            # receipt so the delayed upload cannot leave a draft or reach dispatch.
+            st.inbox.insert(rid, "cancelled", "voice_review", None, {}, "cancelled")
+            return self._json(200, self._voice_info(rid))
+        if not rec or rec["kind"] != "voice_review":
+            return self._json(404, {"error": "No recording found"})
+        if data.get("action") == "cancel":
+            with st._tx():
+                for state in ("transcribing", "review"):
+                    if st.inbox.transition(rid, state, "cancelled"):
+                        st.db.execute("UPDATE owner_inbox SET payload='{}' WHERE request_id=?", (rid,))
+            return self._json(200, self._voice_info(rid))
+        if rec["state"] != "review":
+            return self._json(200, self._voice_info(rid))
+        text = str(data.get("text") or "").strip()
+        if data.get("action") != "send" or not 0 < len(text) <= CHAT_TEXT_MAX:
+            return self._json(400, {"error": "Review the text before sending it."})
+        with st._tx():
+            draft = json.loads(st.db.execute("SELECT payload FROM owner_inbox WHERE request_id=?", (rid,)).fetchone()[0])
+            tid, rt = draft["task"], draft["reply"]
+            parent = st.msg_task(rt) or ("", "")
+            if (st.turn_generation(draft["target"]) != draft["generation"]
+                    or rt and (not st.chat_get(rt) or parent != (draft["target"], draft.get("reply_kind", "")))):
+                st.inbox.transition(rid, "review", "expired", "Task changed during transcription")
+                return self._json(200, self._voice_info(rid))
+            if tid:
+                mid = None
+                msg = {"_task": tid, "_generation": draft["generation"], "text": text}
+            elif self.chat is not None:
+                mid = st.chat_add("user", text, reply_to=rt)
+                msg = {**self.chat._message(mid, rt), "text": text, "_via": "voice",
+                       "_target": draft["target"], "_generation": draft["generation"], "_reply_kind": draft.get("reply_kind", "")}
+            else:
+                return self._json(409, {"error": "Chat is unavailable"})
+            update = {"message": msg, "receipt": rid}
+            st.db.execute("UPDATE owner_inbox SET message_id=?,payload=?,state='accepted',updated=? "
+                          "WHERE request_id=? AND state='review'", (mid, json.dumps(update), time.time(), rid))
+        if mid:
+            self.chat._publish()
+        await asyncio.shield(self.bot.dispatch_receipt(update))
+        return self._json(200, self._voice_info(rid))
 
     async def _task_voice(self, task: str, body: bytes) -> bytes:
         """POST /api/web/audio?task=X: a voice note recorded in a task's reply box. Transcribed here on this Mac (friday/voice.py, a worker

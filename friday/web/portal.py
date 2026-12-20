@@ -102,7 +102,9 @@ def steps_of(st: Any, row: Any, running: bool, limit: int = 12) -> list[dict]:
 def task_running(bot: Any, row: Any) -> bool:
     # A remote worker never occupies a local slot. A binding alone can also
     # mean blocked, waiting for approval or closed by the owner.
-    return row["id"] in bot.slots or (row["status"] == "working" and bot.orchid_running(row["id"]))
+    tid = row["id"]
+    return tid in bot.slots or (row["status"] == "working" and bot.orchid_running(tid)
+                                and not bot.store.kv_get(f"orchid:wait:{tid}"))
 
 
 def task_view(bot: Any, row: Any, now: dt.datetime, events: int = 15) -> dict:
@@ -129,7 +131,9 @@ def task_view(bot: Any, row: Any, now: dt.datetime, events: int = 15) -> dict:
         "active_ms": active, "wall_ms": wall, "spent": fmt_ms(active) if active else "—",
         "wall": fmt_ms(wall) if started else "—", "eta": eta_text(pct_shown, active),
         "eta_ms": eta_ms(pct_shown, active), "prs": urls, "updated": row["updated_at"], "cost": round(row["cost_usd"] or 0, 2),
-        "summary": (row["summary"] or "")[:3000], "why_waiting": bot.wait_reason(tid),
+        "summary": (row["summary"] or "")[:3000],
+        "why_waiting": ((st.kv_json(f"orchid:wait:{tid}", {}) or {}).get("label") if row["status"] not in CLOSED else None)
+                       or bot.wait_reason(tid),
         "orchid": (st.kv_json(f"orchid:view:{tid}", None) or {}).get("public"),      # the event bridge's record (state, gates, cost, PR); None unless it is on
         "provider": row["provider"] if "provider" in row.keys() else None,
         "model": row["model"] if "model" in row.keys() else None,
@@ -346,7 +350,7 @@ class Portal:
         row = self.bot.store.resolve(raw)
         return row["id"] if row else None
 
-    ACTIONS = ("start", "stop", "done", "discontinue", "reopen", "skip", "handoff", "unreview", "pause", "unpause", "test", "testing_off", "testing_on")
+    ACTIONS = ("allow_changes", "start", "stop", "done", "discontinue", "reopen", "skip", "handoff", "unreview", "pause", "unpause", "test", "testing_off", "testing_on")
 
     async def act(self, data: dict) -> dict:
         """Dashboard buttons. start = queue or resume work; stop = interrupt the running turn; done / discontinue close the task (a running
@@ -365,9 +369,16 @@ class Portal:
             return {"ok": False, "message": "no task matches"}
         row = bot.store.get(tid)
         running = tid in bot.slots or any(t.task_id == tid and t.kind != "chat" for t in bot.turns)
+        if action == "allow_changes":
+            why = bot.allow_changes(tid, data.get("generation", ""))
+            return {"ok": not why, "message": why or f"Released the hold on {tid}. Nothing started."}
+        if action in ("start", "test", "handoff", "unreview") and (why := bot.change_hold(tid)):
+            return {"ok": False, "message": why}
         if action == "stop":
             done = await bot.stop_sessions(tid)
-            return {"ok": bool(done), "message": f"stopping {tid}" if done else f"{tid} is not running"}
+            if done and not bot.orchid and bot.orchid_bound(tid):
+                return {"ok": True, "message": f"Stop saved for {tid}. Reconnect Orchid to deliver it. Work may still be running."}
+            return {"ok": bool(done), "message": (bot.scheduled_stop_message(tid) or f"stopping {tid}") if done else f"{tid} is not running"}
         if action in ("done", "discontinue"):
             status = "done" if action == "done" else "discontinued"
             why = await bot.settle_task(tid, status, via="web-ui")
@@ -436,8 +447,19 @@ class Portal:
             tid = self.resolve(raw_task)
             if not tid:
                 return self._json(400, {"error": "no task matches"})
-            await self.bot.queue_chat(tid, text, answer_open=True)
-            return self._json(200, {"ok": True, "routed": f"task {tid}"})
+            from friday import inbox
+            rid, st = inbox.key(data.get("request_id")), self.bot.store
+            digest = inbox.fingerprint(["reply", text, None, tid, None])
+            if not st.inbox.receipt(rid, digest):
+                if hasattr(self.bot.tg, "durable_updates"):
+                    self.bot.tg.feed_text(text, request_id=rid, task=tid, inline=True)
+                else:
+                    st.inbox.insert(rid, digest, "reply", None,
+                                    {"message": {"_task": tid, "_generation": st.turn_generation(tid), "text": text}})
+                with st.inbox.routing(rid) as won:
+                    if won:
+                        await self.bot.queue_chat(tid, text, answer_open=True)
+            return self._json(200, {"ok": True, "request_id": rid, "routed": f"task {tid}", "receipt": st.inbox.receipt(rid)})
         if text.startswith("/"):
             await self.bot.on_command(text)
             return self._json(200, {"ok": True, "routed": "command"})

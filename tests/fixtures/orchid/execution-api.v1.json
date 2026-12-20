@@ -4,6 +4,7 @@
   "title": "Orchid Execution API v1",
   "description": "Draft contract for the Orchid Execution API (PLATFORM_ROADMAP.md 3.2 A). One file covers every document shape; `kind` is the discriminator. Implemented by `orchidctl … --json` and by the loopback HTTP server `orchidctl serve` (docs/EXECUTION_API.md). Status: v1.",
   "$comment": "All HTTP surfaces and every error share one schema_version const. Paths are repository-relative and always use forward slashes. Timestamps are UTC ISO-8601 with a trailing Z. All objects are closed (additionalProperties: false) except the trailer map, whose keys are chosen by the operator.",
+  "x-forward-compatibility": "Forward compatibility (docs/SCOPE_AMENDMENTS.md): this schema closes every object, so it describes what Orchid emits today, not what a consumer may reject. Consumers MUST ignore unknown event types and MUST ignore unknown optional fields in any document Orchid sends; only requests (what Orchid accepts) are closed. Orchid adds an output-only event type or optional field to a project only after that project opted into the feature that produces it: the three scope_amendment_* event types, `approval_required` and the `reason_code` values `scope_amendment_required` and `scope_amendment_denied` appear only for projects whose standing policy has a `scope_amendment` section.",
   "oneOf": [
     { "$ref": "#/$defs/task_submission" },
     { "$ref": "#/$defs/task" },
@@ -11,6 +12,9 @@
     { "$ref": "#/$defs/action_result" },
     { "$ref": "#/$defs/event_page" },
     { "$ref": "#/$defs/capacity" },
+    { "$ref": "#/$defs/capabilities" },
+    { "$ref": "#/$defs/project_check" },
+    { "$ref": "#/$defs/preflight" },
     { "$ref": "#/$defs/error" }
   ],
   "$defs": {
@@ -405,7 +409,7 @@
     "budget": {
       "type": "object",
       "title": "Task budget",
-      "description": "Ceilings enforced by Orchid. Exceeding one moves the task to BLOCKED with reason_code `budget_cap`; it never auto-raises.",
+      "description": "Attempts per revision. Wall clock runs from first attempt across restarts. USD caps paid calls including reservations. Unknown billing or missing bounds cannot authorize spending. Tokens are informational.",
       "required": ["attempts"],
       "properties": {
         "attempts": {
@@ -421,6 +425,20 @@
       "additionalProperties": false
     },
 
+    "drive_incident": {
+      "type": "object",
+      "required": ["cause", "count", "first_at", "last_at", "retry_at", "escalated"],
+      "properties": {
+        "cause": { "type": "string", "maxLength": 160 },
+        "count": { "type": "integer", "minimum": 1 },
+        "first_at": { "$ref": "#/$defs/timestamp" },
+        "last_at": { "$ref": "#/$defs/timestamp" },
+        "retry_at": { "$ref": "#/$defs/timestamp" },
+        "progress_at": { "$ref": "#/$defs/timestamp" },
+        "escalated": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
     "task": {
       "type": "object",
       "title": "GET /v1/tasks/{id} response body",
@@ -445,6 +463,16 @@
         "correlation_id": { "type": "string", "minLength": 1, "maxLength": 256 },
         "revision": { "type": "integer", "minimum": 1 },
         "state": { "$ref": "#/$defs/task_state" },
+        "drive_incident": { "$ref": "#/$defs/drive_incident" },
+        "budget_status": {
+          "type": "object", "additionalProperties": false,
+          "required": ["usd", "remaining_seconds", "stop_reason"],
+          "properties": {
+            "usd": { "type": ["number", "null"], "minimum": 0 },
+            "remaining_seconds": { "type": ["number", "null"], "minimum": 0 },
+            "stop_reason": { "type": ["string", "null"] }
+          }
+        },
         "state_reason": {
           "type": ["string", "null"],
           "description": "Orchid's state_reason. Required for BLOCKED, ESCALATED and PROVIDER_WAIT transitions; always present here, null when the state carries no reason."
@@ -486,12 +514,51 @@
           },
           "additionalProperties": false
         },
+        "allowance": {
+          "type": "object", "additionalProperties": false,
+          "required": ["lifetime_attempts", "revision_attempts", "feedback_revision", "retries_remaining"],
+          "properties": {
+            "lifetime_attempts": { "type": "integer", "minimum": 0 },
+            "revision_attempts": { "type": "integer", "minimum": 0 },
+            "feedback_revision": { "type": "integer", "minimum": 0 },
+            "retries_remaining": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "scope_amendment": {
+          "type": "object", "additionalProperties": false,
+          "required": ["gate", "paths", "original", "reason", "execution_id", "candidate_sha", "status", "decision", "decision_reason"],
+          "properties": {
+            "gate": { "type": "string", "pattern": "^scope_amendment:[0-9]+$" },
+            "paths": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+            "original": { "type": "array", "items": { "type": "string" } },
+            "reason": { "type": "string" },
+            "execution_id": { "type": "string", "minLength": 1 },
+            "candidate_sha": { "type": ["string", "null"] },
+            "status": { "enum": ["pending", "approved", "denied"] },
+            "decision": { "enum": [null, "approve", "reject"] },
+            "decision_reason": { "type": "string" }
+          }
+        },
+        "candidate_status": { "enum": ["none", "building", "available", "unknown"] },
+        "last_verified": { "$ref": "#/$defs/task/properties/candidate" },
+        "history": {
+          "type": "array",
+          "items": {
+            "type": "object", "required": ["attempt_number", "candidate", "gates"], "additionalProperties": false,
+            "properties": {
+              "attempt_number": { "type": "integer", "minimum": 1 },
+              "candidate": { "$ref": "#/$defs/task/properties/candidate" },
+              "gates": { "$ref": "#/$defs/task/properties/gates" }
+            }
+          }
+        },
         "candidate": {
           "type": ["object", "null"],
           "required": ["sha", "branch"],
           "properties": {
             "sha": { "$ref": "#/$defs/git_oid" },
             "branch": { "$ref": "#/$defs/branch_name" },
+            "execution_id": { "type": "string" },
             "attempt_number": { "type": "integer", "minimum": 1 }
           },
           "additionalProperties": false,
@@ -532,10 +599,34 @@
                 "type": "string",
                 "enum": ["passed", "failed", "blocked", "not_run"]
               },
+              "stage": { "type": "string" },
+              "candidate_sha": { "$ref": "#/$defs/git_oid" },
+              "attempt_number": { "type": "integer", "minimum": 1 },
+              "command_id": { "type": "string" }, "required": { "type": "boolean" },
+              "review_id": { "type": "string" }, "reviewer": { "type": "string" },
+              "verdict": { "type": "string" }, "fallback": { "type": "boolean" },
+              "rerun": { "type": "string" }, "runs": { "type": "integer" },
+              "runner": { "type": "string" }, "collected": { "type": "integer" },
+              "passed": { "type": "integer" }, "skipped": { "type": "integer" },
+              "exit_code": { "type": ["integer", "null"] },
               "report_sha256": { "$ref": "#/$defs/sha256" }
             },
             "additionalProperties": false
           }
+        },
+        "plan": {
+          "type": "object",
+          "description": "Present when the task belongs to a plan (docs/PLANNER.md). Optional, additive.",
+          "required": ["plan_id", "node_id", "revision"],
+          "properties": {
+            "plan_id": { "type": "string", "pattern": "^plan-[A-Za-z0-9][A-Za-z0-9._-]{0,90}$" },
+            "node_id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+            "revision": { "type": "integer", "minimum": 1 },
+            "depends_on": { "type": "array", "items": { "$ref": "#/$defs/task_id" } },
+            "held": { "type": "boolean", "description": "DRAFT and not yet released by the plan executor: a dependency is not DONE." },
+            "hold_reason": { "type": "string", "description": "Why a held task cannot be released yet (`dependency_blocked: ...`, `dependency_not_integrated: ...`)." }
+          },
+          "additionalProperties": false
         },
         "cost": {
           "type": "object",
@@ -556,14 +647,14 @@
     "action_request": {
       "type": "object",
       "title": "POST /v1/tasks/{id}/actions request body",
-      "description": "One operator action. `approve` and `revise` carry extra fields; the remaining actions carry none. Orchid validates the action against the current state and its transition table, so a syntactically valid action can still be refused.",
+      "description": "One operator action. Cancel may target a specific revision request. Orchid validates the action against the current state and its transition table, so a syntactically valid action can still be refused.",
       "required": ["schema_version", "kind", "idempotency_key", "action"],
       "properties": {
         "schema_version": { "$ref": "#/$defs/schema_version" },
         "kind": { "const": "action_request" },
         "idempotency_key": {
           "$ref": "#/$defs/opaque_id",
-          "description": "Deduplicates a retried action. Two POSTs with the same key and the same body apply the action once and return the same result; the same key with a different body is `409 idempotency_conflict`. Applies to `cancel`, `revise`, `pause` and `resume` (an action ledger)."
+          "description": "Deduplicates a retried action. Two POSTs with the same key and the same body apply the action once and return the same result; the same key with a different body is `409 idempotency_conflict`. Applies to `cancel`, `revise`, `retry`, `pause`, `resume` and `approve` (an action ledger)."
         },
         "action": {
           "type": "string",
@@ -580,12 +671,16 @@
         "gate": {
           "type": "string",
           "minLength": 1,
-          "description": "Gate being approved. Required for `approve`."
+          "description": "Gate being approved. Required for `approve`. Orchid emits one kind: `scope_amendment:<id>`, from an `approval_required` event with `reason_code` `scope_amendment_required`; the decision is intake and the supervisor applies it (`approve` widens `owned_files` and continues, `reject` blocks the task)."
         },
         "decision": {
           "type": "string",
           "enum": ["approve", "reject"],
           "description": "Decision for the named gate. Required for `approve`."
+        },
+        "revision_key": {
+          "$ref": "#/$defs/opaque_id",
+          "description": "Only for cancel. Withdraw this exact revise key before it starts or cancel the current revision if it already began. Never cancel a later revision."
         },
         "feedback": {
           "type": "string",
@@ -597,6 +692,10 @@
       },
       "additionalProperties": false,
       "allOf": [
+        {
+          "if": { "required": ["revision_key"] },
+          "then": { "properties": { "action": { "const": "cancel" } } }
+        },
         {
           "if": { "properties": { "action": { "const": "approve" } } },
           "then": { "required": ["gate", "decision"] }
@@ -668,7 +767,7 @@
         "status": {
           "type": "string",
           "enum": ["pending", "applied", "refused"],
-          "description": "Receipt of an intake action (`cancel`). `pending`: accepted as intake, the task `state` is unchanged and only the supervisor changes it; replaying the same `idempotency_key` reports the outcome once it is known. `applied`: the supervisor cancelled the task (also returned for a task that was already CANCELLED). `refused`: the transition table has no edge to CANCELLED from the task's state (`accepted` is false, HTTP 409). Absent for actions that have no deferred outcome."
+          "description": "Receipt of an intake action (`cancel` or `revise`). An applied revision reports the current task state and its original intake sequence. `pending`: accepted as intake, the task `state` is unchanged and only the supervisor changes it; replaying the same `idempotency_key` reports the outcome once it is known. `applied`: the supervisor processed the request. `refused`: the supervisor could not apply the request (`accepted` is false, HTTP 409). Absent for actions that have no deferred outcome."
         },
         "reason": { "type": "string", "minLength": 1, "maxLength": 2000 }
       },
@@ -720,9 +819,12 @@
             "cost",
             "done",
             "blocked",
-            "failed"
+            "failed",
+            "scope_amendment_requested",
+            "scope_amendment_approved",
+            "scope_amendment_denied"
           ],
-          "description": "The event types listed in PLATFORM_ROADMAP.md 3.2 A."
+          "description": "The event types listed in PLATFORM_ROADMAP.md 3.2 A, plus the three scope-amendment events (docs/SCOPE_AMENDMENTS.md), added to this output-only enum additively and emitted only for projects that opted into `scope_amendment`. Consumers MUST ignore event types they do not know (see `x-forward-compatibility`)."
         },
         "task_id": { "$ref": "#/$defs/task_id" },
         "timestamp": { "$ref": "#/$defs/timestamp" },
@@ -752,6 +854,14 @@
         {
           "if": { "properties": { "type": { "const": "approval_required" } } },
           "then": { "properties": { "payload": { "$ref": "#/$defs/payload_approval_required" } } }
+        },
+        {
+          "if": { "properties": { "type": { "enum": ["scope_amendment_requested", "scope_amendment_approved", "scope_amendment_denied"] } } },
+          "then": { "properties": { "payload": { "$ref": "#/$defs/payload_scope_amendment" } } }
+        },
+        {
+          "if": { "properties": { "type": { "enum": ["scope_amendment_approved", "scope_amendment_denied"] } } },
+          "then": { "properties": { "payload": { "required": ["decided_by"] } } }
         },
         {
           "if": { "properties": { "type": { "const": "question" } } },
@@ -827,7 +937,33 @@
           "type": "array",
           "minItems": 1,
           "items": { "type": "string", "enum": ["approve", "reject"] }
+        },
+        "reason_code": {
+          "$ref": "#/$defs/reason_code",
+          "description": "Why the owner is asked. Optional, additive. `scope_amendment_required`: a worker's request to widen `owned_files` (or a scope failure treated as one) is neither auto-approved nor denied by the standing policy; `gate` is `scope_amendment:<id>`, answered with the `approve` action."
         }
+      },
+      "additionalProperties": false
+    },
+    "payload_scope_amendment": {
+      "type": "object",
+      "description": "A request to add paths to a task's `owned_files`, and how it was decided (docs/SCOPE_AMENDMENTS.md). `paths` are the concrete files the candidate edits outside the contract. `decided_by` is present on `approved`/`denied`: `kind` `policy` carries the matching `rule` (an `auto_approve:` or `never:` pattern, `cap:...`, `prohibited_by_contract`, `frozen_interface`); `kind` `owner` is the owner's answer to the `approval_required` gate.",
+      "required": ["amendment_id", "paths", "source"],
+      "properties": {
+        "amendment_id": { "type": "integer", "minimum": 1 },
+        "paths": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+        "source": { "type": "string", "enum": ["explicit", "implicit"], "description": "`explicit`: the worker's report asked for it (`scope_amendment` in worker_output/v1). `implicit`: the candidate's out-of-scope edits, treated as a request because the policy allows it." },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 2000, "description": "The worker's reason. Untrusted text." },
+        "decided_by": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": { "type": "string", "enum": ["policy", "owner"] },
+            "rule": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
+        },
+        "decision_reason": { "type": "string", "minLength": 1, "maxLength": 2000 }
       },
       "additionalProperties": false
     },
@@ -898,6 +1034,7 @@
       "properties": {
         "reason": { "type": "string", "minLength": 1 },
         "reason_code": { "$ref": "#/$defs/reason_code" },
+        "next_probe_at": { "$ref": "#/$defs/timestamp" },
         "retry_at": { "$ref": "#/$defs/timestamp" }
       },
       "additionalProperties": false
@@ -943,6 +1080,48 @@
       "additionalProperties": false
     },
 
+    "project_check": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "kind", "repo", "required_tests", "publication"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schema_version" }, "kind": { "const": "project_check" },
+        "repo": { "$ref": "#/$defs/task_submission/properties/repo" },
+        "required_tests": { "$ref": "#/$defs/task_contract/properties/required_tests" },
+        "publication": { "enum": ["pull_request", "none"] }
+      }
+    },
+    "preflight": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "kind", "project_id", "integration_mode", "base_ref", "planner", "billing", "blockers"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schema_version" }, "kind": { "const": "preflight" },
+        "project_id": { "$ref": "#/$defs/project_id" }, "base_ref": { "type": "string" },
+        "integration_mode": { "enum": ["pull_request", "local_ff", "unconfigured"] },
+        "planner": { "type": "boolean" }, "billing": { "type": "string" },
+        "blockers": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "required": ["schema_version", "kind", "contracts", "features", "planner", "dispatch"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schema_version" },
+        "kind": { "const": "capabilities" },
+        "contracts": {
+          "type": "object",
+          "required": ["execution", "plan"],
+          "properties": {
+            "execution": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+            "plan": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+          },
+          "additionalProperties": false
+        },
+        "features": { "type": "array", "items": { "type": "string" } },
+        "planner": { "type": "boolean" },
+        "dispatch": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
     "capacity": {
       "type": "object",
       "title": "GET /v1/capacity response body",
@@ -951,6 +1130,32 @@
       "properties": {
         "schema_version": { "$ref": "#/$defs/schema_version" },
         "kind": { "const": "capacity" },
+        "dispatch": {
+          "type": "object", "additionalProperties": false,
+          "required": ["status", "can_start", "parallelism", "loop_running", "stage", "task_id", "heartbeat",
+                       "queued", "oldest_request_seconds", "provider_wait", "next_probe_at"],
+          "properties": {
+            "status": { "enum": ["starting", "offline", "paused", "stopped", "busy", "fault", "stale", "idle", "queued", "provider_wait"] },
+            "can_start": { "type": "boolean" },
+            "parallelism": { "const": 1 },
+            "loop_running": { "type": "boolean" },
+            "stage": { "type": "string" },
+            "task_id": { "type": ["string", "null"] },
+            "heartbeat": { "type": ["string", "null"] },
+            "queued": { "type": "integer", "minimum": 0 },
+            "oldest_request_seconds": { "type": ["integer", "null"], "minimum": 0 },
+            "provider_wait": { "type": "integer", "minimum": 0 },
+            "next_probe_at": { "type": ["string", "null"] }
+          }
+        },
+        "reconcilers": {
+          "type": "object",
+          "properties": {
+            "plans": { "$ref": "#/$defs/drive_incident" },
+            "waits": { "$ref": "#/$defs/drive_incident" }
+          },
+          "additionalProperties": false
+        },
         "observed_at": { "$ref": "#/$defs/timestamp" },
         "workers": {
           "type": "object",

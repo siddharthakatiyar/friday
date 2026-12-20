@@ -4,9 +4,27 @@
 (PLATFORM_ROADMAP 3.2 A and C) and follows Orchid's event log back into the task's status and its chat thread. It is **off by
 default**: with no `[orchid]` section nothing in `friday/executors/orchid.py` is imported, no task is routed and no request is made.
 
-Written against Orchid `6152d8e`, with the `revise` contract from `20a96f7` (`docs/EXECUTION_API.md`, `contracts/execution-api.v1.json`, `orchidctl serve`). The contract and
-its examples are pinned in `tests/fixtures/orchid/`; `tests/fake_orchid.py` serves them and validates every request and response
-against Orchid's JSON Schema.
+Friday pins the execution and plan schemas in [its contract fixtures](../tests/fixtures/orchid/README.md).
+Use the [paired check](work-assistant/IMPLEMENTATION.md#paired-contract-checks) with the intended Orchid producer.
+An older server with the same version string may have different capabilities.
+
+## What the owner approves
+
+- Friday reads `GET /v1/capabilities` and checks both contract digests and the features used by the operation.
+  The card's project preview shares the repository, base, proposed tests and publication mode. It omits the task
+  description. After confirmation the complete submission must pass `POST /v1/preflight`. Missing support or an
+  incompatible project keeps the request local to Friday for a decision. There is no automatic executor switch.
+- The card names the publication choice. A private candidate uses `publication = "none"`. A PR submission explicitly
+  requests `pull_request`. Keep the exact repo and proposed scope in view. A narrower follow-up places a hold on
+  changes and requests a stop of any in-flight implementation. Releasing this hold by itself starts no work.
+- Every operation retains its own identity. After a lost submission response Friday looks up the exact contract with
+  `POST /v1/task-receipts`, records the actual task ID and reconciles task-filtered event history. A refusal or
+  ambiguous external effect stays visible for review. Check **Desk → Sources** and the task timeline.
+- `attempts` limits each revision. The wall clock starts at the first attempt and continues through waits and revisions.
+  `max_paid_usd` applies to a task, `plan_total_usd` to the approved plan's children together. Explicit zero forbids
+  paid work. Legacy `usd = 0` leaves the task ceiling unset. Remove `usd` when switching to `max_paid_usd`. Paid
+  adapters need a provider-enforced maximum per invocation and applicable ceilings. No shipped route offers that
+  bound. A capacity reading or an estimate cannot authorize paid calls.
 
 ## Turn it on
 
@@ -22,7 +40,8 @@ poll_seconds = 5                   # event polling while an Orchid task is activ
 retry_seconds = 120                # wait before a task Orchid could not take is tried again
 attempts = 3                       # per-task budget sent with the contract
 wall_clock_seconds = 7200
-usd = 0                            # 0 = no dollar budget
+max_paid_usd = 0                   # no paid provider calls
+plan_total_usd = 0                 # shared ceiling for the plan's children
 
 # The routing rule: ONLY repositories listed here go to Orchid. Empty / absent = nothing does.
 [orchid.repos.acme-api]            # the repo directory name (the task's `repo` column's last path part)
@@ -55,7 +74,7 @@ with that investigation. The main chat can also pass new evidence to it by task 
   work should be reported for a decision. Configured high-risk repositories cannot auto-start from these reports.
 - `/task --local DESCRIPTION` and `/work --local KEY` keep implementation on Friday even if the repository is
   discovered later. Use `/route TASK local` before handoff for an existing task. An Orchid-owned job cannot be
-  released with `/route TASK local` once `/stop TASK` has produced a confirmed CANCELLED event.
+  switched while a remote operation is unresolved. After a confirmed stop, recheck the route in the task.
   Marking a task done in Friday leaves any remote execution alone.
 - Test on an idle Orchid task verifies its linked PRs locally, including a task already in review.
   Friday passes the published SHA to the verification task and refuses a second active verification.
@@ -63,9 +82,10 @@ with that investigation. The main chat can also pass new evidence to it by task 
 Without a routing table, implementation stays local. Use `/task --orchid REPO DESCRIPTION` for new work
 or `/route TASK orchid` for a ticket. Use `/task --orchid-check REPO DESCRIPTION` for a private
 candidate that stops at the end of review. The remote task remains held to prevent publication. Name files and include an Acceptance criteria section or reply to
-the card with `allow:` and `criteria:`. Starting authorizes branch pushes and PR publication for this task.
-Keep work local if publication is restricted or companion repositories are needed. Orchid checks the
-project's integration mode and behavioral test commands before dispatch and again before publication.
+the card with `allow:` and `criteria:`. Start on a PR card authorizes branch pushes and PR publication for that
+task. Use the private candidate option for a review without publication when the project supports it.
+Orchid checks the integration mode and behavioral test commands before dispatch. A missing runner or a test
+suite that executes no behavioral tests blocks publication.
 
 ## Routing rules and the confirmation card
 
@@ -85,11 +105,9 @@ types = ["Bug", "Task"]          # Jira issue type, case-insensitive
 max_size = "M"                   # triage size S|M|L: at most this; an unknown size never matches
 ```
 
-* **Rules** (`friday/executors/orchid_routing.py`, pure). Inputs: repo, ticket labels, issue type, size estimate, and the owner's override
-  (`/route TASK orchid|local|auto`, or Keep local on the card), which beats every rule. A verdict of `orchid` for a repo that is not under
-  `[orchid.repos]` is downgraded to local (Orchid never gets a task F.R.I.D.A.Y. has no contract data for). More than one repo, or none, in the
-  triage verdict leaves the repo unknown, so the task stays local. No table = the allowlist alone, except that `/route TASK local` still keeps that one task local (use it for a task already running
-  locally when its repo is added to `[orchid.repos]`); an empty table = nothing routes.
+* **Rules** use the repository, ticket labels, issue type, size and explicit owner override. Only allowlisted
+  repositories can use Orchid. No routing table means local implementation by default. An explicit request for
+  an unavailable executor stays pending until the owner chooses a supported route.
 * **Compiler** (`friday/executors/orchid_compile.py`, pure). Builds the `task_submission` and validates it (a mirror of Orchid's schema, checked against
   the real schema file in the tests; Orchid validates again on receipt). **Ticket text is data**: it only fills `objective`, `requirements`,
   `acceptance_criteria` and the commit subject, cleaned of control characters, capped, never interpreted. Repo URL, base, test commands, budget, risk
@@ -116,8 +134,8 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
   * *Edit scope* is reply-to-amend: reply to the card with lines `allow: a, b` (replace the allowed paths), `add: c`, `deny: d` (prohibit),
     `criteria: text`, or `reset`. Paths must be repository-relative (Orchid's path rule); a bad line is explained and changes nothing. The card is re-posted.
   * *Keep local* sets the owner override to local and queues the task on the local executor.
-* **Never without the tap.** `OrchidBridge.route` shows the card for an unconfirmed rule-routed task and returns without a request; `submit_task`
-  also refuses (`OrchidRefused`) when routing is on and no confirmed contract exists. The fake Orchid server in the tests sees no `POST /v1/tasks` before Start.
+* **Start requires confirmation.** A project compatibility preview may run before the owner taps Start. Friday does
+  not create an Orchid task from the card without confirmation of its current contents.
 
 ## What happens, step by step
 
@@ -125,10 +143,11 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
   task id is `<task id>-r1`. The pair is Orchid's idempotency key: submitting again (a retry, or a restart that re-queued the turn) returns the
   same Orchid task (`200`) and says so. A new `revision` is made only once the previous Orchid task is over (done, cancelled, failed), for
   example when you tap Resume.
-* **Follow.** `GET /v1/events?since=<cursor>` every `poll_seconds` while any Orchid task is active, and once a minute otherwise, so a
-  failed task retried in Orchid itself (`orchidctl retry`) is reopened and followed again; DONE and CANCELLED tasks never reopen. The cursor and the last handled sequence
-  are stored in the bot's `kv` table (`orchid:cursor`, `orchid:seq`), so after a restart polling resumes from there and nothing already said
-  is said again; events at or below the stored sequence are dropped even if the cursor was lost.
+* **Follow.** Poll the global event feed, keeping its cursor separate from per-task replay. The local event ledger
+  de-duplicates by task, sequence and event ID. It commits projection, attributed cost and delivery intent together.
+  A confirmed revision can take a finished remote task back to READY. A locally closed task stays closed. Use the
+  targeted Stop for a run that still needs to be stopped.
+
 * **Event bridge** (status, and one message in the task's thread per event that matters):
 
 | Orchid event | Task status | Thread message |
@@ -136,7 +155,7 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
 | `accepted` | `working` | accepted as `<id>`; Orchid checks the repository and the risk before it queues it. The recorded Orchid state is **not** changed (see *The accept step* below) |
 | `state_changed` | `working` (DRAFT, READY, RUNNING, SELF_TEST, REVIEW, INTEGRATION, RETRYABLE, PROVIDER_WAIT), `waiting` (BLOCKED, ESCALATED), `interrupted` (CANCELLED) | what Orchid is doing, with its reason; `DRAFT` → `READY` says *checks passed, queued in Orchid* |
 | `gate_result` | unchanged | `gate <name>: passed / failed / blocked / not run` |
-| `approval_required`, `question` | `waiting` | the summary or question and its options. **Answering from here is not wired yet** (see below) |
+| `approval_required`, `question` | `waiting` | An exact pending scope amendment supports approve or reject. Other questions can need an answer in Orchid. |
 | `artifact` | unchanged | kind, size, https link if any |
 | `pr_opened`, `pr_updated` | `pr_open` | the PR link; added to the task's PR list |
 | `cost` | unchanged | none; added to the task's cost (each invocation counted once by sequence) |
@@ -151,9 +170,8 @@ max_size = "M"                   # triage size S|M|L: at most this; an unknown s
   A task you already marked done, skipped or discontinued is never reopened by a late event.
 * **Closing a task here does not cancel it there.** When the task's Jira ticket reaches the Done status category, or you tap **Mark done** /
   **Discontinue** in the web UI, F.R.I.D.A.Y. settles its own task and says in the thread that the ticket was closed and the Orchid run was left
-  alone (audited with `orchid_left_running`). Stop it in Orchid if it should not finish; `/stop` and **Skip** still cancel.
-* **Events Orchid does not emit yet** (`approval_required`, `question`, `artifact`, `pr_*`, `cost` at `6152d8e`) are mapped as above the day they
-  appear. An event that does not fit the contract (not an object, no `payload`, `sequence` below 1, wrong payload shape, a non-https URL) is
+  alone (audited with `orchid_left_running`). Use the task's Stop or `/stop TASK` for the remote run and check the receipt.
+* **Event validation.** A malformed event (invalid shape, sequence or PR URL) is
   skipped with a log line and the stream carries on; an event type this code does not know is skipped with **one** note in the task's log; events for
   tasks F.R.I.D.A.Y. did not submit are ignored. A whole page that is not an `event_page` is treated like an outage: nothing is handled and the cursor stays.
 * **The accept step** (Orchid since its PR #35, `docs/EXECUTION_API.md` *Accept*). A submitted task is `DRAFT` until Orchid's supervisor
@@ -245,16 +263,13 @@ For a task Orchid owns, feedback is **never** turned into a local fix session. I
 * **Follow-up messages** in the task's thread, and `fix` turns (merge conflicts, the Fix button) of a task Orchid owns. This also applies to a task Orchid
   already finished (`DONE`): Orchid accepts `revise` there, so it is a revision of the same Orchid task, not a new submission. A cancelled or failed
   Orchid task is over; Resume still submits a new revision as before.
-* **Untrusted data.** The text is cleaned of control characters, capped (12,000 characters; the contract allows 20,000) and prefixed with one label line
-  saying where it came from (`[GitHub PR feedback on <url> (head <sha>)]`). It is the `feedback` field and nothing else; no field of the request is built
-  from it. Orchid passes it to the worker as `operator_feedback` with `trust: "untrusted_data"` and enforces `owned_files`, frozen interfaces and
-  required tests regardless of what it says.
-* **Idempotency.** One key per feedback item: `friday-revise-<orchid task>-<sha256 of the framed text>`. A retry or a re-seen snapshot is the same key and body,
-  so Orchid applies it once; the same comments on a **new** head are a new item. (Sending the identical chat message twice is one item too.)
-* **When Orchid cannot take it yet** (it answers `409` because the task is still `READY`/`RUNNING`/`REVIEW`, or a revision is already pending, or Orchid is
-  unreachable), PR feedback is **kept** in the db (`orchid:revise_pending:<task>`), the thread says it is queued, and the watch loop retries every
-  `poll_seconds`, oldest first, one at a time. After 24 hours, or when the Orchid task is cancelled or failed, it is dropped with a message. A chat message
-  is not queued: the thread says Orchid refused it and why, and you send it again.
+* **Scope and identity.** PR feedback is framed with its source and commit. Friday checks the current head, observation
+  and original permission before an action. A scope change or a revision exceeding the 20,000-character limit needs
+  owner review. The latest constraint cannot be silently clipped. Separate messages with identical wording have
+  separate IDs. A transport retry reuses its action ID. A later edit to a review has a new observation.
+* **Recovery.** Friday records the operation before sending. A stale comment, changed head or stopped generation cannot
+  trigger a deferred fix. If a revision and Stop cross, Friday can withdraw that specific revision key and check
+  the result without cancelling an unrelated newer run. An accepted action can still be pending.
 * **After Orchid accepts**, the task is `working` again and its events are followed again (a revision takes the task `DONE` → `READY`; the *revision requested*
   event, which has the same state in and out, does not end it). Orchid cuts the new attempt from the task's frozen base, not from the previous candidate
   (Orchid's documented limitation).
@@ -348,16 +363,12 @@ The token is read from `token_file`, sent only in the `Authorization` header, an
 in a message (a test checks all of them). `http://` is accepted only for a loopback address (the token is sent in clear). Requests do not
 follow redirects. Contract documents are size-limited by Orchid (1 MiB bodies).
 
-## Not done yet (deferred)
+## Operational limits
 
-* **Answering `approval_required` / `question` from Slack** (`POST /actions` `approve`): Orchid answers `501` for `approve` today and does not
-  emit those events yet. The messages say to answer in Orchid.
-* `pause`, `resume` (Orchid implements them now; not wired here), `retry` for blocks other than the accept step's two, `continue_review` (`501` in Orchid), `GET /v1/capacity` in the availability model, SSE or signed webhooks
-  instead of polling, per-principal tokens and TLS (all Orchid-side first).
-* Compiler follow-ups: pinning `base_sha` (needs a git lookup), per-ticket test selection (ContextOS impact), scope suggestions from ContextOS
-  rather than only from paths in the ticket, and answering the card from the portal.
-* The event bridge is verified against the fake Orchid and a fake Jira only; the Jira status names are yours to configure and have not been tried on a real board. Slack thread messages are not edited in place (one new message per milestone), and held-back progress is summarized, not replayed.
-* A live run against a real `orchidctl serve`: this change is verified against a fake server built from Orchid's contract examples only.
+The event bridge and timing tests use local fixtures. A consenting live owner must separately verify the actual
+provider, Jira workflow, review notifications and deployment. A compatible loop, project policy and planner are
+independent requirements. With no planner, supply a draft through the task's plan flow or request one smaller task.
+Check `approval_blockers` before acting. A dependency requiring an earlier merge cannot proceed on a PR-only policy.
 
 ### Worker settings in the web UI
 

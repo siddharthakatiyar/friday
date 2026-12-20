@@ -66,8 +66,9 @@ const LABEL: Record<string, string> = {
   working: "working", queued: "queued", triaged: "not started", waiting: "waiting for you", review: "in review", pr_open: "PR open",
   done: "done", skipped: "skipped", discontinued: "discontinued", error: "error", interrupted: "interrupted", shipping: "shipping", job_wait: "waiting on a job",
 };
-export const statusLabel = (t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "ready">): string =>
-  t.handed_off && !SETTLED_STATUS.has(t.status) ? "handed off" : t.needs && t.status === "triaged" ? "needs input" : (LABEL[t.status] ?? t.status);
+export const statusLabel = (t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "ready" | "board" | "board_closure" | "automatic_wait">): string =>
+  t.board_closure ? "closed by board filter" : t.status === "triaged" && t.board?.present === false ? "off board" :
+  t.automatic_wait ? "automatic retry" : t.handed_off && !SETTLED_STATUS.has(t.status) ? "handed off" : t.needs && t.status === "triaged" ? "needs input" : (LABEL[t.status] ?? t.status);
 
 /** The "Skip testing" toggle: only while nothing is queued or running for the task (its next prompt is not decided yet), never on a settled task
  *  or one Orchid runs (the server refuses those too). */

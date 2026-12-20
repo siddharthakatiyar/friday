@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from friday import config
+from friday import config, inbox, routines
 from friday.db import CHAT_CHANGES_KEEP, CHAT_ID_BASE, CHAT_TEXT_MAX
 from friday.web.hub import hub_of
 
@@ -78,6 +78,9 @@ class WebChat:
         self.uid = 0
         self.files_dir: Path = config.STATE_DIR / "web" / "files"     # tests point this at a temp dir
         self.max_upload = config.MAX_DOC_BYTES
+        self.durable_updates = True
+        for update in self.store.inbox.recover():
+            self._wake(update)
 
     def strand_pending_voice(self) -> int:
         """Voice notes still "transcribing" from before this process started were lost with it (the update queue is in memory): mark them
@@ -133,6 +136,8 @@ class WebChat:
         cutoff, n = (now or time.time()) - STAGE_KEEP_S, 0
         try:
             used = {t for t in self._attached_tokens()}
+            used.update(json.loads(r[0])["file"] for r in self.store.db.execute(
+                "SELECT attachment FROM upload_parts WHERE created>?", (cutoff,)))
             for f in self.files_dir.iterdir():
                 if f.is_file() and f.name not in used and f.stat().st_mtime < cutoff:
                     f.unlink(missing_ok=True)
@@ -146,7 +151,9 @@ class WebChat:
         out: set[str] = set()
         for r in rows:
             try:
-                out.add(json.loads(r["attach"]).get("file") or "")
+                attach = json.loads(r["attach"])
+                out.add(attach.get("file") or "")
+                out.update(a["file"] for a in attach.get("files", []) if a.get("file"))
             except ValueError:
                 pass
         return out
@@ -169,11 +176,17 @@ class WebChat:
         text = text or "(empty)"
         parts = [text[i:i + CHAT_TEXT_MAX] for i in range(0, len(text), CHAT_TEXT_MAX)] or ["(empty)"]
         ids: list[int] = []
-        for i, part in enumerate(parts):
-            last = i == len(parts) - 1
-            mid = self.store.chat_add("bot", part, [[list(b) for b in row] for row in buttons] if buttons and last else None)
-            ids.append(mid)
-            self._publish()
+        receipt = routines.delivery.get()
+        with self.store._tx():
+            if receipt and (saved := self.store.kv_json(f"sent:{receipt}")):
+                return saved
+            for i, part in enumerate(parts):
+                last = i == len(parts) - 1
+                mid = self.store.chat_add("bot", part, [[list(b) for b in row] for row in buttons] if buttons and last else None)
+                ids.append(mid)
+            if receipt:
+                self.store.kv_set_json(f"sent:{receipt}", ids)
+        self._publish()
         return ids
 
     async def send(self, text: str, buttons: list[list[tuple[str, str]]] | None = None) -> int | None:
@@ -257,13 +270,97 @@ class WebChat:
             m["reply_to_message"] = {"message_id": reply_to, **({"text": quoted["text"]} if quoted and quoted["text"] else {})}
         return m
 
-    def feed_text(self, text: str, reply_to: int | None = None) -> int:
-        """The owner typed `text` (optionally replying to message `reply_to`). Returns its message id."""
-        reply_to = reply_to if reply_to and self.store.chat_get(reply_to) else None
-        mid = self.store.chat_add("user", text, reply_to=reply_to)
+    def _wake(self, update: dict) -> None:
+        self.q.put_nowait({**update, "update_id": self._next()})
+
+    def resume_updates(self) -> None:
+        """A dead poller may have drained a batch before it could dispatch every entry."""
+        updates = self.store.inbox.accepted()
+        self.q = asyncio.Queue()
+        for update in updates:
+            self._wake(update)
+
+    def _accept(self, rid: str, kind: str, text: str, reply_to: int | None, *, attachment: dict | None = None,
+                message: dict | None = None, task: str = "", digest: str = "", inline: bool = False) -> int:
+        if len(text) > CHAT_TEXT_MAX:
+            raise inbox.Conflict(f"Maximum message length is {CHAT_TEXT_MAX} characters")
+        digest = digest or inbox.fingerprint([kind, text, reply_to, task, attachment])
+        st = self.store
+        with st._tx():
+            if old := st.inbox.receipt(rid, digest):
+                return old["message_id"]
+            if reply_to is not None and (type(reply_to) is not int or not 0 < reply_to < 2**63 or not st.chat_get(reply_to)):
+                raise inbox.Conflict("The quoted message is unavailable. Choose a current reply target.")
+            mid = st.chat_add("user", text, attach=attachment, reply_to=reply_to)
+            m = {**self._message(mid, reply_to), **(message or {"text": text})}
+            if task:
+                st.map_msg(mid, task, "reply")
+                m["_task"] = task
+                m["_generation"] = st.turn_generation(task)
+            elif reply_to:
+                target, kind_at_intake = st.msg_task(reply_to) or ("", "")
+                m.update(_generation=st.turn_generation(target), _target=target, _reply_kind=kind_at_intake)
+            update = {"message": m, "receipt": rid}
+            st.inbox.insert(rid, digest, kind, mid, update)
+        if not inline:
+            self._wake(update)
         self._publish()
-        self.q.put_nowait({"update_id": self._next(), "message": {**self._message(mid, reply_to), "text": text}})
         return mid
+
+    def feed_text(self, text: str, reply_to: int | None = None, *, request_id: str | None = None,
+                  task: str = "", inline: bool = False) -> int:
+        # Legacy in-process chat adapters allowed a missing quote on unkeyed messages.
+        if request_id is None and reply_to and not self.store.chat_get(reply_to):
+            reply_to = None
+        return self._accept(inbox.key(request_id), "reply" if task else "text", text, reply_to, task=task, inline=inline)
+
+    def parts(self, rid: str) -> dict[int, dict]:
+        return {row["part"]: json.loads(row["attachment"]) for row in self.store.db.execute(
+            "SELECT part,attachment FROM upload_parts WHERE request_id=? ORDER BY part", (rid,))}
+
+    async def stage_part(self, rid: str, part: int, name: str, mime: str, data: bytes) -> None:
+        from friday.bot import safe_ext, DOC_EXT_DENY
+
+        if not 0 <= part < 32 or not data or len(data) > self.max_upload:
+            raise inbox.Conflict("Use at most 32 non-empty attachments within the displayed file limit")
+        name = clean_name(name, "file")
+        if safe_ext(name) in DOC_EXT_DENY:
+            raise inbox.Conflict("This attachment type cannot be accepted")
+        digest = inbox.fingerprint([name, mime, inbox.fingerprint(data)])
+        db = self.store.db
+        row = db.execute("SELECT * FROM upload_parts WHERE request_id=? AND part=?", (rid, part)).fetchone()
+        if row and row["fingerprint"] != digest:
+            raise inbox.Conflict("This upload part already has different content")
+        if row and self.file_path(json.loads(row["attachment"])["file"]):
+            return
+        if self.store.inbox.receipt(rid):
+            raise inbox.Conflict("This batch was already delivered")
+        token = await asyncio.to_thread(self.stage_upload, data)
+        image = sniff_image(data[:16])
+        meta = {"name": name, "kind": "image" if image else "file", "file": token,
+                "size": len(data), "mime": image or "application/octet-stream"}
+        with self.store._tx():
+            if row:
+                db.execute("DELETE FROM upload_parts WHERE request_id=? AND part=? AND attachment=?", (rid, part, row["attachment"]))
+            added = db.execute("INSERT OR IGNORE INTO upload_parts VALUES(?,?,?,?,?)",
+                               (rid, part, digest, json.dumps(meta), time.time())).rowcount
+            if not added:
+                existing = db.execute("SELECT fingerprint FROM upload_parts WHERE request_id=? AND part=?", (rid, part)).fetchone()
+                if existing["fingerprint"] != digest:
+                    raise inbox.Conflict("This file was replaced during upload")
+
+    def commit_parts(self, rid: str, count: int, text: str, reply_to: int | None = None) -> int:
+        if type(count) is not int or not 1 <= count <= 32:
+            raise inbox.Conflict("Expected between 1 and 32 files")
+        digest = inbox.fingerprint(["batch", count, text, reply_to])
+        if old := self.store.inbox.receipt(rid, digest):
+            return old["message_id"]
+        parts = self.parts(rid)
+        if list(parts) != list(range(count)) or not all(self.file_path(a["file"]) for a in parts.values()):
+            raise inbox.Conflict("Some files are missing. Retry to finish the upload.")
+        files = list(parts.values())
+        attachment = {"kind": "batch", "files": files, "name": f"{count} files", "size": sum(a["size"] for a in files)}
+        return self._accept(rid, "batch", text, reply_to, attachment=attachment, message={"text": text, "files": files}, digest=digest)
 
     def stage_upload(self, data: bytes) -> str:
         """Save an uploaded body under a generated name; returns its token."""
@@ -275,7 +372,8 @@ class WebChat:
             fh.write(data)
         return token
 
-    def feed_file(self, token: str, name: str, mime: str, caption: str = "", reply_to: int | None = None, voice: bool = False) -> int | None:
+    def feed_file(self, token: str, name: str, mime: str, caption: str = "", reply_to: int | None = None, voice: bool = False,
+                  *, request_id: str | None = None, digest: str = "") -> int | None:
         """The owner attached the staged file `token`: an image, a document, or (voice) a recorded voice note. Same update shapes as Slack."""
         p = self.file_path(token)
         if p is None:
@@ -294,13 +392,10 @@ class WebChat:
         mime = img or (audio if voice else mime if re.fullmatch(r"[\w.+-]+/[\w.+-]+", mime or "") else "application/octet-stream")
         if not img and not voice and mime.startswith("image/"):
             mime = "application/octet-stream"          # it said image, the bytes say otherwise: a plain document, never an image
-        reply_to = reply_to if reply_to and self.store.chat_get(reply_to) else None
         attach = {"kind": "audio" if voice else "image" if img else "file", "name": name, "file": token, "size": size, "mime": mime}
         if voice:
             attach["stt"] = "pending"                    # the bot transcribes it next; voice_status records how that went
-        mid = self.store.chat_add("user", caption, attach=attach, reply_to=reply_to)
-        self._publish()
-        m = self._message(mid, reply_to)
+        m = {}
         if voice:
             m["voice"] = {"file_id": token, "mime_type": mime, "file_size": size}
             m["text"] = ""
@@ -311,17 +406,23 @@ class WebChat:
         else:
             m["document"] = {"file_id": token, "file_name": name, "mime_type": mime, "file_size": size}
             m["caption"], m["text"] = caption, ""
-        self.q.put_nowait({"update_id": self._next(), "message": m})
-        return mid
+        return self._accept(inbox.key(request_id), "voice" if voice else "file", caption, reply_to,
+                            attachment=attach, message=m, digest=digest)
 
-    def feed_click(self, message_id: int, data: str) -> bool:
-        """A tap on a button of message `message_id`. Only data that message really offered is accepted."""
-        row = self.store.chat_get(message_id)
-        if not row or not any(d == data for line in (row["buttons"] or []) for _, d in line):
-            return False
-        self.q.put_nowait({"update_id": self._next(), "callback_query": {
-            "id": uuid.uuid4().hex, "from": {"id": self.chat_id}, "data": data,
-            "message": {"message_id": message_id, "chat": {"id": self.chat_id}, "text": row["text"]}}})
+    def feed_click(self, message_id: int, data: str, *, request_id: str | None = None) -> bool:
+        rid = inbox.key(request_id)
+        digest = inbox.fingerprint(["click", message_id, data])
+        with self.store._tx():
+            if self.store.inbox.receipt(rid, digest):
+                return True
+            row = self.store.chat_get(message_id)
+            if not row or not any(d == data for line in (row["buttons"] or []) for _, d in line):
+                return False
+            update = {"receipt": rid, "callback_query": {
+                "id": uuid.uuid4().hex, "from": {"id": self.chat_id}, "data": data,
+                "message": {"message_id": message_id, "chat": {"id": self.chat_id}, "text": row["text"]}}}
+            self.store.inbox.insert(rid, digest, "click", message_id, update)
+        self._wake(update)
         return True
 
     async def updates(self, offset: int | None, timeout: int = 50) -> list[dict]:

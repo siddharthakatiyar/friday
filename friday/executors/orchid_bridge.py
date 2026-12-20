@@ -51,6 +51,8 @@ def milestone(typ: str, p: dict, up: Any) -> str | None:
     """The Jira milestone an event is, or None: started | pr | blocked | failed | done."""
     if typ == "state_changed" and p.get("to") == "RUNNING" and p.get("from") != "RUNNING":
         return "started"
+    if getattr(up, "automatic_wait", "") or (typ == "blocked" and p.get("reason_code") == "provider_wait"):
+        return None
     if typ == "blocked" and p.get("reason") == "review_complete_without_publication":
         return None
     if typ == "pr_opened":
@@ -91,7 +93,7 @@ class EventBridge:
 
     def begin(self, tid: str, ev: dict) -> bool:
         """Record that this event is being handled. False = already handled (sequence at or below the task's cursor, or id seen): drop it.
-        The record is written before any side effect, so a crash can lose a message (the dashboard has it) but never repeats one."""
+        Called in the same transaction as the projection, task changes and durable delivery records."""
         v = self.view(tid)
         eid = ev["id"] if isinstance(ev.get("id"), str) and ev["id"] else f"seq-{ev['sequence']}"
         if ev["sequence"] <= int(v.get("last_seq") or 0) or eid in v["seen"]:
@@ -102,7 +104,7 @@ class EventBridge:
         return True
 
     # ── one event ──
-    async def handle(self, tid: str, ev: dict, up: Any, b: dict, *, closed: bool) -> None:
+    def project(self, tid: str, ev: dict, up: Any, b: dict, *, closed: bool) -> None:
         """After the follower updated status, PRs and cost: update the dashboard record, queue Jira, and say it in the thread."""
         typ, p = ev["type"], ev["payload"]
         eid = ev["id"] if isinstance(ev.get("id"), str) and ev["id"] else f"seq-{ev['sequence']}"
@@ -120,8 +122,7 @@ class EventBridge:
             v["pr"] = up.prs[0]
         v["public"] = ({k: v.get(k) for k in ("orchid_task", "revision", "key", "state", "gates", "cost", "pr", "updated")}
                        if self.cfg.dashboard else None)
-        ms = milestone(typ, p, up)
-        queued = None
+        ms = None if up.prs and b.get("state") == "CANCELLED" else milestone(typ, p, up)
         if ms == "started":
             if v.get("started_rev") == b["revision"]:
                 ms = None                                    # RETRYABLE -> RUNNING and the like: started once per revision
@@ -137,13 +138,11 @@ class EventBridge:
         if fresh:
             self.store.add_event(tid, "orchid_bind", json.dumps({"orchid_task": b["task_id"], "revision": b["revision"], "ticket": v["key"]}))
         if ms is not None and self.cfg.jira and not closed:
-            queued = self.queue_jira(tid, v, eid, ms, ev, up)
+            self.queue_jira(tid, v, eid, ms, ev, up)
         text = self.thread_text(tid, v, ev, up) if self.cfg.thread and not closed else None
         self.save(tid, v)
-        if queued:
-            self.kick()
         if text:
-            await self.o.bot.say(tid, text, self.o.buttons(tid, up, ev), kind="status")
+            self.o.ledger.enqueue(tid, ev, text, self.o.buttons(tid, up, ev))
 
     def thread_text(self, tid: str, v: dict, ev: dict, up: Any) -> str | None:
         """The message for the thread, or None: nothing to say, a repeat, or progress inside the rate-limit window (counted instead)."""
