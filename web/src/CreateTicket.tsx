@@ -2,16 +2,16 @@
  * "edited"); nothing reaches Jira until a button is pressed twice: Create, then a plain-language confirm.
  * `CreateTicketView` is presentational (state in, events out) so it can be rendered and tested without a browser. */
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
-import { api } from "./api";
+import { api, ApiError, type JiraReceipt } from "./api";
 import { blankForm, DEFAULT_OPTIONS, draftedCount, edit, fromDraft, isValid, mergeRedraft, splitChips, toCreateBody, validate, type DField, type DraftOptions, type DraftResponse, type FieldKey, type Strs, type TicketForm } from "./draft";
 import { Icon } from "./icons";
 import { Ring } from "./Presence";
 import { jiraUrl } from "./ticket";
 import { errText } from "./ui";
 
-export type Phase = "loading" | "edit" | "confirm" | "creating" | "done";
+export type Phase = "loading" | "edit" | "confirm" | "creating" | "checking" | "done";
 export interface Meta { source: "model" | "context" | "none"; label: string; used: string[]; at: string }
-export interface Created { key: string; url: string; notes: string[] }
+export interface Created { key: string; url: string; notes: string[]; task?: string }
 export interface TaskOption { id: string; title: string }
 
 export interface ViewProps {
@@ -29,6 +29,8 @@ export interface ViewProps {
   onBack: () => void;
   onClose: () => void;
   onView?: (key: string) => void;
+  onCheck?: () => void;
+  onLink?: () => void;
 }
 
 /** The little tag beside a field's label. */
@@ -113,6 +115,18 @@ export function CreateTicketView(p: ViewProps) {
     meta.source === "context" ? `I read ${meta.used.length ? meta.used.join(", ") : "what we have"} and sketched a plain first pass. Everything here is a first draft; change what’s wrong.` :
     `I used ${meta.used.length ? meta.used.join(", ") : "what we have"}. Everything here is a first draft; change what’s wrong.`;
 
+  if (phase === "checking") {
+    return <div className="modal brk done" role="dialog" aria-modal="true" aria-label="Check Jira" ref={modalRef} onKeyDown={trap}>
+      <div className="result">
+        <h2>Checking whether Jira created this</h2>
+        <p className="voice">{error || "The create request is recorded. No second issue will be sent."}</p>
+        <div className="btns">
+          <button type="button" className="btn pri" onClick={p.onCheck}>Check again</button>
+          <button type="button" className="btn" onClick={p.onClose}>Close</button>
+        </div>
+      </div>
+    </div>;
+  }
   if (phase === "done" && created) {
     return (
       <div className="modal brk done" role="dialog" aria-modal="true" aria-label="Ticket created" ref={(el) => { (modalRef as { current: HTMLDivElement | null }).current = el; if (el && !el.contains(document.activeElement)) el.querySelector<HTMLElement>(FOCUSABLE)?.focus(); }} onKeyDown={trap}>
@@ -122,6 +136,7 @@ export function CreateTicketView(p: ViewProps) {
           <p className="voice">{form.summary.value}</p>
           {created.notes.map((x) => <p className="quiet" key={x}>{x}</p>)}
           <div className="btns">
+            {created.task && p.onLink && <button type="button" className="btn" onClick={p.onLink}>Link to {created.task}</button>}
             {p.onView && <button type="button" className="btn" onClick={() => p.onView?.(created.key)}><Icon name="ticket" size={14} />View ticket</button>}
             {created.url && <a className="btn pri" href={created.url} target="_blank" rel="noopener noreferrer">Open in Jira <Icon name="ext" size={14} /></a>}
             <button type="button" className="btn" onClick={p.onClose}>Close</button>
@@ -215,14 +230,14 @@ export function CreateTicketView(p: ViewProps) {
       {error && <div className="merr" role="alert">{error}</div>}
       {phase === "confirm" || phase === "creating" ? (
         <div className="confirm-panel" ref={confirmRef} tabIndex={-1} role="group" aria-label="Confirm creating the ticket">
-          <span className="note2">File <b>{form.summary.value.trim().slice(0, 70)}</b> in {form.project.value}? This writes to Jira.</span>
+          <span className="note2">File <b>{form.summary.value.trim().slice(0, 70)}</b> in {form.project.value}? This writes to Jira. Friday adds a unique label starting with “friday-” to check whether the ticket was created.</span>
           <span className="sp" />
           <button type="button" className="btn" onClick={p.onBack} disabled={phase === "creating"}>Back</button>
           <button type="button" className="btn pri" onClick={p.onConfirm} disabled={phase === "creating"}>{phase === "creating" ? "Filing…" : "Yes, create it"}</button>
         </div>
       ) : null}
       <div className="mf">
-        <span className="note2">{phase === "confirm" || phase === "creating" ? "Nothing has been sent yet — you can still back out." : `${n ? `${n} field${n === 1 ? "" : "s"} still as I drafted them. ` : ""}Nothing reaches Jira until you press a button.`}</span>
+        <span className="note2">{phase === "creating" ? "Submitting the confirmed draft…" : phase === "confirm" ? "Nothing has been sent yet — you can still back out." : `${n ? `${n} field${n === 1 ? "" : "s"} still as I drafted them. ` : ""}Nothing reaches Jira until you press a button.`}</span>
         <span className="sp" />
         <button type="button" className="btn" onClick={(e) => { if (e.detail <= 1) p.onClose(); }}>Cancel</button>
         {/* Always rendered (disabled while confirming) so the footer never reflows: a double-click's second click lands on this
@@ -252,6 +267,10 @@ export function CreateTicket({ from, site, tasks, onClose, onView, notify }: Pro
   const [error, setError] = useState("");
   const [created, setCreated] = useState<Created | null>(null);
   const gen = useRef(0);
+  const revision = useRef(1);
+  const checking = useRef(false);
+  const receiptStorage = `friday:jira:${from.task ?? ""}:${from.message?.id ?? ""}`;
+  const pending = useRef(localStorage.getItem(receiptStorage));
   const formRef = useRef(form);
   formRef.current = form;
   const [confirmArmed, setConfirmArmed] = useState(false);
@@ -266,6 +285,7 @@ export function CreateTicket({ from, site, tasks, onClose, onView, notify }: Pro
   }, [phase]);
 
   const draft = useCallback(async (keep: boolean) => {
+    if (keep) revision.current++;
     const g = ++gen.current;
     setPhase("loading");
     setError("");
@@ -284,20 +304,69 @@ export function CreateTicket({ from, site, tasks, onClose, onView, notify }: Pro
     } finally { if (g === gen.current) setPhase("edit"); }
   }, [from.task, from.message, notify]);
 
-  useEffect(() => { void draft(false); return () => { gen.current++; }; }, [draft]);
+  const settle = useCallback((r: JiraReceipt) => {
+    if (r.state === "checking") {
+      setError(`No receipt yet. Check Jira for label ${r.marker} or check again here.`);
+      setPhase("checking");
+      return;
+    }
+    if (localStorage.getItem(receiptStorage) === pending.current) localStorage.removeItem(receiptStorage);
+    pending.current = null;
+    setError("");
+    setCreated({ key: r.key, url: jiraUrl(site, r.key, r.url), notes: r.notes ?? [], task: r.task });
+    setPhase("done");
+  }, [receiptStorage, site]);
+
+  const check = useCallback(async () => {
+    if (!pending.current || checking.current) return;
+    checking.current = true;
+    setPhase("checking");
+    try {
+      settle(await api.checkTicket(pending.current));
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        localStorage.removeItem(receiptStorage);
+        pending.current = null;
+        await draft(false);
+      } else setError("I couldn’t read the receipt. Check again when Friday is connected.");
+    } finally { checking.current = false; }
+  }, [draft, receiptStorage, settle]);
+
+  useEffect(() => {
+    if (pending.current) void check();
+    else void draft(false);
+    return () => { gen.current++; };
+  }, [check, draft]);
 
   async function confirm() {
-    if (!isValid(form)) return;
+    if (!isValid(form) || pending.current) return;
+    const id = crypto.randomUUID();
+    pending.current = id;
     setPhase("creating");
     setError("");
     try {
-      const r = await api.createTicket(toCreateBody(form));
-      setCreated({ key: r.key, url: jiraUrl(site, r.key, r.url), notes: r.notes ?? [] });
-      setPhase("done");
+      localStorage.setItem(receiptStorage, id);
+      settle(await api.createTicket({ ...toCreateBody(form), request_id: id, revision: revision.current }));
     } catch (e) {
-      setError(errText(e));
-      setPhase("edit");
+      if (e instanceof ApiError && [400, 403].includes(e.status)) {
+        localStorage.removeItem(receiptStorage);
+        pending.current = null;
+        setError(errText(e));
+        setPhase("edit");
+      } else {
+        setError("The response was lost. Check this request before filing another issue.");
+        setPhase("checking");
+      }
     }
+  }
+
+  async function link() {
+    if (!created?.task) return;
+    try {
+      const r = await api.linkTicket(created.task, created.key);
+      notify(r.message);
+      if (r.ok) setCreated({ ...created, task: undefined });
+    } catch (e) { notify(errText(e)); }
   }
 
   function handleConfirm(e: MouseEvent<HTMLButtonElement>) {
@@ -316,7 +385,8 @@ export function CreateTicket({ from, site, tasks, onClose, onView, notify }: Pro
   return (
     <CreateTicketView
       form={form} options={options} meta={meta} phase={phase} error={error} created={created} tasks={tasks}
-      onEdit={(k, v) => setForm((f) => edit(f, k, v))} onRedraft={() => void draft(true)}
+      onEdit={(k, v) => { revision.current++; setForm((f) => edit(f, k, v)); }} onRedraft={() => void draft(true)}
+      onCheck={() => void check()} onLink={() => void link()}
       onCreate={() => { setError(""); setPhase("confirm"); }} onConfirm={handleConfirm} onBack={() => setPhase("edit")}
       onClose={onClose} onView={onView}
     />

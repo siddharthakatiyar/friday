@@ -1,13 +1,14 @@
-# Orchid contract fixtures
+# Friday's Orchid contract fixtures
 
-Copied verbatim from https://github.com/siddharthakatiyar/orchid (`contracts/`). `execution-api.v1.json` is from `20a96f7` (main, with the
-`revise` contract: 409 `action_result` refusals, the action ledger, `status`); the example documents are from `6152d8e`:
+The execution and plan schemas are paired with the adjacent Orchid checkout. Their canonical digests live in [orchid_contract.py](../../../friday/executors/orchid_contract.py). [producer.json](producer.json) identifies the exercised consumer inputs, producer inputs and real producer responses. The input hashes cover the files enumerated in [exercise_orchid.py](../../../scripts/exercise_orchid.py), including local edits. They do not certify a deployment.
 
-- `execution-api.v1.json`: the Execution API v1 JSON Schema (draft 2020-12).
-- `task-submission.json`, `task-running.json`, `event-page.json`, `action-result.json`, `error-not-implemented.json`:
-  `contracts/examples/valid/`.
-- `plan.v1.json`: the planner's documents (`contracts/plan.v1.json` at `ee040e4`, docs/PLANNER.md).
-- `submission-missing-objective.json`, `event-sequence-zero.json`: `contracts/examples/invalid/`.
+The small valid and invalid example documents are unit fixtures for [fake_orchid.py](../../fake_orchid.py). Keep them distinct from the captured producer evidence.
 
-`tests/fake_orchid.py` builds its responses from these and validates every document it sends or receives against the schema.
-To move to a newer Orchid contract, copy the files again and run `tests/test_offline.py`.
+From the Friday checkout, use the local environments with matching Python versions.
+
+```sh
+python3 -B scripts/check_orchid_pair.py --orchid ../orchid --proof
+.venv/bin/python -IB scripts/exercise_orchid.py --orchid ../orchid
+```
+
+For a deliberate contract upgrade, review both schema changes and update the affected test examples. Run `python3 -B scripts/check_orchid_pair.py --orchid ../orchid --sync` only when replacing the schema copies and regenerating their pins. After any change to a fingerprinted input, exercise the intended pair with `--record` to refresh producer evidence, then re-run the proof and both suites. Review the changed fixture together with its source.

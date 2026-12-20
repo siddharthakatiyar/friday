@@ -79,7 +79,7 @@ describe("the mic button", () => {
 });
 
 describe("a voice note from a task's reply box", () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => { sessionStorage.clear(); vi.unstubAllGlobals(); cleanup(); });
   it("shows what was heard when the transcript comes back", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ok: true, text: "use the staging bucket", routed: "task T-3" }))));
     const heard = vi.fn();
@@ -90,7 +90,9 @@ describe("a voice note from a task's reply box", () => {
   });
   it("can be cancelled while it is transcribing: the request is aborted and nothing is sent", async () => {
     let signal: AbortSignal | undefined;
-    vi.stubGlobal("fetch", vi.fn((_: string, init: RequestInit) => new Promise<Response>((_res, rej) => {
+    vi.stubGlobal("fetch", vi.fn((url: string, init: RequestInit) => url.includes("voice-decision")
+      ? Promise.resolve(new Response(JSON.stringify({ state: "cancelled" })))
+      : new Promise<Response>((_res, rej) => {
       signal = init.signal ?? undefined;
       signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")));
     })));
@@ -99,15 +101,93 @@ describe("a voice note from a task's reply box", () => {
     let sent: Promise<void> = Promise.resolve();
     act(() => { sent = result.current.send(new Blob(["x"], { type: "audio/webm" })); });
     expect(result.current.since).toBeGreaterThan(0);                // "Transcribing your voice note…" with its Cancel
-    await act(async () => { result.current.cancel(); await sent; });   // no error surfaces: he asked for it
+    await act(async () => { await result.current.cancel(); await sent; });   // no error surfaces: he asked for it
     expect(signal?.aborted).toBe(true);
     expect(heard).not.toHaveBeenCalled();
     expect(result.current.since).toBe(0);
+  });
+  it("keeps the quoted destination with the transcript and explains an expired delivery", async () => {
+    const calls = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({
+      state: "review", text: "Proceed", reply_to: 20, target: "ENG-3",
+    }))).mockResolvedValueOnce(new Response(JSON.stringify({ state: "expired" })));
+    vi.stubGlobal("fetch", calls);
+    const heard = vi.fn();
+    const { result, rerender } = renderHook((id: number) => useTaskVoice("", heard, id), { initialProps: 20 });
+    await act(async () => { await result.current.send(new Blob(["x"])); });
+    rerender(21);
+    expect(result.current.destination).toBe("Reply to message #20 · ENG-3");
+    act(() => result.current.edit("Stop"));
+    await act(async () => { await result.current.confirm(); });
+    expect(result.current.phase).toBe("expired");
+    expect(result.current.text).toBe("Stop");
+    act(() => result.current.closeExpired());
+    expect(result.current.phase).toBe("idle");
+    expect(calls).toHaveBeenCalledTimes(2);
+    expect(heard).not.toHaveBeenCalled();
+  });
+  it("shows the transcript first and reconciles a lost acknowledgement without another send", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ state: "review", text: "Do publish" })))
+      .mockRejectedValueOnce(new TypeError("lost reply"))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ state: "delivered" })));
+    vi.stubGlobal("fetch", fetchMock);
+    const heard = vi.fn();
+    const { result } = renderHook(() => useTaskVoice("T-9", heard));
+    await act(async () => { await result.current.send(new Blob(["x"])); });
+    expect(result.current.phase).toBe("review");
+    expect(heard).not.toHaveBeenCalled();
+    act(() => { result.current.edit("Do not publish"); });
+    await act(async () => { await result.current.confirm(); });
+    expect(heard).toHaveBeenCalledExactlyOnceWith("Do not publish");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const rid = JSON.parse(fetchMock.mock.calls[1][1].body).request_id;
+    expect(fetchMock.mock.calls[2][0]).toContain("receipt?request_id=" + rid);
   });
   it("a real failure still surfaces (the reply box shows it)", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "Another voice note is being transcribed right now." }), { status: 503 })));
     const { result } = renderHook(() => useTaskVoice("T-3", vi.fn()));
     await act(async () => { await expect(result.current.send(new Blob(["x"]))).rejects.toThrow("Another voice note"); });
     expect(result.current.since).toBe(0);
+  });
+});
+
+
+describe("private voice draft recovery", () => {
+  afterEach(() => { sessionStorage.clear(); vi.unstubAllGlobals(); cleanup(); });
+
+  it("recovers the receipt if the browser lost the transcript response", async () => {
+    const send = vi.fn().mockRejectedValueOnce(new TypeError("lost preview"))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ state: "review", text: "Check the build" })));
+    vi.stubGlobal("fetch", send);
+    const heard = vi.fn();
+    const { result } = renderHook(() => useTaskVoice("T-3", heard));
+    await act(async () => { await result.current.send(new Blob(["x"])); });
+    expect(result.current.phase).toBe("review");
+    expect(result.current.text).toBe("Check the build");
+    expect(send.mock.calls[1][0]).toContain("receipt?request_id=");
+    expect(heard).not.toHaveBeenCalled();
+  });
+
+  it("keeps the owner's edited instruction through a failed send, navigation and reconnect", async () => {
+    const review = () => new Response(JSON.stringify({ state: "review", task: "T-3", text: "Publish" }));
+    const send = vi.fn().mockResolvedValueOnce(review()).mockRejectedValueOnce(new TypeError("No send"))
+      .mockResolvedValueOnce(review()).mockResolvedValueOnce(review())
+      .mockResolvedValueOnce(new Response(JSON.stringify({ state: "delivered", text: "Do not publish" })));
+    vi.stubGlobal("fetch", send);
+    const heard = vi.fn();
+    const { result, rerender } = renderHook(({ task }) => useTaskVoice(task, heard), { initialProps: { task: "T-3" } });
+    await act(async () => { await result.current.send(new Blob(["x"])); });
+    act(() => { result.current.edit("Do not publish"); });
+    await act(async () => { await result.current.confirm(); });
+    expect(result.current.text).toBe("Do not publish");
+    await act(async () => { rerender({ task: "T-4" }); });
+    expect(result.current.phase).toBe("idle");
+    expect(result.current.text).toBe("");
+    await act(async () => { rerender({ task: "T-3" }); });
+    expect(result.current.text).toBe("Do not publish");
+    expect(heard).not.toHaveBeenCalled();
+    await act(async () => { await result.current.confirm(); });
+    expect(heard).toHaveBeenCalledExactlyOnceWith("Do not publish");
+    expect(sessionStorage.length).toBe(0);
   });
 });

@@ -66,9 +66,16 @@ export function CacheBreakdown({ rows }: { rows: ProviderCache[] }) {
 /** The top of the conversation: a time-aware greeting, one honest sentence about where things stand, and the readout. */
 export function Masthead() {
   const { owner, state } = useShell();
-  const tasks = state?.tasks ?? [];
-  const c = countsOf(tasks, groupOf);
-  const lead = tasks.find((t) => t.running && groupOf(t) === "progress");
+  const tasks = (state?.tasks ?? []).filter((t) => t.context !== "personal");
+  const day = state?.workday;
+  const c = day ? { needs: day.counts.decisions, working: day.counts.running, queued: day.counts.queued } : countsOf(tasks, groupOf);
+  const lead = day ? tasks.find(t => t.id === day.running[0]?.task) : tasks.find(t => t.running && groupOf(t) === "progress");
+  const active = c.needs || c.working || c.queued;
+  const summary = !day || active ? mastLine(c, lead ? { id: lead.id, title: lead.title } : undefined)
+    : day.focus[0] ? "Next up · " + day.focus[0].title
+    : day.counts.waiting ? `${day.counts.waiting} waiting. No decision needed right now.`
+    : day.recovery.length ? "Check the outstanding receipts on Desk."
+    : "No decisions pending.";
   const name = firstName(owner);
   const providers = state?.bot.cache_by_provider ?? [];
   return (
@@ -76,7 +83,7 @@ export function Masthead() {
       <div className="mast">
         <div>
           <h1>{greeting()}{name ? <>, <em>{name}.</em></> : <em>.</em>}</h1>
-          <p>{state ? <Linkify text={mastLine(c, lead ? { id: lead.id, title: lead.title } : undefined)} /> : "One moment. I’m getting my bearings."}</p>
+          <p>{state ? <Linkify text={summary} /> : "One moment. I’m getting my bearings."}</p>
         </div>
         <div className="read" role="group" aria-label="Where things stand">
           <div className={c.needs ? "n" : ""}><b>{pad(c.needs)}</b><span>need you</span></div>

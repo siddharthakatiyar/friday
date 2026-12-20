@@ -5,17 +5,18 @@ import { EMPTY, taskVoice } from "./copy";
 import { hm, when } from "./format";
 import { Icon } from "./icons";
 import { TaskLessons } from "./LessonsView";
-import { useTaskVoice } from "./taskVoice";
 import { Markdown } from "./markdown";
 import { planRepoChoice, planStartSpec, planStatusLabel } from "./plans";
 import { useShell } from "./shellctx";
 import { Spark } from "./Spark";
 import { bucketize } from "./sparkMath";
-import { PrCell, prCellLabel, TokensCell } from "./TaskMeta";
+import { ExecutionChoice, PrCell, prCellLabel, ReviewEvidence, TokensCell } from "./TaskMeta";
 import { canToggleTesting, isSettled, linkedTicket, statusLabel, taskLabel, ticketKeyProblem } from "./tasks";
 import { jiraUrl } from "./ticket";
 import { Linkify, useTickets } from "./TicketCtx";
 import type { Task, TaskDetail, TraceEvent } from "./types";
+import { TaskMemory } from "./TaskMemory";
+import { RunEvidence } from "./RunEvidence";
 import { errText, useConfirm, useNotify, usePrompt, type ConfirmSpec } from "./ui";
 
 type Item =
@@ -32,6 +33,8 @@ const ACTION: Record<string, { label: string; tone?: string; confirm?: ConfirmSp
   discontinue: { label: "Discontinue", confirm: { title: "Discontinue this task?", body: `It closes without being finished (shown as discontinued, not done). ${CLOSE_NOTE}`, ok: "Discontinue", danger: true }, icon: "close" },
   skip: { label: "Skip", confirm: { title: "Skip this task?", ok: "Skip" } }, reopen: { label: "Reopen", icon: "refresh" }, handoff: { label: "Hand off for review", tone: "pri" },
   unreview: { label: "Back to in progress", icon: "back" },
+  allow_changes: { label: "Lift hold", confirm: { title: "Allow changes on this task again?",
+    body: "This restores the option to start new work. Previous approvals stay expired and nothing restarts automatically.", ok: "Lift hold" } },
   test: { label: "🧪 Test", tone: "pri", confirm: { title: "Test this task now?", body: "Testing turns on for it, and I deploy the branch to dev and smoke-test it, then report as usual.", ok: "Test" } },
 };
 
@@ -131,7 +134,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
     const spec = ACTION[a];
     if (spec?.confirm && !(await confirm(spec.confirm))) return;
     try {
-      const r = await api.act(a, id);
+      const r = a === "allow_changes" ? await api.act(a, id, d?.change_hold?.generation) : await api.act(a, id);
       notify(r.message, r.ok ? "info" : "error");
       void loadDetail();
     } catch (e) { notify(errText(e), "error"); }
@@ -177,15 +180,26 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
       const r = await api.planStart({ task: id, repo, notes });
       notify(r.message, r.ok ? "info" : "error");
       if (r.plan) go({ kind: "plan", id: r.plan });
-    } catch (e) { notify(errText(e), "error"); } finally { planning.current = false; }
+    } catch (e) {
+      if (!/planner_unavailable|no planner|planner unavailable/i.test(errText(e))) { notify(errText(e), "error"); return; }
+      const text = await prompt({ title: "Planner unavailable", label: "Paste an orchid.plan/v1 JSON draft",
+        body: "Review an independent set of changes yourself, or cancel and send one smaller task.", ok: "Review draft", multiline: true,
+        check: value => { try { if (JSON.parse(value)?.schema === "orchid.plan/v1") return ""; } catch { /* show inline error */ }
+          return "Expected a JSON draft using orchid.plan/v1."; } });
+      if (text === null) return;
+      try {
+        const r = await api.planStart({ task: id, repo, notes, draft: JSON.parse(text) });
+        if (r.plan) go({ kind: "plan", id: r.plan });
+      } catch (error) { notify(errText(error), "error"); }
+    } finally { planning.current = false; }
   }
 
   async function tap(messageId: number, data: string) {
     try { await api.click(messageId, data); } catch (e) { notify(errText(e), "error"); }
   }
 
-  async function reply(text: string) {
-    await api.reply(id, text);
+  async function reply(text: string, _files: File[], request: string) {
+    await api.reply(id, text, request);
     setD((cur) => (cur ? { ...cur, events: [...cur.events, { t: Date.now(), kind: "answer", text: `(chat) ${text}` }] } : cur));
     stick.current = true;
     void loadDetail();
@@ -197,7 +211,6 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
     stick.current = true;
     void loadDetail();
   }, [loadDetail]);
-  const hear = useTaskVoice(id, heard);
 
   const running = d?.running ?? task.running;
   const testingOff = (d?.testing ?? task.testing) === false;
@@ -228,22 +241,36 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
             {canLink && !linked && <button type="button" className="btn sm" onClick={() => void linkTicket()} title="Record which Jira ticket this task is for"><Icon name="ticket" size={14} /><span className="l">Link ticket</span></button>}
             {url && <a className="btn sm" href={url} target="_blank" rel="noopener noreferrer" title="Open in Jira" aria-label="Open in Jira"><Icon name="ext" size={14} /><span className="l">Jira</span></a>}
             <button type="button" className="btn sm" onClick={() => draft({ task: id })} title="Draft a new ticket from this task"><Icon name="plus" size={14} /><span className="l">New ticket</span></button>
-            {planInfo?.enabled && !d?.plan && !isSettled(task.status) && <button type="button" className="btn sm" onClick={() => void planIt()} title="Ask Orchid to break this into small tasks; nothing runs until you approve"><Icon name="branch" size={14} /><span className="l">Plan with Orchid</span></button>}
-            {canToggleTesting(task.status, running, d?.orchid) && (
+            {planInfo?.enabled && !d?.change_hold && !d?.execution?.blocked && !d?.plan && !["investigate", "diagnose_fix", "verify"].includes(d?.intent?.outcome ?? "") && !isSettled(task.status) && <button type="button" className="btn sm" onClick={() => void planIt()} title="Ask Orchid to break this into small tasks; nothing runs until you approve"><Icon name="branch" size={14} /><span className="l">Plan with Orchid</span></button>}
+            {!d?.change_hold && !d?.execution?.blocked && canToggleTesting(task.status, running, d?.orchid) && (
               <label className="btn sm tskip" title="Implement only: no dev deploy or smoke test until you tap Test">
                 <input type="checkbox" checked={testingOff} onChange={(e) => void act(e.currentTarget.checked ? "testing_off" : "testing_on")} />
                 <span className="l">Skip testing</span>
               </label>
             )}
-            {(d?.actions ?? []).map((a) => <button type="button" key={a} className={`btn sm ${ACTION[a]?.tone ?? ""}`} onClick={() => void act(a)}>{ACTION[a]?.icon && <Icon name={ACTION[a].icon!} size={13} />}<span className="l">{ACTION[a]?.label ?? a}</span></button>)}
+            {(d?.actions ?? []).map((a) => <button type="button" key={a} className={`btn sm ${ACTION[a]?.tone ?? ""}`} onClick={() => void act(a)}>{ACTION[a]?.icon && <Icon name={ACTION[a].icon!} size={13} />}<span className="l">{d?.remote_active && a === "stop" ? "Stop work" : d?.remote_active && a === "done" ? "Close here" : ACTION[a]?.label ?? a}</span></button>)}
             <button type="button" className="btn sm icon-only" onClick={() => void act(paused ? "unpause" : "pause")} title={paused ? "Resume everything" : "Pause everything (nothing new starts)"} aria-label={paused ? "Resume the whole bot" : "Pause the whole bot"}><Icon name={paused ? "play" : "pause"} size={13} /></button>
           </div>
         </div>
+        {d?.change_hold && <div className="review-evidence" role="status">
+          <strong>Changes on hold</strong> · Check the history for work that may already have happened.{" "}
+          {d.change_hold.investigation && <button className="btn sm" onClick={() => go({ kind: "task", id: d.change_hold!.investigation! })}>
+            Open investigation {d.change_hold.investigation}</button>}{" "}
+          {!isSettled(task.status) && <button className="btn sm" disabled={d.remote_active || d.running} onClick={() => void act("allow_changes")}>Lift hold</button>}
+        </div>}
+        {d && <ExecutionChoice detail={d} select={id => go({ kind: "task", id })} />}
+        {!!d?.pending_revisions && <div className="sub" role="status">{d.pending_revisions} revisions awaiting receipts. Stop withdraws any unsent or pending changes.</div>}
+        {d?.scope && <div className="sub" role="status">Scope · {d.scope.gate} · {d.scope.status}{d.scope.choice ? " · " + d.scope.choice : ""}{d.scope.status === "waiting" && " · Review the exact paths in the decision card below."}</div>}
+        {d?.remote_active && <div className="sub" role="status">Orchid still owns this run. Closing here keeps the remote run open. Stop work requests cancellation.{d.remote_stop && " Stop · " + d.remote_stop}</div>}
         {d?.orchid_state && <div className="sub">Orchid · {d.orchid_state}
-          {d.orchid_snapshot && <> · {d.orchid_snapshot.task_id} · {d.orchid_snapshot.used} attempts (automatic limit {d.orchid_snapshot.limit})
+          {d.orchid_snapshot && <> · {d.orchid_snapshot.task_id} · {d.orchid_snapshot.used} attempts this round (limit {d.orchid_snapshot.limit})
+            {d.orchid_snapshot.lifetime_attempts != null && <> · {d.orchid_snapshot.lifetime_attempts} lifetime · {d.orchid_snapshot.retries_remaining} automatic retries left</>}
             {d.orchid_snapshot.sha && <> · candidate <code title={d.orchid_snapshot.sha}>{d.orchid_snapshot.sha.slice(0, 12)}</code></>}</>}
           {d.orchid_state === "BLOCKED" && " · Check the latest finding below. Stop Orchid before taking over locally."}
           {d.orchid_state === "Reviewed privately" && " · No branch pushed. No PR opened."}</div>}
+        {d && <ReviewEvidence key={id} detail={d} task={id} reload={loadDetail} select={(taskId) => go({ kind: "task", id: taskId })} />}
+        {d?.rules && <TaskMemory key={id} id={id} view={d.rules} jobs={d.learning || []} reload={loadDetail} />}
+        {d?.orchid && <RunEvidence key={[id, d.orchid_state, d.orchid_snapshot?.sha].join(":")} id={id} />}
         <div className="meta">
           <div className="cell w2"><label>Repo · branch</label><div className="v mono"><Icon name="branch" size={14} />{d?.repo || task.repo || "—"}</div><div className="sub">{d?.branch || task.branch || "no branch yet"}</div></div>
           <div className="cell"><label>Progress</label><div className="v mono">{percent != null ? `${percent}%` : "—"}</div>{percent != null && <div className="segs">{segs(24, Math.round((percent / 100) * 24))}</div>}</div>
@@ -298,12 +325,11 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
               if (it.kind === "note") return <Row key={it.key} time={it.t} node="dot" kind="note"><div className="note"><Markdown text={it.text} /></div></Row>;
               return <Row key={it.key} time={it.t} node="sq" kind="step"><div className="step"><span className="vb">{it.kind}</span><span className="tg">{it.text}</span></div></Row>;
             })}
-            {hear.since > 0 && <Row time={hear.since} node="you" kind="you"><div className="youm"><div className="who">YOU</div><div className="stt-row"><div className="stt" role="status"><Icon name="mic" size={12} />Transcribing your voice note…</div><button type="button" className="mini ghost" onClick={() => { hear.cancel(); window.setTimeout(() => void loadDetail(), 1500); }}>Cancel</button></div></div></Row>}
           </div>
         </div>
       </div>
 
-      <div className="colw dock-wrap"><Composer placeholder={`Tell me what to change on ${id}…`} onSend={async (t) => reply(t)} onVoice={async (b) => { stick.current = true; await hear.send(b); }} focusKey={id} scope={id} /></div>
+      <div className="colw dock-wrap"><Composer placeholder={`Tell me what to change on ${id}…`} onSend={reply} onVoice={heard} focusKey={id} scope={id} /></div>
     </section>
   );
 }

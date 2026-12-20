@@ -5,12 +5,13 @@ reviewed the draft and confirmed it explicitly. The agent itself never writes to
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import time
 from typing import Any, Callable
 
-from friday import config
+from friday import cli_process, config
 from friday.claudetrace import redact
 from friday.config import JQL
 
@@ -20,7 +21,7 @@ async def twg_json(*args: str) -> dict:
         "twg", "-o", "json", "--output-summary", "none", *args,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
-    out, err = await asyncio.wait_for(proc.communicate(), timeout=180)
+    out, err = await cli_process.communicate(proc, seconds=180)
     if proc.returncode != 0:
         raise RuntimeError(f"twg {' '.join(args[:3])} failed: {err.decode()[:300]}")
     return json.loads(out)
@@ -212,10 +213,126 @@ def _issues(payload: dict) -> list[dict]:
     return [x["data"] if "data" in x and "key" not in x else x for x in d if x.get("ok", True)]
 
 
-async def list_open_tickets() -> list[dict]:
+class Tickets(list[dict]):
+    """Keep a normal list for callers, plus evidence about the *unfiltered* query."""
+    def __init__(self, rows, meta: dict):
+        super().__init__(rows)
+        self.meta = meta
+
+
+def _page(payload, collection: str) -> tuple[list[dict], int | None, bool | None, str]:
+    """Only an actual collection can be empty. Unknown envelopes cannot prove absence."""
+    data, headers = payload, []
+    while isinstance(data, dict):
+        headers.append(data)
+        data = next((data[key] for key in (collection, "items", "nodes", "edges", "values", "data") if key in data), None)
+    if not isinstance(data, list):
+        raise ValueError(f"Missing Jira {collection} collection")
+    for group in (("meta",), ("pageInfo", "pagination")):
+        for header in list(headers):
+            for key in group:
+                if header.get(key) is not None:
+                    if not isinstance(header[key], dict):
+                        raise ValueError("Malformed Jira page information")
+                    headers.append(header[key])
+    def unreadable(record):
+        return (not isinstance(record, dict) or record.get("error") or record.get("errors")
+                or record.get("partial") or record.get("ok") is False or record.get("success") is False)
+
+    if any(unreadable(header) for header in headers):
+        raise ValueError("Jira reported an incomplete page")
+
+    def field(*keys):
+        values = [h[k] for h in headers for k in keys if h.get(k) is not None]
+        if any(type(v) is not type(values[0]) or v != values[0] for v in values):
+            raise ValueError("Conflicting Jira page information")
+        return values[0] if values else None
+
+    total = field("total", "totalCount")
+    more = field("hasNextPage", "hasMore")
+    last = field("isLast")
+    cursor = field("endCursor", "nextCursor", "nextPageToken")
+    if ((total is not None and (type(total) is not int or total < 0))
+            or (more is not None and type(more) is not bool)
+            or (last is not None and (type(last) is not bool or last == more))
+            or (cursor is not None and not isinstance(cursor, str))):
+        raise ValueError("Invalid Jira page information")
+    if last is not None:
+        more = not last
+    # GraphQL can return endCursor on the final page. A next token is
+    # specifically a continuation and invalidates a conflicting final flag.
+    if field("nextCursor", "nextPageToken"):
+        if more is False:
+            raise ValueError("Conflicting Jira continuation")
+        more = True
+    rows = []
+    for row in data:
+        if unreadable(row):
+            raise ValueError("Unreadable Jira row")
+        if "node" in row:
+            row = row["node"]
+        elif "data" in row and not ("key" in row or "body" in row):
+            row = row["data"]
+        if unreadable(row):
+            raise ValueError("Unreadable Jira row")
+        rows.append(row)
+    return rows, total, more, cursor or ""
+
+
+def _last_page(total, received, more, cursor, size, limit):
+    if total is not None:
+        return received == total and more is not True
+    return more is False or (more is None and size < limit and not cursor)
+
+
+async def _query(jql: str, limit: int, fields: str = "", *, max_pages: int = 5) -> Tickets:
+    args = ("jira", "workitem", "query", f"--jql={jql}", *((f"--fields={fields}",) if fields else ()),
+            "--limit", str(limit))
+    meta = {"query_id": hashlib.sha256(f"{jql}\n{fields}".encode()).hexdigest()[:16],
+            "total": None, "partial": True, "pages": 0, "received": 0, "reason": "page limit"}
+    rows, cursors = {}, set()
+    cursor = ""
+    for _ in range(max_pages):
+        try:
+            payload = await twg_json(*args, *(("--after", cursor) if cursor else ()))
+            page, total, more, cursor = _page(payload, "issues")
+            if total is not None:
+                if meta["total"] not in (None, total):
+                    meta["reason"] = "total changed during query"
+                    break
+                meta["total"] = total
+        except Exception as exc:
+            if not meta["pages"]:
+                raise
+            meta["reason"] = f"page unavailable ({type(exc).__name__})"
+            break
+        meta["pages"] += 1
+        incomplete = False
+        for item in page:
+            if not valid_key(item.get("key")) or item["key"] in rows:
+                incomplete = True
+                continue
+            rows[item["key"]] = item
+        meta["received"] = len(rows)
+        total = meta["total"]
+        if incomplete or (total is not None and len(rows) > total):
+            meta["reason"] = "repeated, unidentified or inconsistent issues"
+            break
+        if _last_page(total, len(rows), more, cursor, len(page), limit):
+            meta.update(partial=False, reason="")
+            break
+        if more is False or not cursor or cursor in cursors:
+            meta["reason"] = "no further cursor"
+            break
+        cursors.add(cursor)
+    return Tickets(rows.values(), meta)
+
+
+async def list_open_tickets() -> Tickets:
     """The tickets `[jira] jql` matches, minus any that are done (is_done): a `[jira] done_statuses` status such as MERGED can sit in a
     category the JQL lets through, and it must never be triaged or counted as open work."""
-    return [it for it in _issues(await twg_json("jira", "workitem", "query", JQL)) if not (isinstance(it, dict) and is_done(it))]
+    source = await _query(JQL, BACKLOG_LIMIT)
+    return Tickets([it for it in source if not is_done(_flat(it))], source.meta)
 
 
 # ── status categories (Jira done -> task done) and the web UI's Backlog; both read-only ──
@@ -298,9 +415,9 @@ async def done_keys(keys: list[str]) -> dict[str, str]:
 async def backlog_tickets(jql: str, limit: int = BACKLOG_LIMIT) -> list[dict]:
     """Open tickets for the web UI's Backlog: key, summary, status, category, priority, type, updated. Done tickets (is_done: the Done category
     or a `[jira] done_statuses` status) are dropped even if the configured JQL lets them through."""
-    payload = await twg_json("jira", "workitem", "query", f"--jql={jql}", f"--fields={BACKLOG_FIELDS}", "--limit", str(limit))
+    source = await _query(jql, limit, BACKLOG_FIELDS)
     rows = []
-    for it in _issues(payload):
+    for it in source:
         it = _flat(it) if isinstance(it, dict) else {}
         if not valid_key(it.get("key")):
             continue
@@ -309,7 +426,7 @@ async def backlog_tickets(jql: str, limit: int = BACKLOG_LIMIT) -> list[dict]:
         if is_done(it):
             continue
         rows.append({k: r[k] for k in ("key", "summary", "status", "category", "priority", "type", "updated")})
-    return rows
+    return Tickets(rows, source.meta)
 
 
 async def ticket_details(keys: list[str]) -> dict[str, dict]:
@@ -336,18 +453,33 @@ async def ticket_details(keys: list[str]) -> dict[str, dict]:
 
 
 async def comments_text(key: str) -> str:
-    """All existing comments on a ticket as one searchable string. The comment-query output shape is not pinned down, so
-    this is the raw JSON dump (URLs survive in ADF text, links and inlineCards) plus the flattened ADF of any `body`."""
-    p = await twg_json("jira", "workitem", "comment", "query", "--issue-id", key, "--first", "100")
-    return json.dumps(p) + "\n" + "\n".join(adf_text(b) for b in _bodies(p))
-
-
-def _bodies(node: Any) -> list[Any]:
-    if isinstance(node, dict):
-        return ([node["body"]] if "body" in node else []) + [b for v in node.values() for b in _bodies(v)]
-    if isinstance(node, list):
-        return [b for v in node for b in _bodies(v)]
-    return []
+    """Match only comment bodies, including links embedded in ADF cards."""
+    pages, cursors, ids = [], set(), set()
+    cursor, received, total = "", 0, None
+    for _ in range(25):
+        payload = await twg_json("jira", "workitem", "comment", "query", "--issue-id", key, "--first", "100",
+                                 *(("--after", cursor) if cursor else ()))
+        comments, count, more, cursor = _page(payload, "comments")
+        if count is not None:
+            if total not in (None, count):
+                break
+            total = count
+        for comment in comments:
+            if comment.get("id") is not None:
+                if comment["id"] in ids:
+                    raise ValueError("Repeated Jira comment")
+                ids.add(comment["id"])
+            body = comment.get("body")
+            if not body or not isinstance(body, (dict, str, list)):
+                raise ValueError("Missing Jira comment body")
+            pages.append(json.dumps(body) + "\n" + adf_text(body))
+        received += len(comments)
+        if _last_page(total, received, more, cursor, len(comments), 100):
+            return "\n".join(pages)
+        if more is False or not cursor or cursor in cursors:
+            break
+        cursors.add(cursor)
+    raise RuntimeError("Jira comments incomplete. Check the ticket before posting.")
 
 
 async def add_comment(key: str, text: str) -> None:
@@ -543,3 +675,18 @@ async def ticket_full(key: str) -> dict:
             "description_md": adf_markdown(it.get("description"))[:12000],
             "comments": [{"author": (c.get("author") or {}).get("displayName") or "?", "at": c.get("created") or "",
                           "text": adf_text(c.get("body")).strip()[:4000], "text_md": adf_markdown(c.get("body"))[:4000]} for c in comments[-50:]]}
+
+
+async def find_created_ticket(project: str, marker: str) -> str | None:
+    """A receipt label is exact. A summary search is too weak to infer a successful write."""
+    if not PROJECT_RE.fullmatch(project) or not re.fullmatch(r"friday-[a-f0-9]{24}", marker):
+        return None
+    matches = await _query(f'project = "{project}" AND labels = "{marker}"', 2, "labels", max_pages=1)
+    if matches.meta["partial"] or len(matches) != 1:
+        return None
+    issue = _flat(matches[0])
+    key = issue.get("key")
+    labels = issue.get("labels")
+    if valid_key(key) and key.startswith(project + "-") and isinstance(labels, list) and marker in labels:
+        return key
+    return None

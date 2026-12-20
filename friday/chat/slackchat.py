@@ -8,12 +8,13 @@ import asyncio
 import logging
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from friday import config, handoff
+from friday import config, handoff, routines
 from friday.claudetrace import redact
 
 log = logging.getLogger("workbot")
@@ -226,21 +227,50 @@ class SlackChat:
         return len(chunks(to_mrkdwn(text)))
 
     async def send_ids(self, text: str, buttons: list[list[tuple[str, str]]] | None = None) -> list[int]:
+        receipt = routines.delivery.get()
+        st = self.bot.store
+        if receipt and (saved := st.kv_json("sent:" + receipt)):
+            return saved
         ch = await self.dm()
         parts = chunks(to_mrkdwn(text))
         ids: list[int] = []
+        if receipt:
+            # One owner operation can span several messages. Persist a claim *before* each
+            # send. A lost response is not evidence that Slack failed to publish that part.
+            with st._tx():
+                if saved := st.kv_json("sent:" + receipt):
+                    return saved
+                if st.kv_get("posting:" + receipt):
+                    return []
+                claim = {"at": time.time(), "total": len(parts), "accepted": ids, "client_ids": []}
+                st.kv_set_json("posting:" + receipt, claim)
         for i, part in enumerate(parts):
             last = i == len(parts) - 1
             p: dict[str, Any] = {"channel": ch, "text": part, "unfurl_links": False, "unfurl_media": False}
             if buttons and last:
                 p["blocks"] = blocks_for(part, buttons)
+            if receipt:
+                p["client_msg_id"] = str(uuid.uuid4())
+                claim["client_ids"].append(p["client_msg_id"])
+                st.kv_set_json("posting:" + receipt, claim)
             d = await self._call("chat.postMessage", p)
             if d and d.get("ts"):
                 ids.append(ts_to_id(d["ts"]))
+            elif receipt:
+                break
+            if receipt:
+                with st._tx():
+                    if last:
+                        st.kv_set_json("sent:" + receipt, ids)
+                        st.kv_set("posting:" + receipt, None)
+                    else:
+                        st.kv_set_json("posting:" + receipt, claim)
         return ids
 
     async def send(self, text: str, buttons: list[list[tuple[str, str]]] | None = None) -> int | None:
         ids = await self.send_ids(text, buttons)
+        if routines.delivery.get() and len(ids) != self.part_count(text):
+            return None
         return ids[-1] if ids else None
 
     async def _upload(self, path: Path, caption: str) -> int | None:

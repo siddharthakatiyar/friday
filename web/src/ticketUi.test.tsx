@@ -133,6 +133,7 @@ describe("create-ticket modal", () => {
   it("asks once more before anything is sent", () => {
     const h = modal({ phase: "confirm" });
     expect(h).toContain("This writes to Jira.");
+    expect(h).toContain("friday-");
     expect(h).toContain("Yes, create it");
     expect(h).toMatch(/<button[^>]*disabled=""[^>]*>Create ticket</);   // still there (the footer never reflows) but disabled
     expect(modal({ phase: "creating" })).toContain("Filing…");

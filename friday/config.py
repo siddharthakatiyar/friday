@@ -179,6 +179,7 @@ JIRA_SITE = _S.jira.site.rstrip("/")                                            
 JIRA_BOARD_COLUMN = _S.jira.board_column                                           # DEPRECATED, unused (the old /jira page is gone)
 # GitHub: the owner's own gh accounts (comma-separated; reviews by them are not "feedback"), and the account to retry with
 # when a repo is not visible to the active one. Empty = only the active account.
+GH_REQUIRED_CHECKS = {(repo, base): names for repo, base, names in _S.github.required_checks}
 GH_ACCOUNTS = _S.github.accounts
 GH_ALT_USER = _S.github.alt_user or (GH_ACCOUNTS[0] if GH_ACCOUNTS else "")
 GH_ORG = _S.github.org                                                             # the GitHub org of the work repos (prompts only)

@@ -1,0 +1,33 @@
+.workdesk { position: relative; flex: 1; overflow: auto; min-height: 0; color: var(--text); font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; }
+.work-inner { max-width: 840px; margin: 0 auto; padding: clamp(16px, 4vw, 48px) clamp(16px, 4vw, 40px) 96px; }
+.work-inner h1 { margin: 6px 0 16px; font: 500 clamp(28px, 4vw, 40px)/1.1 var(--serif); }
+.work-inner h2 { font-size: 17px; margin: 20px 0 8px; font-weight: 600; }
+.work-inner h3 { font-size: 15px; font-weight: 550; }
+.work-inner p { color: var(--text-2); margin: 5px 0 10px; }
+.work-inner header { padding-bottom: 14px; border-bottom: 1px solid var(--line-2); margin-bottom: 16px; }
+.work-inner nav, .work-ops { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.work-inner nav [aria-current], .work-inner nav [aria-pressed=true] { color: var(--text); background: var(--bg-3); border-color: var(--work); }
+.work-row { border-top: 1px solid var(--line); padding: 10px 0; }
+.work-inner .tklink, .workdesk .work-lead { white-space: normal; font: 500 15px/1.5 var(--sans); color: var(--text); text-align: left; }
+.work-inner summary { padding: 8px 0; cursor: pointer; font-weight: 550; }
+.work-ops > button:not(.btn), .work-ops a { min-height: 30px; text-align: left; font: 500 13px/1.4 var(--sans); color: var(--text-2); }
+.work-inner a, .work-inner button:hover:not(:disabled) { color: var(--work); text-decoration: underline; text-underline-offset: 3px; }
+.work-inner :is(a, button, summary, input, textarea, select):focus-visible { outline: 2px solid var(--work); outline-offset: 3px; }
+.work-form { display: grid; gap: 12px; margin: 12px 0; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.work-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); align-items: end; gap: 8px 12px; }
+.work-inner label { display: grid; gap: 5px; color: var(--text-2); font: 500 13px/1.5 var(--sans); min-width: 0; }
+.work-inner .work-check { display: flex; gap: 8px; align-items: baseline; padding: 4px; }
+.work-inner input[type=checkbox] { accent-color: var(--work); flex-shrink: 0; }
+.work-inner input:not([type=checkbox]), .work-inner select, .work-inner textarea, .work-inner pre {
+  width: 100%; min-width: 0; border: 1px solid var(--line-2); padding: 9px 10px; border-radius: 7px; background: var(--bg-1); color: var(--text); font: 400 14px/1.5 var(--sans);
+}
+.work-inner textarea { resize: vertical; min-height: 68px; }
+.work-inner pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 10px 0; }
+.work-inner ol { padding-left: 22px; }
+.work-inner button:disabled { opacity: .54; cursor: not-allowed; }
+.work-picker { max-height: 220px; overflow: auto; padding: 6px 0; }
+.work-inner .work-error { background: var(--bg-1); color: var(--attn); position: sticky; top: 0; z-index: 2; padding: 8px; }
+@media (max-width: 720px) {
+  .work-ops > button:not(.btn), .work-inner .btn { min-height: 40px; }
+  .work-inner nav { gap: 6px; }
+}

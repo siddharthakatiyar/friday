@@ -75,7 +75,8 @@ export function PlanView({ id, rowKey = "", go }: { id: string; rowKey?: string;
   if (!d) return <section className="pane"><p className="empty quiet">{failed || "Reading the plan…"}</p></section>;
   const p = d.plan;
   const [head, ...rest] = p.objective.split("\n");
-  const acts = planActions(p.status, { gone: d.gone, unverified: d.unverified });
+  const acts = planActions(p.status, { gone: d.gone, unverified: d.unverified })
+    .filter((action) => action !== "approve" || (!p.approval_blockers?.length && !d.stale));
   return (
     <section className="pane plan-pane">
       <div className="scroll">
@@ -92,6 +93,17 @@ export function PlanView({ id, rowKey = "", go }: { id: string; rowKey?: string;
               {d.task && <button type="button" className="tklink" onClick={() => go({ kind: "task", id: d.task })}>from {d.task}<Icon name="chev" size={10} /></button>}
               {p.counts && <span>{countsLine(p.counts)}</span>}
             </p>
+            {d.rule_receipt?.revision && <details className="run-evidence">
+              <summary>Owner rules sent to the planner · {d.rule_receipt.rules.length} included · {d.rule_receipt.omitted} omitted</summary>
+              <p>{d.rule_receipt.context} · rule version <code>{d.rule_receipt.revision}</code> · plan revision {p.revision}</p>
+              <ul>{d.rule_receipt.rules.map((r, i) => <li key={i}>{r}<br /><small>Source · {d.rule_receipt?.sources[i]}</small></li>)}</ul>
+              <p>These rules informed the planning request. Review the proposed tasks before approval.</p>
+            </details>}
+            {p.approval_blockers?.map(reason => <p className="preason need" role="status" key={reason}>{reason}</p>)}
+            {p.budget?.attempts && <p className="quiet small">Per child · {p.budget.attempts} attempts per revision
+              {p.budget.wall_clock_seconds ? ` · ${p.budget.wall_clock_seconds}s from first attempt` : ""}
+              {p.budget.usd == null ? " · dollar ceiling unset" : ` · $${p.budget.usd} ceiling`}.
+              {" "}Whole plan · {p.max_total_usd == null ? "no paid allowance" : `$${p.max_total_usd} ceiling`}. Paid calls require a guaranteed bound.</p>}
             {p.status_reason && <p className={`preason ${TONE[p.status] === "need" ? "need" : ""}`} role="status">{p.status_reason}</p>}
             {d.gone && <p className="preason need" role="status">Orchid no longer has this plan (its database was probably rebuilt). I stopped following it; ask for it again if you still want it.</p>}
             {!d.gone && d.unverified && <p className="preason need" role="status">Orchid reported revision {d.unverified.revision} ({planStatusLabel(d.unverified.status)}), but I couldn’t read it yet, so it can’t be approved here. This is revision {p.revision}.</p>}

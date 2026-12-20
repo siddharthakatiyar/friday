@@ -66,7 +66,7 @@ def validate_plan_submission(doc: Any) -> list[str]:
     if not isinstance(doc, dict):
         return ["not an object"]
     allowed = {"schema_version", "kind", "correlation_id", "repo", "objective", "owner_notes", "max_nodes", "task_defaults", "provider",
-               "budget", "requested_by", "publication"}
+               "budget", "requested_by", "publication", "max_total_usd", "draft"}
     e = [f"unknown field {k}" for k in sorted(set(doc) - allowed)]
     e += [f"{k} missing" for k in ("schema_version", "kind", "correlation_id", "repo", "objective", "task_defaults", "provider", "budget")
           if k not in doc]
@@ -85,6 +85,12 @@ def validate_plan_submission(doc: Any) -> list[str]:
         e.append("objective")
     if "owner_notes" in doc and not _text(doc["owner_notes"], 20000):
         e.append("owner_notes")
+    if "draft" in doc:
+        draft = doc["draft"]
+        if (not isinstance(draft, dict) or draft.get("schema") != "orchid.plan/v1"
+                or not isinstance(draft.get("nodes"), list) or not 1 <= len(draft["nodes"]) <= 12
+                or not all(isinstance(node, dict) and NODE_ID_RE.fullmatch(str(node.get("id", ""))) for node in draft["nodes"])):
+            e.append("draft")
     if "max_nodes" in doc and not _int(doc["max_nodes"], 1, 12):
         e.append("max_nodes")
     if "requested_by" in doc and not _text(doc["requested_by"], 256):
@@ -194,9 +200,7 @@ def build_plan_submission(correlation_id: str, repo: Any, cfg: Any, objective: s
     if not frozen:
         raise OrchidAPIError(400, "frozen_interfaces_missing", f"set [orchid.repos.{repo.name}].frozen_interfaces to files that exist at "
                                                                f"{repo.base_ref} (prohibited_files has only glob patterns)")
-    budget: dict[str, Any] = {"attempts": cfg.attempts, "wall_clock_seconds": cfg.wall_clock_seconds}
-    if cfg.usd > 0:
-        budget["usd"] = cfg.usd
+    budget = cfg.budget()
     doc: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "kind": "plan_submission",
@@ -214,6 +218,7 @@ def build_plan_submission(correlation_id: str, repo: Any, cfg: Any, objective: s
         },
         "provider": {"constraints": {"allow_switch": False}},
         "budget": budget,
+        **({"max_total_usd": cfg.plan_total_usd} if cfg.plan_total_usd is not None else {}),
         "requested_by": "friday",
         "publication": "pull_request",
     }
@@ -256,7 +261,17 @@ def plan_view(doc: Any) -> dict:
     counts = {k: c[k] for k in ("total", "done", "active", "waiting", "blocked") if _int(c.get(k), 0)} if isinstance(c, dict) else None
     revs = [{"revision": r["revision"], "status": _clean(r.get("status"), 20), "source": _clean(r.get("source"), 20), "reason": _clean(r.get("reason"), 600)}
             for r in (doc.get("revisions") or [])[:50] if isinstance(r, dict) and _int(r.get("revision"), 1)]
+    blockers = _strs(doc.get("approval_blockers"), 500)
+    mode = doc.get("integration_mode")
+    if doc["status"] == "DRAFT" and mode == "pull_request" and not blockers:
+        edge = next(((p, n["id"]) for n in nodes for p in n["depends_on"]), None)
+        if edge:
+            blockers = [f"{edge[0]} → {edge[1]} needs a merged base. Use one task or wait for the parent PR to merge."]
+    budget = doc.get("budget") if isinstance(doc.get("budget"), dict) else {}
     return {"plan_id": doc["plan_id"], "status": doc["status"], "status_reason": _clean(doc.get("status_reason"), 2000),
+            "approval_blockers": blockers, "integration_mode": _clean(mode, 24),
+            "budget": {k: budget[k] for k in ("attempts", "wall_clock_seconds", "usd") if type(budget.get(k)) in (int, float)},
+            "max_total_usd": doc["max_total_usd"] if type(doc.get("max_total_usd")) in (float, int) else None,
             "revision": doc["revision"], "approved_revision": doc["approved_revision"] if _int(doc.get("approved_revision"), 1) else None,
             "objective": _clean(doc.get("objective"), 20000), "summary": _clean(doc.get("summary"), 4000),
             "warnings": _strs(doc.get("warnings"), 600), "nodes": nodes, "counts": counts if counts and len(counts) == 5 else None,
@@ -389,7 +404,7 @@ class PlanManager:
     def plannable(self) -> list[str]:
         return [r.name for r in self.cfg.repos]
 
-    def frozen_rules(self, key: str, task: str, typed: int) -> str:
+    def frozen_rules(self, key: str, task: str, typed: int, repo: str = "") -> str:
         """The rules section this plan request carries: the owner's standing rules of the origin task's knowledge context (work for the
         chat), recorded under the request's key (`orchid:plan_rules:<key>`) the first time it is asked and reused after, so a retry, a
         double click or asking again later sends the same `owner_notes` even if the rules changed meanwhile. Never lessons."""
@@ -398,31 +413,52 @@ class PlanManager:
         if got is None:
             row = store.get(task) if task else None
             ctx = learn.context_of(row) if row is not None else learn.DEFAULT_CONTEXT
-            rules, _ = learn.split_block(learn.notes_block([], self.bot.learner.dir_for(ctx), ctx, lessons=False))
+            root = self.bot.learner.dir_for(ctx)
+            source = learn.applicable_rules(root, [repo])
+            rules, _ = learn.split_block(learn.notes_block([repo], root, ctx, lessons=False))
             got = plan_rules(rules, ctx, MAX_OWNER_NOTES - typed - (2 if typed else 0))
-            store.kv_set(k, got)                         # before anything is sent: a lost answer is retried with these same bytes
+            kept = [s[2:] for s in got.splitlines() if s.startswith("- ")]
+            with store._tx():
+                store.kv_set_json("receipt:" + k, {"context": ctx, "revision": hashlib.sha256(got.encode()).hexdigest()[:16],
+                                                   "rules": kept, "sources": source, "omitted": len(source) - len(kept)})
+                store.kv_set(k, got)                         # before anything is sent: a lost answer is retried with these same bytes
         return got
 
-    async def start(self, repo_name: str, objective: str, notes: str = "", *, task: str = "", via: str = "chat") -> tuple[int, str, str | None]:
+    async def start(self, repo_name: str, objective: str, notes: str = "", *, task: str = "", via: str = "chat",
+                    draft: dict | None = None) -> tuple[int, str, str | None]:
         """Ask Orchid to plan `objective` in `repo_name`. Returns (HTTP-like status, a line for the owner, plan id): 200 asked or
         already asked, 400 a bad request (nothing sent), 409 Orchid refused, 503 no answer."""
         repo = self.cfg.repo((repo_name or "").strip())
         if repo is None:
             allowed = ", ".join(self.plannable()) or "none configured"
             return 400, f"Orchid can only plan for the repos under [orchid.repos] ({allowed}); {repo_name or 'no repo'} is not one.", None
+        if task and (self.bot.store.kv_get(f"change_hold:{task}") or self.bot.investigating(task)):
+            return 409, "This task is read-only. Start a separately authorized implementation before planning.", None
         if task and (child := self.child_of(task)) is not None:
             return 400, (f"{task} is itself node {child.get('node')} of Orchid plan {child['plan']}; a plan is asked for from the chat or "
                          "an ordinary task, not from one of a plan's tasks."), None
-        objective = oc.clean_block(objective, 20000)
-        notes = oc.clean_block(notes, 20000)
+        objective = oc.clean_block(objective, None)
+        notes = oc.clean_block(notes, None)
+        if len(objective) > 20000 or len(notes) > MAX_OWNER_NOTES:
+            return 400, "Shorten the objective or owner notes to 20,000 characters each. No plan was sent.", None
         if not objective:
             return 400, "Tell me what the plan should achieve (the objective).", None
-        rules = self.frozen_rules(plan_correlation_id(task or "chat", repo.name, objective, notes), task, len(notes))
-        cid = plan_correlation_id(task or "chat", repo.name, objective, notes, rules)
+        rule_key = plan_correlation_id(task or "chat", repo.name, objective, notes)
+        rules = self.frozen_rules(rule_key, task, len(notes), repo.name)
+        rule_receipt = self.bot.store.kv_json("receipt:orchid:plan_rules:" + rule_key, {})
+        if rule_receipt.get("omitted"):
+            return 400, (f"{rule_receipt['omitted']} standing rules would be omitted. "
+                         "Shorten your notes or review the rules before requesting this plan."), None
+        if draft is not None and (not isinstance(draft, dict) or draft.get("schema") != "orchid.plan/v1" or not draft.get("nodes")):
+            return 400, "Supply an orchid.plan/v1 draft with at least one node.", None
+        identity = notes if draft is None else json.dumps([notes, draft], sort_keys=True)
+        cid = plan_correlation_id(task or "chat", repo.name, objective, identity, rules)
         try:
             sub = build_plan_submission(cid, repo, self.cfg, objective, plan_owner_notes(notes, rules))
         except OrchidAPIError as e:
             return 400, f"I can't ask Orchid for a plan in {repo.name} yet: {e.message}", None
+        if draft is not None:
+            sub["draft"] = draft
         if problems := validate_plan_submission(sub):
             return 400, f"The plan request is not valid ({'; '.join(problems[:4])}); nothing was sent.", None
         try:
@@ -443,12 +479,17 @@ class PlanManager:
         e = known or {"repo": repo.name, "task": task, "created": time.time(), "created_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "children": {}}
         if known is None and view["status"] != "DRAFT":
             e["seen"] = f"{view['status']}:{view['revision']}"           # nothing to announce yet: the next change is the news
+        e.setdefault("rule_receipt", rule_receipt)
+        e.setdefault("budget", sub["budget"])
+        e.setdefault("max_total_usd", sub.get("max_total_usd"))
         e["doc"] = e.get("doc") or view
         self.save(pid, e)
         audit.action("orchid_plan_create", task or None, plan=pid, created=created, repo=repo.name, via=via)
         if task and self.bot.store.get(task) is not None:
             self.bot.store.add_event(task, "note", f"asked Orchid for a plan: {pid}")
         await self.apply_doc(pid, view)
+        if created and draft is not None:
+            return 200, f"Saved your draft for review in {pid}. No work starts until approval.", pid
         if created:
             n = sum(ln.startswith("- ") for ln in rules.splitlines())
             with_rules = f", with your {n} standing rule{'' if n == 1 else 's'}" if n else ""
@@ -478,7 +519,11 @@ class PlanManager:
             return {"ok": False, "status": 400, "message": "action must be approve, reject or revise", "stale": False, "plan": e["doc"]}
         if not _int(revision, 1):
             return {"ok": False, "status": 400, "message": "say which revision you are deciding on", "stale": False, "plan": e["doc"]}
-        notes = oc.clean_block(notes, 20000)
+        notes = oc.clean_block(notes, None)
+        if len(notes) > 20000:
+            return {"ok": False, "status": 400, "message": "Limit revision notes to 20,000 characters.", "stale": False, "plan": e["doc"]}
+        if action == "approve" and e["doc"].get("approval_blockers") and revision == e["doc"]["revision"]:
+            return {"ok": False, "status": 409, "message": " ".join(e["doc"]["approval_blockers"]), "stale": False, "plan": e["doc"]}
         if action == "revise" and not notes:
             return {"ok": False, "status": 400, "message": "Say what to change in the plan.", "stale": False, "plan": e["doc"]}
         # Orchid records refusals under their key too: after one, the same decision taken again (the cause fixed) needs a new key, while a
@@ -498,6 +543,10 @@ class PlanManager:
                     return {"ok": False, "status": 409, "stale": True, "plan": (e or {}).get("doc"),
                             "message": "Orchid reported a newer revision that I couldn't read yet, so I can't show you what you would "
                                        "approve. Nothing was approved; try again once Orchid answers."}
+            if action != "reject" and (tid := e.get("task")) and (
+                    self.bot.store.kv_get(f"change_hold:{tid}") or self.bot.investigating(tid)):
+                return {"ok": False, "status": 409, "stale": False, "plan": e["doc"],
+                        "message": f"{tid} is read-only. This plan cannot start or change."}
             try:
                 res = await self.client.plan_action(pid, body)
             except OrchidAPIError as err:
@@ -586,6 +635,8 @@ class PlanManager:
         self.save(pid, e)
         await self.sync_children(pid)
         mark = f"{view['status']}:{view['revision']}"
+        if view.get("approval_blockers") or str(view.get("status_reason")).startswith("planner_unavailable"):
+            mark += ":unavailable"
         e = self.entry(pid) or e
         if e.get("seen") == mark:
             return
@@ -601,6 +652,10 @@ class PlanManager:
         why = _s(view.get("status_reason") or reason or "", 400)
         n = len(view.get("nodes") or [])
         pid = view["plan_id"]
+        if st == "GENERATING" and why.startswith("planner_unavailable"):
+            return f"📋 {pid} is waiting. {why}"
+        if st == "DRAFT" and view.get("approval_blockers"):
+            return f"📋 {pid} needs a change before approval. {_s(' '.join(view['approval_blockers']), 500)}"
         if st == "DRAFT":
             warn = f" {len(view['warnings'])} warning{'s' if len(view['warnings']) != 1 else ''} to look at." if view.get("warnings") else ""
             return (f"📋 Plan ready for your approval: {obj} (revision {view['revision']}, {n} task{'s' if n != 1 else ''}).{warn} "
@@ -608,7 +663,8 @@ class PlanManager:
         if st == "BLOCKED":
             return f"⛔ Plan blocked: {why or 'a task needs you'}. ({pid}: {obj})"
         if st == "DONE":
-            return f"✅ Plan done: all {n} task{'s' if n != 1 else ''} integrated. ({pid}: {obj})"
+            states = ", ".join(f"{node['id']} {node.get('state') or 'unconfirmed'}" for node in view["nodes"])
+            return f"✅ Plan done · {pid} · {obj}\n{states}. Check each pull request for merge status."
         if st == "FAILED":
             return f"❌ Orchid couldn't write the plan: {why or 'generation failed'}. Revise it with notes to try again. ({pid})"
         if st == "RUNNING" and prev.get("status") == "BLOCKED":

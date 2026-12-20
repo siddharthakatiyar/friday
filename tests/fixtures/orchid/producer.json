@@ -1,0 +1,277 @@
+{
+  "amendment": [
+    {
+      "actor": "worker",
+      "id": "event_3b1fd2c37d6d42c79d5d190db8a44970",
+      "payload": {
+        "amendment_id": 1,
+        "paths": [
+          "lib/helpers.py"
+        ],
+        "reason": "the helper moved",
+        "source": "explicit"
+      },
+      "sequence": 16,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:34.473707Z",
+      "type": "scope_amendment_requested"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_c346d195670b452aabf3fdefc8968a5a",
+      "payload": {
+        "decisions": [
+          "approve",
+          "reject"
+        ],
+        "gate": "scope_amendment:1",
+        "reason_code": "scope_amendment_required",
+        "summary": "Worker asks to add 1 path(s) to owned_files: lib/helpers.py (reason: the helper moved)"
+      },
+      "sequence": 17,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:34.473846Z",
+      "type": "approval_required"
+    }
+  ],
+  "consumer": "225e7dbeba2229036e36383431fc75d859583823a39649a07d3b65a04c0eb440",
+  "contracts": {
+    "execution": "6a491dcef65355f2c9844146518fe813bf780bcde80bcb1f0cca1c9b48583838",
+    "plan": "cb81f07e0f2fe2583e72c3e52f084113c8282b9df097ad760e4c7c7e2774cb84"
+  },
+  "producer": "76dbb14b65edd6ac20631e5fde7523c80a5ec76eb955825db26d47a407cdd1a3",
+  "publication": [
+    {
+      "actor": "supervisor",
+      "id": "event_1c336703cb48434f9ddf40a7c26cc74f",
+      "payload": {
+        "branch": "orchid/DEMO-1-r1",
+        "draft": false,
+        "head_sha": "e78f9f49b2f62066871905912e09cbff6109fd98",
+        "number": 42,
+        "url": "https://github.com/acme/demo/pull/42"
+      },
+      "sequence": 31,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:32.446088Z",
+      "type": "pr_opened"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_ec90be45d0ef4953a8ad71b2b2b379c5",
+      "payload": {
+        "summary": "pull request published"
+      },
+      "sequence": 32,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:32.446126Z",
+      "type": "done"
+    }
+  ],
+  "publication_feed": [
+    {
+      "actor": "operator",
+      "id": "event_f557e69a84a140b0820689d1868a2f1f",
+      "payload": {
+        "resolved_base_sha": "fcc1b9c32bb1fd70ab05fff6d159ba5d764a5eb2",
+        "revision": 1
+      },
+      "sequence": 1,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:30.805829Z",
+      "type": "accepted"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_81c26b20ca694fe8a215b675b1a69640",
+      "payload": {
+        "from": "DRAFT",
+        "reason": null,
+        "to": "READY"
+      },
+      "sequence": 4,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:31.065177Z",
+      "type": "state_changed"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_abd9d80eacf4410c94252926dbcb5989",
+      "payload": {
+        "from": "READY",
+        "reason": null,
+        "to": "RUNNING"
+      },
+      "sequence": 7,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:31.104773Z",
+      "type": "state_changed"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_fa8d3447ec5c4d0a8c2ee1dbd2cf0651",
+      "payload": {
+        "bytes": 1710,
+        "kind": "other",
+        "sha256": "308ba01f66c08da5ef10f26be88b0e57a83d3449ee7b3344fdff5ccc998b9ea8"
+      },
+      "sequence": 11,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:31.528141Z",
+      "type": "artifact"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_dc8a031bf2cc4788873a9c84c7eef631",
+      "payload": {
+        "from": "RUNNING",
+        "reason": null,
+        "to": "SELF_TEST"
+      },
+      "sequence": 14,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:31.537803Z",
+      "type": "state_changed"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_fa49fa1d6e97487d9a34af309249ee3c",
+      "payload": {
+        "bytes": 2989,
+        "kind": "test_report",
+        "sha256": "c15e6eae26579208dfee4ba2f1529a932e945898cbc4258299232ae1bd4e6b33"
+      },
+      "sequence": 16,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:31.736952Z",
+      "type": "artifact"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_2d5aace90b2349b586ee089617cd7679",
+      "payload": {
+        "from": "SELF_TEST",
+        "reason": null,
+        "to": "REVIEW"
+      },
+      "sequence": 20,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:31.901164Z",
+      "type": "state_changed"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_7fc5f96fabdb4430adc89b6360d1d87d",
+      "payload": {
+        "bytes": 1695,
+        "kind": "other",
+        "sha256": "021cea51b8ab134cc1a48c94d850d0cbb1c138031f634fee8815a2546fda439e"
+      },
+      "sequence": 23,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:31.936893Z",
+      "type": "artifact"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_2d4d98dda46c49088a0f529351f45044",
+      "payload": {
+        "gate": "review",
+        "status": "passed"
+      },
+      "sequence": 25,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:31.943007Z",
+      "type": "gate_result"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_7a295189809a479db5454007d01162a6",
+      "payload": {
+        "bytes": 304,
+        "kind": "other",
+        "sha256": "6bf2916d5e57272ab305ac0293599781d9481ca6eab739d01d1a67a5e2583b63"
+      },
+      "sequence": 26,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:31.944112Z",
+      "type": "artifact"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_3eb181eda76a4303900716eae3ac7381",
+      "payload": {
+        "from": "REVIEW",
+        "reason": null,
+        "to": "INTEGRATION"
+      },
+      "sequence": 28,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:31.952508Z",
+      "type": "state_changed"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_ba699d51be50450d9bf1c578fa8f6040",
+      "payload": {
+        "bytes": 283,
+        "kind": "test_report",
+        "sha256": "521cedd8cff288b1f5fca6ee8c722d48af3992c180487751befc1152dc207c97"
+      },
+      "sequence": 30,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:32.152550Z",
+      "type": "artifact"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_1c336703cb48434f9ddf40a7c26cc74f",
+      "payload": {
+        "branch": "orchid/DEMO-1-r1",
+        "draft": false,
+        "head_sha": "e78f9f49b2f62066871905912e09cbff6109fd98",
+        "number": 42,
+        "url": "https://github.com/acme/demo/pull/42"
+      },
+      "sequence": 31,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:32.446088Z",
+      "type": "pr_opened"
+    },
+    {
+      "actor": "supervisor",
+      "id": "event_ec90be45d0ef4953a8ad71b2b2b379c5",
+      "payload": {
+        "summary": "pull request published"
+      },
+      "sequence": 32,
+      "task_id": "DEMO-1-r1",
+      "timestamp": "2026-12-20T04:26:32.446126Z",
+      "type": "done"
+    }
+  ],
+  "withdrawal": [
+    {
+      "accepted": true,
+      "action": "cancel",
+      "event_sequence": 32,
+      "kind": "action_result",
+      "reason": "revision withdrawn",
+      "schema_version": "orchid.execution-api/v1",
+      "state": "DONE",
+      "status": "applied",
+      "task_id": "DEMO-1-r1"
+    },
+    {
+      "accepted": false,
+      "action": "revise",
+      "event_sequence": 32,
+      "kind": "action_result",
+      "reason": "revision withdrawn by owner",
+      "schema_version": "orchid.execution-api/v1",
+      "state": "DONE",
+      "status": "refused",
+      "task_id": "DEMO-1-r1"
+    }
+  ]
+}

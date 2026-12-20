@@ -17,6 +17,7 @@ Notes are collected, not logged, because logging is not set up when `config` is 
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import tomllib
@@ -170,6 +171,7 @@ class Github:
     accounts: tuple[str, ...] = ()
     alt_user: str = ""
     org: str = ""
+    required_checks: tuple[tuple[str, str, tuple[str, ...]], ...] = ()  # owner/repo, base branch, names
 
 
 @dataclass(frozen=True)
@@ -239,6 +241,8 @@ class Orchid:
     repos: tuple[OrchidRepo, ...] = ()                    # the routing allowlist; empty = nothing goes to Orchid
     routing: OrchidRouting | None = None                  # enabled instances load rules and a confirmation card
     bridge: OrchidBridgeCfg = field(default_factory=OrchidBridgeCfg)
+    max_paid_usd: float | None = None                    # explicit 0 = no paid calls
+    plan_total_usd: float | None = None                  # shared by the whole approved plan
 
 
 @dataclass(frozen=True)
@@ -381,6 +385,8 @@ _FIELDS: tuple[_F, ...] = (
     _F(("orchid", "attempts"), "int", lo=1, hi=20),
     _F(("orchid", "wall_clock_seconds"), "int", lo=60, hi=604800),
     _F(("orchid", "usd"), "float", lo=0, hi=10000),
+    _F(("orchid", "max_paid_usd"), "float", lo=0, hi=10000),
+    _F(("orchid", "plan_total_usd"), "float", lo=0, hi=120000),
     _F(("orchid", "bridge", "enabled"), "bool"),
     _F(("orchid", "bridge", "thread"), "bool"),
     _F(("orchid", "bridge", "dashboard"), "bool"),
@@ -411,12 +417,13 @@ _FIELDS: tuple[_F, ...] = (
     _F(("voice", "timeout_seconds"), "int", lo=5, hi=1800),
 )
 
-# `dev.policy` is the one key that is not a scalar: an inline table with the dev policy's own schema (config.validate_dev_policy).
+# `dev.policy` is an inline table with the dev policy's own schema (config.validate_dev_policy).
 _DEV_POLICY_KEY = ("dev", "policy")
-# `orchid.repos` is the other one: a table of tables (one per repository), validated by `_orchid_repos` below.
+# `orchid.repos` is a table of tables (one per repository), validated by `_orchid_repos` below.
 _ORCHID_REPOS_KEY = ("orchid", "repos")
 _ORCHID_ROUTING_KEY = ("orchid", "routing")
-_FREE_TABLES = (_DEV_POLICY_KEY, _ORCHID_REPOS_KEY, _ORCHID_ROUTING_KEY)
+_GITHUB_CHECKS_KEY = ("github", "required_checks")
+_FREE_TABLES = (_DEV_POLICY_KEY, _ORCHID_REPOS_KEY, _ORCHID_ROUTING_KEY, _GITHUB_CHECKS_KEY)
 
 # Variables that stay in the environment on purpose: secrets, and process wiring that is not policy.
 ENV_ONLY = ("ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "WORKBOT_SLACK_BOT_TOKEN", "WORKBOT_SLACK_APP_TOKEN", "WORKBOT_ENV_FILE", "FRIDAY_CONFIG")
@@ -450,6 +457,8 @@ def _check(f: _F, v: Any, where: str) -> Any:
         ok = isinstance(v, int) if f.kind == "int" else isinstance(v, (int, float))
         if not ok or isinstance(v, bool):
             raise bad(f"must be {'an integer' if f.kind == 'int' else 'a number'}, got {v!r}")
+        if isinstance(v, float) and not math.isfinite(v):
+            raise bad("must be finite")
         if (f.lo is not None and v < f.lo) or (f.hi is not None and v > f.hi):
             rng = f">= {f.lo:g}" if f.hi is None else f"between {f.lo:g} and {f.hi:g}"
             raise bad(f"must be {rng}, got {v!r}")
@@ -588,6 +597,11 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
         elif env_set:
             values[f.path] = _from_legacy(f, env_raw)
             notes.append(f"{f.env} is deprecated; set `{_dotted(f.path)}` in friday.toml instead (see friday.example.toml)")
+    if ("orchid", "usd") in values:
+        if ("orchid", "max_paid_usd") in values:
+            raise SettingsError("Set only orchid.max_paid_usd and remove the old orchid.usd setting.")
+        if values[("orchid", "usd")] == 0:
+            notes.append("Legacy orchid.usd = 0 still leaves the task limit unset. Use orchid.max_paid_usd = 0 to forbid paid calls.")
     present, inline = _get(data, _DEV_POLICY_KEY)
     policy: dict | None = None
     if present:
@@ -599,6 +613,12 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
     if path is not None and _get(data, ("dev", "policy_file"))[0] and values.get(("dev", "policy_file")):
         p = Path(values[("dev", "policy_file")]).expanduser()
         values[("dev", "policy_file")] = str(p if p.is_absolute() else path.parent / p)
+
+    present, raw_checks = _get(data, _GITHUB_CHECKS_KEY)
+    try:
+        github_checks = _github_checks(raw_checks) if present else ()
+    except SettingsError as e:
+        raise SettingsError(f"{path}: {e}") from None
 
     present, raw_repos = _get(data, _ORCHID_REPOS_KEY)
     orchid_repos: tuple[OrchidRepo, ...] = ()
@@ -624,6 +644,8 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
                 kw[fl.name] = values[sub]
             elif sub == _DEV_POLICY_KEY:
                 kw[fl.name] = policy
+            elif sub == _GITHUB_CHECKS_KEY:
+                kw[fl.name] = github_checks
             elif sub == _ORCHID_REPOS_KEY:
                 kw[fl.name] = orchid_repos
             elif sub == _ORCHID_ROUTING_KEY:
@@ -663,6 +685,30 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
 
 _REPO_URL = re.compile(r"^(https://|ssh://|git@)\S+$")
 _ORCHID_REPO_KEYS = {"url", "owned_files", "required_tests", "base_ref", "prohibited_files", "frozen_interfaces", "risk"}
+
+
+def _github_checks(raw: Any) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
+    """Only an explicitly configured repository and base may claim configured check coverage."""
+    key = "github.required_checks"
+    if not isinstance(raw, dict):
+        raise SettingsError(f"{key} must be a table of repositories")
+    result = []
+    seen = set()
+    for repo, branches in raw.items():
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo, re.ASCII) or repo.lower() in seen:
+            raise SettingsError(f"{key} needs a unique owner/repository name")
+        seen.add(repo.lower())
+        if not isinstance(branches, dict) or not branches:
+            raise SettingsError(f"{key} needs a table of exact base branches for each repository")
+        for base, names in branches.items():
+            if not base or re.search(r"[\s*?]", base):
+                raise SettingsError(f"{key} needs an exact base branch name")
+            if (not isinstance(names, list) or not names
+                    or not all(isinstance(n, str) and n and n.strip() == n and n.isprintable() for n in names)
+                    or len(set(names)) != len(names)):
+                raise SettingsError(f"{key} needs a non-empty list of unique check names for each branch")
+            result.append((repo.lower(), base, tuple(names)))
+    return tuple(result)
 
 
 def _orchid_repos(raw: Any) -> tuple[OrchidRepo, ...]:

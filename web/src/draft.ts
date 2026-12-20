@@ -97,6 +97,8 @@ export function validate(form: TicketForm): FormErrors {
 export const isValid = (form: TicketForm): boolean => Object.keys(validate(form)).length === 0;
 
 export interface CreateBody {
+  request_id?: string;
+  revision?: number;
   confirm: true;
   task?: string;
   fields: { project: string; issue_type: string; summary: string; description: string; acceptance_criteria: Strs; priority: string; labels: Strs; components: Strs; assignee: string; parent: string };

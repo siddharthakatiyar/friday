@@ -65,7 +65,7 @@ export function planRepoChoice(repos: string[], taskRepo: string): string {
 
 export const approveConfirm = (revision: number, nodes: number): ConfirmSpec => ({
   title: `Approve revision ${revision} of this plan?`,
-  body: `Orchid creates ${nodes} task${nodes === 1 ? "" : "s"} and starts the ones that depend on nothing; each still passes its own checks. ` +
+  body: `Orchid creates ${nodes} task${nodes === 1 ? "" : "s"}. Each task runs its own checks. ` +
     "Approval allows branch pushes and PR creation or updates for each reviewed task.",
   ok: "Approve",
 });
@@ -78,6 +78,6 @@ export const reviseSpec = (revision: number): PromptSpec => ({
 });
 export const planStartSpec = (task: string): PromptSpec => ({
   title: `Plan ${task} with Orchid?`,
-  body: "Orchid breaks the task into small tasks with dependencies. Nothing runs until you approve a revision.",
+  body: "Ask for independent pull requests. If a step needs an earlier change, wait for its merge or combine the steps. Nothing runs until you approve a revision.",
   label: "Notes for the planner (optional)", placeholder: "e.g. keep the API change separate", ok: "Ask for a plan", multiline: true, optional: true,
 });

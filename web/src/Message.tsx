@@ -47,11 +47,11 @@ function AudioAttachment({ m }: { m: ChatMessage }) {
   );
 }
 
-function FileAttachment({ m, name, bytes }: { m: ChatMessage; name: string; bytes: number }) {
+function FileAttachment({ m, name, bytes, part }: { m: ChatMessage; name: string; bytes: number; part?: number }) {
   const notify = useNotify();
   async function save() {
     try {
-      const url = URL.createObjectURL(await fetchFile(m.id));
+      const url = URL.createObjectURL(await fetchFile(m.id, part));
       const a = document.createElement("a");
       a.href = url; a.download = name;
       document.body.appendChild(a); a.click(); a.remove();
@@ -73,6 +73,8 @@ export function Heard({ m }: { m: ChatMessage }) {
 export function Attachment({ m }: { m: ChatMessage }) {
   const a = m.attach;
   if (!a) return null;
+  if (a.kind === "batch" && a.files && !a.expired) return <div className="batch-files">{a.files.map((f, part) =>
+    <FileAttachment key={part} part={part} m={m} name={f.name} bytes={f.size} />)}</div>;
   if (a.expired || !a.file) return <em className="att-gone">{a.name}: the file was removed after the retention period.</em>;
   if (a.kind === "image") return <ImageAttachment m={m} name={a.name} bytes={a.size} />;
   if (a.kind === "audio") return <AudioAttachment m={m} />;
@@ -85,13 +87,14 @@ export const stripLead = (t: string): string => t.replace(/^[^\p{L}\p{N}*_`#>\[(
 const eyebrow = (t: string): string => (/hand ?off|review/i.test(t) ? "Needs you · hand-off" : /\?\s*$/.test(t.trim()) ? "Needs you · a decision" : "Needs you");
 
 export function Message({ m, byId, onReply, onClick }: { m: ChatMessage; byId: Map<number, ChatMessage>; onReply: (q: Quote) => void; onClick: (m: ChatMessage, data: string) => void }) {
-  const { owner } = useShell();
+  const { owner, go, state } = useShell();
   const { draft } = useTickets();
   const parent = m.reply_to ? byId.get(m.reply_to) : undefined;
   const bot = m.role === "bot";
   const tools = (
     <div className="tools">
       <button type="button" className="mini" onClick={() => draft({ message: { id: m.id, ts: m.ts } })}><Icon name="ticket" size={12} />Make this a ticket</button>
+      {!bot && state?.workday && <button type="button" className="mini" onClick={() => go({ kind: "desk", section: "from-" + m.id })}>Save follow-up</button>}
       <button type="button" className="mini ghost reply" onClick={() => onReply({ id: m.id, text: m.text || m.attach?.name || "message" })} aria-label="Reply to this message">Reply</button>
     </div>
   );

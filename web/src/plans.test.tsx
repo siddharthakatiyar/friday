@@ -76,6 +76,17 @@ function Host({ id = "plan-friday-T-5-abc", notify = vi.fn(), go = vi.fn() }: { 
 }
 
 describe("the plan screen", () => {
+  it("shows a specific dependency blocker and both ceilings without offering approval", async () => {
+    vi.spyOn(api, "plan").mockResolvedValue(detail({ approval_blockers: ["api → ui needs a merged base."],
+      budget: { attempts: 2, usd: 0 }, max_total_usd: 3 }));
+    render(<Host />);
+    expect(await screen.findByText(/api → ui needs a merged base/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Revise" })).toBeTruthy();
+    expect(screen.getByText(/Per child/).textContent).toContain("$0 ceiling");
+    expect(screen.getByText(/Whole plan/).textContent).toContain("$3 ceiling");
+  });
+
   it("shows the draft in dependency order with acceptance, scope and warnings, and approves the revision shown after a confirm", async () => {
     vi.spyOn(api, "plan").mockResolvedValueOnce(detail({ warnings: ["api and ui share scope"] }))
       .mockResolvedValue(detail({ status: "APPROVED", approved_revision: 1 }));

@@ -36,7 +36,7 @@ import signal
 from pathlib import Path
 from typing import Any
 
-from friday import config
+from friday import config, knowledge
 from friday import prs
 from friday.config import short
 
@@ -93,22 +93,37 @@ def context_task_ids(bot: Any, tid: str) -> list[str]:
     return [tid]
 
 
-async def promote_on_merge(bot: Any, tid: str, urls: list[str]) -> None:
-    """Best effort. Never raises. Runs at most once per task (kv `contextos:promoted:<task>`); a failure is told to the thread once."""
+def promotion_receipt(bot: Any, tid: str, urls: list[str]) -> dict | None:
+    task = bot.store.get(tid)
+    if not enabled() or not task or task["context"] != "work" or bot.store.kv_get(f"contextos:promoted:{tid}"):
+        return None
+    return knowledge.stage(bot.store, tid, "promotion", {
+        "context": "work", "urls": list(dict.fromkeys(urls)), "repo": task["repo"] or "",
+        "linked": bot.store.pr_urls(tid), "tasks": context_task_ids(bot, tid),
+    }, commits={}, reports={})
+
+
+async def promote_on_merge(bot: Any, tid: str, urls: list[str], *, resume: dict | None = None) -> None:
+    """Promote each revision once, retaining uncertain results for reconciliation."""
     if not enabled():
         return
     store = bot.store
-    if store.kv_get(f"contextos:promoted:{tid}"):
+    job = resume or promotion_receipt(bot, tid, urls)
+    if not job:
         return
-    store.kv_set(f"contextos:promoted:{tid}", "1")                  # set first: a crash or a second merge signal must not run it twice
+    ev = job["evidence"]
+    if ev["linked"] != store.pr_urls(tid) or ev["tasks"] != context_task_ids(bot, tid):
+        return
     try:
-        await _promote(bot, tid, urls)
+        with knowledge.attempt(store, job) as claimed:
+            if claimed:
+                await _promote(bot, tid, job)
     except asyncio.CancelledError:
         raise
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning("contextos promote %s failed: %s", tid, type(e).__name__)
         store.add_event(tid, "note", f"contextos promote failed: {type(e).__name__}")
-        await _tell_once(bot, tid, str(e) if isinstance(e, RuntimeError) else type(e).__name__)   # RuntimeErrors are ours; others say only their type
+        await _tell_once(bot, tid, str(e) if isinstance(e, RuntimeError) else type(e).__name__)
 
 
 async def _tell_once(bot: Any, tid: str, why: str) -> None:
@@ -117,7 +132,7 @@ async def _tell_once(bot: Any, tid: str, why: str) -> None:
         return
     bot.store.kv_set(key, "1")
     await bot.say(tid, f"ℹ️ I couldn't promote this task's ContextOS knowledge ({short(why, 160)}). The merge is not affected; "
-                       "you can run `contextos task promote` yourself.", kind="status")
+                       "check the learning receipt on the task before retrying.", kind="status")
 
 
 async def ensure_commit(cwd: str | None, sha: str, timeout: float = 120) -> None:
@@ -150,43 +165,71 @@ async def ensure_commit(cwd: str | None, sha: str, timeout: float = 120) -> None
         log.warning("contextos promote: git not found; can't fetch %s", sha[:10])
 
 
-async def _promote(bot: Any, tid: str, urls: list[str]) -> None:
-    cfg = config.CONTEXTOS
-    store = bot.store
-    sha = ""
-    for u in urls:                                                  # the primary PR first; the first merged one with a commit wins
-        try:
-            sha = (await merge_commit(u)).strip().lower()
-        except Exception as e:  # noqa: BLE001
-            log.warning("contextos promote %s: merge commit of %s unavailable (%s)", tid, u, type(e).__name__)
+async def _promote(bot: Any, tid: str, job: dict) -> None:
+    cfg, store = config.CONTEXTOS, bot.store
+    ev = job["evidence"]
+    for url in ev["urls"]:
+        if url in job["commits"]:
             continue
-        if _SHA.match(sha):
-            break
-        sha = ""
-    if not sha:
+        try:
+            sha = (await merge_commit(url)).strip().lower()
+        except Exception:
+            sha = ""
+        if not _SHA.fullmatch(sha):
+            raise RuntimeError("the merge commit is not known")
+        job["commits"][url] = sha
+        knowledge.save(store, job)
+    if not ev["urls"]:
         raise RuntimeError("the merge commit is not known")
-    task = store.get(tid)
-    repo = str(task["repo"] or "") if task is not None else ""
+    # ContextOS takes a single merge commit per task. Use the primary repo's
+    # evidence and retain the full merged set for review and recovery.
+    repo = ev["repo"]
+    matches = [u for u in ev["urls"] if u.partition("/pull/")[0].endswith("/" + Path(repo).name)]
+    if len(set(job["commits"].values())) > 1 and len(matches) != 1:
+        raise RuntimeError("several merge commits match this task. Select a registered view manually")
+    sha = job["commits"][(matches or ev["urls"])[0]]
     cwd = repo_dir(bot, repo) or None
     await ensure_commit(cwd, sha)
-    promoted = dropped = 0
-    for cid in context_task_ids(bot, tid):
+
+    async def run(cid: str, preview: bool) -> dict:
+        if (not knowledge.matches(store, job) or store.pr_urls(tid) != ev["linked"]
+                or ev["tasks"] != context_task_ids(bot, tid) or not enabled()):
+            raise RuntimeError("task, context or merge target changed")
+        if not preview:
+            knowledge.save(store, job, inflight=cid)
         try:
-            rc, out, err = await run_cli(cfg.binary, ["task", "promote", cid, "--merge-commit", sha, "--yes", "--json"],
-                                         cwd=cwd, timeout=cfg.timeout_seconds)
+            args = ["task", "promote", cid, "--merge-commit", sha, "--dry-run" if preview else "--yes", "--json"]
+            rc, out, err = await run_cli(cfg.binary, args, cwd=cwd, timeout=cfg.timeout_seconds)
         except FileNotFoundError:
+            if not preview:
+                knowledge.save(store, job, inflight="")
             raise RuntimeError(f"{cfg.binary!r} was not found") from None
         except asyncio.TimeoutError:
             raise RuntimeError(f"timed out after {cfg.timeout_seconds}s") from None
         if rc != 0:
-            raise RuntimeError(f"exit {rc}: {short((err or out).strip().splitlines()[-1] if (err or out).strip() else 'no output', 120)}")
-        rep = parse_report(out)
-        if rep is None:
+            raise RuntimeError(f"exit {rc}")
+        if (rep := parse_report(out)) is None:
             raise RuntimeError("its output was not a promotion report")
-        promoted += rep["promoted"]
-        dropped += rep["dropped"]
-    store.add_event(tid, "note", f"contextos promote at {sha[:10]}: {promoted} promoted, {dropped} dropped")
-    log.info("contextos promote %s at %s: %d promoted, %d dropped", tid, sha[:10], promoted, dropped)
+        return rep
+
+    for cid in ev["tasks"]:
+        if cid in job["reports"]:
+            continue
+        report = None
+        if job.get("inflight") == cid:
+            preview = await run(cid, True)
+            if not preview["promoted"] and not preview["dropped"]:
+                if not preview["already"]:
+                    raise RuntimeError("the previous promotion is still unconfirmed")
+                report = preview
+        job["reports"][cid] = report or await run(cid, False)
+        knowledge.save(store, job, inflight="")
+    promoted = sum(r["promoted"] + r["already"] for r in job["reports"].values())
+    dropped = sum(r["dropped"] for r in job["reports"].values())
+    with store._tx():
+        store.add_event(tid, "note", f"contextos promote at {sha[:10]}: {promoted} promoted, {dropped} dropped")
+        store.kv_set(f"contextos:promoted:{tid}", "1")
+        knowledge.save(store, job, state="succeeded" if promoted or dropped else "skipped")
     if promoted or dropped:
         await bot.say(tid, f"🧠 ContextOS: {promoted} promoted to project knowledge, {dropped} dropped "
                            "(their evidence no longer holds in the merged code).", kind="status")
@@ -250,21 +293,32 @@ def propose_lesson(bot: Any, tid: str, text: str) -> None:
         return
     try:
         task = bot.store.get(tid)
-        from friday import learn
-        if learn.context_of(task) != "work":
-            proj = context_project(learn.context_of(task))
-            if proj:
-                bot.spawn(_propose(bot, tid, "", text, [proj]))
-            else:
-                log.info("contextos lesson %s: personal lesson kept local (no personal_project)", tid)
+        if not task:
             return
-        repo = repo_dir(bot, str(task["repo"] or "") if task is not None else "")
-        if not repo:
-            log.info("contextos lesson %s: no repo checkout to propose it to", tid)
-            return
-        bot.spawn(_propose(bot, tid, repo, text))
-    except Exception as e:  # noqa: BLE001
+        ctx = task["context"]
+        repo = repo_dir(bot, str(task["repo"] or "")) if ctx == "work" else ""
+        targets = project_candidates(bot, repo) if repo else [context_project(ctx)] if ctx == "personal" and context_project(ctx) else []
+        text = cap_text(text).decode()
+        ev = {"context": ctx, "repo": task["repo"] or "", "targets": targets, "body": knowledge.digest(text)}
+        job = knowledge.stage(bot.store, tid, "proposal", ev, text=text)
+        if targets and job["state"] not in knowledge.FINAL:
+            bot.spawn(resume_proposal(bot, job))
+        elif not targets:
+            knowledge.save(bot.store, job, state="skipped", reason="No project configured for this context")
+    except Exception as e:
         log.warning("contextos lesson %s: %s", tid, type(e).__name__)
+
+
+async def resume_proposal(bot: Any, job: dict) -> None:
+    ev = job["evidence"]
+    ctx = ev["context"]
+    repo = repo_dir(bot, ev["repo"]) if ctx == "work" else ""
+    targets = project_candidates(bot, repo) if repo else [context_project(ctx)] if ctx == "personal" else []
+    if not propose_enabled() or not targets or targets != ev["targets"] or knowledge.digest(job["text"]) != ev["body"]:
+        return
+    with knowledge.attempt(bot.store, job) as claimed:
+        if claimed:
+            await _propose(bot, job["task"], repo, job["text"], targets, job)
 
 
 NOT_A_PROJECT = re.compile(r"outside the workspace|no project matches|not a registered|unknown project", re.I)
@@ -282,14 +336,16 @@ def project_candidates(bot: Any, repo: str) -> list[str]:
     return out
 
 
-async def _propose(bot: Any, tid: str, repo: str, text: str, cands: list[str] | None = None) -> None:
+async def _propose(bot: Any, tid: str, repo: str, text: str, cands: list[str], job: dict) -> None:
     cfg = config.CONTEXTOS
     try:
-        cands = cands or project_candidates(bot, repo)
         for i, proj in enumerate(cands):
             # a lesson stored in a workspace-wide project names its repo, so it isn't mistaken for a rule about every repo
             body = text if not repo or proj == repo else f"[{Path(repo).name}] {text}"
             cwd = proj if Path(proj).is_absolute() and Path(proj).is_dir() else (repo or None)
+            if not knowledge.matches(bot.store, job):
+                raise RuntimeError("task context changed")
+            knowledge.save(bot.store, job, inflight=proj)
             try:
                 rc, out, err = await run_cli(cfg.binary, lesson_args(proj, tid), cwd=cwd, timeout=cfg.timeout_seconds, stdin=cap_text(body))
             except FileNotFoundError:
@@ -305,7 +361,8 @@ async def _propose(bot: Any, tid: str, repo: str, text: str, cands: list[str] | 
         d = parse_remember(out)
         if d is None:
             raise RuntimeError("its output was not a remember result")
-        if d.get("author") in (None, "friday"):                    # an existing fact someone else wrote first stays theirs: never listed as ours
+        knowledge.save(bot.store, job, state="succeeded", inflight="", fact=str(d["id"]))
+        if d.get("author") in (None, "friday"):                     # an existing fact someone else wrote first stays theirs: never listed as ours
             remember_id(bot, str(d["id"]), tid)
         if d.get("existing"):
             log.info("contextos lesson %s: already known (%s)", tid, d.get("disposition") or "existing")
@@ -315,6 +372,7 @@ async def _propose(bot: Any, tid: str, repo: str, text: str, cands: list[str] | 
         raise
     except Exception as e:  # noqa: BLE001
         why = str(e) if isinstance(e, RuntimeError) else type(e).__name__
+        knowledge.save(bot.store, job, state="uncertain" if job.get("inflight") else "failed", reason=type(e).__name__)
         log.warning("contextos lesson %s failed: %s", tid, why)
         try:
             bot.store.add_event(tid, "note", f"contextos lesson not proposed: {short(why, 120)}")

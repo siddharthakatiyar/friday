@@ -53,6 +53,11 @@ export function backlogRows(data: BacklogState | null, tasks: (Pick<Task, "id" |
 
 /** The quiet line under the Backlog header when there is nothing to list, or "" when there are rows. */
 export function backlogNote(data: BacklogState | null, failed: string, rows: number, empty: string): string {
+  if (data?.partial) {
+    const seen = data.received ?? data.tickets.length;
+    const count = data.total == null ? String(seen) : `${seen} of ${data.total}`;
+    return `Partial Jira list · read ${count} before filtering. ${data.reason || "Page limit"}. Open a missing issue by key.`;
+  }
   if (rows) return "";
   if (failed) return "I can’t reach myself to read the backlog just now.";
   if (!data) return "Reading Jira…";

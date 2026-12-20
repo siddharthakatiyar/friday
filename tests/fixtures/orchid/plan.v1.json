@@ -313,7 +313,11 @@
         },
         "budget": {
           "type": "object",
-          "description": "A budget (execution-api.v1) applied to every task."
+          "description": "A budget (execution-api.v1) applied to every child."
+        },
+        "max_total_usd": {
+          "type": "number", "minimum": 0, "maximum": 120000,
+          "description": "Total ceiling across all children and revisions. Paid calls require this shared ceiling and an individual allowance. Plan generation is unmetered only."
         },
         "draft": {
           "$ref": "#/$defs/plan_draft"
@@ -591,6 +595,11 @@
         "status": {
           "$ref": "#/$defs/plan_status"
         },
+        "integration_mode": { "enum": ["pull_request", "local_ff", "unconfigured"] },
+        "budget": { "type": "object" },
+        "max_total_usd": { "type": "number", "minimum": 0 },
+        "publication": { "enum": ["none", "pull_request"] },
+        "approval_blockers": { "type": "array", "items": { "type": "string" } },
         "status_reason": {
           "type": [
             "string",

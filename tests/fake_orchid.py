@@ -19,6 +19,7 @@ served only with `?include=plans` (a `plan_event_page`). Tests drive the planner
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -71,6 +72,14 @@ class FakeOrchid:
         self.token = token
         self.tasks: dict[str, dict] = {}            # task_id -> task document
         self.submissions: dict[str, dict] = {}      # task_id -> the submission that created it
+        self.blockers: list[str] = []
+        self.manifest = {
+            "kind": "capabilities", "schema_version": "orchid.execution-api/v1", "dispatch": True, "planner": True,
+            "features": ["task", "publication", "revise", "revision_receipts", "revision_withdrawal", "retry", "approve", "scope_amendment", "scope_snapshot", "pause", "resume",
+                         "preflight", "attempt_budget", "bounded_spend", "wall_clock", "events_by_task", "task_receipts", "plan_generate", "plan_actions", "plan_draft", "cancel"],
+            "contracts": {k: hashlib.sha256(json.dumps(v, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                          for k, v in (("execution", SCHEMA), ("plan", PLAN_SCHEMA))},
+        }
         self.requests: list[tuple[str, str, dict | None]] = []     # (method, path+query, json body) of authorised requests
         self.auth_failures = 0
         self.log: list[dict] = []                   # the event log (dicts, validated unless pushed raw)
@@ -80,6 +89,7 @@ class FakeOrchid:
         self.fail_status: int | None = None         # answer every request with this status (a 5xx outage)
         self.bad_page: bytes | None = None          # answer the next events request with these raw bytes
         self.page_size = 500
+        self.withdrawn: set[tuple[str, str]] = set()
         self.revisions: dict[str, list[dict]] = {}  # task_id -> accepted revise requests {key, feedback, applied}
         self.ledger: dict[tuple[str, str], tuple[str, dict]] = {}   # (task, key) -> (body digest, stored action_result)
         self.raw = False                            # set once a malformed event was pushed: the event page is then not validated
@@ -191,6 +201,17 @@ class FakeOrchid:
 
     # ── routes ──
     def route(self, method: str, path: str, query: dict, body: dict | None):
+        if method == "GET" and path == "/v1/capabilities":
+            return (200, self.manifest) if self.manifest else (404, self.err(404, "not_found", "legacy"))
+        if method == "POST" and path == "/v1/preflight":
+            return 200, {"schema_version": "orchid.execution-api/v1", "kind": "preflight",
+                         "project_id": "acme-api", "base_ref": body.get("repo", {}).get("base_ref", "main"),
+                         "planner": True, "billing": "offline", "integration_mode": "pull_request", "blockers": self.blockers}
+        if method == "POST" and path == "/v1/task-receipts":
+            for tid, request in self.submissions.items():
+                if request == body:
+                    return 200, self.tasks[tid]
+            return 404, self.err(404, "not_found", "no such receipt")
         if method == "POST" and path == "/v1/tasks":
             return self.submit(body)
         if method == "GET" and path == "/v1/events":
@@ -236,9 +257,11 @@ class FakeOrchid:
 
     def events(self, query: dict):
         since = (query.get("since") or [None])[0]
-        self.since_seen.append(since)
-        self.include_seen.append((query.get("include") or [None])[0])
-        if self.bad_page is not None:
+        task_id = (query.get("task_id") or [None])[0]
+        if not task_id:
+            self.since_seen.append(since)
+            self.include_seen.append((query.get("include") or [None])[0])
+        if not task_id and self.bad_page is not None:
             raw, self.bad_page = self.bad_page, None
             return 200, raw
         plans = (query.get("include") or [None])[0] == "plans"
@@ -246,6 +269,8 @@ class FakeOrchid:
             return 400, self.err(400, "invalid_query", "unknown query parameter(s): include" if self.no_plan_feed else "include must be 'plans'")
         after = int(since) if since else 0
         evs = [e for e in self.log if not (isinstance(e, dict) and isinstance(e.get("sequence"), int) and e["sequence"] <= after)]
+        if task_id:
+            evs = [e for e in evs if isinstance(e, dict) and e.get("task_id") == task_id]
         page = evs[: self.page_size]
         seqs = [e["sequence"] for e in page if isinstance(e, dict) and isinstance(e.get("sequence"), int)]
         last = max(seqs) if seqs else after
@@ -262,7 +287,19 @@ class FakeOrchid:
         task = self.tasks.get(task_id)
         if task is None:
             return 404, self.err(404, "not_found", "no such task")
+        if body["action"] == "approve" and (change := task.get("scope_amendment")):
+            allowed = (change["gate"] == body["gate"] and task["state"] == "SELF_TEST"
+                       and change.get("status") == "pending" and not change["decision"])
+            if allowed:
+                change.update(decision=body["decision"])
+            result = copy.deepcopy(load("action-result"))
+            result.update(action="approve", task_id=task_id, state=task["state"], accepted=allowed,
+                          event_sequence=self._seq, status="pending" if allowed else "refused")
+            return (200 if allowed else 409), result
         if body["action"] == "revise":
+            if (task_id, body["idempotency_key"]) in self.withdrawn:
+                return 409, {**load("action-result"), "task_id": task_id, "state": task["state"], "action": "revise",
+                             "accepted": False, "status": "refused", "reason": "revision withdrawn"}
             return self.revise(task, body)
         if body["action"] == "retry" and not self.no_retry:
             return self.retry(task, body)
@@ -270,6 +307,14 @@ class FakeOrchid:
             ex = copy.deepcopy(load("error-not-implemented"))
             ex["message"] = f"action '{body['action']}' is defined by execution-api v1 but the engine cannot perform it yet"
             return 501, ex
+        if target := body.get("revision_key"):
+            changes = self.revisions.get(task_id, [])
+            if not any(c["key"] == target and c["applied"] for c in changes):
+                self.withdrawn.add((task_id, target))
+                result = copy.deepcopy(load("action-result"))
+                result.update(action="cancel", task_id=task_id, state=task["state"], accepted=True,
+                              event_sequence=self._seq, status="applied", reason="revision withdrawn")
+                return 200, result
         if task["state"] in ("DONE", "CANCELLED"):
             res = copy.deepcopy(load("action-result"))
             res.update(task_id=task_id, accepted=False, state=task["state"], reason="task is already terminal")
@@ -290,7 +335,8 @@ class FakeOrchid:
         if seen is not None:
             if seen[0] != digest:
                 return 409, self.err(409, "idempotency_conflict", "this idempotency key was used with a different request")
-            return 200, seen[1]                                   # a replay: the stored result, nothing written
+            applied = any(r["key"] == key and r["applied"] for r in self.revisions.get(tid, []))
+            return 200, {**seen[1], "state": task["state"], "status": "applied" if applied else "pending"}
         res = copy.deepcopy(load("action-result"))
         res.update(action="revise", task_id=tid, state=task["state"])
         res["event_sequence"] = self.log[-1]["sequence"] if self.log else self._seq     # the contract requires one; a refusal reports the current head
@@ -302,11 +348,11 @@ class FakeOrchid:
         if task["state"] not in ("DONE", "BLOCKED", "ESCALATED"):
             res.update(accepted=False, reason=f"cannot revise a task in state {task['state']}; revise needs one of: BLOCKED, DONE, ESCALATED")
             return 409, res                                       # only accepted outcomes are recorded: a refused one can be retried
-        if any(not r["applied"] for r in self.revisions.get(tid, [])):
+        if any(not r["applied"] and (tid, r["key"]) not in self.withdrawn for r in self.revisions.get(tid, [])):
             res.update(accepted=False, reason="a revision is already pending")
             return 409, res
         ev = self.push("state_changed", tid, {"from": task["state"], "to": task["state"], "reason": "revision requested (feedback_sha256 only)"}, "operator")
-        res.update(accepted=True, event_sequence=ev["sequence"])
+        res.update(accepted=True, event_sequence=ev["sequence"], status="pending")
         res.pop("reason", None)
         self.revisions.setdefault(tid, []).append({"key": key, "feedback": body["feedback"], "applied": False})
         self.ledger[(tid, key)] = (digest, res)
@@ -376,7 +422,7 @@ class FakeOrchid:
         n = 0
         for tid, items in self.revisions.items():
             for r in items:
-                if not r["applied"]:
+                if not r["applied"] and (tid, r["key"]) not in self.withdrawn:
                     r["applied"] = True
                     t = self.tasks[tid]
                     self.push("state_changed", tid, {"from": t["state"], "to": "READY", "reason": "revision"})

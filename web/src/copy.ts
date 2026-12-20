@@ -33,7 +33,10 @@ export function mastLine(c: Counts, lead?: { id: string; title: string }): strin
 }
 
 /** The italic status words beside a task in the rail. */
-export function railVoice(t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "percent" | "ready" | "conflict">): string {
+export function railVoice(t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "percent" | "ready" | "conflict" | "board" | "board_closure" | "automatic_wait">): string {
+  if (t.board_closure) return "completion unconfirmed";
+  if (t.status === "triaged" && t.board?.present === false) return "off the Jira board";
+  if (t.automatic_wait?.label) return t.automatic_wait.label;
   if (t.conflict && !isSettled(t.status) && !t.running) return "merge conflicts";   // even after a hand-off: a conflict blocks the merge
   if (t.handed_off && !isSettled(t.status)) return "handed off";
   if (t.running && !t.needs && t.status !== "working" && !isSettled(t.status)) return t.percent != null ? `${t.percent}% in` : "working on it";
@@ -56,7 +59,10 @@ export function railVoice(t: Pick<Task, "status" | "running" | "needs" | "handed
 }
 
 /** The italic line under a task's title: what is happening, in her words. Prefers what the bot itself says (its note, why it waits). */
-export function taskVoice(t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "conflict">, d: Pick<TaskDetail, "note" | "why_waiting" | "pr"> | null, paused: boolean): string {
+export function taskVoice(t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "conflict" | "board" | "board_closure" | "automatic_wait">, d: Pick<TaskDetail, "note" | "why_waiting" | "pr"> | null, paused: boolean): string {
+  if (t.board_closure) return "A previous version closed this when it left the board. Check Jira to confirm completion.";
+  if (t.status === "triaged" && t.board?.present === false) return "This ticket left the Jira board. I’ll check again on the next sync.";
+  if (t.automatic_wait?.label) return t.automatic_wait.label;
   if (paused && t.running) return "Paused. I’m holding everything exactly where it is.";
   if (d?.why_waiting) return `Waiting on you: ${d.why_waiting.replace(/[.\s]+$/, "")}.`;
   if (t.conflict && !t.running && !isSettled(t.status)) return "I couldn’t resolve the PR’s merge conflicts. It needs a look from you.";

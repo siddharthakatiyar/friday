@@ -53,7 +53,7 @@ def commit_subject(title: str, tid: str, n: int = 72) -> str:
     return t if any(c.isalnum() for c in t) else tid
 
 
-def clean_block(text: Any, n: int = 20000) -> str:
+def clean_block(text: Any, n: int | None = 20000) -> str:
     return _CTRL.sub(" ", str(text or "").replace("\r\n", "\n").replace("\r", "\n")).strip()[:n]
 
 
@@ -155,7 +155,7 @@ def parse_amend(text: str) -> tuple[Amend | None, list[str]]:
             reset = True
         elif key == "criteria":
             if rest:
-                buckets["criteria"].append(clean(rest, 500))
+                buckets["criteria"].append(clean_block(rest, None))
         else:
             for p in [x.strip().strip("`'\"") for x in rest.split(",")]:
                 if not p:
@@ -258,12 +258,19 @@ def compile_ticket(tid: str, title: str, details: Mapping[str, Any], repo: Orchi
     from friday.executors.orchid_routing import linked_details
     amend = amend or Amend()
     d = linked_details(details)                                       # a linked ad-hoc task: its ticket's text where it has none
-    desc = clean_block(d.get("description"))
-    head = clean(title or d.get("summary") or tid, 500)
+    original = clean_block(d.get("description"), None)
+    head = clean(title or d.get("summary") or tid, 500) or tid
+    room = 20000 - len(head) - 2
+    desc = original[:room]
     sub = build_submission(tid, head, desc, repo, cfg, revision, frozen_required=False)
     task = sub["task"]
     blockers: list[str] = []
     warnings: list[str] = []
+    if len(original) > room:
+        blockers.append(f"Ticket and owner context exceed the 20,000 character limit by {len(original)-room}. "
+                        "Shorten or split the ticket. This preview cannot be submitted.")
+    if len(str(title or d.get("summary") or tid).strip()) > 500:
+        blockers.append("Shorten the title to 500 characters. The preview shows only the beginning.")
 
     # scope: owner's words win; else paths the ticket names INSIDE the configured set; else the configured default, flagged
     from_ticket: list[str] = []
@@ -302,6 +309,8 @@ def compile_ticket(tid: str, title: str, details: Mapping[str, Any], repo: Orchi
     # requirements and acceptance criteria: the ticket's own words, as data
     reqs = section_items(desc, ("requirements?", "what to do"))
     own = owner_items(notes)
+    if own.rules != len(learn.split_block(notes)[0]):
+        blockers.append("All standing owner rules must fit. Shorten the rules or keep this task local.")
     task["requirements"] = [*(reqs or task["requirements"]), *own.items]
     crit = section_items(desc, ("acceptance criteria", "acceptance", "definition of done", "done when"))
     if not crit and not amend.criteria:
@@ -325,12 +334,39 @@ def compile_ticket(tid: str, title: str, details: Mapping[str, Any], repo: Orchi
     return Compiled(sub, tuple(blockers), tuple(warnings), source, size if size in ("S", "M", "L") else "", digest_of(sub), tuple(errs), own)
 
 
+class InstructionLimit(ValueError):
+    """A binding owner instruction cannot be represented in full on the wire."""
+
+
+def add_correction(task: dict, extra: str) -> None:
+    latest = clean_block(extra, None)
+    if not latest:
+        return
+    if len(latest) > 20000:
+        raise InstructionLimit(f"The latest instruction has {len(latest):,} characters. Shorten it to 20,000 or split the task.")
+    original = task["objective"]
+    combined = original + "\n\nFurther instructions from the owner:\n" + latest
+    if len(combined) <= 20000:
+        task["objective"] = combined
+    else:
+        # Both fields are required worker input. Preserve every earlier restriction as a requirement.
+        task["requirements"] = [*task["requirements"], f"Original confirmed objective (subject to the correction):\n{original}"]
+        task["objective"] = latest
+
+
+def changes_contract(text: str) -> bool:
+    return bool(forbids_publication(text) or re.search(
+        r"(?im)^\s*(?:allow|add|deny|criteria|scope|budget|publication|acceptance criteria)\s*[:=]"
+        r"|\b(?:raise|change|increase|lower|reduce|expand|widen|remove)\s+(?:the\s+)?(?:budget|scope|acceptance criteria|limits?)\b"
+        r"|\b(?:publish|push|open|create|raise)\s+(?:a\s+|the\s+)?(?:draft\s+)?(?:pr|pull request)\b"
+        r"|\b(?:do not|don't|no|never|avoid)\s+(?:edit|modify|touch|deploy|spend|pay)\b", text))
+
+
 def with_revision(sub: Mapping[str, Any], revision: int, extra: str = "") -> dict:
     """The stored (confirmed) submission with a new revision, and the owner's follow-up text appended to the objective as data."""
     out = json.loads(json.dumps(sub))
     out["revision"] = revision
-    if extra.strip():
-        out["task"]["objective"] = (out["task"]["objective"] + f"\n\nFurther instructions from the owner:\n{clean_block(extra, 5000)}")[:20000]
+    add_correction(out["task"], extra)
     return out
 
 
@@ -448,7 +484,9 @@ def card_text(tid: str, c: Compiled, *, reason: str = "") -> str:
         lines.append("**Rules and lessons:** " + (" and ".join(got) or "none") + " attached (lessons marked as background, not requirements)"
                      + (f", {o.omitted} more left out (size limit)" if o.omitted else ""))
     b = s["budget"]
-    lines.append(f"**Budget:** {b['attempts']} attempts, {b.get('wall_clock_seconds', 0) // 60} min" + (f", ${b['usd']:g}" if b.get("usd") else ""))
+    amount = ("no paid calls" if b.get("usd") == 0 else f"${b['usd']:g} task ceiling" if "usd" in b else "task dollar limit unset")
+    lines.append(f"**Budget** · {b['attempts']} attempts per revision · {b.get('wall_clock_seconds', 0)} s from first attempt · {amount}. "
+                 "Only verified unmetered routes can start without a paid-call reservation.")
     if s.get("publication") == "pull_request":
         lines.append("Starting authorizes Orchid to push this branch and open or update a PR after review. Check any companion configuration changes first.")
     else:

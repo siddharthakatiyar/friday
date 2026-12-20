@@ -22,6 +22,10 @@ def roots(extra: list[Path] | None = None) -> list[Path]:
     return [config.OUTBOX_DIR, inbox_dir(), *(extra or [])]
 
 
+class OutsideOutbox(ValueError):
+    """Keep the local directory out of the recorded refusal reason."""
+
+
 def describe() -> str:
     return f"{config.tilde(config.OUTBOX_DIR)} (the outbox)"
 
@@ -36,7 +40,7 @@ def check(path_str: str, allowed: list[Path] | None = None) -> Path:
         raise ValueError("not a file")
     resolved_roots = [r.expanduser().resolve() for r in (allowed if allowed is not None else roots())]
     if not any(p == r or r in p.parents for r in resolved_roots):
-        raise ValueError(f"files can only be sent from the outbox {config.tilde(config.OUTBOX_DIR)}: copy the file there first")
+        raise OutsideOutbox("files can only be sent from the outbox")
     # case-folded: the macOS file system is case-insensitive, so `.ENV` and `.SSH/id_rsa` are the same files as `.env` and `.ssh/id_rsa`
     if p.name.casefold().startswith(".env") or p.suffix.casefold() in DENY_SUFFIX or DENY_PARTS & {x.casefold() for x in p.parts}:
         raise ValueError("refusing to send secret-like or database files")

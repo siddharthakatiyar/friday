@@ -140,3 +140,31 @@ describe("create-ticket focus trap", () => {
     expect(dlg.contains(document.activeElement)).toBe(true);
   });
 });
+
+
+it("opens the saved Jira receipt on remount and never resubmits an uncertain write", async () => {
+  localStorage.clear();
+  const props = { from: { task: "T-17" }, site: SITE, tasks: [], onClose: noop, onView: noop, notify: noop };
+  vi.spyOn(api, "draftTicket").mockResolvedValue(DRAFT);
+  const create = vi.spyOn(api, "createTicket").mockRejectedValue(new Error("response lost"));
+  const check = vi.spyOn(api, "checkTicket").mockResolvedValue({ ok: true, key: "ABC-109", url: "", task: "T-17" });
+  const link = vi.spyOn(api, "linkTicket").mockResolvedValue({ ok: true, task: "T-17", ticket: "ABC-109", message: "Linked" });
+  try {
+    const { unmount } = render(<CreateTicket {...props} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: /Create ticket/ }).hasAttribute("disabled")).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: /Create ticket/ }));
+    await waitGuard();
+    fireEvent.click(screen.getByRole("button", { name: "Yes, create it" }));
+    await screen.findByRole("dialog", { name: "Check Jira" });
+    const receipt = create.mock.calls[0][0].request_id;
+    expect(receipt).toBeTruthy();
+    unmount();
+    render(<CreateTicket {...props} />);
+    const action = await screen.findByRole("button", { name: "Link to T-17" });
+    expect(check).toHaveBeenCalledWith(receipt);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(link).not.toHaveBeenCalled();
+    fireEvent.click(action);
+    await waitFor(() => expect(link).toHaveBeenCalledWith("T-17", "ABC-109"));
+  } finally { cleanup(); vi.restoreAllMocks(); localStorage.clear(); }
+});

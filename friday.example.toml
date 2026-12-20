@@ -66,7 +66,10 @@ api_cache_ttl = "5m"          # Anthropic prompt-cache TTL: 5m | 1h (1h costs 2x
 # retry_seconds = 120                    # wait before a task Orchid could not take is tried again (it stays queued, never runs locally)
 # attempts = 3
 # wall_clock_seconds = 7200
-# usd = 0                                # 0 = no dollar budget
+# max_paid_usd = 0                       # per task. Explicit zero disallows paid calls
+# plan_total_usd = 0                     # shared ceiling for all plan children
+# Old usd = 0 left this ceiling unset. Remove usd before setting max_paid_usd.
+# Paid work also needs a provider-enforced maximum per invocation. See docs/ORCHID.md.
 
 # Optional event bridge: Orchid's events update the task thread, Jira and the dashboard on their own (docs/ORCHID.md). Off by default.
 # [orchid.bridge]
@@ -180,3 +183,8 @@ backlog_jql = "assignee = currentUser() AND statusCategory != Done ORDER BY prio
 accounts = ["alex-work"]      # your own gh accounts (their reviews are not "feedback")
 alt_user = ""                 # "" = first of accounts
 org = "acme"                  # named in prompts only
+# Optional per-repository checks. Exact base branch and case-sensitive check names.
+# Without a matching list Friday reports observations and leaves required coverage unknown.
+# [github.required_checks."acme/api"]
+# main = ["lint", "unit (3.13)"]
+# "release/2" = ["unit (3.13)", "integration"]

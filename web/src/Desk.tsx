@@ -1,4 +1,6 @@
 /* "On my desk": what she is holding right now. A quiet right-hand rail: what waits on the owner, what she is running, what is out for review. */
+import { DecisionLink, WorkLink, dailyIssues, stamp } from "./workUI";
+import type { WorkDay } from "./workTypes";
 import { EMPTY } from "./copy";
 import { deskEmpty, deskKey, deskOf, kindWord, type Desk as DeskData } from "./deskData";
 import { api } from "./api";
@@ -75,6 +77,53 @@ export function DeskView({ desk, go, onUnreview, lessons = 0, onLessons }: { des
   );
 }
 
+function BriefRail({ day, onUnreview, lessons }: { day: WorkDay; onUnreview: (id: string) => void; lessons: number }) {
+  const { go, state } = useShell();
+  const c = day.counts;
+  const focus = day.focus[0];
+  const missing = day.coverage.filter(s => !["current", "no linked PRs", "all merged", "off"].includes(s.state));
+  const notes = [...missing.map(s => s.source + " " + s.state), ...dailyIssues(state?.daily)];
+  if (day.recovery.length) notes.push(day.recovery.length + (day.recovery.length === 1 ? " receipt to check" : " receipts to check"));
+  const review = new Set(deskOf(state).review.map(r => r.task));
+  return <aside className="desk work-rail" aria-label="On my desk">
+    <div className="desk-h">
+      <button type="button" className="tklink" onClick={() => go({ kind: "desk" })}>My workday <Icon name="chev" size={13} /></button>
+      <p>{c.decisions} decisions · {c.changed} changes</p>
+    </div>
+    {c.decisions > 0 && <section className="dsec call" aria-label="Your call">
+      <div className="eyebrow"><i />Your call</div>
+      {day.decisions.slice(0, 3).map(item => <div className="ditem" key={item.id}><DecisionLink item={item} /></div>)}
+      {c.decisions > 3 && <button className="tklink" onClick={() => go({ kind: "desk" })}>+ {c.decisions - 3} more</button>}
+    </section>}
+    <section className="dsec run">
+      <div className="eyebrow work"><i />Focus next</div>
+      {focus && <div className="ditem"><WorkLink entry={focus} />
+        <p>{focus.pin ? "Pinned" : focus.reason}{focus.due ? " · " + stamp(focus.due, focus.promise?.zone) : ""}</p>
+      </div>}
+      <button type="button" className="tklink" onClick={() => go({ kind: "desk", section: "new" })}>+ New follow-up</button>
+    </section>
+    {([["Running", day.running], ["Waiting", day.waiting]] as const).map(([name, entries]) => entries.length > 0 &&
+      <section className="dsec rev" key={name} aria-label={name}>
+        <div className="eyebrow plain"><i />{name} · {entries.length}</div>
+        {entries.map(item => <div className="ditem" key={item.id}>
+          <WorkLink entry={item} />
+          <p>{item.waiting_for || item.reason}{item.next ? " · " + stamp(item.next) : ""}</p>
+          {item.type === "task" && <div className="dlinks"><TicketActions id={item.task} />
+            {review.has(item.task) && <button type="button" onClick={() => onUnreview(item.task)}
+              aria-label={"Move " + item.task + " back to in progress"}><Icon name="back" size={13} /></button>}</div>}
+        </div>)}
+      </section>)}
+    {notes.length > 0 && <section className="dsec">
+      <button type="button" className="tklink" onClick={() => go({ kind: "desk", section: "health" })}>
+        {notes.join(" · ")}
+      </button>
+    </section>}
+    {lessons > 0 && <section className="dsec lrn">
+      <button className="tklink" onClick={() => go({ kind: "lessons" })}>Review lessons · {lessons}</button>
+    </section>}
+  </aside>;
+}
+
 export function Desk() {
   const { state, go } = useShell();
   const lessons = pendingCount(useLessonsCtx().data);
@@ -85,5 +134,6 @@ export function Desk() {
       notify(r.message, r.ok ? "info" : "error");
     } catch (e) { notify(errText(e), "error"); }
   }
+  if (state?.workday) return <BriefRail day={state.workday} onUnreview={unreview} lessons={lessons} />;
   return <DeskView desk={deskOf(state)} go={(id) => go({ kind: "task", id })} onUnreview={(id) => void unreview(id)} lessons={lessons} onLessons={() => go({ kind: "lessons" })} />;
 }

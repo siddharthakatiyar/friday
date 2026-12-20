@@ -55,19 +55,31 @@ def previous_workday(today: dt.date) -> dt.date:
 
 
 def render_digest(store: Store, now: dt.datetime | None = None,
-                  open_questions: Iterable[tuple[str, str]] = ()) -> str:
+                  open_questions: Iterable[tuple[str, str]] = (), *, bot=None) -> str:
     now = now or dt.datetime.now()
     today = now.date()
     start, end = _day_bounds(today)
     out = [f"📋 Digest — here's where things stand, {now:%a %d %b %H:%M}"]
+
+    if bot is not None:
+        from friday import workday
+        view = workday.project(bot, now)
+        done = [t for t in store.done_between(start, end) if t["context"] == "work"]
+        out.extend([workday.brief(view, detailed=True), f"Done today ({len(done)})"])
+        out.extend(_line(t, store) for t in done[:10])
+        if len(done) > 10:
+            out.append(f"+ {len(done) - 10} more completed tasks")
+        return "\n".join(out)
 
     done = store.done_between(start, end)
     out.append(f"\n✅ Done today ({len(done)})")
     out += [_line(t, store) for t in done] or ["• nothing yet, I'm working on it"]
 
     waiting = store.by_status("review", "waiting")
-    qs = list(open_questions)
-    out.append(f"\n👀 Waiting on you ({len(waiting) + len(qs)})")
+    qs = list(dict.fromkeys(open_questions))
+    asking = {tid for tid, _ in qs}
+    separate = [t for t in waiting if t["id"] not in asking and not store.kv_get(f"orchid:wait:{t['id']}")]
+    out.append(f"\n👀 Waiting on you ({len(separate) + len(qs)})")
     for t in waiting:
         out.append(f"{_line(t, store)} [{t['status']}]" + (f" · {t['pr_url']}" if t["pr_url"] else ""))
     for tid, q in qs:

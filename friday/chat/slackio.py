@@ -10,11 +10,12 @@ import json
 import logging
 import re
 import time
+import uuid
 from typing import Any, Callable
 
 import httpx
 
-from friday import audit, config, handoff
+from friday import audit, config, handoff, routines
 from friday.chat import mentions
 from friday.claudetrace import redact
 from friday.config import short
@@ -141,14 +142,35 @@ class SlackIO:
             return False
         from friday.chat.slackchat import chunks, to_mrkdwn
         parts = chunks(to_mrkdwn(text))
+        receipt = routines.delivery.get()
+        claim = "posting:" + receipt if on_post and receipt.startswith("team-reply:") else ""
         for count, part in enumerate(parts[sent_parts:], sent_parts + 1):
+            params = {"channel": channel, "text": part, "unfurl_links": False,
+                      **({"thread_ts": thread_ts} if thread_ts else {})}
+            if claim:
+                params["client_msg_id"] = str(uuid.uuid4())
+                with self.bot.store._tx():
+                    if self.bot.store.kv_get(claim):
+                        return False
+                    self.bot.store.kv_set_json(claim, {"at": time.time(), "total": len(parts),
+                                               "accepted": list(range(1, count)), "client_id": params["client_msg_id"]})
             try:
-                await handoff.slack_call("chat.postMessage", {"channel": channel, "text": part, "unfurl_links": False,
-                                                               **({"thread_ts": thread_ts} if thread_ts else {})}, post=True)
+                result = await handoff.slack_call("chat.postMessage", params, post=True)
+                if claim and not result.get("ts"):
+                    return False
             except Exception as e:  # noqa: BLE001
+                # A positive refusal is retryable. A transport failure is ambiguous.
+                if claim and str(e).removeprefix("slack chat.postMessage: ") in (
+                        handoff.AUTH_ERRORS | {"auth-backoff", "missing_scope", "not_in_channel", "is_archived",
+                                               "ratelimited", "channel_not_found", "invalid_arguments", "not_authed"}):
+                    self.bot.store.kv_set(claim, None)
                 log.warning("slack post: %s", type(e).__name__)
                 return False
-            if on_post:
+            if claim:
+                with self.bot.store._tx():
+                    on_post(count, count == len(parts))
+                    self.bot.store.kv_set(claim, None)
+            elif on_post:
                 on_post(count, count == len(parts))
         return True
 
@@ -473,17 +495,20 @@ class SlackIO:
                         if env.get("envelope_id"):
                             await ws.send(json.dumps({"envelope_id": env["envelope_id"]}))     # ack first, always
                         if env.get("type") == "hello":
+                            self.bot.health.progress("slack")
                             if delay != 1.0 or not getattr(self, "_told_up", False):
                                 log.info("slack socket connected")
                                 self._told_up = True
                             delay = 1.0
                         elif env.get("type") == "disconnect":
+                            self.bot.health.progress("slack", "Disconnected")
                             break
                         elif env.get("envelope_id"):
                             self.bot.spawn(self.handle(env))
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
+                self.bot.health.progress("slack", type(e).__name__)
                 # The auth-backoff case is logged once by note_slack_auth_error(); don't re-log it every retry.
                 if not (handoff.slack_auth_backed_off() and "auth-backoff" in str(e)):
                     log.warning("slack socket: %s", short(str(e), 60) if isinstance(e, RuntimeError) else type(e).__name__)

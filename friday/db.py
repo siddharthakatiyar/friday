@@ -25,6 +25,34 @@ NO_RETRIAGE = ("queued", "working", "waiting", "review", "shipping", "pr_open", 
                "deploy_wait", "job_wait", "discontinued")
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS work_items (
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL, task TEXT NOT NULL,
+    source TEXT NOT NULL, version INTEGER NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
+    check_at REAL, data TEXT NOT NULL, UNIQUE(kind, source)
+);
+CREATE INDEX IF NOT EXISTS work_due ON work_items(check_at) WHERE state='open' AND check_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS work_link ON work_items(task,kind);
+CREATE TABLE IF NOT EXISTS work_history (
+    item INTEGER NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(item,version)
+);
+CREATE TABLE IF NOT EXISTS work_requests (
+    request TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL, created REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS work_delivery (
+    receipt TEXT PRIMARY KEY, items TEXT NOT NULL, state TEXT NOT NULL, created REAL NOT NULL, message_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS orchid_events (
+    remote TEXT NOT NULL, seq INTEGER NOT NULL, event_id TEXT NOT NULL, task TEXT NOT NULL,
+    kind TEXT NOT NULL, occurred TEXT, received REAL NOT NULL, body TEXT NOT NULL,
+    cost REAL, local_day TEXT, utc_day TEXT, late INTEGER, reason TEXT,
+    PRIMARY KEY(remote,seq), UNIQUE(remote,event_id)
+);
+CREATE INDEX IF NOT EXISTS orchid_spend ON orchid_events(local_day,utc_day) WHERE cost IS NOT NULL;
+CREATE TABLE IF NOT EXISTS orchid_delivery (
+    operation TEXT PRIMARY KEY, task TEXT NOT NULL, seq INTEGER NOT NULL, payload TEXT NOT NULL,
+    state TEXT NOT NULL, created REAL NOT NULL, message_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS orchid_delivery_pending ON orchid_delivery(state, seq);
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     source TEXT NOT NULL DEFAULT 'jira',
@@ -50,6 +78,19 @@ CREATE TABLE IF NOT EXISTS tasks (
     skip_testing INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
+CREATE TABLE IF NOT EXISTS decisions (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    message_id INTEGER,
+    expires REAL NOT NULL,
+    outcome TEXT,
+    via TEXT,
+    decided_at REAL
+);
+CREATE INDEX IF NOT EXISTS decisions_open ON decisions(task_id) WHERE outcome IS NULL;
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL,
@@ -188,12 +229,24 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
-        self.db.executescript(SCHEMA)
-        self._migrate()
+        from friday.inbox import SCHEMA as INBOX_SCHEMA, Inbox
+        # sqlite3.executescript commits an outstanding transaction first. Begin *inside*
+        # the one script so all new tables, legacy columns and backfills roll back together.
+        try:
+            self.db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\n" + INBOX_SCHEMA)
+            self._migrate()
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            self.db.close()
+            raise
+        self.inbox = Inbox(self)
 
     def _migrate(self) -> None:
         """Add provider/model pinning to a database created before it existed. Idempotent; no row is rewritten
         once the columns are there, and a second open does not change session rows (INSERT OR IGNORE)."""
+        if not any(row["name"] == "owner_text" for row in self.db.execute("PRAGMA table_info(task_turns)")):
+            self.db.execute("ALTER TABLE task_turns ADD COLUMN owner_text TEXT NOT NULL DEFAULT ''")
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(tasks)")}
         added = False
         if "provider" not in cols:
@@ -226,6 +279,18 @@ class Store:
             "WHERE session_id IS NOT NULL AND session_id != ''",
             (self._model,),
         )
+
+        # Older releases marked an unstarted Jira ticket done on a board filter change.
+        # Keep history intact. Only the exact contemporaneous note qualifies for review.
+        if not self.kv_get("migration:board_closures"):
+            self.db.execute(
+                "INSERT OR IGNORE INTO kv(k,v) SELECT 'board_closure:' || t.id,t.done_at "
+                "FROM tasks t JOIN events e ON e.task_id=t.id "
+                "WHERE t.source='jira' AND t.status='done' AND coalesce(t.started_at,'')='' "
+                "AND coalesce(t.session_id,'')='' AND e.kind='note' "
+                "AND e.text=? AND unixepoch(e.ts)-unixepoch(t.done_at) BETWEEN 0 AND 5",
+                ("left his Jira board column before it was started; closed",))
+            self.kv_set("migration:board_closures", "1")
 
         # the web chat's change counter (friday/web/webui.py): every chat_log row carries the rev of its latest change
         if "rev" not in {r["name"] for r in self.db.execute("PRAGMA table_info(chat_log)")}:
@@ -376,19 +441,67 @@ class Store:
     def session_row(self, session_id: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
 
+    def register_decision(self, cid: str, tid: str, kind: str, summary: str, expires: float) -> None:
+        self.db.execute("INSERT INTO decisions(id,task_id,generation,kind,summary,expires) VALUES(?,?,?,?,?,?)",
+                        (cid, tid, self.turn_generation(tid), kind, summary[:400], expires))
+
+    def decide(self, cid: str, outcome: str, via: str, now: float) -> bool:
+        """The SQLite claim precedes resolving the future, logging approval or editing a card."""
+        with self._tx():
+            row = self.db.execute("SELECT * FROM decisions WHERE id=?", (cid,)).fetchone()
+            if row is None or row["outcome"] is not None:
+                return False
+            if via != "system" and (row["expires"] <= now or row["generation"] != self.turn_generation(row["task_id"])):
+                return False
+            return self.db.execute("UPDATE decisions SET outcome=?,via=?,decided_at=? WHERE id=? AND outcome IS NULL",
+                                   (outcome, via, now, cid)).rowcount == 1
+
+    def expire_decisions(self, now: float, tid: str | None = None) -> list[str]:
+        """Only the live bot owns futures. Opening a second view of the store never expires them."""
+        expired = []
+        with self._tx():
+            for row in self.db.execute("SELECT * FROM decisions WHERE outcome IS NULL AND (? IS NULL OR task_id=?)",
+                                       (tid, tid)).fetchall():
+                if self.decide(row["id"], "expired", "system", now):
+                    expired.append(row["id"])
+                    if row["message_id"] and (card := self.chat_get(row["message_id"])):
+                        self.chat_edit(row["message_id"], card["text"] + "\n\nExpired. Request a new decision.")
+                    if row["task_id"] != "chat":
+                        self.add_event(row["task_id"], "note", "Decision expired. Reissue it before proceeding.")
+        return expired
+
+    def turn_generation(self, tid: str) -> int:
+        return int(self.kv_get(f"turn_generation:{tid}") or 0)
+
+    def invalidate_turns(self, tid: str) -> None:
+        """Fence even a turn selected by a worker before closure. Old parked records have generation zero."""
+        with self._tx():
+            self.kv_set(f"turn_generation:{tid}", str(self.turn_generation(tid) + 1))
+            self.db.execute("UPDATE task_turns SET disposition='cancelled' WHERE task=? AND disposition IN "
+                            "('queued','running','steering','side','folding')", (tid,))
+            for prefix in ("pending", "parked", "not_before", "bg_pending", "job_wait", "waiting_target",
+                           "interrupted_from", "orchid:extra", "orchid:confirmed"):
+                self.kv_set(f"{prefix}:{tid}", None)
+
     def set_status(self, id: str, status: str, **extra: Any) -> None:
-        r = self.get(id)
-        if r is None:
-            return
-        if status == "working" and not r["started_at"]:
-            extra["started_at"] = now_str()
-        if status == "done":
-            extra["done_at"] = now_str()
-        if status in CLOSED:
-            self.kv_set(f"notes:{id}", None)
-            self.kv_set(f"rules:{id}", None)   # the task's frozen lessons block (bot.task_notes) is no longer needed
-            self.kv_set(f"orchid:extra:{id}", None)   # owner text stashed for a hand-off that will not happen now
-        self.update(id, status=status, **extra)
+        with self._tx():
+            r = self.get(id)
+            if r is None:
+                return
+            if status == "working" and not r["started_at"]:
+                extra["started_at"] = now_str()
+            if status == "done" and not r["done_at"]:
+                extra["done_at"] = now_str()
+            if status in CLOSED:
+                self.invalidate_turns(id)
+                self.kv_set(f"notes:{id}", None)
+                self.kv_set(f"rules:{id}", None)
+            elif r["status"] in CLOSED:
+                self.kv_set(f"board_closure:{id}", None)
+                # Also covers reopening a pre-upgrade task with legacy parked work.
+                self.invalidate_turns(id)
+                extra.setdefault("done_at", None)
+            self.update(id, status=status, **extra)
 
     # ── a Jira ticket linked to a task (details_json["jira_key"]): the task keeps its own id, the ticket is recorded beside it ──
     def ticket_key(self, id: str) -> str:
@@ -634,6 +747,7 @@ class Store:
                 continue
             if a.get("file"):
                 out.append(str(a["file"]))
+            out.extend(str(f["file"]) for f in a.get("files", []) if f.get("file"))
             keep = {k: a[k] for k in ("kind", "name", "size", "mime", "stt") if k in a}
             with self._tx():                              # a mutation like any other: open tabs get it as an edit
                 self.db.execute("UPDATE chat_log SET attach=? WHERE id=?", (json.dumps({**keep, "file": "", "expired": True}), r["id"]))
@@ -684,7 +798,8 @@ class Store:
 
     def done_between(self, start: str, end: str) -> list[sqlite3.Row]:
         return self.db.execute(
-            "SELECT * FROM tasks WHERE status='done' AND done_at >= ? AND done_at < ? ORDER BY done_at",
+            "SELECT * FROM tasks WHERE status='done' AND done_at >= ? AND done_at < ? "
+            "AND NOT EXISTS (SELECT 1 FROM kv WHERE k='board_closure:' || tasks.id AND v=tasks.done_at) ORDER BY done_at",
             (start, end),
         ).fetchall()
 

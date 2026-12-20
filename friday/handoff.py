@@ -1,7 +1,6 @@
 """Owner-tapped "hand off for review": (1) Jira PR comment, (2) draft PRs -> ready, (3) Slack ping to the reviewer.
-Every step first checks what is already done and skips it, so a double tap or a re-run after a partial failure never
-duplicates anything. Steps never raise: a failure is reported and the next step still runs. Secrets are never logged
-(only exception type names; an httpx error's text can contain the token)."""
+Record each requested effect before calling its provider. Recover ambiguous writes from matching remote receipts.
+The reviewer ping waits for the relevant PRs and ticket. Log exception types only."""
 from __future__ import annotations
 
 import datetime as dt
@@ -9,6 +8,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from typing import Any
 
 import httpx
@@ -20,7 +20,9 @@ from friday.config import short
 log = logging.getLogger("workbot")
 
 DONE, ALREADY, SKIPPED, FAILED = "done", "already done", "skipped", "failed"
-ICONS = {DONE: "✅", ALREADY: "☑️", SKIPPED: "⏭", FAILED: "⚠️"}
+PENDING, UNCERTAIN = "pending", "uncertain"
+OK = {DONE, ALREADY, SKIPPED}
+ICONS = {PENDING: "⏳", UNCERTAIN: "❔", DONE: "✅", ALREADY: "☑️", SKIPPED: "⏭", FAILED: "⚠️"}
 NO_LINKS = "Links are on the Jira ticket."
 STEP_NAMES = {"jira": "Jira comment", "ready": "PRs ready for review", "slack": "Slack message", "move": "Jira status & assignee", "closed": "Closed PRs"}
 HISTORY_WANTED = 200
@@ -368,7 +370,7 @@ async def user_label(store: Any, uid: str) -> str:
     return name
 
 
-async def sync_post(store: Any, tid: str, notify: Any = None) -> list[str]:
+async def sync_post(store: Any, tid: str, notify: Any = None, *, observed: dict | None = None) -> list[str]:
     """One watcher pass over a stored hand-off post: status suffixes + one thread note on a real state change, 👀 on the first
     feedback, ✅ when everything is merged, and notify(text) when the reviewer reacts. Returns what it did. Never raises."""
     rec = store.kv_json(f"slack_post:{tid}")
@@ -380,7 +382,12 @@ async def sync_post(store: Any, tid: str, notify: Any = None) -> list[str]:
         new, fb = {}, 0
         for u in rec["links"]:
             try:
-                v = await prs.slack_view(u)
+                if observed is not None and u in observed:
+                    if observed[u] is None:
+                        continue
+                    v = prs.slack_summary(observed[u])
+                else:
+                    v = await prs.slack_view(u)
             except Exception as e:  # noqa: BLE001
                 log.warning("slack sync pr read: %s", type(e).__name__)
                 continue
@@ -430,29 +437,33 @@ async def sync_post(store: Any, tid: str, notify: Any = None) -> list[str]:
     return done
 
 
-async def sync_all(store: Any, notify: Any = None) -> None:
+async def sync_all(store: Any, notify: Any = None, *, observed: dict | None = None) -> None:
     """notify(tid, text). Off when there is no bot token or Slack is disabled."""
     if not config.SLACK_ENABLED or not config.SLACK_BOT_TOKEN:
         return
     for k in store.kv_keys("slack_post:"):
         tid = k.split(":", 1)[1]
-        await sync_post(store, tid, (lambda t, tid=tid: notify(tid, t)) if notify else None)
+        await sync_post(store, tid, (lambda t, tid=tid: notify(tid, t)) if notify else None, observed=observed)
 
 
 # ── steps: each returns (status, detail) and never raises ──
 
-async def step_jira(key: str, links: list[str]) -> tuple[str, str]:
+async def step_jira(key: str, links: list[str], *, reconcile: bool = False) -> tuple[str, str]:
     if not key:
         return SKIPPED, "no Jira ticket found for this task"
+    writing = False
     try:
         todo = missing_links(await jira.comments_text(key), links)
         if not todo:
             return ALREADY, f"all links already in a comment on {key}"
+        if reconcile:
+            return UNCERTAIN, "I couldn't confirm the previous comment. Check the ticket before posting again."
+        writing = True
         await jira.add_comment(key, f"PR: {todo[0]}" if len(todo) == 1 else "PRs:\n" + "\n".join(todo))
         return DONE, f"commented {len(todo)} link(s) on {key}"
     except Exception as e:  # noqa: BLE001
         log.warning("handoff jira %s: %s", key, type(e).__name__)
-        return FAILED, short(str(e), 160) if isinstance(e, RuntimeError) else type(e).__name__
+        return (UNCERTAIN if writing or reconcile else FAILED), type(e).__name__
 
 
 async def step_move(key: str) -> tuple[str, str]:
@@ -466,7 +477,7 @@ async def step_move(key: str) -> tuple[str, str]:
         return (DONE, f"{key}: " + ", ".join(did)) if did else (ALREADY, f"{key} already {config.JIRA_REVIEW_STATUS} and assigned to the reviewer")
     except Exception as e:  # noqa: BLE001
         log.warning("handoff move %s: %s", key, type(e).__name__)
-        return FAILED, short(str(e), 160) if isinstance(e, RuntimeError) else type(e).__name__
+        return UNCERTAIN, type(e).__name__
 
 
 async def step_ready(links: list[str], tid: str | None = None) -> tuple[str, str]:
@@ -474,8 +485,10 @@ async def step_ready(links: list[str], tid: str | None = None) -> tuple[str, str
     for u in links:
         try:
             state, draft = await prs.draft_state(u)
-            if state != "OPEN":
+            if state == "MERGED":
                 skipped += 1
+            elif state != "OPEN":
+                failed.append(f"{prs.pr_label(u)} is closed or unreadable. Recheck before sending.")
             elif not draft:
                 already += 1
             else:
@@ -499,32 +512,61 @@ async def step_slack(store: Any, tid: str, links: list[str]) -> tuple[str, str]:
         return SKIPPED, "no Slack message for PRs (they are on the Jira ticket only)"
     dm = config.SLACK_TARGET == "dm"
     if not config.SLACK_BOT_TOKEN or (not dm and not config.SLACK_HANDOFF_CHANNEL.strip()):
-        return SKIPPED, "Slack not set up yet (WORKBOT_SLACK_BOT_TOKEN / WORKBOT_SLACK_CHANNEL)"
+        return FAILED, "Slack posting was requested but the bot or channel is unavailable."
+    sending = False
+    pending = f"handoff_ping:{tid}"
     try:
         channel = await resolve_target(store)
         where = "DM to the reviewer" if dm else "the channel"
         key = f"slack_post:{tid}"
         prev = store.kv_json(key)
-        todo = [u for u in links if u not in set((prev or {}).get("links") or [])]      # the post carries no links, so the record is the dedupe
+        if prev and (not prev.get("ts") or prev.get("channel") != channel):
+            prev = None
+        prior_links = (prev or {}).get("links") or []
+        todo = [u for u in links if u not in prior_links]
         if not todo:
+            store.kv_set(pending, None)
             extra = ", testing notes attached in its thread" if prev and await upload_notes(store, tid, prev) else ""
             return ALREADY, f"already posted in {where}{extra}"
         reviewer = await resolve_reviewer(store)
         lab = await label(store, tid, links)
         head = slack_text(reviewer, tid, [], lab).rstrip("\n")
-        d = await slack_retry("chat.postMessage", {"channel": channel, "text": slack_text(reviewer, tid, todo, lab), "unfurl_links": False,
-                                                    "unfurl_media": False, **_who(tid, lab)}, post=True)
+        # The ping deliberately contains no URLs. A unique request ID is the only reliable match on a shared channel.
+        request = store.kv_json(pending)
+        if request:
+            if request["channel"] != channel or request["links"] != links or request["reviewer"] != reviewer:
+                return UNCERTAIN, "The earlier Slack post targets different PRs or a different reviewer. Check it before retrying."
+            history = await slack_retry("conversations.history", {"channel": channel, "oldest": request["oldest"],
+                                        "limit": 100}, want=HISTORY_WANTED)
+            found = [m for m in history if m.get("client_msg_id") == request["id"] and m.get("ts")]
+            if len(found) != 1:
+                return UNCERTAIN, "Check Slack. The earlier ping has no unique receipt yet."
+            d = found[0]
+        else:
+            request = {"channel": channel, "reviewer": reviewer, "links": links,
+                       "id": str(uuid.uuid4()), "oldest": str(time.time() - 60)}
+            store.kv_set_json(pending, request)
+            sending = True
+            d = await slack_retry("chat.postMessage", {"channel": channel, "text": slack_text(reviewer, tid, todo, lab),
+                                  "client_msg_id": request["id"], "unfurl_links": False, "unfurl_media": False,
+                                  **_who(tid, lab)}, post=True)
+        if not d.get("ts"):
+            return UNCERTAIN, "Slack returned no message receipt. Check the channel."
         detail = f"posted a ping for {len(todo)} PR(s), no links" + (" as a DM to the reviewer" if dm else "")
         if d.get("ts"):
-            rec = {"channel": d.get("channel") or channel, "ts": d["ts"], "links": todo, "head": head, "states": {}, "reacted": [],
+            rec = {"channel": d.get("channel") or channel, "ts": d["ts"], "links": list(links), "head": head, "states": {}, "reacted": [],
                    "seen": [], "reviewer": reviewer, "label": lab}
             store.kv_set_json(key, rec)
+            store.kv_set(pending, None)
             if await upload_notes(store, tid, rec):
                 detail += ", testing notes attached in its thread"
         return DONE, detail
     except Exception as e:  # noqa: BLE001
         log.warning("handoff slack %s: %s", tid, type(e).__name__)
-        return FAILED, short(str(e), 160) if isinstance(e, RuntimeError) else type(e).__name__
+        rejected = re.fullmatch(r"slack chat\.postMessage: [a-z_]+", str(e))
+        if sending and rejected and str(e).split()[-1] not in {"unknown_error", "internal_error", "request_timeout"}:
+            store.kv_set(pending, None)
+        return (UNCERTAIN if store.kv_json(pending) else FAILED), type(e).__name__
 
 
 async def drop_closed(links: list[str]) -> tuple[list[str], list[str]]:
@@ -541,28 +583,87 @@ async def drop_closed(links: list[str]) -> tuple[list[str], list[str]]:
     return kept, dropped
 
 
+def complete(store: Any, tid: str) -> bool:
+    record = store.kv_json(f"handoff:{tid}", {}) or {}
+    steps = record.get("steps", {})
+    if "requested" in record and sorted(record["requested"]) != sorted(store.pr_urls(tid)):
+        return False
+    if "ticket" in record and store.ticket_key(tid) and store.ticket_key(tid) != record["ticket"]:
+        return False
+    if "ready" not in steps or any(v.get("status") not in OK for v in steps.values()):
+        return False
+    if record.get("required") and not all(k in steps for k in record["required"]):
+        return False
+    if config.SLACK_ENABLED and config.SLACK_PR_POST and steps["ready"].get("status") != SKIPPED:
+        return steps.get("slack", {}).get("status") in {DONE, ALREADY}
+    return True
+
+
 async def run_handoff(store: Any, tid: str) -> tuple[list[str], dict]:
-    """Runs the three steps, records an event per step + kv `handoff:<tid>`. Returns (links, {step: (status, detail)})."""
-    links = store.pr_urls(tid)
-    if not links:
-        return links, {}
-    links, dropped = await drop_closed(links)
+    """Only retry missing effects. A crash while writing is distinguishable from a step we never started."""
+    generation = store.turn_generation(tid)
+    requested = store.pr_urls(tid)
+    if not requested:
+        return [], {}
+    links, dropped = await drop_closed(requested)
     nums = ", ".join(f"#{p[2] if (p := prs.parse_pr_url(u)) else '?'}" for u in dropped)
-    if not links:
-        res = {"closed": (SKIPPED, f"all {len(dropped)} PR(s) are closed ({nums}); nothing to hand off")}
-    else:
-        key = await ticket_key(store, tid, links)
-        res = {"jira": await step_jira(key, links), "ready": await step_ready(links, tid), "slack": await step_slack(store, tid, links)}
-        if config.JIRA_REVIEW_MOVE:
-            res["move"] = await step_move(key)
-        if dropped:
-            res["closed"] = (SKIPPED, f"left out {len(dropped)} closed PR(s): {nums}")
+    key = await ticket_key(store, tid, links) if links else ""
+    name = f"handoff:{tid}"
+    prior = store.kv_json(name, None) or {}
     now = dt.datetime.now().isoformat(timespec="seconds")
-    for k, (st, why) in res.items():
-        store.add_event(tid, "note", f"hand-off · {STEP_NAMES[k]}: {st} ({why})")
-    prev = store.kv_json(f"handoff:{tid}", None) or {}
-    store.kv_set_json(f"handoff:{tid}", {"links": links, "first_at": prev.get("first_at", now), "at": now,
-                                         "steps": {k: {"status": s, "detail": w, "at": now} for k, (s, w) in res.items()}})
+    old = prior.get("steps", {}) if (prior.get("ticket") == key and prior.get("links") == links) else {}
+    steps = (["jira", "ready", "slack"] + (["move"] if config.JIRA_REVIEW_MOVE else [])) if links else []
+    if dropped:
+        steps.append("closed")
+    record = {"requested": requested, "links": links, "ticket": key, "first_at": prior.get("first_at", now), "at": now,
+              "required": steps, "steps": {k: old.get(k, {"status": PENDING, "detail": "Waiting"}) for k in steps}}
+    store.kv_set_json(name, record)
+    res = {}
+
+    def save(k, status, detail):
+        record["steps"][k] = {"status": status, "detail": redact(detail), "at": dt.datetime.now().isoformat(timespec="seconds")}
+        store.kv_set_json(name, record)
+
+    async def run(k, callback):
+        if store.turn_generation(tid) != generation or store.kv_get(f"change_hold:{tid}"):
+            result = PENDING, "Work stopped. Review any steps already sent."
+        elif store.pr_urls(tid) != requested:
+            result = PENDING, "The linked PRs changed. Review the current list."
+        else:
+            save(k, UNCERTAIN, "Awaiting provider receipt")
+            result = await callback()
+        save(k, *result)
+        res[k] = result
+
+    if links:
+        previous = old.get("jira", {}).get("status")
+        if previous in (DONE, ALREADY):
+            res["jira"] = ALREADY, "Confirmed previously for this ticket and PR set."
+        else:
+            await run("jira", lambda: step_jira(key, links, reconcile=previous == UNCERTAIN))
+        # Check live draft state on every tap. mark_ready only runs for drafts.
+        await run("ready", lambda: step_ready(links, tid))
+        if config.JIRA_REVIEW_MOVE:
+            if old.get("move", {}).get("status") in (DONE, ALREADY):
+                res["move"] = ALREADY, "Already moved for this hand-off."
+            elif res["ready"][0] in (DONE, ALREADY) and res["jira"][0] in OK:
+                await run("move", lambda: step_move(key))
+            else:
+                res["move"] = PENDING, "Waiting for the PRs and comment."
+                save("move", *res["move"])
+        if config.SLACK_ENABLED and config.SLACK_PR_POST and (
+                any(s not in OK for s, _ in res.values()) or res["ready"][0] == SKIPPED):
+            res["slack"] = ((SKIPPED, "No open PR needs review.") if res["ready"][0] == SKIPPED
+                            else (PENDING, "Waiting for reviewable PRs and Jira."))
+            save("slack", *res["slack"])
+        else:
+            await run("slack", lambda: step_slack(store, tid, links))
+    if dropped:
+        res["closed"] = SKIPPED, (f"left out {len(dropped)} closed PR(s): {nums}" if links
+                                  else f"all {len(dropped)} PR(s) are closed ({nums}), nothing to hand off")
+        save("closed", *res["closed"])
+    for k, (status, detail) in res.items():
+        store.add_event(tid, "note", f"hand-off · {STEP_NAMES[k]}: {status} ({redact(detail)})")
     return links, res
 
 
@@ -571,6 +672,6 @@ def summary(tid: str, links: list[str], res: dict) -> str:
         return f"{tid} has no PRs to hand off."
     lines = [f"📣 Hand-off for {tid} ({len(links)} PR{'s' if len(links) != 1 else ''})"]
     lines += [f"{ICONS[s]} {STEP_NAMES[k]}: {s} — {w}" for k, (s, w) in res.items()]
-    if any(s == FAILED for s, _ in res.values()):
-        lines.append("Tap the button again to retry just what failed.")
+    if any(s not in OK for s, _ in res.values()):
+        lines.append("Hand-off incomplete. Retry to check receipts and finish missing steps.")
     return "\n".join(lines)
