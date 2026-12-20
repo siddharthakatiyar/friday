@@ -2,7 +2,7 @@
   "amendment": [
     {
       "actor": "worker",
-      "id": "event_be0003cb0e194fd88b97d6e4d0c8b572",
+      "id": "event_df941fe1757e4fa38c5302a4d8fc74e1",
       "payload": {
         "amendment_id": 1,
         "paths": [
@@ -13,12 +13,12 @@
       },
       "sequence": 16,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:33.020540Z",
+      "timestamp": "2026-12-20T04:01:36.413259Z",
       "type": "scope_amendment_requested"
     },
     {
       "actor": "supervisor",
-      "id": "event_247bc71b5b91425c86a8964dd9c5e605",
+      "id": "event_3dd3b2d7b74f4dc79cb7e3fe3f6c7c38",
       "payload": {
         "decisions": [
           "approve",
@@ -30,7 +30,7 @@
       },
       "sequence": 17,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:33.020574Z",
+      "timestamp": "2026-12-20T04:01:36.413291Z",
       "type": "approval_required"
     }
   ],
@@ -39,51 +39,51 @@
     "execution": "6a491dcef65355f2c9844146518fe813bf780bcde80bcb1f0cca1c9b48583838",
     "plan": "cb81f07e0f2fe2583e72c3e52f084113c8282b9df097ad760e4c7c7e2774cb84"
   },
-  "producer": "7341d3bca20b748ef53b16f98c23db9f48f4d8e98da4acaada1891b4e60f7fc7",
+  "producer": "10b0fe19c84d597988b6fec4ff1a719a5600e01e3ae8a2fea45555dbc7d3848a",
   "publication": [
     {
       "actor": "supervisor",
-      "id": "event_94203bee9533448c9f3684a7ac530627",
+      "id": "event_cf849c84bb6f40c18dda5965c1574c18",
       "payload": {
         "branch": "orchid/DEMO-1-r1",
         "draft": false,
-        "head_sha": "86e3bc93cb3cde2ad482039d1f7c1f24b776035e",
+        "head_sha": "2e8cdf3ad1e7b49714fbabd28c169221f9564e30",
         "number": 42,
         "url": "https://github.com/acme/demo/pull/42"
       },
       "sequence": 31,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:31.400586Z",
+      "timestamp": "2026-12-20T04:01:34.907603Z",
       "type": "pr_opened"
     },
     {
       "actor": "supervisor",
-      "id": "event_01a4c22b244d498a85708e1fe593cff7",
+      "id": "event_ca34242114d44e11b70c1de93caf91ed",
       "payload": {
         "summary": "pull request published"
       },
       "sequence": 32,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:31.400619Z",
+      "timestamp": "2026-12-20T04:01:34.907635Z",
       "type": "done"
     }
   ],
   "publication_feed": [
     {
       "actor": "operator",
-      "id": "event_ad97a695e4c84aeba745f4cc62590bf9",
+      "id": "event_f0270c6fc3a94e2188c2cea1a2fcd6fa",
       "payload": {
         "resolved_base_sha": "fcc1b9c32bb1fd70ab05fff6d159ba5d764a5eb2",
         "revision": 1
       },
       "sequence": 1,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:29.839759Z",
+      "timestamp": "2026-12-20T04:01:33.418591Z",
       "type": "accepted"
     },
     {
       "actor": "supervisor",
-      "id": "event_c24845e1df194f2db31b0b96a3848808",
+      "id": "event_05ea9d37c4b34da58647fe0ca5fa9a9a",
       "payload": {
         "from": "DRAFT",
         "reason": null,
@@ -91,12 +91,12 @@
       },
       "sequence": 4,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:30.027171Z",
+      "timestamp": "2026-12-20T04:01:33.594976Z",
       "type": "state_changed"
     },
     {
       "actor": "supervisor",
-      "id": "event_138121822fb44105a7b749f287a1aa4b",
+      "id": "event_92cee40f2fdd4c20ad6a61fe3bd93835",
       "payload": {
         "from": "READY",
         "reason": null,
@@ -104,25 +104,25 @@
       },
       "sequence": 7,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:30.060479Z",
+      "timestamp": "2026-12-20T04:01:33.625457Z",
       "type": "state_changed"
     },
     {
       "actor": "supervisor",
-      "id": "event_a35c32a3ddf748e694f79a87eda81ecf",
+      "id": "event_6c8473a56f1a489794195293d0fe8977",
       "payload": {
         "bytes": 1710,
         "kind": "other",
-        "sha256": "b71aec767fb367c6bfcbb0003e275081f682ee9bc0948d4947a41d84f2b639f8"
+        "sha256": "b45c0676c0043594090a4e8ae3d571476f994270907639a912b111de89b2d852"
       },
       "sequence": 11,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:30.358907Z",
+      "timestamp": "2026-12-20T04:01:33.926769Z",
       "type": "artifact"
     },
     {
       "actor": "supervisor",
-      "id": "event_502cfac932d647c1b28b2c1215fefc5e",
+      "id": "event_0194ab2eaf8148219492a16e8f42b940",
       "payload": {
         "from": "RUNNING",
         "reason": null,
@@ -130,25 +130,25 @@
       },
       "sequence": 14,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:30.362338Z",
+      "timestamp": "2026-12-20T04:01:33.930135Z",
       "type": "state_changed"
     },
     {
       "actor": "supervisor",
-      "id": "event_02a09dccaba64807a617f7dbe77ded57",
+      "id": "event_98d8b36a6c8246bea757435e5abacd79",
       "payload": {
         "bytes": 2989,
         "kind": "test_report",
-        "sha256": "980c3cad6b60aa9b7525f6a58d9fbb41b322b391355a94b19a22df505239d522"
+        "sha256": "30e6a550c535ff2bb69074aa7aeee79ee615ba9319a398690e4f576821be9a88"
       },
       "sequence": 16,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:30.496379Z",
+      "timestamp": "2026-12-20T04:01:34.054114Z",
       "type": "artifact"
     },
     {
       "actor": "supervisor",
-      "id": "event_cc8519f3b8f94c26898f9e2e2f64258b",
+      "id": "event_8046b48ecf65418ea2b66667e77bc17d",
       "payload": {
         "from": "SELF_TEST",
         "reason": null,
@@ -156,50 +156,50 @@
       },
       "sequence": 20,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:30.610451Z",
+      "timestamp": "2026-12-20T04:01:34.167166Z",
       "type": "state_changed"
     },
     {
       "actor": "supervisor",
-      "id": "event_501a251da94a4581901437d0d79dca33",
+      "id": "event_ec56be07581c4d6180e3aa4664846270",
       "payload": {
         "bytes": 1695,
         "kind": "other",
-        "sha256": "b61bef919353138921716d7c468547585007915634590c9c821d9029b9a97112"
+        "sha256": "7ab5b740a3fd138ef883def5517aae4658d32a4c2b39b2ab5f36b4b29fe092bb"
       },
       "sequence": 23,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:30.636254Z",
+      "timestamp": "2026-12-20T04:01:34.193267Z",
       "type": "artifact"
     },
     {
       "actor": "supervisor",
-      "id": "event_b268f77bba514964b28b549eb5d5c40c",
+      "id": "event_f08412f9ed594a8fb68b8c4a636e8be1",
       "payload": {
         "gate": "review",
         "status": "passed"
       },
       "sequence": 25,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:30.640279Z",
+      "timestamp": "2026-12-20T04:01:34.197205Z",
       "type": "gate_result"
     },
     {
       "actor": "supervisor",
-      "id": "event_2e43a5a563d5461788979c0f3ad44986",
+      "id": "event_56d6d859c06549b989175ba63e505207",
       "payload": {
         "bytes": 304,
         "kind": "other",
-        "sha256": "63d369304bb25dbb4a38eb89b227d1f9ddc19c65879f3a806a212f1792f9eb1f"
+        "sha256": "4355914753fd8dbd2d64efa57ba1ab628f2f3a26dcbf87a99c8633a8ee83e00a"
       },
       "sequence": 26,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:30.641060Z",
+      "timestamp": "2026-12-20T04:01:34.198009Z",
       "type": "artifact"
     },
     {
       "actor": "supervisor",
-      "id": "event_d19b35e6009b44b9ac1ca7d6bfd22957",
+      "id": "event_5425dba45eec4346a243708f4856092f",
       "payload": {
         "from": "REVIEW",
         "reason": null,
@@ -207,12 +207,12 @@
       },
       "sequence": 28,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:30.643825Z",
+      "timestamp": "2026-12-20T04:01:34.200422Z",
       "type": "state_changed"
     },
     {
       "actor": "supervisor",
-      "id": "event_59dbb4508df74514a6b6832ec8605ec5",
+      "id": "event_29663a4cbb58408aa7f9d3d193f38e1b",
       "payload": {
         "bytes": 283,
         "kind": "test_report",
@@ -220,33 +220,33 @@
       },
       "sequence": 30,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:30.790066Z",
+      "timestamp": "2026-12-20T04:01:34.345023Z",
       "type": "artifact"
     },
     {
       "actor": "supervisor",
-      "id": "event_94203bee9533448c9f3684a7ac530627",
+      "id": "event_cf849c84bb6f40c18dda5965c1574c18",
       "payload": {
         "branch": "orchid/DEMO-1-r1",
         "draft": false,
-        "head_sha": "86e3bc93cb3cde2ad482039d1f7c1f24b776035e",
+        "head_sha": "2e8cdf3ad1e7b49714fbabd28c169221f9564e30",
         "number": 42,
         "url": "https://github.com/acme/demo/pull/42"
       },
       "sequence": 31,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:31.400586Z",
+      "timestamp": "2026-12-20T04:01:34.907603Z",
       "type": "pr_opened"
     },
     {
       "actor": "supervisor",
-      "id": "event_01a4c22b244d498a85708e1fe593cff7",
+      "id": "event_ca34242114d44e11b70c1de93caf91ed",
       "payload": {
         "summary": "pull request published"
       },
       "sequence": 32,
       "task_id": "DEMO-1-r1",
-      "timestamp": "2026-12-20T03:52:31.400619Z",
+      "timestamp": "2026-12-20T04:01:34.907635Z",
       "type": "done"
     }
   ],
