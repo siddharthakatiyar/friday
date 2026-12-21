@@ -69,6 +69,16 @@ with that investigation. The main chat can also pass new evidence to it by task 
 - A diagnosis alone ends at findings. A ready report offers **Implement** and **Fix locally**. Both start a
   separate task linked to the investigation. Buttons are tied to the current report and cannot start a second fix.
   For a later fix request in chat, give the investigation ID. The teammate can link separate changes across repos.
+- When the owner explicitly starts work on one ready Jira ticket, a reference to an earlier investigation
+  in the teammate's notes is background. A reviewed investigation keeps its read-only session and links
+  to a separate implementation. A repeat request points to the existing implementation.
+- For a follow-up test on a local build, Friday keeps the owner's request separate from monitoring notes.
+  Explicit read-only instructions and existing change holds still apply. The teammate can check permitted
+  dev service logs for a job already started. A source investigation cannot monitor the live service.
+- When investigating an existing implementation, provide its task ID as `parent`. Friday records the
+  worktree and commit for the implementation branch in each approved repo. The investigator reads only
+  those checkouts. A missing worktree, a branch switch or a changed commit requires fresh evidence.
+  The implementation retains ownership of its worktrees.
 - Asking Friday to diagnose **and fix** in chat permits an automatic linked implementation only after the
   investigator reports a single local checkout, evidence, cause, proposed change and tests. Ambiguous or risky
   work should be reported for a decision. Configured high-risk repositories cannot auto-start from these reports.
@@ -260,6 +270,9 @@ For a task Orchid owns, feedback is **never** turned into a local fix session. I
 
 * **PR review comments and CI failures** that the PR watcher (`prs.py`) already detects (review feedback, inline comments, `CHANGES_REQUESTED`,
   a failing check on the current head). The thread gets one line (*Sent the feedback to Orchid as a revise request*) instead of the 🔧 Fix card.
+  Friday ignores CodeRabbit comments, inline suggestions, and votes before generating notifications or
+  revisions. Human feedback and CI checks still count. Existing CodeRabbit-only alerts are hidden in
+  the web chat. The original records remain in storage.
 * **Follow-up messages** in the task's thread, and `fix` turns (merge conflicts, the Fix button) of a task Orchid owns. This also applies to a task Orchid
   already finished (`DONE`): Orchid accepts `revise` there, so it is a revision of the same Orchid task, not a new submission. A cancelled or failed
   Orchid task is over; Resume still submits a new revision as before.
@@ -377,6 +390,12 @@ available to this installation. Change the implementation and revision model, in
 planning model (when configured), timeout or automatic chat settlement. **Save changes** applies to
 future dispatches without restarting either service. **Restore defaults** stages the server defaults for
 inspection before saving. Refreshing reloads the last saved settings.
+
+**Run automatic reviewer** is on by default. Turn it off and save to pause new Orchid reviews across
+the server. Tests still run. Verified candidates stay unpublished in `REVIEW`, consuming no worker
+slot while waiting. Running reviews can finish. Turning it back on resumes eligible candidates at the
+verified commit, with their original budgets and publication rules. You can cancel a waiting task.
+The reviewer order is retained. This setting has no effect on local investigations or CodeRabbit filtering.
 
 The same-origin web routes GET and POST /api/web/orchid-settings use Friday's existing Orchid client.
 The browser never needs the Orchid or T3 credentials. If another window saved first, refresh before

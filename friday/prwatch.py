@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 
-from friday import prs, routines
+from friday import prfeedback, prs, routines
 from friday.claudetrace import redact
 
 log = logging.getLogger(__name__)
@@ -26,7 +26,7 @@ def targets(store):
 
 
 def watch(store, tid, url):
-    return store.kv_json(f"pr_watch:{tid}:{url}", {}) or {}
+    return prfeedback.visible_fingerprint(store.kv_json(f"pr_watch:{tid}:{url}", {}) or {})
 
 
 def _token(store, tid, url, epoch, head) -> str:
@@ -103,7 +103,14 @@ def _links(url, proof):
 
 
 def review(store, tid, key):
-    return store.kv_json(f"pr_review:{tid}:{key}", {}) if key else {}
+    row = store.kv_json(f"pr_review:{tid}:{key}", {}) if key else {}
+    # A pre-upgrade proof binds the original comments. Never send a modified
+    # payload under that proof or revision ID. Keep any real CI/human text visible.
+    if not row or not row.get("feedback"):
+        return {}
+    if not row.get("authors_filtered") and (text := prfeedback.without_ignored_sections(row["feedback"])) != row["feedback"]:
+        return {**row, "feedback": text, "links": [], "superseded": True} if text else {}
+    return row
 
 
 def update_review(store, tid, key, **fields):
@@ -115,7 +122,7 @@ def update_review(store, tid, key, **fields):
 
 def review_state(store, tid, record):
     """Validate only the evidence involved in this request. A new unrelated comment is independent."""
-    if not record or record.get("generation") != store.turn_generation(tid) or record["url"] not in store.pr_urls(tid):
+    if not record or record.get("superseded") or record.get("generation") != store.turn_generation(tid) or record["url"] not in store.pr_urls(tid):
         return "superseded"
     fp = watch(store, tid, record["url"])
     if fp.get("stale") or not fp.get("head"):
@@ -188,7 +195,7 @@ def snapshot(store, tid, url, view, inline) -> dict:
             store.kv_set_json(f"pr_review:{tid}:{key}", {
                 "key": key, "generation": store.turn_generation(tid), "url": url, "head": fp["head"], "base": fp["base"],
                 "epoch": fp["epoch"], "at": now, "links": _links(url, delta["proof"]), "proof": delta["proof"],
-                "feedback": delta["feedback"], "revision": delta["revision"]})
+                "feedback": delta["feedback"], "revision": delta["revision"], "authors_filtered": True})
         store.kv_set_json(f"pr_watch:{tid}:{url}", fp)
         store.kv_set_json(f"pr_state:{url}", {"state": fp["state"], "draft": fp["draft"], "at": now})
         if row["pr_url"] == url or not row["pr_url"] and store.pr_urls(tid)[0] == url:
@@ -323,6 +330,10 @@ async def _send(bot, item, fp):
     record = review(store, tid, key)
     if not record or record.get("reason"):
         return True
+    if record.get("superseded"):
+        feedback = record["feedback"]
+        if feedback.startswith("CI failing on current head: ") and "\n" not in feedback:
+            events = ["ci_failed"]
     current = review_state(store, tid, record)
     if current == "current" and bot.orchid is not None and await bot.orchid.pr_feedback(
             tid, url, feedback, fp["head"], item["revision"], review_id=key):

@@ -30,7 +30,7 @@ from claude_agent_sdk import (
 
 from friday import attach as attach_mod
 from friday import audit, compaction, config, layers, routines, team_actions
-from friday import prs
+from friday import prs, tasksource
 from friday.db import CLOSED, ticket_key_of
 from friday.executors.orchid_plan_tools import held_label, node_notice, plan_child, team_tools as plan_tools
 from friday.chat import archive
@@ -406,6 +406,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
              f"updated={row['updated_at'][:16]} cost=${row['cost_usd']:.2f}"]
         if row["worktree"]:
             L.append(f"worktree: {row['worktree']}")
+        if d.get("source_scope"):
+            L.append(tasksource.instructions(d["source_scope"]))
         sess = bot.slots.get(tid)
         if sess:
             L.append(f"running now ({sess.kind}): {sess.last_activity or '-'}")
@@ -457,7 +459,23 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         if row and (c := plan_child(st, key)):
             return node_notice(key, c)
         skip = a.get("skip_testing")
-        why = await bot.enqueue(key, (a.get("notes") or "").strip(), followup=bool(row and row["status"] == "skipped"), local=a.get("local") is True, skip_testing=bool(skip) if isinstance(skip, bool) else None)
+        notes = (a.get("notes") or "").strip()
+        owner = a.get("_owner_start", "")
+        if owner and row and row["source"] == "jira":
+            previous = st.details(key).get("extra_context")
+            if previous and previous != notes:
+                notes = "\n\n".join(filter(None, (previous, notes)))
+        if (owner and row and row["source"] == "jira" and row["status"] == "review" and bot.investigating(key)
+                and st.details(key).get("ready") is not False and not bot.busy_task(key)):
+            if held := bot.change_hold(key):
+                return f"not started: {held}"
+            # The investigation's session and permissions stay read-only. Reuse the
+            # same linked implementation path (including its duplicate check) as a follow-up fix.
+            return await create_task({"mode": "implement", "parent": key, "local": a.get("local") is True,
+                                      "skip_testing": skip is True,
+                                      "description": f"{owner}\n\n{row['title']}\n{notes}"})
+        why = await bot.enqueue(key, notes, followup=bool(row and row["status"] == "skipped"), local=a.get("local") is True,
+                                skip_testing=bool(skip) if isinstance(skip, bool) else None, owner_request=owner)
         if why:
             return f"not started: {why}"
         return f"queued {key}." + testing_note(key, skip is True) + wait_note(key)
@@ -471,7 +489,12 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
             return "error: choose implement, investigate or diagnose_fix"
         parent = (a.get("parent") or "").strip().upper()
         repo = (a.get("repo_hint") or "").strip()
-        if parent:
+        if parent and mode == "investigate":
+            source = st.get(parent)
+            if not source or source["context"] != "work" or not source["branch"] or not source["repo"]:
+                return "error: give the implementation task with a recorded branch for this investigation"
+            repo = repo or source["repo"]
+        elif parent:
             if not bot.investigating(parent) or st.get(parent)["status"] != "review" or mode != "implement":
                 return "error: link implementation to a reviewed investigation"
             for child in st.details(parent).get("implementations", []):
@@ -487,7 +510,9 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
             return f"saved {tid}. " + ("Waiting for the Orchid confirmation." if state == "triaged" else
                                        "Orchid cannot take it yet. No work started. Offer to keep local or review the route.")
         if st.details(tid).get("mode") == "investigate":
-            return f"created and queued {tid} for a local read-only investigation." + wait_note(tid)
+            return (f"created and queued {tid} for a local read-only investigation. "
+                    "It cannot start tests or access live logs or databases. Check permitted dev logs here for live status."
+                    + wait_note(tid))
         return f"created and queued {tid}." + testing_note(tid, a.get("skip_testing") is True) + wait_note(tid)
 
     def testing_note(tid: str, asked: bool) -> str:
@@ -530,11 +555,23 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                     f"wants both to run, call again with force=true.")
         if row["status"] == "triaged" and (c := plan_child(st, tid)):
             return node_notice(tid, c)
+        if a.get("_test_notes"):
+            if held := bot.change_hold(tid):
+                return held
+            if bot.investigating(tid) or st.details(tid).get("mode") == "verify":
+                return "Send the test to the implementation task. This task has restricted permissions."
+            if bot.orchid_bound(tid) or st.testing_off(tid):
+                return "Use test_task on this implementation for explicit dev verification."
+            if row["status"] == "triaged":
+                return "This task has no build to test yet."
+        if (a.get("_owner_start") and row["source"] == "jira" and
+                (row["status"] == "triaged" or (row["status"] == "review" and bot.investigating(tid)))):
+            return await start_task({**a, "notes": text})
         if row["status"] == "triaged" and not (row["session_id"] or row["started_at"]):
             if why := await bot.enqueue(tid, text):
                 return f"not started: {why}"
             return f"{tid} had not started yet, so I queued it to start with that note." + wait_note(tid)
-        how = await bot.queue_chat(tid, text, parallel=bool(a.get("parallel")))
+        how = await bot.queue_chat(tid, text, parallel=bool(a.get("parallel")), test_notes=a.get("_test_notes", ""))
         if how in ("held", "investigation"):
             return bot.change_hold(tid) or "An investigation was requested. No implementation started."
         if how == "steered":
@@ -756,7 +793,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                        _obj({**idp, "notes": S, "local": Bo, "skip_testing": Bo}, ("id",)), start_task),
         "create_task": ("Queue a task. mode=investigate for incidents, debugging and root cause (read-only); "
                         "diagnose_fix only if also asked to fix; implement for scoped work. local=true keeps implementation "
-                        "on Friday. parent=reviewed investigation ID for a subsequent fix. description must be self-contained (what he "
+                        "on Friday. For a check of existing work, set parent to the implementation ID to pin its branch. "
+                        "For a subsequent fix, set parent to the reviewed investigation ID. description must be self-contained (what he "
                         "wants in his words, what done looks like); repo_hint = the repo directory if known. skip_testing=true when he "
                         "says without testing (as for start_task).",
                         _obj({"description": S, "repo_hint": S, "skip_testing": Bo, "local": Bo, "parent": S,
@@ -831,6 +869,9 @@ def _owner_tool_request(team, name, args):
     """
     from friday import investigation
 
+    if name in ("start_task", "message_task"):
+        # This field is never accepted from the model or a quoted ticket.
+        args = {k: v for k, v in args.items() if k not in ("_owner_start", "_test_notes")}
     batch = team.batch if team.turn_active else []
     if not batch or name in {"stop", "pause"} or team_actions.read_only(name, args):
         return args
@@ -846,13 +887,24 @@ def _owner_tool_request(team, name, args):
             if path := batch[0].get("path"):
                 original += f"\n\n(attached file: {path})"
             return {"description": original, "mode": "investigate", "local": True,
-                    "repo_hint": args.get("repo_hint") or ""}
+                    "repo_hint": args.get("repo_hint") or "",
+                    "parent": args.get("parent") if args.get("mode") == "investigate" else ""}
         if (name == "message_task" and investigation.observation_only(original) and _tid(args)
                 and re.search(r"(?<![\w-])" + re.escape(_tid(args)) + r"(?![\w-])", original, re.I)):
             return {"id": _tid(args), "text": original, "parallel": False}
         raise ValueError("The owner requested a read-only check. Inspect the current evidence or use create_task for diagnosis.")
     if name in ("create_task", "start_task") and any(c["local_requested"] for c in intents):
         args = {**args, "local": True}
+    if (name == "message_task" and len(batch) == len(requests) == 1
+            and investigation.observation_only(args.get("text") or "")
+            and investigation.test_followup(requests[0], _tid(args))):
+        # The teammate often adds "no code change" or "read-only checks" to
+        # verification steps. Only the owner can place a hold on the whole task.
+        return {**args, "text": requests[0], "_test_notes": args["text"], "parallel": False}
+    if (name in ("start_task", "message_task") and len(batch) == len(requests) == 1
+            and not investigation.observation_only(args.get("notes" if name == "start_task" else "text") or "")
+            and investigation.ticket_implementation(requests[0], _tid(args))):
+        args = {**args, "_owner_start": requests[0], "local": args.get("local") is True or intents[0]["local_requested"]}
     if name == "create_task" and len(intents) == 1:
         choice = intents[0]
         if choice["outcome"] == "diagnose_fix" and args.get("mode") != "investigate":

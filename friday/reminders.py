@@ -6,7 +6,7 @@ import datetime as dt
 import json
 import time
 
-from friday import inbox, prs, routines, workitems as wi
+from friday import inbox, prfeedback, prs, routines, workitems as wi
 
 RECHECK = 300
 MAX_BATCH = 20
@@ -23,7 +23,7 @@ def reviewed(view: dict) -> str:
     for review in view.get("reviews") or []:
         author = review.get("author") or {}
         name = str(author.get("login") or "")
-        if (not name or name.lower().endswith("[bot]") or name.lower() in prs.ACCOUNTS_LC
+        if (not name or prfeedback.ignored_author(name) or name.lower().endswith("[bot]") or name.lower() in prs.ACCOUNTS_LC
                 or author.get("is_bot") or author.get("type") == "Bot"):
             continue
         if review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED"):
@@ -155,7 +155,7 @@ async def _check(item, fetch):
         # negative result needs a usable snapshot without a conflicting vote.
         if (view.get("state") != "OPEN" or not view.get("headRefOid") or not isinstance(reviews, list)
                 or len(reviews) >= 100 or "reviews" in (view.get("partial") or ())
-                or view.get("reviewDecision") in ("APPROVED", "CHANGES_REQUESTED")
+                or prfeedback.decision(view) in ("APPROVED", "CHANGES_REQUESTED")
                 or any(not (r.get("author") or {}).get("login") or
                        r.get("state") not in ("PENDING", "DISMISSED", "COMMENTED", "APPROVED", "CHANGES_REQUESTED")
                        for r in reviews)):

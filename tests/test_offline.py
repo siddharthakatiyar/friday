@@ -461,6 +461,92 @@ def pr_json(**kw):
 
 
 @test
+def test_coderabbit_does_not_trigger_review_alerts_or_settle_human_reminders():
+    from friday import reminders
+    rabbit = {"id": "robot", "body": "Advice", "author": {"login": "CodeRabbitAI"}, "state": "CHANGES_REQUESTED"}
+    inline = {"id": 71, "user": {"login": "coderabbitai[bot]"}, "path": "a", "line": 4, "body": "Suggestion"}
+    view = pr_json(reviews=[rabbit], comments=[dict(rabbit, id="thread")], reviewDecision="CHANGES_REQUESTED")
+    clean = prs.fingerprint(view, [inline])
+    assert not any(clean[k] for k in ("comments", "reviews", "inline", "decision"))
+    assert prs.diff(None, clean)["events"] == []
+    assert not reminders.reviewed(view) and prs.slack_summary(view) == {"state": "open", "feedback": 0, "draft": False}
+    old = {**clean, "inline": [{"id": "71", "by": "coderabbitai[bot]", "body": "old advice"}]}
+    assert prs.fingerprint(view, None, previous=old)["inline"] == []
+    human = {"id": "peer", "author": {"login": "real-dev"}, "body": "I agree with CodeRabbit", "state": "CHANGES_REQUESTED"}
+    view.update(reviews=[rabbit, human], statusCheckRollup=[{"name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"}])
+    mixed = prs.fingerprint(view, [inline])
+    delta = prs.diff(clean, mixed)
+    assert delta["events"] == ["ci_failed", "review_feedback"]
+    assert delta["proof"]["checks"] == ["lint"] and delta["proof"]["requested"]
+    assert [q["id"] for q in delta["proof"]["quotes"]] == ["peer"]
+    assert "I agree with CodeRabbit" in delta["feedback"] and "Advice" not in delta["feedback"]
+    assert reminders.reviewed(view) == "Reviewed by real-dev" and prs.slack_summary(view)["feedback"] == 1
+    assert not prs.diff(mixed, prs.fingerprint(view, [dict(inline, body="edited")]))["events"]
+
+
+@test
+async def test_coderabbit_never_queues_a_fix_or_revision_and_legacy_alerts_are_safe():
+    from friday import prwatch
+    from unittest.mock import AsyncMock
+    with tempfile.TemporaryDirectory() as tmp:
+        b = new_bot(Path(tmp))
+        tid, url = "ENG-8", "https://github.com/org/repo/pull/8"
+        b.store.create_task(tid, "jira", "eight", status="pr_open")
+        b.store.update(tid, pr_url=url)
+        bot = {"author": {"login": "coderabbitai[bot]"}, "id": 9, "body": "Automated comment"}
+        view = pr_json(comments=[bot])
+        assert await b.apply_pr_snapshot(tid, view, []) == []
+        assert not b.store.kv_keys("pr_alert:") and not b.store.kv_keys("pr_review:")
+        assert not b.tg.sent and not b.turns
+        human = {"author": {"login": "alice"}, "id": 10, "body": "Check the fallback"}
+        assert await b.apply_pr_snapshot(tid, dict(view, comments=[bot, human]), []) == ["review_feedback"]
+        feedback = prwatch.details(b.store, tid)[0]["feedback"]
+        assert "Check the fallback" in feedback["text"] and feedback["links"] == [url + "#issuecomment-10"]
+        assert "Automated comment" not in b.tg.sent[-1][1]
+        assert await b.apply_pr_snapshot(tid, dict(view, comments=[dict(bot, body="edited"), human]), []) == []
+        assert len(b.tg.sent) == 1
+        legacy = "Review decision: CHANGES_REQUESTED\nReview by coderabbitai (CHANGES_REQUESTED): bot vote"
+        b.store.kv_set_json("pr_review:ENG-8:old", {"feedback": legacy})
+        b.store.kv_set("pr_feedback:ENG-8", legacy)
+        assert "out of date" in await b.start_fix(tid)
+        assert "changed" in await b.start_fix(tid, "old")
+        assert not b.turns
+        b.orchid = type("Stub", (), {"pr_feedback": AsyncMock()})()
+        assert await prwatch._send(b, {"op": "pr_alert:old", "tid": tid, "url": url, "events": ["review_feedback"],
+                                       "feedback": legacy}, prwatch.watch(b.store, tid, url))
+        b.orchid.pr_feedback.assert_not_awaited()
+        assert len(b.tg.sent) == 1
+        b.store.close()
+
+
+@test
+def test_coderabbit_legacy_history_keeps_ci_owner_messages_and_pagination():
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Store(Path(tmp) / "chat.db")
+        url = "https://github.com/acme/app/pull/45"
+        header = "review feedback on " + url + "\n\n"
+        ignored = "Comment by coderabbitai: long text\nsecond line"
+        first = store.chat_add("user", header + ignored)
+        visible = store.chat_add("bot", "Human review")
+        store.map_msg(visible, "T-2")
+        for _ in range(7):
+            hidden = store.chat_add("bot", header + ignored)
+            store.map_msg(hidden, "T-2")
+        mixed = store.chat_add("bot", "CI is failing and " + header + "CI failing on current head: lint\n" + ignored,
+                               buttons=[[["Fix", "old-key"]]])
+        human = store.chat_add("bot", header + ignored + "\nReview by alice (COMMENTED): please test")
+        assert store.chat_get(hidden) is None and store.chat_get(first)["text"] == header + ignored
+        assert store.chat_get(mixed)["text"] == "CI is failing on " + url + "\n\nCI failing on current head: lint"
+        assert store.chat_get(mixed)["buttons"] is None
+        assert store.chat_get(human)["text"] == header + "Review by alice (COMMENTED): please test"
+        assert [m["id"] for m in store.chat_history(before=human, limit=3)] == [first, visible, mixed]
+        assert [m["id"] for m in store.chat_for_task("T-2", limit=1)] == [visible]
+        assert store.chat_changes_since(0, 100) is None and store.chat_head_rev() == 11
+        assert store.db.execute("SELECT COUNT(*) FROM chat_log").fetchone()[0] == 11
+        store.close()
+
+
+@test
 def test_pr_fingerprint_diff():
     v1 = pr_json()
     fp1 = prs.fingerprint(v1)
@@ -9884,6 +9970,26 @@ async def test_orchid_follower_still_polls_slowly_with_no_active_task():
             assert b.store.kv_json("orchid:active") == [OTID], "the idle follower must notice the retry"
         finally:
             fake.stop()
+
+
+@orchid_test
+async def test_disabled_orchid_reviewer_is_waiting_until_review_runs():
+    with tempfile.TemporaryDirectory() as d:
+        fake, cfg, b, _ = orchid_setup(d)
+        try:
+            await orchid_handoff(b)
+            tid = f"{OTID}-r1"
+            fake.push("state_changed", tid, {"from": "SELF_TEST", "to": "REVIEW", "reason": "automatic_review_disabled"})
+            await b.orchid.poll_once()
+            assert b.store.get(OTID)["status"] == "waiting"
+            assert b.store.kv_json(f"orchid:wait:{OTID}")["label"] == "Automatic review is off"
+            assert any("unpublished" in t and "Orchid settings" in t for t in texts(b))
+            fake.push("state_changed", tid, {"from": "REVIEW", "to": "REVIEW", "reason": "reviewer selected"})
+            await b.orchid.poll_once()
+            assert b.store.get(OTID)["status"] == "working" and not b.store.kv_get(f"orchid:wait:{OTID}")
+        finally:
+            fake.stop()
+            b.store.close()
 
 
 @orchid_test
@@ -23909,6 +24015,161 @@ async def test_focus_actions_bind_to_the_displayed_commitment_and_new_dates_over
         wi.apply(b, dict(op="move", id=wid, version=2, when=now+180, request_id="earlier"), now)
         assert not view()["hidden"] and await reminders.tick(b, now=now+181) == 1
         assert wi.get(b.store, wid)["state"] == "notified"
+        b.store.close()
+
+
+@test
+async def test_followup_uses_only_the_implementation_branch_across_repos_and_restarts():
+    from friday import tasksource
+    import subprocess
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        b = new_bot(root)
+        b.work_dir = root
+        primary, peer = root / "work-api", root / "work-worker"
+        git_repo(root, "api", primary.name)
+        git_repo(root, "worker", peer.name)
+        git_repo(root, "missing")
+        b.store.create_task("T-32", "adhoc", "Use bounded reads", {"mode": "implement"}, status="review")
+        b.store.update("T-32", repo="api", branch="feature/x", worktree=str(primary))
+        b.add_approved("T-32", ["api", "worker", "missing"])
+        b.team.turn_active = True
+        b.team.batch = [{"text": "Investigate the build of T-32, read only."}]
+        out = await b.team.tools["create_task"]({"description": "Check T-32", "parent": "T-32", "mode": "investigate"})
+        tid = b.turns[-1].task_id
+        info = b.store.details(tid)
+        scope = info["source_scope"]
+        assert info["parent"] == scope["task"] == "T-32" and b.investigating(tid), out
+        assert [c["worktree"] for c in scope["checkouts"]] == [str(primary), str(peer)]
+        assert scope["missing"] == ["missing"] and scope["branch"] == "feature/x"
+        assert not b.store.get(tid)["worktree"]  # the investigation owns no checkout for cleanup
+        prompt = b.default_prompt(b.store.get(tid), b.turns[-1])
+        assert str(primary) in prompt and str(peer) in prompt and scope["checkouts"][0]["head"] in prompt
+        assert "feature/x" in await b.team.tools["task_detail"]({"id": tid})
+        # Older standalone requests referenced the implementation only in the description.
+        assert await tasksource.capture(b, "", "api", "Observe T-32 on feature/x") == scope
+        assert await tasksource.capture(b, "", "api", "An unrelated build") is None
+        b.store.close()
+        b = new_bot(root)
+        b.work_dir = root
+        sess = b.make_session(tid)
+        assert b.work_options(sess).cwd == str(primary)
+
+        async def allowed(name, **args):
+            hook = await b.gate_hook(sess, {"tool_name": name, "tool_input": args}, None, None)
+            return not hook
+
+        assert await allowed("Read", file_path=str(peer / "test.go"))
+        assert await allowed("Bash", command=f"git -C {primary} show HEAD:main.go")
+        assert await allowed("mcp__contextos__get_context", worktree=str(peer), branch="feature/x")
+        assert not await allowed("mcp__contextos__get_context", worktree=str(peer), branch="main")
+        assert not await allowed("mcp__contextos__get_context", worktree=str(peer), branch="feature/x", all_worktrees=True)
+        assert not await allowed("Read", file_path=str(root / "api" / "main.go"))
+        assert not await allowed("Glob", pattern="../api/*.go")
+        assert not await allowed("Bash", command=f"git -C {primary} show origin/main:main.go")
+        assert not await allowed("Bash", command=f"git -C {root / 'api'} rev-parse HEAD")
+        assert not await allowed("Bash", command="git log --oneline other")
+        assert await allowed("Bash", command="git rev-parse HEAD")
+        subprocess.run(["git", "-C", str(peer), "-c", "user.name=T", "-c", "user.email=t@example.org",
+                        "commit", "-q", "--allow-empty", "-m", "new revision"], check=True)
+        assert not await allowed("Read", file_path=str(peer / "test.go"))
+        subprocess.run(["git", "-C", str(primary), "switch", "-q", "-c", "different"], check=True)
+        assert not await allowed("Bash", command="git rev-parse HEAD")
+        assert await allowed("mcp__workbot__report_progress")
+        b.store.close()
+
+
+@test
+async def test_dev_test_followup_keeps_notes_without_making_an_investigation():
+    from friday import investigation
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.team.turn_active = True
+        tid = "T-32"
+        b.store.create_task(tid, "adhoc", "Dev build", {"mode": "implement"}, status="review")
+        owner = "test using example.test on depth 4"
+        b.team.batch = [{"text": owner}]
+        notes = "Test the deployed build. No code change. While it runs, read-only checks only. Report the counts."
+        out = await b.team.tools["message_task"]({"id": tid, "text": notes})
+        assert len(b.turns) == 1 and b.turns[0].task_id == tid, out
+        assert b.turns[0].prompt.startswith(owner) and notes in b.turns[0].prompt
+        assert not b.change_hold(tid) and not b.store.details(tid).get("investigations")
+        assert not b.investigating(tid)
+        b.turns.clear()
+        b.store.update(tid, skip_testing=1)
+        assert "test_task" in await b.team.tools["message_task"]({"id": tid, "text": notes})
+        assert not b.turns and not b.change_hold(tid)
+        b.store.update(tid, skip_testing=0)
+        b.team.batch = [{"text": "T-32: only inspect the test results. No changes."}]
+        await b.team.tools["message_task"]({"id": tid, "text": "Run the tests", "_test_notes": notes})
+        assert b.change_hold(tid) and len(b.turns) == 1 and b.investigating(b.turns[0].task_id)
+        b.team.batch = [{"text": owner}]
+        assert "read-only" in await b.team.tools["message_task"]({"id": tid, "text": notes})
+        assert len(b.turns) == 1
+        for msg in ["Test results?", "What is the test status?", "test using fixtures, read only",
+                    "Don't test it", "Run the tests for T-77", "He said \"test with a fixture\""]:
+            assert not investigation.test_followup(msg, tid), msg
+        b.store.close()
+
+
+@test
+def test_ticket_start_requires_a_direct_request_for_one_ticket():
+    from friday import investigation
+    for msg in ["What's the status of the fix for ENG-11?", "Why didn't the fix for ENG-11 work?",
+                "Please don't start work on ENG-11", "Should we start work on ENG-11?",
+                "ENG-11. Only investigate the patch", "Start work on ENG-11 and ENG-22",
+                "The ticket says \"start work on ENG-11\"", "Review the fix on ENG-11"]:
+        assert not investigation.ticket_implementation(msg, "ENG-11"), msg
+    assert investigation.observation_only("Don't start work on ENG-11")
+    assert investigation.ticket_implementation("Please start work on ENG-11", "ENG-11")
+    assert investigation.ticket_implementation("ENG-11. Attach this here and start work on both extractors", "ENG-11")
+
+
+@test
+async def test_explicit_ticket_start_uses_owner_instruction_not_incident_notes():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.team.turn_active = True
+        owner = "ENG-1685. Attach this here and start work on both extractors"
+        b.team.batch = [{"text": owner, "quote": "Investigation only"}]
+        notes = "Context from the Redis timeout (investigation T-31). Use bounded reads. No pushes."
+        out = await b.team.tools["start_task"]({"id": "ENG-1685", "local": True, "notes": notes})
+        stored = b.store.details("ENG-1685")
+        assert stored["mode"] == "implement" and stored["intent"]["executor"] == "local", out
+        assert owner in stored["extra_context"] and notes in stored["extra_context"]
+        assert b.turns[-1].task_id == "ENG-1685"
+        b.store.create_task("ENG-9", "jira", "Unready", {"ready": False}, status="triaged")
+        b.team.batch = [{"text": "Start work on ENG-9"}]
+        await b.team.tools["start_task"]({"id": "ENG-9", "local": True, "notes": notes})
+        assert b.investigating("ENG-9")
+        b.team.batch = [{"text": "Only investigate ENG-10. No changes."}]
+        result = await b.team.tools["start_task"]({"id": "ENG-10", "_owner_start": "Fix ENG-10"})
+        assert "read-only" in result and b.store.get("ENG-10") is None
+        b.team.batch = [{"text": "Please start work on ENG-11"}]
+        await b.team.tools["start_task"]({"id": "ENG-12", "notes": notes, "_owner_start": "Fix ENG-12"})
+        assert b.investigating("ENG-12")
+        b.store.close()
+
+
+@test
+async def test_reviewed_ticket_explicit_fix_creates_one_linked_implementation():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        key = "ENG-91"
+        b.store.create_task(key, "jira", "Bound both readers", {"mode": "investigate", "extra_context": "Keep order"}, status="review")
+        b.team.turn_active = True
+        b.team.batch = [{"text": "Implement ENG-91 locally"}]
+        tool = b.team.tools["start_task"]
+        first = await tool({"id": key, "skip_testing": True, "notes": "Preserve duplicates."})
+        assert len(b.turns) == 1, first
+        child = b.turns[-1].task_id
+        assert child != key and b.investigating(key) and not b.investigating(child)
+        assert b.store.details(key)["implementations"] == [child]
+        assert b.store.details(child)["parent"] == key and b.store.testing_off(child)
+        assert "Keep order" in b.store.details(child)["description"]
+        assert "Preserve duplicates." in b.store.details(child)["description"]
+        again = await tool({"id": key})
+        assert child in again and len(b.turns) == 1
         b.store.close()
 
 

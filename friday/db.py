@@ -10,6 +10,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from friday import prfeedback
+
 STATUSES = (
     "triaged", "queued", "working", "waiting", "review", "shipping",
     "pr_open", "done", "skipped", "error", "interrupted", "deploy_wait", "job_wait", "discontinued",
@@ -593,10 +595,13 @@ class Store:
     #        transaction as the mutation, with rev = the previous rev + 1 (so revs have no holes), and stamps the message with it. The
     #        event stream uses rev as its event id and replays changes from this table, so a restart loses nothing.
     @staticmethod
-    def _chat_row(r: sqlite3.Row) -> dict:
+    def _chat_row(r: sqlite3.Row) -> dict | None:
         mid = CHAT_ID_BASE + r["id"]
-        return {"id": mid, "seq": mid, "rev": r["rev"], "ts": r["ts"], "role": r["role"], "text": r["text"],
-                "buttons": json.loads(r["buttons"]) if r["buttons"] else None,
+        text = prfeedback.visible_alert(r["text"]) if r["role"] == "bot" else r["text"]
+        if not text and r["text"]:
+            return None
+        return {"id": mid, "seq": mid, "rev": r["rev"], "ts": r["ts"], "role": r["role"], "text": text,
+                "buttons": json.loads(r["buttons"]) if r["buttons"] and text == r["text"] else None,
                 "attach": json.loads(r["attach"]) if r["attach"] else None,
                 "reply_to": r["reply_to"], "edited": bool(r["edited_at"])}
 
@@ -644,7 +649,13 @@ class Store:
             "WHERE c.rev > ? AND c.rev <= ? ORDER BY c.rev", (since, head)).fetchall()
         if len(rows) != head - since or any(r["id"] is None for r in rows):
             return None                                   # not contiguous (cannot happen: revs have no holes and rows are never deleted)
-        return [{"rev": r["change_rev"], "kind": r["change_kind"], "row": self._chat_row(r)} for r in rows]
+        changes = []
+        for r in rows:
+            row = self._chat_row(r)
+            if row is None:
+                return None  # A filtered historical alert requires a resnapshot, never a gap in the SSE sequence.
+            changes.append({"rev": r["change_rev"], "kind": r["change_kind"], "row": row})
+        return changes
 
     def chat_prune_changes(self, keep: int = CHAT_CHANGES_KEEP) -> int:
         """Forget all but the newest `keep` changes (never the newest one: it carries the counter). Returns how many were dropped."""
@@ -721,17 +732,29 @@ class Store:
         """The newest `limit` messages (older than message id `before` when given), oldest first."""
         limit = max(1, min(int(limit), 500))
         if before:
-            rows = self.db.execute("SELECT * FROM chat_log WHERE id < ? ORDER BY id DESC LIMIT ?", (before - CHAT_ID_BASE, limit)).fetchall()
+            rows = self.db.execute("SELECT * FROM chat_log WHERE id < ? ORDER BY id DESC", (before - CHAT_ID_BASE,))
         else:
-            rows = self.db.execute("SELECT * FROM chat_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        return [self._chat_row(r) for r in reversed(rows)]
+            rows = self.db.execute("SELECT * FROM chat_log ORDER BY id DESC")
+        return self._visible_chat_page(rows, limit)
+
+    def _visible_chat_page(self, rows: sqlite3.Cursor, limit: int) -> list[dict]:
+        """Scan until the visible page is full, even through a burst of old bot alerts."""
+        page = []
+        if limit == 0:
+            return page
+        for r in rows:
+            if (row := self._chat_row(r)) is not None:
+                page.append(row)
+                if len(page) == limit:
+                    break
+        return page[::-1]
 
     def chat_for_task(self, task_id: str, limit: int = 200) -> list[dict]:
         """The bot's messages about one task (those msg_map ties to it), oldest first."""
         rows = self.db.execute(
-            "SELECT c.* FROM chat_log c JOIN msg_map m ON m.message_id = c.id + ? WHERE m.task_id = ? ORDER BY c.id DESC LIMIT ?",
-            (CHAT_ID_BASE, task_id, limit)).fetchall()
-        return [self._chat_row(r) for r in reversed(rows)]
+            "SELECT c.* FROM chat_log c JOIN msg_map m ON m.message_id = c.id + ? WHERE m.task_id = ? ORDER BY c.id DESC",
+            (CHAT_ID_BASE, task_id))
+        return self._visible_chat_page(rows, limit)
 
     def chat_expire_attachments(self, older_than: str) -> list[str]:
         """Strip the attachment from every message written before `older_than` (a `now_str` timestamp): the row keeps its text and gets

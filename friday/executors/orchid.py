@@ -525,6 +525,10 @@ def map_event(ev: Mapping[str, Any]) -> Update:
                 if to == "READY" and p.get("from") == "DRAFT":
                     label = "checks passed, queued in Orchid"
                 return Update(status="working", text=f"⚙️ Orchid: {label}{tail}", state=to)
+            if to == "REVIEW" and why == "automatic_review_disabled":
+                return Update(status="waiting", state=to, automatic_wait="Automatic review is off",
+                              text="Orchid verified the changes. They’re unpublished. Turn on the automatic reviewer in "
+                                   "Orchid settings to continue.", important=True)
             if to == "REVIEW" and p.get("from") == "REVIEW":             # Orchid's reviewer chain: who reviews, a fallover, the last resort
                 if "same_family_last_resort" in str(why or ""):
                     return Update(status="working", state=to, important=True, text="⚠️ Orchid: no independent reviewer was available, so the model that "

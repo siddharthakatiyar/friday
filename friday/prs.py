@@ -9,7 +9,7 @@ import os
 import re
 from typing import Any
 
-from friday import cli_process, config
+from friday import cli_process, config, prfeedback
 from friday.config import short
 
 log = logging.getLogger("workbot")
@@ -106,12 +106,13 @@ async def slack_view(url: str) -> dict:
 
 
 def slack_summary(d: dict) -> dict:
-    st, dec = (d.get("state") or "").upper(), (d.get("reviewDecision") or "").upper()
+    st, dec = (d.get("state") or "").upper(), prfeedback.decision(d)
     state = ("merged" if d.get("mergedAt") or st == "MERGED" else "closed" if st == "CLOSED" else
              "changes" if dec == "CHANGES_REQUESTED" else "approved" if dec == "APPROVED" else "open")
     fb = [x for x in (d.get("reviews") or []) if (x.get("state") or "").upper() != "PENDING"] + (d.get("comments") or [])
     return {"state": state, "draft": bool(d.get("isDraft")),
-            "feedback": sum(1 for x in fb if _login(x.get("author")).lower() not in ACCOUNTS_LC)}
+            "feedback": sum(1 for x in fb if not prfeedback.ignored_author(login := _login(x.get("author")))
+                            and login.lower() not in ACCOUNTS_LC)}
 
 
 async def pr_title(url: str) -> str:
@@ -210,9 +211,10 @@ def fingerprint(view: dict, inline: list[dict] | None = None, *, previous: dict 
     for name, items in (("reviews", view.get("reviews")), ("comments", view.get("comments")), ("inline", inline)):
         if not isinstance(items, list):
             partial.append(name)
-            sources[name] = (previous or {}).get(name, [])
+            sources[name] = [c for c in (previous or {}).get(name, []) if not prfeedback.ignored_author(c.get("by"))]
         else:
             sources[name] = [_comment(c, name) for c in items
+                             if not prfeedback.ignored_author(_login(c.get("user") if name == "inline" else c.get("author")))
                              if name != "reviews" or (c.get("state") or "").upper() != "PENDING"]
     if not isinstance(view.get("statusCheckRollup"), list) or not head:
         partial.append("checks")
@@ -220,7 +222,7 @@ def fingerprint(view: dict, inline: list[dict] | None = None, *, previous: dict 
     return {"state": "MERGED" if merged else (view.get("state") or "").upper(),
             "head": head, "base": view.get("baseRefName"), "branch": view.get("headRefName"),
             **checks, "green": green, "required": required, "required_source": view.get("requiredSource"), "missing": missing,
-            "decision": view.get("reviewDecision") or "", "draft": bool(view.get("isDraft")),
+            "decision": prfeedback.decision(view), "draft": bool(view.get("isDraft")),
             "mergeable": view.get("mergeable") or "UNKNOWN", "partial": partial, **sources}
 
 
