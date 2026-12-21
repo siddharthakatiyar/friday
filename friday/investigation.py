@@ -55,7 +55,7 @@ def ready_repo(fields: dict, report: str) -> str:
 _READ_ONLY = re.compile(
     r"\b(?:read[ -]?only|(?:no|without)(?: any)? (?:code )?(?:changes?|edits?|writes?|modifications?)|"
     r"(?:do not|don't|dont|never|must not|without|avoid|please don't)\s+(?:make (?:any )?|touch|change|edit|modify|"
-    r"implement|fix|write|patch|changing|editing|modifying|writing|fixing)\w*|"
+    r"implement|fix|write|patch|changing|editing|modifying|writing|fixing|start work)\w*|"
     r"(?:just|only) (?:inspect|review|look|read|report|check|explain|investigate)|"
     r"(?:propose|recommend|suggest|outline|describe|plan|explain) (?:a |the |an )?(?:fix|change|solution|patch|implementation)|"
     r"(?:kuch|change|changes|edit|fix) (?:bhi )?(?:mat|nahi|nahin)\b|sirf (?:dekh|check|bata))"
@@ -128,6 +128,34 @@ def classify(description: str, mode: str = "", *, local: bool = False, remote: b
 
 def infer_mode(description: str) -> str:
     return classify(description)["outcome"]
+
+
+def ticket_implementation(text: str, key: str) -> bool:
+    """Only a direct request about this ticket can supersede diagnostic background in notes."""
+    direct = _directions(text).strip()
+    keys = set(re.findall(r"(?<![\w-])[a-z][a-z0-9]+-\d+(?![\w-])", direct))
+    if keys != {key.lower()} or classify(text, "implement")["outcome"] != "implement":
+        return False
+    # Require an imperative. "What's the status of the fix?" and instructions
+    # copied out of a ticket must never create an implementation on their own.
+    return bool(re.match(
+        rf"(?:{re.escape(key.lower())}\b[\s.,:–—-]*)?"
+        r"(?:(?:can|could|will|would) you |please |go ahead and )*"
+        r"(?:(?:attach|link) (?:this|it|the report)(?: here| to (?:this|it|the ticket))? (?:and|then) )?"
+        r"(?:start work(?:ing)?|implement|fix|patch|repair)\b", direct))
+
+
+def test_followup(text: str, key: str) -> bool:
+    """An explicit request to run a test on existing work, separate from the teammate's notes."""
+    direct = _directions(text).strip()
+    named = set(re.findall(r"(?<![\w-])[a-z][a-z0-9]*-\d+(?![\w-])", direct))
+    if named - {key.lower()} or observation_only(text) or asks_for_advice(text) or _DIAGNOSIS.search(direct):
+        return False
+    return bool(re.match(
+        rf"(?:{re.escape(key.lower())}\b[\s.,:–—-]*)?"
+        r"(?:(?:can|could|will|would) you |please )*"
+        r"(?:(?:re-?)?test(?:$| (?:it|this|using|with|on|against|again|locally)\b)|"
+        r"(?:re-?)?run (?:the |a )?(?:smoke |dev |integration )?tests?\b|smoke[- ]?test\b)", direct))
 
 
 def incident_alert(text: str) -> bool:

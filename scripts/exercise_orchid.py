@@ -26,7 +26,7 @@ def source_hash(root, paths):
 
 
 def client_source():
-    inputs = ["friday/" + name + ".py" for name in ("cli_process", "db", "inbox", "prs", "prwatch", "execution", "settings")]
+    inputs = ["friday/" + name + ".py" for name in ("cli_process", "db", "inbox", "prfeedback", "prs", "prwatch", "execution", "settings")]
     inputs += [str(p.relative_to(ROOT)) for p in (ROOT / "friday/executors").glob("orchid*.py")]
     inputs += ["scripts/exercise_orchid.py", "scripts/check_orchid_pair.py", "pyproject.toml", "uv.lock"]
     return source_hash(ROOT, inputs)
@@ -41,7 +41,7 @@ def producer_source(root):
 
 
 @contextmanager
-def client_for(root, runner):
+def client_for(root, runner, settings=None):
     from friday.executors.orchid import OrchidClient, OrchidConfig
     from orchidctl import server
 
@@ -51,6 +51,8 @@ def client_for(root, runner):
     key.chmod(0o600)
     httpd = server.make_server(runner.ctx, port=0, token=token, on_intake=runner.wake)
     httpd.loop = runner
+    httpd.worker_settings = settings
+    httpd.on_intake = runner.wake
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
@@ -86,6 +88,43 @@ async def exercise(root, checkout):
     from friday.executors.orchid_plans import build_plan_submission
 
     proof = {"producer": producer_source(checkout), "consumer": client_source(), "contracts": CONTRACTS}
+    with pytest.MonkeyPatch.context() as patch:
+        from orchidctl.t3_engine import T3Engine
+        from orchidctl.worker_settings import WorkerSettings
+        from providers.t3_client import Secret
+        from providers.t3_config import parse_t3_config
+        from tests.orchidctl.test_t3_engine import table
+
+        base = root / "review-switch"
+        base.mkdir()
+        rig = Rig(base, patch)
+        engine = T3Engine(parse_t3_config(table()), Secret("offline-fixture"))
+        settings = WorkerSettings(engine, base)
+
+        async def choices():
+            return [dict(instance=i.instance_id, model=m, family=i.provider_family)
+                    for i in engine.config.instances for m in i.models]
+
+        patch.setattr(settings, "discover", choices)
+        with client_for(base, _loop(rig, review_enabled=settings.review_enabled), settings) as client:
+            before = (await client.worker_settings())["settings"]
+            assert before["review_enabled"] is True
+            off = dict(before, review_enabled=False)
+            assert (await client.worker_settings({"previous": before, "settings": off}))["settings"] == off
+            assert (await client.submit(rig.submission()))[1]
+            held = await until(client, TASK, "REVIEW")
+            assert_valid(held, "task")
+            assert held["candidate"] == held["last_verified"] and not rig.ctx.store.list_reviews(TASK)
+            page = await client.events(None, task_id=TASK)
+            assert_valid(page, "event_page")
+            event, = [e for e in page["events"] if e["payload"].get("reason") == "automatic_review_disabled"]
+            update = map_event(validate_event(event))
+            assert update.status == "waiting" and update.automatic_wait
+            proof["paused_review"] = event
+            assert (await client.worker_settings({"previous": off, "settings": before}))["settings"] == before
+            assert (await until(client, TASK, "DONE"))["candidate"] == held["candidate"]
+            print("Verified the review switch, unpublished wait, Friday event and same-commit resumption")
+
     with pytest.MonkeyPatch.context() as patch:
         base = root / "publication"
         base.mkdir()

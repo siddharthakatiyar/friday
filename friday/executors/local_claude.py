@@ -6,6 +6,7 @@ it constructs a client, so the fake still stands in for the CLI.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 from claude_agent_sdk import (
@@ -68,11 +69,14 @@ class LocalClaudeExecutor:
                         fork: bool = False) -> ClaudeAgentOptions:
         from friday import investigation
         investigating = bot.investigating(sess.tid)
+        scope = bot.store.details(sess.tid).get("source_scope") if investigating else None
+        roots = scope.get("checkouts", []) if scope else []
+        cwd = roots[0]["worktree"] if roots and Path(roots[0]["worktree"]).is_dir() else bot.work_dir
         bypass = bot.permission_mode == "bypassPermissions"
         return ClaudeAgentOptions(
             env={"WORKBOT_TASK": sess.tid, "WORKBOT_DB": str(bot.store.path),
                  "WORKBOT_DEPLOY_GUARD": str(HOME / "scripts" / "deploy_guard.sh")},  # honoured by stop-build-deploy.sh
-            cwd=str(bot.work_dir),
+            cwd=str(cwd),
             setting_sources=list(bot.setting_sources),  # CLAUDE.md, memory, skills, deploy hooks
             permission_mode=bot.permission_mode,
             # Under bypassPermissions the CLI never consults can_use_tool or allowed_tools (the SDK warns that they are

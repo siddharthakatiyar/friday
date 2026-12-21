@@ -26,11 +26,11 @@ export function SettingsView() {
 
   function form(d: SettingsData, s: WorkerSettings) {
     const choices = d.choices;
-    const selected = [s.implementation, ...s.reviewers, ...(s.plan ? [s.plan] : [])];
+    const review = s.review_enabled !== false;
+    const selected = [s.implementation, ...(review ? s.reviewers : []), ...(s.plan ? [s.plan] : [])];
     const family = (model: ModelChoice) => choices.find(c => key(c) === key(model))?.family;
-    const issue = d.ranked ? "This server manages ranked implementation models in its host configuration."
-      : selected.some(m => !family(m)) ? "A selected model is unavailable. Choose another model or refresh."
-      : s.reviewers.some(r => family(r) === family(s.implementation)) ? "Choose reviewers from a different provider family than the implementation model."
+    const issue = selected.some(m => !family(m)) ? "A selected model is unavailable. Choose another model or refresh."
+      : !d.ranked && s.reviewers.some(r => family(r) === family(s.implementation)) ? "Choose reviewers from a different provider family than the implementation model."
       : new Set(s.reviewers.map(r => r.instance)).size !== s.reviewers.length ? "Use each reviewer provider only once."
       : s.timeout < 60 || s.timeout > 7200 ? "Choose a timeout between 1 and 120 minutes." : "";
     const dirty = JSON.stringify(s) !== JSON.stringify(d.settings);
@@ -49,10 +49,24 @@ export function SettingsView() {
     return <form onSubmit={e => { e.preventDefault(); if (!issue && dirty) void request(true); }}>
       <fieldset disabled={busy || d.ranked}>
         <legend>Model routing</legend>
-        <p>Models are available in T3 Code and permitted by this Orchid server.</p>
+        <p>{d.ranked ? "This server manages ranked implementation models in its host configuration."
+          : "Models are available in T3 Code and permitted by this Orchid server."}</p>
         {picker("Implementation & revisions", s.implementation, m => setDraft({ ...s, implementation: m }))}
         {s.plan && picker("Planning", s.plan, m => setDraft({ ...s, plan: m }))}
-        <h2>Review order</h2>
+      </fieldset>
+      <h2>Code review</h2>
+      {typeof d.settings.review_enabled === "boolean" && <>
+        <label className="settle-row">
+          <input type="checkbox" checked={review} disabled={busy} aria-describedby="review-help"
+            onChange={e => setDraft({ ...s, review_enabled: e.target.checked })} />
+          Run automatic reviewer
+        </label>
+        <p id="review-help">{review
+          ? "Orchid reviews verified changes before publication. Turning this on resumes waiting reviews."
+          : "Orchid still runs tests. Verified changes wait unpublished until you turn review back on. Reviews already running can finish."}</p>
+      </>}
+      <fieldset disabled={busy || d.ranked || !review} hidden={!review}>
+        <legend>Review order</legend>
         <p>Orchid tries the next reviewer when the previous one is unavailable.</p>
         {s.reviewers.map((reviewer, i) => <div key={i} className="review-row">
           {picker(i ? "Fallback " + i : "Primary reviewer", reviewer, m =>
@@ -68,7 +82,9 @@ export function SettingsView() {
         {next && <button type="button" className="btn sm" onClick={() => setDraft({ ...s,
           reviewers: [...s.reviewers, { instance: next.instance, model: next.model }] })}>+ Add reviewer</button>}
         {d.last_resort && <p>Host policy allows the implementation model to review in a separate chat as a last resort.</p>}
-        <h2>Worker behavior</h2>
+      </fieldset>
+      <fieldset disabled={busy || d.ranked}>
+        <legend>Worker behavior</legend>
         <label className="model-row"><span>Timeout in minutes</span>
           <input type="number" min="1" max="120" required step="any" value={s.timeout / 60 || ""}
             onChange={e => setDraft({ ...s, timeout: Number(e.target.value) * 60 })} />
@@ -86,7 +102,7 @@ export function SettingsView() {
     </form>;
   }
   return <section className="pane orchid-settings"><div>
-    <header className="lhead"><div><h1>Orchid settings</h1><p>Changes apply to future runs. Current workers keep their settings.</p></div>
+    <header className="lhead"><div><h1>Orchid settings</h1><p>Model changes apply to future runs. Current workers keep their models.</p></div>
       <button className="btn" disabled={busy} onClick={() => void request()}>{busy ? "Connecting…" : "Refresh models"}</button></header>
     {error && <p role="alert">{error}</p>}
     {data && draft && form(data, draft)}
