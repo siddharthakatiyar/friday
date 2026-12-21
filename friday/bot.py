@@ -2290,7 +2290,7 @@ class Bot:
                     await self.say(tid, f"🚧 Starting on this now: {short(task['title'], 90)}", kind="status")
             if task and self.investigating(tid):
                 info = self.store.details(tid)
-                if "source_scope" not in info:  # older investigations can predate worktree tracking
+                if "source_scope" not in info:
                     scope = await tasksource.capture(self, info.get("parent"), info.get("requested_repo"), info.get("description", ""))
                     self.store.merge_details(tid, source_scope=scope)
             source = ""

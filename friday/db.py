@@ -653,7 +653,7 @@ class Store:
         for r in rows:
             row = self._chat_row(r)
             if row is None:
-                return None  # A filtered historical alert requires a resnapshot, never a gap in the SSE sequence.
+                return None
             changes.append({"rev": r["change_rev"], "kind": r["change_kind"], "row": row})
         return changes
 

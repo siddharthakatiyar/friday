@@ -60,7 +60,6 @@ it("can turn off review with a missing reviewer and retains the order for re-ena
 it("leaves ranked routing locked but allows changing automatic review", async () => {
   const a = { instance: "claudeAgent", model: "sonnet" };
   const b = { instance: "codex", model: "astra" };
-  // Ranked hosts choose the independent family after the actual implementer is known.
   const settings = { implementation: a, reviewers: [a, b], review_enabled: true, plan: null, timeout: 900, settle: true };
   const doc = { settings, defaults: settings, choices: [a,b].map(m => ({ ...m, family: m.instance })), ranked: true, last_resort: false };
   vi.spyOn(api, "settings").mockResolvedValue(doc);

@@ -1736,6 +1736,19 @@ def test_dataguard_hook_entry_point():
 
 
 @test
+def test_code_comment_policy_follows_every_task_and_delegation():
+    from friday import investigation, prompts
+
+    for text in (prompts.work_rules(), prompts.team_rules(), investigation.RULES):
+        assert text.count("Do not add code comments unless the owner explicitly asks for them.") == 1
+        assert "This includes tests." in text
+        assert "Preserve existing comments unless the owner requests their removal." in text
+        assert "Keep license notices and required directives." in text
+        assert "Pass this rule to any agents you delegate to." in text
+        assert "Check your changes for added comments before finishing." in text
+
+
+@test
 def test_prompts_forbid_deleting_data():
     from friday import learn
     from friday.prompts import dev_rules, team_rules, work_rules
@@ -8750,6 +8763,7 @@ async def test_t3_session_runs_to_completion_pinned_and_records_usage():
             assert "reuseExistingThread" not in launch and "options" not in launch["modelSelection"]
             (start,) = [c for c in fake.commands if c["type"] == "message.dispatch"]
             assert start["text"].endswith("do the thing") and "T3 Code" in start["text"]
+            assert start["text"].count("Do not add code comments unless the owner explicitly asks") == 1
             assert (start["createdBy"], start["creationSource"], start["attachments"]) == ("user", "mcp", [])
             assert start["dispatchMode"] == {"type": "start_immediately"} and "outputSchema" not in start
             assert b.store.kv_get(f"t3thread:{b.store.get('T3-1')['session_id']}") == start["threadId"]
@@ -9090,6 +9104,12 @@ async def test_t3_restart_resumes_from_the_stored_sequence():
             texts = [blk.text for m in seen if isinstance(m, botmod.AssistantMessage) for blk in m.content]
             assert "hello" not in texts and "between" not in texts                           # nothing at or below the stored sequence
             assert seen[-1].result == "finished after restart" and not seen[-1].origin
+            fake.on_turn = None
+            await ex2.send(run2, "continue")
+            assert fake.commands[-1]["text"].startswith("Do not add code comments unless the owner explicitly asks")
+            assert fake.commands[-1]["text"].endswith("continue")
+            await ex2.send(run2, "follow-up")
+            assert fake.commands[-1]["text"] == "follow-up"
             await b.close_session(sess2)
         finally:
             await fake.stop()
@@ -24042,11 +24062,10 @@ async def test_followup_uses_only_the_implementation_branch_across_repos_and_res
         assert info["parent"] == scope["task"] == "T-32" and b.investigating(tid), out
         assert [c["worktree"] for c in scope["checkouts"]] == [str(primary), str(peer)]
         assert scope["missing"] == ["missing"] and scope["branch"] == "feature/x"
-        assert not b.store.get(tid)["worktree"]  # the investigation owns no checkout for cleanup
+        assert not b.store.get(tid)["worktree"]
         prompt = b.default_prompt(b.store.get(tid), b.turns[-1])
         assert str(primary) in prompt and str(peer) in prompt and scope["checkouts"][0]["head"] in prompt
         assert "feature/x" in await b.team.tools["task_detail"]({"id": tid})
-        # Older standalone requests referenced the implementation only in the description.
         assert await tasksource.capture(b, "", "api", "Observe T-32 on feature/x") == scope
         assert await tasksource.capture(b, "", "api", "An unrelated build") is None
         b.store.close()

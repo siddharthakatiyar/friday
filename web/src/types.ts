@@ -134,7 +134,7 @@ export interface Me { user: string; chat: boolean; max_upload: number; owner: st
 export interface ModelChoice { instance: string; model: string }
 export interface WorkerSettings {
   implementation: ModelChoice; reviewers: ModelChoice[]; plan: ModelChoice | null; timeout: number; settle: boolean;
-  review_enabled?: boolean; // Absent on servers without the automatic review control.
+  review_enabled?: boolean;
 }
 export interface SettingsData {
   settings: WorkerSettings; defaults: WorkerSettings; choices: (ModelChoice & { family: string })[];
