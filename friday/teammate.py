@@ -469,8 +469,6 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                 and st.details(key).get("ready") is not False and not bot.busy_task(key)):
             if held := bot.change_hold(key):
                 return f"not started: {held}"
-            # The investigation's session and permissions stay read-only. Reuse the
-            # same linked implementation path (including its duplicate check) as a follow-up fix.
             return await create_task({"mode": "implement", "parent": key, "local": a.get("local") is True,
                                       "skip_testing": skip is True,
                                       "description": f"{owner}\n\n{row['title']}\n{notes}"})
@@ -870,7 +868,6 @@ def _owner_tool_request(team, name, args):
     from friday import investigation
 
     if name in ("start_task", "message_task"):
-        # This field is never accepted from the model or a quoted ticket.
         args = {k: v for k, v in args.items() if k not in ("_owner_start", "_test_notes")}
     batch = team.batch if team.turn_active else []
     if not batch or name in {"stop", "pause"} or team_actions.read_only(name, args):
@@ -898,8 +895,6 @@ def _owner_tool_request(team, name, args):
     if (name == "message_task" and len(batch) == len(requests) == 1
             and investigation.observation_only(args.get("text") or "")
             and investigation.test_followup(requests[0], _tid(args))):
-        # The teammate often adds "no code change" or "read-only checks" to
-        # verification steps. Only the owner can place a hold on the whole task.
         return {**args, "text": requests[0], "_test_notes": args["text"], "parallel": False}
     if (name in ("start_task", "message_task") and len(batch) == len(requests) == 1
             and not investigation.observation_only(args.get("notes" if name == "start_task" else "text") or "")

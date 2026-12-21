@@ -104,8 +104,6 @@ def _links(url, proof):
 
 def review(store, tid, key):
     row = store.kv_json(f"pr_review:{tid}:{key}", {}) if key else {}
-    # A pre-upgrade proof binds the original comments. Never send a modified
-    # payload under that proof or revision ID. Keep any real CI/human text visible.
     if not row or not row.get("feedback"):
         return {}
     if not row.get("authors_filtered") and (text := prfeedback.without_ignored_sections(row["feedback"])) != row["feedback"]:

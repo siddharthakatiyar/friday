@@ -41,6 +41,7 @@ from claude_agent_sdk import (
 from friday import config
 from friday.availability import Signal, State, StatusEventParser, register_parser
 from friday.executors.t3_wire import T3Error, T3Wire
+from friday.prompts import CODE_COMMENT_RULE
 
 log = logging.getLogger("workbot")
 
@@ -217,6 +218,7 @@ class T3Run:
     def __init__(self, ex: T3Executor, bot: Any, sess: Any, session_id: str, thread_id: str | None = None) -> None:
         self.ex, self.bot, self.sess, self.session_id = ex, bot, sess, session_id
         self.thread_id = thread_id
+        self._resumed = thread_id is not None
         self.wire = ex.wire_factory(ex.cfg)
         self.queue: asyncio.Queue = asyncio.Queue()
         self.closed = False
@@ -346,9 +348,12 @@ class T3Run:
             note = ("Note: this session runs through T3 Code. The workbot MCP tools (ask_human, ...) are not available here: "
                     "if you need an answer from the owner, say so in your final message and stop.\n\n")
             prompt = f"{self.bot.rules}\n\n{note}{prompt}"
+        elif self._resumed:
+            prompt = f"{CODE_COMMENT_RULE}\n\n{prompt}"
         await self._command({"type": "message.dispatch", "messageId": f"friday-{uuid.uuid4().hex}", "text": prompt,
                              "createdBy": "user", "creationSource": "mcp", "attachments": [],
                              "dispatchMode": {"type": "queue_after_active" if self.run_id else "start_immediately"}})
+        self._resumed = False
 
     async def interrupt(self) -> None:
         if self.thread_id and self.run_id:

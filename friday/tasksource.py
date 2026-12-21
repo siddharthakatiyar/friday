@@ -105,7 +105,6 @@ def allows(scope: dict, name: str, args: dict) -> bool:
         if words[1] == "-C":
             path = default / words[2]
             words = words[2:]
-        # Keep ref arguments explicit. A ref like origin/main can look like a file.
         op, rest = words[1], words[2:]
         if op == "show":
             if len(rest) != 1 or rest[0].split(":")[0] != "HEAD":
@@ -117,7 +116,7 @@ def allows(scope: dict, name: str, args: dict) -> bool:
             if any(not flag.startswith("-") and flag != "HEAD" for flag in rest):
                 return False
         else:
-            return False  # use Grep for file content
+            return False
     else:
         path = default / (args.get("file_path") or args.get("path") or ".")
         if name == "Glob":

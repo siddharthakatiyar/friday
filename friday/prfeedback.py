@@ -5,7 +5,6 @@ import re
 
 
 def ignored_author(login: str | None) -> bool:
-    # gh's GraphQL login omits the [bot] suffix present in the REST responses.
     return (login or "").strip().casefold().removesuffix("[bot]") in {"coderabbitai", "coderabbit"}
 
 
@@ -30,8 +29,6 @@ def visible_fingerprint(fp: dict) -> dict:
     return fp
 
 
-# Old alerts contain the serialized sections produced by prs.diff. Only parse
-# those headings. Mentions of a bot in the body of human feedback are ordinary text.
 _SECTION = re.compile(r"^(?:Review|Inline comment|Comment) by ([\w-]+(?:\[bot\])?)(?=:| \(| on )", re.M | re.I)
 _ALERT = re.compile(r"^(?:CI is failing and )?review feedback on (https://github\.com/[^/\s]+/[^/\s]+/pull/\d+)\b")
 
