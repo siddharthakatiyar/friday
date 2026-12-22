@@ -29,7 +29,7 @@ def blocked(bot, row):
         return ""
     if (not bot.orchid or not bot.orchid.repo_for(row)
             or (requested and not confirmed and bot.orchid.cfg.routing is None)):
-        return f"Orchid needs a configured repository and a confirmation card. Restore that route or choose /route {tid} local."
+        return "Orchid needs a configured repository and a confirmation card. Local work needs your approval."
     return ""
 
 

@@ -35,7 +35,7 @@ from friday.db import CLOSED, ticket_key_of
 from friday.executors.orchid_plan_tools import held_label, node_notice, plan_child, team_tools as plan_tools
 from friday.chat import archive
 from friday.config import HOME, MODEL, PERM_TIMEOUT, QUIT_HOUR, START_HOUR, short
-from friday.prompts import team_rules
+from friday.prompts import owner_reply, team_rules
 from friday.safety import devpolicy
 from friday.safety import gate
 from friday.safety import targets
@@ -467,7 +467,7 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                 notes = "\n\n".join(filter(None, (previous, notes)))
         if (owner and row and row["source"] == "jira" and row["status"] == "review" and bot.investigating(key)
                 and st.details(key).get("ready") is not False and not bot.busy_task(key)):
-            if held := bot.change_hold(key):
+            if held := await bot.offer_change_hold(key):
                 return f"not started: {held}"
             return await create_task({"mode": "implement", "parent": key, "local": a.get("local") is True,
                                       "skip_testing": skip is True,
@@ -554,7 +554,7 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         if row["status"] == "triaged" and (c := plan_child(st, tid)):
             return node_notice(tid, c)
         if a.get("_test_notes"):
-            if held := bot.change_hold(tid):
+            if held := await bot.offer_change_hold(tid):
                 return held
             if bot.investigating(tid) or st.details(tid).get("mode") == "verify":
                 return "Send the test to the implementation task. This task has restricted permissions."
@@ -612,7 +612,7 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         _, err = need(tid)
         if err:
             return err
-        r = bot.start_handoff(tid)
+        r = await bot.offer_change_hold(tid) or bot.start_handoff(tid)
         return ("hand-off started (Jira comment, PRs ready, Slack ping); the summary arrives as its own message." if r == "started"
                 else f"error: {r}")
 
@@ -1150,6 +1150,7 @@ class Teammate:
 
     # ── output ──
     async def send(self, text: str, *, final: bool = True) -> None:
+        text = owner_reply(text)
         if final:
             self._save_reply(self.batch, text)
             if self.batch and _private(self.batch[0]):

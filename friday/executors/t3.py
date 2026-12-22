@@ -41,7 +41,7 @@ from claude_agent_sdk import (
 from friday import config
 from friday.availability import Signal, State, StatusEventParser, register_parser
 from friday.executors.t3_wire import T3Error, T3Wire
-from friday.prompts import CODE_COMMENT_RULE
+from friday.prompts import CODE_COMMENT_RULE, OWNER_INTERACTION_RULE
 
 log = logging.getLogger("workbot")
 
@@ -349,7 +349,7 @@ class T3Run:
                     "if you need an answer from the owner, say so in your final message and stop.\n\n")
             prompt = f"{self.bot.rules}\n\n{note}{prompt}"
         elif self._resumed:
-            prompt = f"{CODE_COMMENT_RULE}\n\n{prompt}"
+            prompt = f"{CODE_COMMENT_RULE}\n{OWNER_INTERACTION_RULE}\n\n{prompt}"
         await self._command({"type": "message.dispatch", "messageId": f"friday-{uuid.uuid4().hex}", "text": prompt,
                              "createdBy": "user", "creationSource": "mcp", "attachments": [],
                              "dispatchMode": {"type": "queue_after_active" if self.run_id else "start_immediately"}})

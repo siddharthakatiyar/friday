@@ -582,7 +582,7 @@ def map_event(ev: Mapping[str, Any]) -> Update:
         if typ == "done":
             return Update(status="review", ended=True, state="DONE", text=f"✅ Orchid finished: {_s(p['summary'], 600)}")
         if typ == "blocked" and p.get("reason") == "review_complete_without_publication":
-            return Update(status="review", state="BLOCKED", text="✅ Orchid review passed. The candidate is held without a push or PR. Use /stop to release it before a local takeover.")
+            return Update(status="review", state="BLOCKED", text="✅ Orchid review passed. The candidate is held without a push or PR. I can stop the remote run before a local takeover.")
         if typ == "blocked" and p.get("reason_code") == "provider_wait":
             return _provider_wait(p)
         if typ == "blocked" and p.get("reason_code") == "provider_wait_exhausted":
@@ -1236,7 +1236,7 @@ class OrchidBridge:
             return f"I don't have a task called {tid}."
         v = value.strip().lower()
         if v not in ("orchid", "local", "auto"):
-            return "Usage: /route TASK orchid|local|auto"
+            return "Should this task run on Orchid, stay local or use automatic routing?"
         bound = load_binding(store, tid)
         if not bound and store.kv_json(f"orchid:dispatch:{tid}", {}).get("phase") == "sent":
             return f"Still checking whether Orchid received {tid}. Wait for its receipt before changing route."
@@ -1251,7 +1251,7 @@ class OrchidBridge:
             store.add_event(tid, "note", f"Local takeover after confirmed cancellation of {bound['task_id']}. Remote history retained.")
             return f"{tid} released to local work. The cancelled Orchid branch remains separate."
         if bound is not None:
-            return f"{tid} already belongs to Orchid; use /stop or Skip to cancel it."
+            return f"{tid} already belongs to Orchid. I can stop or skip it."
         if store.details(tid).get("mode") == "verify":
             return "PR verification always stays local."
         if self.bot.investigating(tid) and v == "orchid":
@@ -1341,7 +1341,7 @@ class OrchidBridge:
         store.set_status(tid, "working", priority=0)
         store.add_event(tid, "note", f"handed to Orchid as {run.task_id}" + ("" if created else " (already there: idempotent resubmit)"))
         await self.bot.say(tid, f"🚀 Handed to Orchid as {run.task_id}" + ("" if created else " (it was already there)")
-                           + ". I'll post its progress here; /stop or Skip cancels it.", kind="status")
+                           + ". I'll post its progress here. I can stop or skip it if needed.", kind="status")
         self.bot.wake.set()
         async with self._feed_lock:
             await self.reconcile_submission(tid)
