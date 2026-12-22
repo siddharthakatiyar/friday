@@ -40,7 +40,8 @@ def allowed(name: str, args: dict) -> bool:
     words = cmd.split()
     if words[1] == "-C":
         words = words[2:]
-    return all((not w.startswith("-") or w == "--" or _FLAG.fullmatch(w))
+    return all((not w.startswith("-") or w == "--" or _FLAG.fullmatch(w)
+                or (words[1] == "log" and re.fullmatch(r"-[1-9]\d?", w)))
                and not teammate.secret_path(w.split(":")[-1]) for w in words)
 
 
@@ -75,6 +76,17 @@ def _directions(description: str) -> str:
     """Quoted task examples and attachments are evidence, not the owner's instructions."""
     text = description.partition("\n\nFindings from ")[0].partition("\n\n(attached ")[0].replace("’", "'").lower()
     return re.sub(r'''(?ms)^\s*>[^\n]*|~~~.*?~~~|\x60{3}.*?\x60{3}|"[^"]*"|“[^”]*”|(?<!\w)'[^'\n]+'(?!\w)|\x60[^\x60]*\x60''', " ", text)
+
+
+def scoped_change_notes(owner: str, description: str) -> bool:
+    request = re.sub(r"^(?:(?:can|could|will|would) you |please )*", "", _directions(owner).strip())
+    if not _ACTION.match(request) or request.startswith(("fix for ", "change in ")):
+        return False
+    direct = _directions(description)
+    scoped = re.sub(r"\b(?:verify|check|inspect|confirm) read[ -]?only (?=whether|if|that|how)", "verify ", direct)
+    scoped = re.sub(r"\b(?:do not|don't|never) touch (?:the |this |that )?(?:[\w-]+(?::[\w-]+)* ){0,4}"
+                    r"(?:job|fixture|record|queue|database|deployment|container|branch|file|table)\b", "preserve", scoped)
+    return scoped != direct and not observation_only(scoped) and bool(_ACTION.search(scoped))
 
 
 def observation_only(description: str) -> bool:

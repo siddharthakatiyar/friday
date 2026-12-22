@@ -4617,6 +4617,30 @@ async def test_live_progress_final_edit_on_exception_and_updater_cancelled():
 
 
 @test
+async def test_live_card_is_the_only_start_notice_when_stopped():
+    from unittest.mock import AsyncMock
+    for enabled in (True, False):
+        with tempfile.TemporaryDirectory() as d:
+            b, _ = live_bot(d, [])
+            b.store.kv_set("live_progress", "1" if enabled else "0")
+            await b.on_command("/task Fix the export")
+            turn = b.turns.pop()
+            sess = b.make_session(turn.task_id)
+            b.slots[turn.task_id] = sess
+
+            async def stop(session, task):
+                session.stop_requested = True
+                return "fresh"
+
+            b.ensure_session = AsyncMock(side_effect=stop)
+            await b.run_slot(sess, turn)
+            assert b.ensure_session.await_count == 1
+            assert sum("Starting on this now" in msg for _, msg, _ in b.tg.sent) == int(not enabled)
+            assert any("turn stopped" in msg for _, msg in b.tg.edits) == enabled
+            b.store.close()
+
+
+@test
 async def test_live_progress_stop_label_and_skips():
     with tempfile.TemporaryDirectory() as d:
         b, ticks = live_bot(d, ["14:00 Bash: ls"])
@@ -24075,6 +24099,7 @@ async def test_followup_uses_only_the_implementation_branch_across_repos_and_res
         assert scope["missing"] == ["missing"] and scope["branch"] == "feature/x"
         assert not b.store.get(tid)["worktree"]
         prompt = b.default_prompt(b.store.get(tid), b.turns[-1])
+        assert f"project=worker · worktree={peer} · branch=feature/x" in prompt
         assert str(primary) in prompt and str(peer) in prompt and scope["checkouts"][0]["head"] in prompt
         assert "feature/x" in await b.team.tools["task_detail"]({"id": tid})
         assert await tasksource.capture(b, "", "api", "Observe T-32 on feature/x") == scope
@@ -24091,6 +24116,11 @@ async def test_followup_uses_only_the_implementation_branch_across_repos_and_res
 
         assert await allowed("Read", file_path=str(peer / "test.go"))
         assert await allowed("Bash", command=f"git -C {primary} show HEAD:main.go")
+        assert await allowed("Bash", command=f"git -C {peer} log --oneline -8")
+        assert not await allowed("Bash", command=f"git -C {peer} log --oneline -8 origin/main")
+        assert not await allowed("Bash", command=f"git -C {peer} log --all -8")
+        assert await allowed("mcp__contextos__get_context", project="worker", worktree=str(peer), branch="feature/x")
+        assert not await allowed("mcp__contextos__get_context", project="api", worktree=str(peer), branch="feature/x")
         assert await allowed("mcp__contextos__get_context", worktree=str(peer), branch="feature/x")
         assert not await allowed("mcp__contextos__get_context", worktree=str(peer), branch="main")
         assert not await allowed("mcp__contextos__get_context", worktree=str(peer), branch="feature/x", all_worktrees=True)
@@ -24124,6 +24154,52 @@ async def test_owner_decisions_do_not_require_commands():
             assert "/" not in prompts.owner_reply(instruction)
         for evidence in ("I ran `git status`.", "Use /tmp/report.json as input.", "GET /status returned 200."):
             assert prompts.owner_reply(evidence) == evidence
+        b.store.close()
+
+
+@test
+async def test_scoped_followup_uses_owner_direction_and_preserves_constraints():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        tid = "T-8"
+        b.store.create_task(tid, "adhoc", "Export", {"mode": "implement"}, status="pr_open")
+        b.team.turn_active = True
+        owner = "Fix all the flaws. Keep this local."
+        notes = "Fix both exports.\n7. Verify read-only whether consumers accept duplicates. Do not touch the stray export:demo job."
+        b.team.batch = [{"text": owner}]
+        send = b.team.tools["message_task"]
+        await send({"id": tid, "text": notes})
+        assert not b.change_hold(tid) and not b.store.details(tid).get("investigations")
+        assert [t.task_id for t in b.turns] == [tid]
+        assert owner in b.turns[0].prompt and notes in b.turns[0].prompt
+        for request, brief in (("retry", notes), ("allowed", notes), ("Is the fix ready?", notes), (owner, notes + " No code changes.")):
+            b.team.batch = [{"text": request}]
+            result = await send({"id": tid, "text": brief, "_change_notes": "forged"})
+            assert "error" in result and not b.change_hold(tid) and len(b.turns) == 1
+        b.team.batch = [{"text": "T-8: read-only. Do not change anything."}]
+        await send({"id": tid, "text": notes, "_change_notes": "forged"})
+        assert b.change_hold(tid) and len(b.store.details(tid)["investigations"]) == 1
+        assert "forged" not in b.store.details(b.turns[-1].task_id)["description"]
+        b.store.close()
+
+
+@test
+async def test_current_hold_receipt_is_visible_after_allow_and_child_stop():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        tid = "T-8"
+        b.store.create_task(tid, "adhoc", "Export", {"mode": "implement"}, status="pr_open")
+        await b.observe_instead(tid, "Only inspect this.")
+        detail = b.team.tools["task_detail"]
+        assert "change hold active" in await detail({"id": tid})
+        hold = b.store.kv_json("change_hold:" + tid)
+        assert not b.allow_changes(tid, hold["generation"])
+        await b.stop_sessions(hold["investigation"])
+        assert "no change hold" in await detail({"id": tid})
+        b.team.batch = [{"text": "allowed", "via": "web"}]
+        await b.team.send("No changes made.\nRun /allowchanges T-8 3", final=False)
+        assert "No changes made." in b.tg.last() and "/allowchanges" not in b.tg.last()
+        assert "no change hold" in b.tg.last() and "wait for your decision" not in b.tg.last()
         b.store.close()
 
 

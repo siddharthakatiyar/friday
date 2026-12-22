@@ -40,7 +40,7 @@ export function planMatches(p: Pick<PlanRow, "id" | "title" | "repo">, query: st
 }
 
 export function groupPlans(plans: PlanRow[], query = ""): Record<Group, PlanRow[]> {
-  const out: Record<Group, PlanRow[]> = { needs: [], progress: [], queued: [], backlog: [], settled: [] };
+  const out: Record<Group, PlanRow[]> = { needs: [], progress: [], queued: [], updates: [], backlog: [], settled: [] };
   for (const p of plans) if (planMatches(p, query)) out[planGroupOf(p)].push(p);
   return out;
 }

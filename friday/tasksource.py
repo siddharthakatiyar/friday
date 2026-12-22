@@ -78,10 +78,11 @@ def instructions(scope: dict | None) -> str:
         return "Several tasks match. Ask which implementation to verify before using any checkout."
     lines = [f"Verify only {scope['task']} on branch {scope['branch']}. Use these exact worktrees and HEADs:"]
     for entry in scope["checkouts"]:
-        lines.append(f"{entry['repo']} · {entry['head']} · {entry['worktree']}")
+        lines.append(f"project={entry['repo']} · worktree={entry['worktree']} · branch={scope['branch']} · HEAD={entry['head']}")
     if scope["missing"]:
         lines.append("No matching worktree for " + ", ".join(scope["missing"]) + ". Report this gap.")
-    lines.append("Pass the absolute worktree and branch to ContextOS. Use git -C with the listed paths. "
+    lines.append("Pass the listed project, absolute worktree and branch together on each ContextOS call. "
+                 "Use the project name above, never the folder name. Use git -C <worktree> log --oneline -n8 HEAD. "
                  "Never substitute a different checkout. If the branch or commit moved, stop and report it. "
                  "State the expected behavior, what the source guarantees, what actually ran and any missing evidence.")
     return "\n".join(lines)
@@ -113,7 +114,7 @@ def allows(scope: dict, name: str, args: dict) -> bool:
             if rest != ["HEAD"]:
                 return False
         elif op in ("log", "diff"):
-            if any(not flag.startswith("-") and flag != "HEAD" for flag in rest):
+            if "--all" in rest or any(not flag.startswith("-") and flag != "HEAD" for flag in rest):
                 return False
         else:
             return False

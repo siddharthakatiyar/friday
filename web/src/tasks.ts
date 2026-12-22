@@ -1,12 +1,13 @@
 import type { Task } from "./types";
 
-export type Group = "needs" | "progress" | "queued" | "backlog" | "settled";
+export type Group = "needs" | "progress" | "queued" | "updates" | "backlog" | "settled";
 /** The sidebar's groups, in order. "backlog" holds no tasks: it lists open Jira tickets assigned to the owner that have no active task here
  * (fetched separately, backlog.ts); every other group is a slice of the tasks. */
 export const GROUPS: { id: Group; label: string }[] = [
   { id: "needs", label: "Needs you" },
   { id: "progress", label: "In progress" },
   { id: "queued", label: "Queued" },
+  { id: "updates", label: "Updates" },
   { id: "backlog", label: "Backlog" },
   { id: "settled", label: "Done" },
 ];
@@ -19,12 +20,13 @@ const QUEUED_STATUS = new Set(["queued", "triaged"]);
 
 /** Which sidebar group a task belongs to. Settled = done, skipped or handed off; then anything that waits on the owner; then work in
  * flight; then what has not started. Anything unknown counts as in progress so it is never hidden. */
-export function groupOf(t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "conflict">): Group {
+export function groupOf(t: Pick<Task, "status" | "running" | "needs" | "handed_off" | "conflict" | "updateOnly">): Group {
   if (SETTLED_STATUS.has(t.status)) return "settled";
   if (t.conflict && !t.running) return "needs";          // a PR's merge conflicts I gave up on block the merge, handed off or not
   if (t.handed_off) return "settled";
   if (t.needs) return "needs";                           // an open question or card on it
   if (t.running) return "progress";                      // the agent is on it (e.g. answering him), whatever the status said last
+  if (t.updateOnly) return "updates";
   if (NEEDS_STATUS.has(t.status)) return "needs";
   if (QUEUED_STATUS.has(t.status)) return "queued";
   return "progress";
@@ -54,7 +56,7 @@ export function taskLabel(t: Pick<Task, "id"> & { ticket?: string }): { key: str
 const byRecent = (a: Task, b: Task): number => (a.updated < b.updated ? 1 : a.updated > b.updated ? -1 : a.id.localeCompare(b.id));
 
 export function groupTasks(tasks: Task[], query = ""): Record<Group, Task[]> {
-  const out: Record<Group, Task[]> = { needs: [], progress: [], queued: [], backlog: [], settled: [] };
+  const out: Record<Group, Task[]> = { needs: [], progress: [], queued: [], updates: [], backlog: [], settled: [] };
   for (const t of tasks) if (matches(t, query)) out[groupOf(t)].push(t);
   for (const g of GROUPS) {
     out[g.id].sort(g.id === "progress" ? (a, b) => Number(b.running) - Number(a.running) || byRecent(a, b) : byRecent);

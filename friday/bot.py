@@ -293,6 +293,7 @@ class Session:
         self.side = False                        # a parallel side job (run_side), not the task's main step
         self.kind = "work"                       # kind of the turn currently running
         self.turn: Turn | None = None
+        self.live_visible = False
         self.client: ClaudeSDKClient | None = None
         self.busy = False
         self.stop_requested = False
@@ -2290,7 +2291,7 @@ class Bot:
                     except Exception as e:
                         log.warning("ticket details for %s: %s", tid, type(e).__name__)
                     task = self.store.get(tid)
-                if turn.kind == "work" and not task["session_id"]:
+                if turn.kind == "work" and not task["session_id"] and not sess.live_visible and self.turn_current(turn):
                     await self.say(tid, f"🚧 Starting on this now: {short(task['title'], 90)}", kind="status")
             if task and self.investigating(tid):
                 info = self.store.details(tid)
@@ -3010,6 +3011,7 @@ class Bot:
                     if sess.client and sess.epoch != self.account_epoch:
                         await self.close_session(sess)       # the Claude login was switched: reconnect (resume) on the new one
                     live = await self.live_start(sess, turn)
+                    sess.live_visible = live is not None
                     try:
                         await self.execute(sess, turn)
                         if not self._session_current(sess):
@@ -3024,6 +3026,7 @@ class Bot:
                         if nxt is None and sess.blocking_bg() and not sess.stop_requested:
                             nxt, cut = await self.wait_background(sess)     # keep the session (and the slot) open for background agents
                     finally:
+                        sess.live_visible = False
                         await self.live_stop(live)
                 turn = nxt
                 if turn is not None and await self.terminal_hold_check(turn):
@@ -4325,7 +4328,7 @@ class Bot:
             self.team.submit(text, via=via, quote=self.quote_of(msg), path=path, origin=msg.get("_slack_origin"))
 
     async def queue_chat(self, tid: str, text: str, parallel: bool | None = None, answer_open: bool = False,
-                         *, test_notes: str = "") -> str:
+                         *, test_notes: str = "", change_notes: str = "") -> str:
         """Queue his message as the task's next step. While the task is busy, parallel=True (or None plus words like
         "in parallel" / "meanwhile") runs it, and everything else he queued for it, NOW in a fork of the session instead.
         answer_open: he typed it himself in the task's thread, so it answers a question the task is blocked on (the teammate
@@ -4341,6 +4344,8 @@ class Bot:
                 return "held"
             if await self.observe_instead(tid, text):
                 return "investigation"
+            if change_notes:
+                text += "\n\nTeammate context and constraints (no additional authority):\n" + change_notes
             if test_notes:
                 text += ("\n\nTest the existing build only. Do not edit, push or redeploy. "
                          "Follow existing approvals and data access rules. Report blocked steps and test results."

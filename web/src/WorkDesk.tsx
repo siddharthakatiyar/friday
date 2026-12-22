@@ -93,6 +93,9 @@ function Brief({ day, actions }: { day: WorkDay; actions: WorkActions }) {
         {day.decisions.slice(3).map(item => <article className="work-row" key={item.id}><DecisionLink item={item} /></article>)}
       </details>}
     </section>
+    {!!day.updates?.length && <details><summary>Task updates · {day.updates.length}</summary>
+      {day.updates.map(item => <article className="work-row" key={item.id}><DecisionLink item={item} /></article>)}
+    </details>}
     <section><h2>Focus next</h2>
       {!day.focus.length && <p>No focus chosen. Add a follow-up or pin an item.</p>}
       {day.focus.slice(0, 1).map(item => <Entry key={item.id} item={item} actions={actions} />)}
@@ -105,14 +108,14 @@ function Brief({ day, actions }: { day: WorkDay; actions: WorkActions }) {
       {!day.waiting.length && <p>No outstanding waits recorded.</p>}
       {day.waiting.map(it => <Entry key={it.id} item={it} actions={actions} />)}
     </section>
-    <section><h2>Since your last acknowledgment</h2>
+    <details><summary>Recent changes · {c.changed}</summary>
       {day.changed.length === 0 ? <p>No new evidence recorded.</p> :
         <><button type="button" className="btn sm" onClick={() => actions.submit({ op: "ack", snapshot: day.ack })}>Acknowledge all {c.changed}</button>
           {day.changed.slice(0, 4).map(it => <Entry key={it.id} item={it} actions={actions} compact />)}
           {c.changed > 4 && <details><summary>{c.changed - 4} more changes</summary>{day.changed.slice(4).map(it =>
             <Entry key={it.id} item={it} actions={actions} compact />)}</details>}
         </>}
-    </section>
+    </details>
     {day.hidden.length > 0 && <details><summary>Later and dismissed · {day.hidden.length}</summary>
       {day.hidden.map(it => <Entry key={it.id} item={it} actions={actions} />)}</details>}
   </>;

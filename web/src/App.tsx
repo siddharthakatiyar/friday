@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { attentionCount, attentionView } from "./attention";
 import { api } from "./api";
 import { WorkDesk } from "./WorkDesk";
 import { ChatLog } from "./chatlog";
@@ -33,7 +34,8 @@ export function App() {
   const [bootError, setBootError] = useState("");
   const [booting, setBooting] = useState(true);
   const [route, setRoute] = useState<Route>(parseRoute);
-  const [state, setState] = useState<State | null>(null);
+  const [raw, setState] = useState<State | null>(null);
+  const state = useMemo(() => attentionView(raw), [raw]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [more, setMore] = useState(false);
   const [catchingUp, setCatchingUp] = useState(false);
@@ -126,7 +128,7 @@ export function App() {
   useEffect(() => { const h = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(h); }, []);
   const thinking = (typingAt > 0 && now - typingAt < THINK_MS) || state?.bot.teammate === "thinking";
 
-  const needsCount = state?.workday?.counts.decisions ?? state?.needs.length ?? 0;
+  const needsCount = attentionCount(state);
   useEffect(() => { document.title = `${needsCount ? `(${needsCount}) ` : ""}F.R.I.D.A.Y.`; }, [needsCount]);
 
   const [saved, setSaved] = useState<State["tasks"][number] | null>(null);

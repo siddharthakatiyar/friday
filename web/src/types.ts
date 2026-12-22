@@ -7,6 +7,7 @@ export interface ChatMessage {
   buttons: [string, string][][] | null; attach: Attach | null; reply_to: number | null; edited: boolean;
 }
 export interface Task {
+  updateOnly?: boolean;
   automatic_wait?: { label?: string } | null;
   board?: { present: boolean; at: string } | null;
   board_closure?: boolean;
