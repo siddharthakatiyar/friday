@@ -266,7 +266,7 @@ it("opens voice full screen, reveals work, refocuses and exits without losing a 
   fireEvent.change(text, {target: {value: ""}});
 });
 
-it.each(["pause", "exit", "hide"])("continues across two hands-free turns and stops on %s", async stop => {
+it.each(["pause", "exit", "hide", "interrupt", "echo"])("continues across two hands-free turns and stops on %s", async stop => {
   vi.useFakeTimers();
   try {
     const track = { enabled: true, stop: vi.fn() };
@@ -298,6 +298,33 @@ it.each(["pause", "exit", "hide"])("continues across two hands-free turns and st
     };
     act(() => { feed(100, 0); feed(2, .1); feed(50, 0); });
     expect(upload).not.toHaveBeenCalled();
+    if (stop === "interrupt" || stop === "echo") {
+      let finish!: () => void;
+      speak.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(true); }));
+      const cut = vi.spyOn(playback, "stopSpeaking").mockImplementation(() => finish());
+      await act(async () => { feed(9, .1); feed(24, 0); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(screen.getByText("Speaking")).toBeTruthy();
+      expect(track.enabled).toBe(true);
+      act(() => { feed(30, .015); feed(3, .1); feed(15, 0); });
+      expect(cut).not.toHaveBeenCalled();
+      await act(async () => { feed(5, .1); });
+      expect(cut).toHaveBeenCalledOnce();
+      expect(screen.getByText("Hearing you")).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(screen.getByText("Hearing you")).toBeTruthy();
+      upload.mockImplementationOnce(async (_, __, ___, request_id) =>
+        ({ request_id, state: "review", text: stop === "echo" ? "Here's the update" : "Update" }));
+      await act(async () => { feed(24, 0); });
+      expect(upload).toHaveBeenCalledTimes(2);
+      expect(upload.mock.calls[1][1].size).toBe(44 + (14 + 24) * 640 * 2);
+      expect(decide.mock.calls.map(call => call[1])).toEqual(["send", stop === "echo" ? "cancel" : "send"]);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+      expect(screen.getByText("Listening")).toBeTruthy();
+      expect(capture).toHaveBeenCalledOnce();
+      fireEvent.click(screen.getByText("Pause voice"));
+      return;
+    }
     for (let i = 1; i <= 2; i++) {
       expect(screen.getByText("Listening")).toBeTruthy();
       await act(async () => { feed(9, .1); feed(10, 0); feed(5, .1); feed(24, 0); });

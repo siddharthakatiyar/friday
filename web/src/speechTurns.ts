@@ -31,17 +31,17 @@ export class SpeechTurns {
 
   constructor(private readonly rate: number, private readonly limit: number) {}
 
-  push(frame: Float32Array) {
+  push(frame: Float32Array, playback = false) {
     let energy = 0;
     for (const value of frame) energy += value * value;
     const level = Math.sqrt(energy / frame.length);
-    const hot = level > Math.max(this.talking ? .008 : .012, this.noise * (this.talking ? 2 : 3));
+    const hot = level > Math.max(this.talking ? .008 : playback ? .028 : .012, this.noise * (this.talking ? 2 : 3));
     this.frames.push(frame);
     if (!this.talking) {
-      if (!hot) this.noise = .95 * this.noise + .05 * level;
+      if (!hot && !playback) this.noise = .95 * this.noise + .05 * level;
       if (this.frames.length > 14) this.frames.shift();
       this.voiced = hot ? this.voiced + 1 : Math.max(0, this.voiced - 1);
-      this.talking = this.voiced >= 4;
+      this.talking = this.voiced >= (playback ? 5 : 4);
     } else {
       if (this.frames.length * .04 >= this.limit) throw new Error("That turn was too long. Please repeat it in shorter parts.");
       this.quiet = hot ? 0 : this.quiet + 1;

@@ -77,19 +77,29 @@ export class Conversation {
     } catch (e) { this.fail(e); }
   }
 
-  private listen() {
+  private listen(reply = "") {
     if (!this.live || !this.node || !this.audio) return;
     const detector = new SpeechTurns(this.audio.sampleRate, Math.min(this.context().limit, 120) - .25);
     let page: unknown;
     this.stream?.getTracks().forEach(t => { t.enabled = true; });
-    this.status("Listening", this.soundUnavailable && !this.muted ? "Local voice unavailable. Replies appear on screen." : undefined);
-    setListening(this.id, true);
+    let guarding = !!reply;
+    const ready = () => {
+      guarding = false;
+      if (!this.live || detector.talking) return;
+      this.status("Listening", this.soundUnavailable && !this.muted ? "Local voice unavailable. Replies appear on screen." : undefined);
+      setListening(this.id, true);
+    };
+    if (!guarding) ready();
     this.node.port.onmessage = ({ data }) => {
       if (!this.live || !this.node) return;
       try {
         const talking = detector.talking;
-        const blob = detector.push(data);
+        const blob = detector.push(data, guarding);
         if (!talking && detector.talking) {
+          if (guarding) {
+            this.interrupt();
+            setListening(this.id, true);
+          } else reply = "";
           page = this.context().page;
           this.status("Hearing you");
         }
@@ -97,12 +107,13 @@ export class Conversation {
         this.node.port.onmessage = null;
         this.stream?.getTracks().forEach(t => { t.enabled = false; });
         setListening(this.id, false);
-        void this.turn(blob, page).catch(this.fail);
+        void this.turn(blob, page, reply).catch(this.fail);
       } catch (e) { this.fail(e); }
     };
+    return ready;
   }
 
-  private async turn(blob: Blob, page: unknown) {
+  private async turn(blob: Blob, page: unknown, reply: string) {
     this.status("Transcribing");
     const id = this.pending = crypto.randomUUID();
     let draft;
@@ -123,6 +134,14 @@ export class Conversation {
     }
     if (/^(?:mute(?: microphone)?|pause voice|stop listening|end (?:voice|conversation))[.?!]*$/i.test(text)) {
       this.stop();
+      return;
+    }
+    const words = (value: string) => " " + value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
+    const heard = words(text);
+    if (reply && (words(reply) === heard || (heard.trim().includes(" ") && words(reply).includes(heard)))) {
+      await api.voiceDecision(id, "cancel", "");
+      this.pending = undefined;
+      this.listen();
       return;
     }
     const intent = viewRequest(text);
@@ -158,17 +177,14 @@ export class Conversation {
     }
     if (!this.live) return;
     if (answer && !this.muted) {
-      releaseMicLock(this.id);
-      await Promise.resolve();
-      if (!this.live) return;
       this.ownsSpeech = true;
       this.status("Speaking");
-      try { this.soundUnavailable = !await speakConversation(answer); }
+      const ready = this.listen(answer);
+      try { this.soundUnavailable = !await speakConversation(answer, this.id); }
       finally { this.ownsSpeech = false; }
       await delay(FOLLOW_UP_ECHO_GUARD_MS);
-      if (!this.live) return;
-      if (!await acquireMicLock(this.id)) throw new Error("Another tab is using audio.");
-      if (!this.live) { releaseMicLock(this.id); return; }
+      ready?.();
+      return;
     }
     this.listen();
   }

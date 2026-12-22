@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acquireMicLock,
+  speakConversation,
   releaseMicLock,
   SPOKEN_BRIEF_LOCK,
   SPOKEN_BRIEF_STORAGE_KEY,
@@ -689,5 +690,23 @@ it("keeps chat capture and a meeting note mutually exclusive in one tab", async 
   } finally {
     releaseMicLock("chat");
     releaseMicLock("meeting");
+  }
+});
+
+it("only plays through the owning conversation's microphone lock", async () => {
+  const synth = installSynth([makeVoice({})]);
+  installLocks();
+  expect(await acquireMicLock("duplex")).toBe(true);
+  try {
+    await speakConversation("Unrelated", "other");
+    expect(synth.speak).not.toHaveBeenCalled();
+    const pending = speakConversation("Friday reply", "duplex");
+    expect(synth.speak).toHaveBeenCalledOnce();
+    expect(await acquireMicLock("meeting")).toBe(false);
+    stopSpeaking();
+    await pending;
+    expect(await acquireMicLock("meeting")).toBe(false);
+  } finally {
+    releaseMicLock("duplex");
   }
 });

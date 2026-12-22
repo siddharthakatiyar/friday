@@ -86,7 +86,7 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
   const speaking = phase === "Speaking";
   const action = paused ? "Resume voice" : "Pause voice";
   const guidance = !live ? "Offline" : !available ? "Return to plain chat with voice enabled" :
-    conversation.hint || (paused ? "Ready when you are" : speaking ? "Tap to interrupt" :
+    conversation.hint || (paused ? "Ready when you are" : speaking ? "Speak or tap to interrupt" :
     phase === "Listening" ? "Speak naturally. Pauses send automatically." :
     phase === "Hearing you" ? "I’m listening…" : phase === "Thinking" ? "Waiting for Friday" :
     phase === "Connecting" ? "Opening microphone" : "Transcribing locally");
