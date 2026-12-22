@@ -62,10 +62,10 @@ export function MeetingNote() {
   );
 
   useEffect(() => {
-    const listenKey = `meeting-note:${id}:mic`;
-    setListening(listenKey, voice.recording);
+    const listeningSource = `meeting-note:${id}:mic`;
+    setListening(listeningSource, voice.recording);
     return () => {
-      setListening(listenKey, false);
+      setListening(listeningSource, false);
     };
   }, [id, voice.recording]);
 
