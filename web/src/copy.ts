@@ -72,7 +72,7 @@ export function taskVoice(t: Pick<Task, "status" | "running" | "needs" | "handed
     case "triaged": return "I’ve read this one. Say the word and I’ll start.";
     case "waiting": return t.running ? "Working on it." : "I’m stopped on a question only you can answer.";
     case "error": return "Something went wrong here. I’ve kept everything as it was.";
-    case "pr_open": return "The PR is up. I’m watching it for CI and review.";
+    case "pr_open": return t.running ? "Working on it." : "The PR is up. I’m watching it for CI and review.";
     case "done": return "Finished. Nothing left on my side.";
     case "skipped": return "Skipped. I won’t touch it unless you reopen it.";
     case "discontinued": return "Discontinued. Closed without finishing; I won’t touch it unless you reopen it.";
