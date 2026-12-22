@@ -40,7 +40,8 @@ def allowed(name: str, args: dict) -> bool:
     words = cmd.split()
     if words[1] == "-C":
         words = words[2:]
-    return all((not w.startswith("-") or w == "--" or _FLAG.fullmatch(w))
+    return all((not w.startswith("-") or w == "--" or _FLAG.fullmatch(w)
+                or (words[1] == "log" and re.fullmatch(r"-[1-9]\d?", w)))
                and not teammate.secret_path(w.split(":")[-1]) for w in words)
 
 
@@ -83,7 +84,7 @@ def scoped_change_notes(owner: str, description: str) -> bool:
         return False
     direct = _directions(description)
     scoped = re.sub(r"\b(?:verify|check|inspect|confirm) read[ -]?only (?=whether|if|that|how)", "verify ", direct)
-    scoped = re.sub(r"\b(?:do not|don't|never) touch (?:the |this |that )?(?:[\w-]+ ){0,4}"
+    scoped = re.sub(r"\b(?:do not|don't|never) touch (?:the |this |that )?(?:[\w-]+(?::[\w-]+)* ){0,4}"
                     r"(?:job|fixture|record|queue|database|deployment|container|branch|file|table)\b", "preserve", scoped)
     return scoped != direct and not observation_only(scoped) and bool(_ACTION.search(scoped))
 

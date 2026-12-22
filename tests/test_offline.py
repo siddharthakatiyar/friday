@@ -24099,6 +24099,7 @@ async def test_followup_uses_only_the_implementation_branch_across_repos_and_res
         assert scope["missing"] == ["missing"] and scope["branch"] == "feature/x"
         assert not b.store.get(tid)["worktree"]
         prompt = b.default_prompt(b.store.get(tid), b.turns[-1])
+        assert f"project=worker · worktree={peer} · branch=feature/x" in prompt
         assert str(primary) in prompt and str(peer) in prompt and scope["checkouts"][0]["head"] in prompt
         assert "feature/x" in await b.team.tools["task_detail"]({"id": tid})
         assert await tasksource.capture(b, "", "api", "Observe T-32 on feature/x") == scope
@@ -24115,6 +24116,11 @@ async def test_followup_uses_only_the_implementation_branch_across_repos_and_res
 
         assert await allowed("Read", file_path=str(peer / "test.go"))
         assert await allowed("Bash", command=f"git -C {primary} show HEAD:main.go")
+        assert await allowed("Bash", command=f"git -C {peer} log --oneline -8")
+        assert not await allowed("Bash", command=f"git -C {peer} log --oneline -8 origin/main")
+        assert not await allowed("Bash", command=f"git -C {peer} log --all -8")
+        assert await allowed("mcp__contextos__get_context", project="worker", worktree=str(peer), branch="feature/x")
+        assert not await allowed("mcp__contextos__get_context", project="api", worktree=str(peer), branch="feature/x")
         assert await allowed("mcp__contextos__get_context", worktree=str(peer), branch="feature/x")
         assert not await allowed("mcp__contextos__get_context", worktree=str(peer), branch="main")
         assert not await allowed("mcp__contextos__get_context", worktree=str(peer), branch="feature/x", all_worktrees=True)
@@ -24159,14 +24165,14 @@ async def test_scoped_followup_uses_owner_direction_and_preserves_constraints():
         b.store.create_task(tid, "adhoc", "Export", {"mode": "implement"}, status="pr_open")
         b.team.turn_active = True
         owner = "Fix all the flaws. Keep this local."
-        notes = "Fix both exports.\n7. Verify read-only whether consumers accept duplicates. Do not touch the test job."
+        notes = "Fix both exports.\n7. Verify read-only whether consumers accept duplicates. Do not touch the stray export:demo job."
         b.team.batch = [{"text": owner}]
         send = b.team.tools["message_task"]
         await send({"id": tid, "text": notes})
         assert not b.change_hold(tid) and not b.store.details(tid).get("investigations")
         assert [t.task_id for t in b.turns] == [tid]
         assert owner in b.turns[0].prompt and notes in b.turns[0].prompt
-        for request, brief in (("allowed", notes), ("Is the fix ready?", notes), (owner, notes + " No code changes.")):
+        for request, brief in (("retry", notes), ("allowed", notes), ("Is the fix ready?", notes), (owner, notes + " No code changes.")):
             b.team.batch = [{"text": request}]
             result = await send({"id": tid, "text": brief, "_change_notes": "forged"})
             assert "error" in result and not b.change_hold(tid) and len(b.turns) == 1
