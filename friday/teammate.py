@@ -733,6 +733,10 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         row = st.get(tid)
         if row["status"] in ("queued", "working", "shipping"):
             return f"{tid} is already {row['status']}."
+        if a.get("_test_notes") or a.get("_change_notes"):
+            return await message_task(a)
+        if held := await bot.offer_change_hold(tid):
+            return held
         await bot.resume_task(tid, (a.get("extra") or "").strip())
         return f"queued {tid} to continue." + wait_note(tid)
 
@@ -873,7 +877,7 @@ def _owner_tool_request(team, name, args):
     """
     from friday import investigation
 
-    if name in ("start_task", "message_task"):
+    if name in ("start_task", "message_task", "resume_task"):
         args = {k: v for k, v in args.items() if k not in ("_owner_start", "_test_notes", "_change_notes")}
     batch = team.batch if team.turn_active else []
     if not batch or name in {"stop", "pause"} or team_actions.read_only(name, args):
@@ -898,16 +902,21 @@ def _owner_tool_request(team, name, args):
         raise ValueError("The owner requested a read-only check. Inspect the current evidence or use create_task for diagnosis.")
     if name in ("create_task", "start_task") and any(c["local_requested"] for c in intents):
         args = {**args, "local": True}
-    if name == "message_task" and investigation.observation_only(args.get("text") or ""):
+    if name == "start_task" and investigation.observation_only(args.get("notes") or ""):
+        row = team.bot.store.get(_tid(args))
+        if row and row["status"] not in (*CLOSED, "triaged") and not team.bot.investigating(_tid(args)):
+            raise ValueError("Use message_task for an existing implementation. No work started or hold created.")
+    notes = args.get("extra" if name == "resume_task" else "text") or ""
+    if name in ("message_task", "resume_task") and investigation.observation_only(notes):
         tid = _tid(args)
         row = team.bot.store.get(tid)
         if len(batch) == len(requests) == 1 and investigation.test_followup(requests[0], tid):
-            return {**args, "text": requests[0], "_test_notes": args["text"], "parallel": False}
+            return {"id": tid, "text": requests[0], "_test_notes": notes, "parallel": False}
         if (row and row["status"] not in (*CLOSED, "triaged") and not team.bot.investigating(tid)
                 and team.bot.store.details(tid).get("mode") != "verify" and not team.bot.change_hold(tid)):
             if (len(batch) == len(requests) == 1 and intents[0]["outcome"] == "implement"
-                    and investigation.scoped_change_notes(requests[0], args["text"])):
-                return {**args, "text": requests[0], "_change_notes": args["text"], "parallel": False}
+                    and investigation.scoped_change_notes(requests[0], notes)):
+                return {"id": tid, "text": requests[0], "_change_notes": notes, "parallel": False}
             raise ValueError("Only teammate notes requested observation. No work started or hold created. "
                              "Check task_detail. Do not retry or create a duplicate task.")
     if (name in ("start_task", "message_task") and len(batch) == len(requests) == 1
@@ -938,7 +947,10 @@ def build_team_mcp(bot: Any, team=None):
                         owner = team or bot.team
                         try:
                             request = _owner_tool_request(owner, name, args or {})
-                            with team_actions.record(owner, name, request):
+                            followup = name in ("message_task", "resume_task") and ("_test_notes" in request or "_change_notes" in request)
+                            action = "message_task" if followup else name
+                            receipt = {"id": request["id"], "text": request["text"]} if followup else request
+                            with team_actions.record(owner, action, receipt):
                                 out = await fn(request)
                         except ValueError as exc:
                             return f"error: {exc}"

@@ -24272,6 +24272,36 @@ async def test_read_only_hold_offers_current_owner_buttons_without_resuming():
 
 
 @test
+async def test_crash_test_owner_request_survives_message_and_resume():
+    from friday import investigation
+    owner = "try crash testing as well in dev."
+    notes = "Run crash tests on dev. No code changes. Use only the approved test environment."
+    for first, second in (("message_task", "resume_task"), ("resume_task", "message_task")):
+        with tempfile.TemporaryDirectory() as d:
+            b = new_bot(Path(d))
+            tid = "T-32"
+            b.store.create_task(tid, "adhoc", "Dev build", {"mode": "implement"}, status="pr_open")
+            b.team.turn_active = True
+            b.team.batch = [{"pid": "test-owner", "text": owner}]
+            async def send(name, body):
+                return await b.team.tools[name]({"id": tid, "extra" if name == "resume_task" else "text": body})
+            result = await send(first, notes)
+            assert [t.task_id for t in b.turns] == [tid], result
+            assert b.turns[0].prompt.startswith(owner) and notes in b.turns[0].prompt
+            assert "Do not edit, push or redeploy" in b.turns[0].prompt
+            assert "already attempted" in await send(second, notes + " Report outcomes.")
+            b.team.batch = [{"pid": "other", "text": "retry"}]
+            assert "error" in await send("resume_task", notes)
+            assert "error" in await b.team.tools["start_task"]({"id": tid, "notes": notes})
+            assert not b.change_hold(tid) and not b.store.details(tid).get("investigations")
+            assert len(b.turns) == 1
+            b.store.close()
+    for text in ("try crash testing in dev, read only", "should we try crash testing?", "try crash testing T-77",
+                 "try crash testing results", "try crash testing without changes"):
+        assert not investigation.test_followup(text, "T-32"), text
+
+
+@test
 async def test_dev_test_followup_keeps_notes_without_making_an_investigation():
     from friday import investigation
     with tempfile.TemporaryDirectory() as d:
