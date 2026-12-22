@@ -1032,6 +1032,7 @@ class Teammate:
         Session = mod.Session
         self.outcome_cls = mod.Outcome
         self.bot = bot
+        self.voice_answers: dict[str, int] = {}
         self.t3_models: dict[str, str] = {}
         self.t3_error = False
         self.pending: list[dict] = []     # messages waiting for the next turn
@@ -1246,6 +1247,10 @@ class Teammate:
                 self._pend_drop(batch)
                 if receipt:
                     st.kv_set("sent:" + receipt, None)
+        if settle and complete and len(batch) == 1 and batch[0].get("via") == "voice" and batch[0].get("request_id"):
+            self.voice_answers[batch[0]["request_id"]] = ids[0]
+            while len(self.voice_answers) > 32:
+                del self.voice_answers[next(iter(self.voice_answers))]
         return complete
 
     async def _clear_reactions(self, batch: list[dict], *, recover: bool = False) -> None:

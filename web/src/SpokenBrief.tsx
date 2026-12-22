@@ -331,6 +331,15 @@ async function speakLocal(text: string, voice: SpeechSynthesisVoice, ownerId: st
   });
 }
 
+export async function speakConversation(text: string) {
+  const voice = pickLocalVoice();
+  if (!voice || !hasAudioTabCoordination()) return false;
+  const spoken = sanitizeCaption(text.replace(/`{3}[\s\S]*?(?:`{3}|$)/g, "Code is on screen.")
+    .replace(/https?:\/\/\S+/g, "link").replace(/[*#`_]/g, ""));
+  if (spoken) await speakLocal(spoken, voice, "conversation");
+  return true;
+}
+
 function SpeakerIcon({ muted }: { muted: boolean }) {
   return (
     <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden focusable="false">

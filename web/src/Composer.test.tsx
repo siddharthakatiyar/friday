@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import * as playback from "./SpokenBrief";
 import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -263,4 +264,58 @@ it("opens voice full screen, reveals work, refocuses and exits without losing a 
   expect(screen.getByPlaceholderText("Tell me what you need…")).toBe(text);
   expect(text.value).toBe("draft preserved");
   fireEvent.change(text, {target: {value: ""}});
+});
+
+it.each(["pause", "exit", "hide"])("continues across two hands-free turns and stops on %s", async stop => {
+  vi.useFakeTimers();
+  try {
+    const track = { enabled: true, stop: vi.fn() };
+    const capture = vi.fn(async () => ({ getTracks: () => [track] }));
+    const port = { onmessage: null as null | ((event: { data: Float32Array }) => void) };
+    vi.stubGlobal("AudioContext", class {
+      sampleRate = 16000;
+      audioWorklet = { addModule: vi.fn() };
+      async resume() {}
+      async close() {}
+      createMediaStreamSource() { return { connect: vi.fn() }; }
+    });
+    vi.stubGlobal("AudioWorkletNode", class { port = port; disconnect() {} });
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: capture } });
+    vi.spyOn(playback, "acquireMicLock").mockReturnValue(true);
+    const speak = vi.spyOn(playback, "speakConversation").mockResolvedValue(true);
+    const upload = vi.spyOn(api, "taskAudio").mockImplementation(async (_, blob, __, request_id) => {
+      expect(blob.type).toBe("audio/wav");
+      return { request_id, state: "review", text: "How is the project?" };
+    });
+    const decide = vi.spyOn(api, "voiceDecision").mockImplementation(async request_id =>
+      ({ request_id, state: "delivered", destination: "teammate/one" }));
+    vi.spyOn(api, "receipt").mockImplementation(async request_id => ({ request_id, state: "delivered", answer: "Here’s the update." }));
+    render(<NotifyCtx.Provider value={vi.fn()}><ChatView messages={[]} hasMore={false} loadOlder={async () => undefined}
+      thinking={false} enabled maxUpload={5000} /></NotifyCtx.Provider>);
+    await act(async () => { fireEvent.click(screen.getByLabelText("Open voice view")); });
+    const feed = (n: number, level: number) => {
+      for (let i = 0; i < n; i++) port.onmessage?.({ data: new Float32Array(640).fill(level) });
+    };
+    act(() => { feed(100, 0); feed(2, .1); feed(50, 0); });
+    expect(upload).not.toHaveBeenCalled();
+    for (let i = 1; i <= 2; i++) {
+      expect(screen.getByText("Listening")).toBeTruthy();
+      await act(async () => { feed(9, .1); feed(10, 0); feed(5, .1); feed(24, 0); });
+      expect(track.enabled).toBe(false);
+      expect(decide).toHaveBeenCalledTimes(i);
+      expect(decide).toHaveBeenLastCalledWith(upload.mock.calls[i-1][3], "send", "How is the project?");
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(speak).toHaveBeenCalledTimes(i);
+      expect(track.enabled).toBe(true);
+    }
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(upload.mock.calls[0][3]).not.toEqual(upload.mock.calls[1][3]);
+    await act(async () => {
+      if (stop === "pause") fireEvent.click(screen.getByText("Pause voice"));
+      else if (stop === "exit") fireEvent.click(screen.getByLabelText("Exit voice view"));
+      else window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(track.stop).toHaveBeenCalledOnce();
+    expect(port.onmessage).toBeNull();
+  } finally { vi.useRealTimers(); }
 });

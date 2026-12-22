@@ -1,0 +1,1 @@
+(function(){"use strict";class s extends AudioWorkletProcessor{frame=new Float32Array(Math.round(sampleRate*.04));offset=0;process(t){const e=t[0]?.[0];if(e)for(const r of e)this.frame[this.offset++]=r,this.offset===this.frame.length&&(this.port.postMessage(this.frame),this.offset=0);return!0}}registerProcessor("friday-speech",s)})();

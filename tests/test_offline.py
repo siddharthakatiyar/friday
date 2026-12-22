@@ -21211,6 +21211,31 @@ async def test_file_batch_is_atomic_and_resumable_with_full_instruction():
 
 
 @test
+async def test_continuous_voice_receipt_only_returns_its_own_reply():
+    from friday.web import portal
+    from friday import voice
+    from unittest.mock import AsyncMock
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            with patched((voice, "status", lambda c: (True, "")), (voice, "transcribe", AsyncMock(return_value=voice.Result(True, text="Hello Friday")))):
+                code, _, _ = await whttp(p.port, "POST", "/api/web/audio?request_id=spoken-1", raw=b"\x1a\x45\xdf\xa3\x9f webm")
+                assert code == 200
+                code, _, data = await whttp(p.port, "POST", "/api/web/voice-decision",
+                                             body={"request_id": "spoken-1", "action": "send", "text": "Hello Friday"})
+                assert code == 200 and "answer" not in json.loads(data)
+                b.team.attempt = AsyncMock(return_value="Matched reply")
+                await b.team.run_turn(b.team._take_batch())
+                b.store.chat_add("bot", "Unrelated update")
+                rec = json.loads((await whttp(p.port, "GET", "/api/web/receipt?request_id=spoken-1"))[2])
+                assert rec.get("answer") == "Matched reply", list(rec)
+        finally:
+            await p.stop()
+
+
+@test
 async def test_voice_review_cancel_and_confirm_are_exclusive_and_idempotent():
     from friday.web import portal
     from friday import voice

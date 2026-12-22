@@ -1,7 +1,8 @@
 import { Ring } from "./Presence";
 import { useShell } from "./shellctx";
 import { Icon } from "./icons";
-import { voiceSupported } from "./useVoice";
+import { useConversation } from "./conversation";
+import { flushSync } from "react-dom";
 import "./voiceStage.css";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react";
 import { api } from "./api";
@@ -30,11 +31,9 @@ const SUGGEST = ["What needs me right now?", "Where do we stand?", "Summarise to
 
 export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, enabled, maxUpload }: Props) {
   const notify = useNotify();
-  const { state, live } = useShell();
+  const { state, live, voice } = useShell();
   const [stage, setStage] = useState(false);
-  const [recording, setRecording] = useState(false);
   const [revealed, setRevealed] = useState(false);
-  const mic = useRef<HTMLButtonElement>(null);
   const ring = useRef<HTMLButtonElement>(null);
   const entry = useRef<HTMLElement | null>(null);
   const running = state?.workday?.running ?? [];
@@ -60,9 +59,9 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
   function enter() {
     entry.current = document.activeElement as HTMLElement;
     setRevealed(false);
-    setStage(true);
+    flushSync(() => setStage(true));
+    if (available) conversation.start();
   }
-  const phase = recording ? "Listening" : !live ? "Offline" : thinking ? "Thinking" : running.length ? "Working" : "Ready";
   useEffect(() => setExpanded(false), [view.page, view.proposal]);
   useEffect(() => {
     const choose = (event: Event) => {
@@ -75,6 +74,22 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
   const list = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const { draft: { files, quote }, read, update } = useComposerDraft();
+  const available = enabled && live && !quote && !files.length && view.page?.kind !== "meeting" && voice?.ready !== false;
+  const conversation = useConversation({
+    enabled: stage && available, page: showing ? view.snapshot : null,
+    navigate: view.navigate, caption: showing ? view.caption : undefined,
+    limit: voice?.max_seconds ?? 120, model: state?.chat_models?.selected,
+    show: () => { if (showing) view.close(); setRevealed(true); stick.current = true; },
+  });
+  const { phase, start, pause, interrupt, muted } = conversation;
+  const paused = phase === "Paused";
+  const speaking = phase === "Speaking";
+  const action = paused ? "Resume voice" : "Pause voice";
+  const guidance = !live ? "Offline" : !available ? "Return to plain chat with voice enabled" :
+    conversation.hint || (paused ? "Ready when you are" : speaking ? "Tap to interrupt" :
+    phase === "Listening" ? "Speak naturally. Pauses send automatically." :
+    phase === "Hearing you" ? "I’m listening…" : phase === "Thinking" ? "Waiting for Friday" :
+    phase === "Connecting" ? "Opening microphone" : "Transcribing locally");
   const [drag, setDrag] = useState(false);
   const byId = new Map(messages.map((m) => [m.id, m]));
 
@@ -133,6 +148,8 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
       {stage && <>
         <header className="stage-bar">
           <span>F.R.I.D.A.Y.</span>
+          <button className="btn" type="button" disabled={!available} onClick={paused ? start : pause}>{action}</button>
+          <button className="btn" type="button" onClick={conversation.toggleSound}>{muted ? "Unmute replies" : "Mute replies"}</button>
           <button type="button" className="btn" onClick={() => {
             if (showing) view.close();
             setRevealed(!side);
@@ -140,24 +157,18 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
           <button type="button" className="ibtn" aria-label="Exit voice view" onClick={() => setStage(false)}><Icon name="close" size={18} /></button>
         </header>
         <div className="stage-presence">
-          <button type="button" ref={ring} className="stage-ring" aria-label={recording ? "Stop and review" : "Speak to Friday"}
-            aria-disabled={!voiceSupported()} onClick={() => {
-              if (mic.current) mic.current.click();
-              else notify("Microphone unavailable. You can still type here.");
-            }}>
+          <button type="button" ref={ring} className="stage-ring" aria-label={speaking ? "Interrupt reply" : action}
+            disabled={!available} onClick={speaking ? interrupt : paused ? start : pause}>
             <Ring size={370} ticks={144} lw={1.4} />
-            <Icon name={recording ? "stop" : "mic"} size={32} />
+            <Icon name={paused ? "mic" : "stop"} size={32} />
           </button>
-          <div className="stage-status"><span role="status">{phase}</span>
-            <p>{recording ? "Tap to review" : thinking ? "Working on your request" : running.length ?
-              running.length + (running.length === 1 ? " active task" : " active tasks") : voiceSupported() ? "Tap to talk" : "Microphone unavailable"}</p>
-          </div>
+          <div className="stage-status"><span role="status">{phase}</span><p>{guidance}</p></div>
           {side && !!running.length && <button className="stage-work" onClick={() => view.navigate("show " + (running[0].task || running[0].id))}>
             {running[0].task || running[0].id} · {running[0].title}
           </button>}
         </div>
       </>}
-      <Masthead meeting={view.page?.kind === "meeting"} caption={showing ? view.caption : undefined} />
+      <Masthead meeting={stage || view.page?.kind === "meeting"} caption={showing ? view.caption : undefined} />
       {!expanded && <BriefView view={view} />}
       {expanded && view.page && <div className="col"><button className="tklink" onClick={() => setExpanded(false)}>Return to {view.page.title}</button></div>}
       <div className="messages" hidden={showing || (stage && !side)} ref={list} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }} role="log" aria-live="polite" aria-label="Conversation">
@@ -177,13 +188,13 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
         {catchingUp && <p className="empty" role="status">Catching up on missed messages…</p>}
         {thinking && <Thinking />}
       </div>
-      <div className={!stage && inspecting && showing ? "chat-tools inspecting" : "chat-tools"}>
+      <div onFocusCapture={() => { if (stage) pause(); }} className={!stage && inspecting && showing ? "chat-tools inspecting" : "chat-tools"}>
       {!stage && inspecting && showing && <div className="compact-chat">
         <button type="button" className="tklink" onClick={() => setExpanded(true)}>Expand conversation</button>
         <p>{thinking ? "Thinking…" : messages.length ? "Latest message · " + dayLabel(parseLocal(messages[messages.length - 1].ts)) : "Conversation"}</p>
       </div>}
       {enabled ? (
-        <Composer voiceStage={stage} enterStage={enter} stageMic={mic} onRecording={setRecording} placeholder="Tell me what you need…" suggest={showing ? ["Back", "Show decisions", "Show changes"] : SUGGEST} onSend={send}
+        <Composer voiceStage={stage} enterStage={enter} placeholder="Tell me what you need…" suggest={showing ? ["Back", "Show decisions", "Show changes"] : SUGGEST} onSend={send}
           onView={view.navigate} viewSnapshot={showing ? view.snapshot : null} onVoice={() => { if (showing) view.close(); stick.current = true; }}
           files={files} setFiles={(files) => update({ files })} addFiles={addFiles} quote={quote} onClearQuote={() => update({ quote: null })} focusKey="chat" />
       ) : (

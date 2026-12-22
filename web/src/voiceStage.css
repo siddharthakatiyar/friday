@@ -48,3 +48,9 @@
 @media(prefers-reduced-motion:reduce) {
   .view .pane.chat.voice-stage { transition:none; }
 }
+@media(max-width:640px) {
+  .stage-bar { flex-wrap:wrap; gap:6px; padding:8px; justify-content:center; }
+  .stage-bar>span { display:none; }
+  .stage-bar .btn { font-size:12px; padding:6px; min-height:38px; }
+  .voice-side .stage-status p { font-size:15px; }
+}

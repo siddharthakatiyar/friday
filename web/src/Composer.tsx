@@ -36,8 +36,6 @@ export type { Quote } from "./composerDraft";
 interface Props {
   voiceStage?: boolean;
   enterStage?: () => void;
-  stageMic?: React.RefObject<HTMLButtonElement>;
-  onRecording?: (active: boolean) => void;
   placeholder: string;
   onSend: (text: string, files: File[], request: string, replyTo?: number) => Promise<void>;
   onVoice?: (text: string) => void;
@@ -57,12 +55,11 @@ interface Props {
 
 let uid = 0;
 
-export function Composer({ voiceStage, enterStage, stageMic, onRecording, placeholder, onSend, onVoice, onView, viewSnapshot, files = [], setFiles, addFiles, quote, onClearQuote, focusKey, suggest, scope }: Props) {
+export function Composer({ voiceStage, enterStage, placeholder, onSend, onVoice, onView, viewSnapshot, files = [], setFiles, addFiles, quote, onClearQuote, focusKey, suggest, scope }: Props) {
   const { draft: { text, retry, busy }, read, update } = useComposerDraft(scope);
   const area = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const voice = useVoice();
-  useEffect(() => { onRecording?.(voice.recording); }, [voice.recording, onRecording]);
   const previousStage = useRef(voiceStage);
   useEffect(() => {
     if (previousStage.current && !voiceStage) {
@@ -450,7 +447,7 @@ export function Composer({ voiceStage, enterStage, stageMic, onRecording, placeh
         )}
         {models?.t3_error && <div className="chat-provider" role="status">T3 unavailable. Check the connection.</div>}
         <div className="ctools">
-          {enterStage && !voiceStage && <button type="button" className="ibtn enter-voice" aria-label="Open voice view" title="Voice view" onClick={enterStage}>
+          {enterStage && !voiceStage && <button type="button" className="ibtn enter-voice" aria-label="Open voice view" disabled={voice.recording || transitioning || hear.phase !== "idle" || !!quote || !!files.length} title="Start hands-free voice. Pauses send automatically and replies play aloud." onClick={enterStage}>
             <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
               <path d="M3 10v4m4.5-8v12M12 3v18m4.5-14v10M21 10v4" />
             </svg>
@@ -461,10 +458,10 @@ export function Composer({ voiceStage, enterStage, stageMic, onRecording, placeh
               <button type="button" className="ibtn" onClick={() => picker.current?.click()} title="Attach files (or drop or paste them)" aria-label="Attach files"><Icon name="clip" size={17} /></button>
             </>
           )}
-          {onVoice && (viewSnapshot?.kind !== "meeting" || voice.recording) && voiceSupported() && (
+          {onVoice && !voiceStage && (viewSnapshot?.kind !== "meeting" || voice.recording) && voiceSupported() && (
             <>
               {voice.recording && <button type="button" className="ibtn" onClick={() => followUpRecording ? clearFollowUp(true) : voice.cancel()} title="Discard the recording" aria-label="Discard the recording"><Icon name="close" size={16} /></button>}
-              <button type="button" ref={stageMic} className={`ibtn recording-toggle ${voice.recording ? "on" : ""}`} onClick={() => void toggleRecording()} disabled={transitioning || ((busy || hear.phase !== "idle") && !voice.recording)} title={voice.recording ? "Stop and review the voice note" : stt && !stt.ready ? "Voice notes aren’t set up on this Mac" : "Record a voice note"} aria-label={voice.recording ? "Stop and review the voice note" : "Record a voice note"}><Icon name={voice.recording ? "stop" : "mic"} size={17} /></button>
+              <button type="button" className={`ibtn recording-toggle ${voice.recording ? "on" : ""}`} onClick={() => void toggleRecording()} disabled={transitioning || ((busy || hear.phase !== "idle") && !voice.recording)} title={voice.recording ? "Stop and review the voice note" : stt && !stt.ready ? "Voice notes aren’t set up on this Mac" : "Record a voice note"} aria-label={voice.recording ? "Stop and review the voice note" : "Record a voice note"}><Icon name={voice.recording ? "stop" : "mic"} size={17} /></button>
             </>
           )}
           {models && !voice.recording && <ModelPicker models={models} change={changeModel} disabled={!live || models.busy || blocked || hear.phase !== "idle"} />}

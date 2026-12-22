@@ -1253,6 +1253,9 @@ class WebUI:
             else:
                 msg = saved.get("message", {})
                 rec.update(text=trace.redact(msg.get("text", "")), task=msg.get("_task", ""))
+                mid = self.bot.team.voice_answers.get(rid)
+                if mid and (answer := st.chat_get(mid)) and answer["role"] == "bot" and not answer.get("edited"):
+                    rec["answer"] = trace.redact(answer["text"])[:1200]
         return rec
 
     async def _review_voice(self, task: str, reply: str, rid: str, body: bytes) -> bytes:

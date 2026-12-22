@@ -41,7 +41,7 @@ export interface HistoryPage { messages: ChatMessage[]; more: boolean; head_rev:
 
 export type JiraReceipt = { ok: boolean; key: string; url: string; task?: string; notes?: string[]; state?: "created" }
   | { ok: false; state: "checking"; marker: string };
-export interface VoiceReceipt { state: string; text?: string; routed?: string; request_id: string; task?: string; target?: string; reply_to?: number | null }
+export interface VoiceReceipt { answer?: string; destination?: string; state: string; text?: string; routed?: string; request_id: string; task?: string; target?: string; reply_to?: number | null }
 export const api = {
   me: () => call<Me>("GET", "/api/web/me"),
   work: <T = WorkItem>(body: object) => call<{ result: T }>("POST", "/api/web/work", body),
