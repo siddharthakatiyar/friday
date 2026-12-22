@@ -293,6 +293,7 @@ class Session:
         self.side = False                        # a parallel side job (run_side), not the task's main step
         self.kind = "work"                       # kind of the turn currently running
         self.turn: Turn | None = None
+        self.live_visible = False
         self.client: ClaudeSDKClient | None = None
         self.busy = False
         self.stop_requested = False
@@ -2290,7 +2291,7 @@ class Bot:
                     except Exception as e:
                         log.warning("ticket details for %s: %s", tid, type(e).__name__)
                     task = self.store.get(tid)
-                if turn.kind == "work" and not task["session_id"]:
+                if turn.kind == "work" and not task["session_id"] and not sess.live_visible and self.turn_current(turn):
                     await self.say(tid, f"🚧 Starting on this now: {short(task['title'], 90)}", kind="status")
             if task and self.investigating(tid):
                 info = self.store.details(tid)
@@ -3010,6 +3011,7 @@ class Bot:
                     if sess.client and sess.epoch != self.account_epoch:
                         await self.close_session(sess)       # the Claude login was switched: reconnect (resume) on the new one
                     live = await self.live_start(sess, turn)
+                    sess.live_visible = live is not None
                     try:
                         await self.execute(sess, turn)
                         if not self._session_current(sess):
@@ -3024,6 +3026,7 @@ class Bot:
                         if nxt is None and sess.blocking_bg() and not sess.stop_requested:
                             nxt, cut = await self.wait_background(sess)     # keep the session (and the slot) open for background agents
                     finally:
+                        sess.live_visible = False
                         await self.live_stop(live)
                 turn = nxt
                 if turn is not None and await self.terminal_hold_check(turn):

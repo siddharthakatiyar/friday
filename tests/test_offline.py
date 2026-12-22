@@ -4617,6 +4617,30 @@ async def test_live_progress_final_edit_on_exception_and_updater_cancelled():
 
 
 @test
+async def test_live_card_is_the_only_start_notice_when_stopped():
+    from unittest.mock import AsyncMock
+    for enabled in (True, False):
+        with tempfile.TemporaryDirectory() as d:
+            b, _ = live_bot(d, [])
+            b.store.kv_set("live_progress", "1" if enabled else "0")
+            await b.on_command("/task Fix the export")
+            turn = b.turns.pop()
+            sess = b.make_session(turn.task_id)
+            b.slots[turn.task_id] = sess
+
+            async def stop(session, task):
+                session.stop_requested = True
+                return "fresh"
+
+            b.ensure_session = AsyncMock(side_effect=stop)
+            await b.run_slot(sess, turn)
+            assert b.ensure_session.await_count == 1
+            assert sum("Starting on this now" in msg for _, msg, _ in b.tg.sent) == int(not enabled)
+            assert any("turn stopped" in msg for _, msg in b.tg.edits) == enabled
+            b.store.close()
+
+
+@test
 async def test_live_progress_stop_label_and_skips():
     with tempfile.TemporaryDirectory() as d:
         b, ticks = live_bot(d, ["14:00 Bash: ls"])
