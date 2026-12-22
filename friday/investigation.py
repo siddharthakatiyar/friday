@@ -167,7 +167,8 @@ def test_followup(text: str, key: str) -> bool:
     return bool(re.match(
         rf"(?:{re.escape(key.lower())}\b[\s.,:–—-]*)?"
         r"(?:(?:can|could|will|would) you |please )*"
-        r"(?:(?:re-?)?test(?:$| (?:it|this|using|with|on|against|again|locally)\b)|"
+        r"(?:(?:try|run|perform|do) (?:the |a )?crash[- ]test(?:s|ing)?(?:[.!]?$| (?:as well|in|on|against|for|using|with|again|locally)\b)|"
+        r"(?:re-?)?test(?:$| (?:it|this|using|with|on|against|again|locally)\b)|"
         r"(?:re-?)?run (?:the |a )?(?:smoke |dev |integration )?tests?\b|smoke[- ]?test\b)", direct))
 
 
