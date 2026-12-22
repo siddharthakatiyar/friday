@@ -32,7 +32,7 @@ interface Props {
   lessons?: number;
 }
 
-const DEFAULT_OPEN: Record<Group, boolean> = { needs: true, progress: true, queued: true, backlog: false, settled: false };
+const DEFAULT_OPEN: Record<Group, boolean> = { needs: true, progress: true, queued: true, updates: false, backlog: false, settled: false };
 const load = (): Record<Group, boolean> => {
   try { return { ...DEFAULT_OPEN, ...JSON.parse(localStorage.getItem("friday.groups") ?? "{}") }; } catch { return { ...DEFAULT_OPEN }; }
 };
@@ -44,7 +44,7 @@ function Indicator({ t }: { t: Task }) {
   if (g === "progress" && t.running) return <svg className="ind work" viewBox="0 0 18 18" aria-hidden><circle className="tr" cx="9" cy="9" r="6.5" /><path className="arc" d="M9 2.5A6.5 6.5 0 0 1 15.5 9" strokeLinecap="round" /><circle className="pulse" cx="9" cy="9" r="1.6" /></svg>;
   if (g === "needs") return <svg className="ind need" viewBox="0 0 18 18" aria-hidden><circle className="rip" cx="9" cy="9" r="6.5" /><circle className="pulse" cx="9" cy="9" r="3" /></svg>;
   // in review / PR open: an eye, "your turn to look", never a tick (a tick reads as done)
-  if (g === "progress" && (t.prs > 0 || t.status === "review" || t.status === "pr_open")) return <svg className="ind pr" viewBox="0 0 18 18" aria-hidden><path d="M2.5 9s2.4-4.2 6.5-4.2S15.5 9 15.5 9s-2.4 4.2-6.5 4.2S2.5 9 2.5 9z" strokeLinejoin="round" /><circle cx="9" cy="9" r="1.8" /></svg>;
+  if (g === "updates" || g === "progress" && (t.prs > 0 || t.status === "review" || t.status === "pr_open")) return <svg className="ind pr" viewBox="0 0 18 18" aria-hidden><path d="M2.5 9s2.4-4.2 6.5-4.2S15.5 9 15.5 9s-2.4 4.2-6.5 4.2S2.5 9 2.5 9z" strokeLinejoin="round" /><circle cx="9" cy="9" r="1.8" /></svg>;
   if (g === "progress") return <svg className="ind queued" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" /><path d="M9 5.5V9l2.4 1.4" strokeLinecap="round" /></svg>;
   if (t.status === "discontinued") return <svg className="ind off" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" opacity=".35" /><path d="m4.6 13.4 8.8-8.8" strokeLinecap="round" /></svg>;
   if (g === "queued") return <svg className="ind queued" viewBox="0 0 18 18" aria-hidden><circle cx="9" cy="9" r="6.5" strokeDasharray="2.2 2.6" /></svg>;
@@ -175,7 +175,7 @@ export function Sidebar({ tasks, plans = [], route, go, unread, bot, live, theme
             }
             const rows = groups[g.id];
             const prow = planGroups[g.id];
-            if (!rows.length && !prow.length) return filtering ? null : <div key={g.id} className={`gh static g-${g.id}`}><span>{g.label}</span><b>0</b></div>;
+            if (!rows.length && !prow.length) return null;
             const expanded = filtering || open[g.id];
             return (
               <div key={g.id} className={`group g-${g.id}`}>

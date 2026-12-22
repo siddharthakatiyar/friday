@@ -1,3 +1,4 @@
+import { attentionCount } from "./attention";
 import { countsOf, greeting, mastLine } from "./copy";
 import { cacheHit, tokens } from "./format";
 import { Icon } from "./icons";
@@ -68,7 +69,7 @@ export function Masthead() {
   const { owner, state } = useShell();
   const tasks = (state?.tasks ?? []).filter((t) => t.context !== "personal");
   const day = state?.workday;
-  const c = day ? { needs: day.counts.decisions, working: day.counts.running, queued: day.counts.queued } : countsOf(tasks, groupOf);
+  const c = day ? { needs: attentionCount(state), working: day.counts.running, queued: day.counts.queued } : countsOf(tasks, groupOf);
   const lead = day ? tasks.find(t => t.id === day.running[0]?.task) : tasks.find(t => t.running && groupOf(t) === "progress");
   const active = c.needs || c.working || c.queued;
   const summary = !day || active ? mastLine(c, lead ? { id: lead.id, title: lead.title } : undefined)
@@ -85,6 +86,9 @@ export function Masthead() {
           <h1>{greeting()}{name ? <>, <em>{name}.</em></> : <em>.</em>}</h1>
           <p>{state ? <Linkify text={summary} /> : "One moment. I’m getting my bearings."}</p>
         </div>
+      </div>
+      <details className="activity-details">
+        <summary>Activity and usage</summary>
         <div className="read" role="group" aria-label="Where things stand">
           <div className={c.needs ? "n" : ""}><b>{pad(c.needs)}</b><span>need you</span></div>
           <div><b>{pad(c.working)}</b><span>working</span></div>
@@ -93,8 +97,8 @@ export function Masthead() {
           <div title="Every token today: agent turns (uncached, cache write, cache read, output) and direct API calls"><b>{tokens(state?.bot.tokens_today ?? 0)}</b><span>tokens today</span></div>
           <div title={cacheTileTitle(state?.bot.cache_hit_today, providers)}><b>{cacheHit(state?.bot.cache_hit_today)}</b><span>cache hit</span></div>
         </div>
-      </div>
-      <CacheBreakdown rows={providers} />
+        <CacheBreakdown rows={providers} />
+      </details>
       <div className="rule" />
     </div>
   );

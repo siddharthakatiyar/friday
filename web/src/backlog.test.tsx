@@ -11,7 +11,7 @@ const state = (tickets: BacklogTicket[], o: Partial<BacklogState> = {}): Backlog
 
 describe("backlog", () => {
   it("is a sidebar group between Queued and Settled that holds no tasks", () => {
-    expect(GROUPS.map((g) => g.id)).toEqual(["needs", "progress", "queued", "backlog", "settled"]);
+    expect(GROUPS.map((g) => g.id)).toEqual(["needs", "progress", "queued", "updates", "backlog", "settled"]);
     expect(GROUPS.find((g) => g.id === "backlog")?.label).toBe("Backlog");
     const g = groupTasks([{ id: "A-1", title: "x", status: "queued", source: "jira", running: false, needs: false, ready: null, percent: null, repo: "", branch: "", updated: "", prs: 0, rev: 0, handed_off: false }]);
     expect(g.backlog).toEqual([]);

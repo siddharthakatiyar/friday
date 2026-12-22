@@ -22,9 +22,10 @@ export interface WorkEntry {
   promise?: WorkItem;
 }
 export interface WorkCall {
-  id: string; task: string; kind: string; text: string; plan?: string; item?: string; expires?: number;
+  id: string; task: string; kind: string; text: string; plan?: string; item?: string; expires?: number; due?: number | null;
 }
 export interface WorkDay {
+  updates?: WorkCall[];
   counts: { decisions: number; decision_tasks: number; running: number; open: number; queued: number;
     waiting: number; focus: number; changed: number; promises: number };
   decisions: WorkCall[]; focus: WorkEntry[]; waiting: WorkEntry[]; changed: WorkEntry[]; running: WorkEntry[]; hidden: WorkEntry[];

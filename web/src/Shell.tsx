@@ -1,5 +1,6 @@
 /* The frame around every screen: the rail with her presence, the main pane, the "On my desk" rail, and the layers that sit above them
  * (ticket drawer, new-ticket modal, command palette). It owns the keyboard shortcuts and decides which presence state is showing. */
+import { attentionCount } from "./attention";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "./api";
 import { startConfirm, useBacklog } from "./backlog";
@@ -45,16 +46,16 @@ export function Shell({ me, state, route, go, unread, live, thinking, theme, tog
   const [drawer, setDrawer] = useState<string | null>(null);
   const [modal, setModal] = useState<DraftFrom | null>(null);
   const [pal, setPal] = useState(false);
-  const [desk, setDesk] = useState(() => { try { return localStorage.getItem("friday.desk") !== "0"; } catch { return true; } });
+  const [desk, setDesk] = useState(() => { try { return localStorage.getItem("friday.desk.v2") === "1"; } catch { return false; } });
   const everLive = useRef(false);
   if (live) everLive.current = true;
 
-  useEffect(() => { try { localStorage.setItem("friday.desk", desk ? "1" : "0"); } catch { /* private mode */ } }, [desk]);
+  useEffect(() => { try { localStorage.setItem("friday.desk.v2", desk ? "1" : "0"); } catch { /* private mode */ } }, [desk]);
 
   const tasks = state?.tasks ?? [];
   const plans = state?.plans ?? [];
   const counts = useMemo(() => {
-    if (state?.workday) return { needs: state.workday.counts.decisions, working: state.workday.counts.running };
+    if (state?.workday) return { needs: attentionCount(state), working: state.workday.counts.running };
     const c = countsOf(tasks, groupOf);
     for (const p of plans) { const g = planGroupOf(p); if (g === "needs") c.needs++; else if (g === "progress") c.working++; }
     return c;
