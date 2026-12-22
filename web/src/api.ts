@@ -78,6 +78,7 @@ export const api = {
     call<{ ok: boolean; message: string; task: string }>("POST", "/api/web/backlog-start", { key, summary, confirm: true, ...(skipTesting ? { skip_testing: true } : {}) }),
   linkTicket: (task: string, key: string) => call<{ ok: boolean; message: string; task: string; ticket: string }>("POST", "/api/web/link-ticket", { task, key }),
   unlinkTicket: (task: string) => call<{ ok: boolean; message: string; task: string; ticket: string }>("POST", "/api/web/link-ticket", { task, unlink: true }),
+  chatModel: (previous: string, model: string) => call<import("./types").ChatModels>("POST", "/api/web/chat-model", { previous, model }),
   settings: () => call<SettingsData>("GET", "/api/web/orchid-settings"),
   saveSettings: (previous: WorkerSettings, settings: WorkerSettings) =>
     call<SettingsData>("POST", "/api/web/orchid-settings", { previous, settings }),

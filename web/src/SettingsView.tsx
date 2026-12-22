@@ -6,6 +6,21 @@ import { errText, useNotify } from "./ui";
 const key = (m: ModelChoice) => m.instance + "/" + m.model;
 const title = (m: ModelChoice) => m.instance + " · " + m.model;
 
+function ModelCatalog({ data }: { data: SettingsData }) {
+  const [search, setSearch] = useState("");
+  const allowed = data.choices.map(c => ({ ...c, status: c.billing === "api" ? "API billed" : "Selectable" }));
+  const restricted = (data.unavailable ?? []).flatMap(p => (p.models?.length ? p.models : [""]).map(model =>
+    ({ instance: p.instance, model, status: p.reason })));
+  const rows = [...allowed, ...restricted].filter(c => title(c).toLowerCase().includes(search.trim().toLowerCase()))
+    .sort((a, b) => title(a).localeCompare(title(b)));
+  return <details className="model-catalog">
+    <summary>T3 catalog · {allowed.length + restricted.filter(c => c.model).length} models · {allowed.length} selectable</summary>
+    <input type="search" aria-label="Search T3 models" placeholder="Find a model or provider" value={search} onChange={e => setSearch(e.target.value)} />
+    <ul>{rows.map(c => <li key={key(c)}><code>{c.instance}{c.model && " · " + c.model}</code><span>{c.status}</span></li>)}</ul>
+    {!rows.length && <p>No matching T3 models.</p>}
+  </details>;
+}
+
 export function SettingsView() {
   const [data, setData] = useState<SettingsData>();
   const [draft, setDraft] = useState<WorkerSettings>();
@@ -49,6 +64,9 @@ export function SettingsView() {
           }}>
             {!active && <option disabled value={key(value)}>{title(value)} (unavailable)</option>}
             {choices.map(c => <option disabled={label === "Planning" && c.billing === "api"} key={key(c)} value={key(c)}>{title(c)}{c.billing === "api" ? " · API billed" : ""}</option>)}
+            {d.unavailable?.map(p => p.models?.length ? <optgroup key={p.instance} label={p.instance + " · " + p.reason}>
+              {p.models.map(model => <option disabled key={model} value={"blocked:" + p.instance + "/" + model}>{p.instance} · {model}</option>)}
+            </optgroup> : null)}
           </select>
         </label>
         {active?.billing === "api" && <p>{active.estimated_usd ? "Estimated $" + active.estimated_usd + " per attempt." : "Estimate unavailable."} Actual spend can exceed this amount. Project approval and budget are required.</p>}
@@ -79,10 +97,7 @@ export function SettingsView() {
         {picker("Implementation & revisions", s.implementation, m => setDraft({ ...s, implementation: m }))}
         {s.plan && picker("Planning", s.plan, m => setDraft({ ...s, plan: m }))}
       </fieldset>
-      {!!d.unavailable?.length && <details>
-        <summary>Unavailable T3 providers · {d.unavailable.length}</summary>
-        {d.unavailable.map(p => <p key={p.instance}><code>{p.instance}</code> · {p.reason}{p.models?.length ? " · " + p.models.join(", ") : ""}</p>)}
-      </details>}
+      <ModelCatalog data={d} />
       <h2>Code review</h2>
       {typeof d.settings.review_enabled === "boolean" && <>
         <label className="settle-row">
@@ -131,7 +146,7 @@ export function SettingsView() {
     </form>;
   }
   return <section className="pane orchid-settings"><div>
-    <header className="lhead"><div><h1>Orchid settings</h1><p>Model changes apply to future runs. Current workers keep their models.</p></div>
+    <header className="lhead"><div><h1>Orchid settings</h1><p>These models run Orchid tasks. Change Friday’s own model in the chat bar. Current workers keep their models.</p></div>
       <button className="btn" disabled={busy} onClick={() => void request()}>{busy ? "Connecting…" : "Refresh models"}</button></header>
     {error && <p role="alert">{error}</p>}
     {data && draft && form(data, draft)}

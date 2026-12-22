@@ -197,7 +197,7 @@ def web_state(bot: Any) -> dict:
         "SELECT * FROM tasks WHERE status IN ('done','skipped','discontinued') AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?", (cutoff, SETTLED_MAX)).fetchall()
     day_tok = st.day_tokens()
     stuck = {n["task"] for n in needs if n["kind"] == "conflict"}
-    return {"workday": view, "tasks": [light_task(bot, r, nset, stuck) for r in rows], "needs": needs, "plans": plan_rows(bot),
+    return {"chat_models": bot.team.chat_models(), "workday": view, "tasks": [light_task(bot, r, nset, stuck) for r in rows], "needs": needs, "plans": plan_rows(bot),
             "learning": knowledge.visible(st), "mentions": st.kv_json("mentions:status", {}) if config.SLACK_ENABLED else None,
             "orchid_costs": orchid_costs(st), "refresh": st.kv_json("morning:fetch", {}),
             "orchid_capacity": st.kv_json("orchid:capacity", {}) if getattr(bot, "orchid", None) else None,
@@ -738,6 +738,15 @@ class WebUI:
         data = self._data(body)
         if data is None:
             return self._json(400, {"error": "bad json"})
+        if path == "/api/web/chat-model":
+            current = bot.team.chat_models()
+            model = data.get("model")
+            if set(data) != {"previous", "model"} or not isinstance(model, str) or model not in current["choices"]:
+                return self._json(400, {"error": "Choose a Friday chat model from the list."})
+            if current["busy"] or data["previous"] != current["selected"]:
+                return self._json(409, {"error": "Friday is busy or the model changed. Check the picker and try again."})
+            bot.store.kv_set("chat:model", None if model == config.MODEL else model)
+            return self._json(200, bot.team.chat_models())
         if path == "/api/web/orchid-settings":
             if set(data) != {"previous", "settings"}:
                 return self._json(400, {"error": "Expected previous and new worker settings"})

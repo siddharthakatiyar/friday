@@ -209,3 +209,19 @@ it("retains the next draft if retry wins the send lock and disables retries duri
   await tap("Send");
   expect(send.mock.calls[2][0]).toBe("second");
 });
+
+it("switches Friday chat independently and keeps the draft", async () => {
+  const chat_models = { selected: "sonnet", choices: { sonnet: "Sonnet", opus: "Opus" }, busy: false };
+  const change = vi.spyOn(api, "chatModel").mockResolvedValue({ ...chat_models, selected: "opus" });
+  const save = vi.spyOn(api, "saveSettings");
+  const shell = { live: true, state: { chat_models } } as unknown as ShellApi;
+  render(<ShellCtx.Provider value={shell}><NotifyCtx.Provider value={vi.fn()}>
+    <Composer placeholder="chat draft" onSend={vi.fn()} onView={() => false} />
+  </NotifyCtx.Provider></ShellCtx.Provider>);
+  const draft = screen.getByLabelText("chat draft") as HTMLTextAreaElement;
+  fireEvent.change(draft, { target: { value: "keep me" } });
+  await act(async () => { fireEvent.change(screen.getByLabelText("Friday chat model"), { target: { value: "opus" } }); });
+  expect(change).toHaveBeenCalledWith("sonnet", "opus");
+  expect(save).not.toHaveBeenCalled();
+  expect(draft.value).toBe("keep me");
+});

@@ -1032,6 +1032,7 @@ class Teammate:
         Session = mod.Session
         self.outcome_cls = mod.Outcome
         self.bot = bot
+        self.connected_model = MODEL
         self.pending: list[dict] = []     # messages waiting for the next turn
         self.wake = asyncio.Event()
         self.mcp, self.tools = build_team_mcp(bot, self)   # tools: name -> async fn(args) -> text (what the MCP handlers call)
@@ -1278,6 +1279,32 @@ class Teammate:
             await asyncio.sleep(TYPING_EVERY)
 
     # ── session ──
+    def chat_models(self) -> dict:
+        models = self.bot.store.kv_json("chat:models", {"sonnet": "Sonnet", "opus": "Opus", "haiku": "Haiku"})
+        selected = self.bot.store.kv_get("chat:model") or MODEL
+        return {"selected": selected, "choices": {MODEL: f"{MODEL} (configured)", **models}, "busy": self.active}
+
+    async def _refresh_models(self) -> None:
+        if not hasattr(self.sess.client, "get_server_info"):
+            return
+        info = await self.sess.client.get_server_info()
+        models = {}
+        for row in (info or {}).get("models") or []:
+            if not isinstance(row, dict):
+                continue
+            key = row.get("value")
+            if isinstance(key, str) and re.fullmatch(r"(?:sonnet|haiku|opus|fable|claude-[a-zA-Z0-9.-]+)", key):
+                label = row.get("displayName")
+                models[key] = label[:80] if isinstance(label, str) and label else key
+        if models:
+            self.bot.store.kv_set_json("chat:models", models)
+
+    async def _apply_model(self) -> None:
+        selected = self.bot.store.kv_get("chat:model") or MODEL
+        if selected != self.connected_model:
+            await self.sess.client.set_model(selected)
+            self.connected_model = selected
+
     def options(self, resume: str | None = None, session_id: str | None = None) -> ClaudeAgentOptions:
         bot, sess = self.bot, self.sess
 
@@ -1298,15 +1325,18 @@ class Teammate:
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[hook], timeout=PERM_TIMEOUT + 120, on_failure="block")]},
             mcp_servers={"team": self.mcp},
             system_prompt={"type": "preset", "preset": "claude_code", "append": team_rules()},
-            model=MODEL, effort=bot.effort, resume=resume, session_id=session_id,
+            model=self.bot.store.kv_get("chat:model") or MODEL, effort=bot.effort, resume=resume, session_id=session_id,
             stderr=lambda line: log.debug("cli: %s", line),
         )
 
     async def _connect(self, **kw: Any) -> None:
         self.sess.cost_fresh = bool(kw.get("session_id")) and not kw.get("resume")
-        self.sess.client = ClaudeSDKClient(self.options(**kw))
+        options = self.options(**kw)
+        self.connected_model = options.model
+        self.sess.client = ClaudeSDKClient(options)
         self.sess.epoch = self.bot.account_epoch
         await self.sess.client.connect()
+        await self._refresh_models()
 
     @property
     def private_session(self) -> bool:
@@ -1472,6 +1502,7 @@ class Teammate:
     async def _query(self, prompt: str):
         try:
             async with asyncio.timeout(TURN_TIMEOUT):
+                await self._apply_model()
                 return await self.bot.run_prompt(self.sess, prompt)
         except TimeoutError:
             await self._drop()

@@ -9391,6 +9391,37 @@ async def test_small_calls_use_the_layer_renderer_and_keep_the_prefix_across_cal
 
 
 @test
+async def test_chat_model_switch_is_native_persistent_and_idle_only():
+    from friday.web import portal, webui
+    from unittest.mock import AsyncMock
+    with tempfile.TemporaryDirectory() as d:
+        bot = new_bot(Path(d))
+        team = bot.team
+        ui = webui.WebUI(portal.Portal(bot))
+        initial = webui.web_state(bot)["chat_models"]["selected"]
+        client = team.sess.client = AsyncMock()
+        client.get_server_info.return_value = {"models": [{"value": "opus", "displayName": "Opus"}, {"value": "bad id"}]}
+        await team._refresh_models()
+        assert team.chat_models()["choices"]["opus"] == "Opus" and "bad id" not in team.chat_models()["choices"]
+
+        async def change(model, previous=initial):
+            return await ui._post("/api/web/chat-model", {}, json.dumps(dict(previous=previous, model=model)).encode(),
+                                  {"content-type": "application/json"}, {})
+
+        assert b"400" in (await change("codex")).splitlines()[0]
+        team.turn_active = True
+        assert b"409" in (await change("opus")).splitlines()[0]
+        team.turn_active = False
+        assert b"200" in (await change("opus")).splitlines()[0]
+        assert team.options().model == "opus"
+        assert b"409" in (await change(initial)).splitlines()[0]
+        await team._apply_model()
+        await team._apply_model()
+        client.set_model.assert_awaited_once_with("opus")
+        assert b"200" in (await change(initial, "opus")).splitlines()[0]
+        assert team.options().model == initial
+
+
 async def test_teammate_sends_the_full_snapshot_first_then_a_diff_and_full_again_after_a_reset():
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))

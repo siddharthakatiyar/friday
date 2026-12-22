@@ -30,7 +30,8 @@ export interface BotInfo {
   slots_used: number; slots_total: number | null; teammate: string;
 }
 import type { WorkState } from "./workTypes";
-export interface State extends WorkState { tasks: Task[]; needs: Need[]; bot: BotInfo; plans?: PlanRow[] }
+export interface ChatModels { selected: string; choices: Record<string, string>; busy: boolean }
+export interface State extends WorkState { chat_models?: ChatModels; tasks: Task[]; needs: Need[]; bot: BotInfo; plans?: PlanRow[] }
 /** Orchid plans (friday/executors/orchid_plans.py): an objective broken into a DAG of tasks that runs once the owner approves a revision. */
 export type PlanStatus = "GENERATING" | "DRAFT" | "REJECTED" | "FAILED" | "APPROVED" | "RUNNING" | "BLOCKED" | "DONE";
 export interface PlanCounts { total: number; done: number; active: number; waiting: number; blocked: number }

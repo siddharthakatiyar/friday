@@ -98,3 +98,22 @@ it("keeps typed T3 options per role and drops overrides when switching models", 
   await waitFor(() => expect(save).toHaveBeenCalledWith(settings, { ...settings, plan: reviewer,
     implementation: { ...implementation, options: { thought_level: "high", fast: false } } }));
 });
+
+it("shows additional T3 models without allowing blocked selections", async () => {
+  const a = { instance: "codex", model: "sol" };
+  const b = { instance: "claudeAgent", model: "opus" };
+  const settings = { implementation: a, reviewers: [b], plan: null, timeout: 1800, settle: true };
+  vi.spyOn(api, "settings").mockResolvedValue({
+    settings, defaults: settings, choices: [a, b].map(m => ({ ...m, family: m.instance })),
+    ranked: false, last_resort: false,
+    unavailable: [{ instance: "codex", reason: "Outside allowlist", models: ["astra"] }]
+  });
+  render(<SettingsView />);
+  const picker = await screen.findByLabelText("Implementation & revisions") as HTMLSelectElement;
+  const option = Array.from(picker.options).find(o => o.text === "codex · astra");
+  expect(option?.disabled).toBe(true);
+  fireEvent.click(screen.getByText("T3 catalog · 3 models · 2 selectable"));
+  fireEvent.change(screen.getByLabelText("Search T3 models"), { target: { value: "ASTRA" } });
+  expect(screen.getAllByRole("listitem").map(row => row.textContent)).toEqual(["codex · astraOutside allowlist"]);
+  expect(option?.parentElement?.getAttribute("label")).toContain("Outside allowlist");
+});

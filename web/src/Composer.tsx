@@ -4,7 +4,7 @@ import { api } from "./api";
 import { Icon } from "./icons";
 import { setListening } from "./listening";
 import { useShell } from "./shellctx";
-import { useNotify } from "./ui";
+import { errText, useNotify } from "./ui";
 import type { VoiceInfo } from "./types";
 import { useVoice, voiceSupported } from "./useVoice";
 import { hasAudioTabCoordination, isSpeaking, stopSpeaking } from "./SpokenBrief";
@@ -72,7 +72,20 @@ export function Composer({ placeholder, onSend, onVoice, onView, viewSnapshot, f
   }, captured.current?.replyTo);
   const blocked = busy || transitioning || voice.recording || hear.phase === "transcribing";
   const notify = useNotify();
-  const shellVoice = useShell().voice;
+  const { voice: shellVoice, state, live } = useShell();
+  const models = !scope && onView ? state?.chat_models : undefined;
+  async function changeModel(model: string) {
+    if (!models || read().busy || models.busy) return;
+    update({ busy: true });
+    try {
+      const next = await api.chatModel(models.selected, model);
+      notify("Friday chat will use " + next.choices[next.selected] + " from the next turn.");
+    } catch (error) {
+      notify(errText(error));
+    } finally {
+      update({ busy: false });
+    }
+  }
   const [rechecked, setRechecked] = useState<VoiceInfo | null>(null);   // set up since the page loaded? asked again on a tap
   const stt = rechecked ?? shellVoice;
   const me = useRef(`composer-${++uid}`);
@@ -433,6 +446,13 @@ export function Composer({ placeholder, onSend, onVoice, onView, viewSnapshot, f
               <button type="button" className={`ibtn ${voice.recording ? "on" : ""}`} onClick={() => void toggleRecording()} disabled={transitioning || ((busy || hear.phase !== "idle") && !voice.recording)} title={voice.recording ? "Stop and review the voice note" : stt && !stt.ready ? "Voice notes aren’t set up on this Mac" : "Record a voice note"} aria-label={voice.recording ? "Stop and review the voice note" : "Record a voice note"}><Icon name={voice.recording ? "stop" : "mic"} size={17} /></button>
             </>
           )}
+          {models && !voice.recording && <select className="chat-model" aria-label="Friday chat model"
+            title={models.busy ? "Available when Friday finishes this turn" : "Friday chat · Claude Agent SDK · independent of Orchid"}
+            value={models.selected} disabled={!live || models.busy || blocked || hear.phase !== "idle"}
+            onChange={e => void changeModel(e.target.value)}>
+            {!Object.hasOwn(models.choices, models.selected) && <option disabled value={models.selected}>{models.selected} (unavailable)</option>}
+            {Object.entries(models.choices).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select>}
           <span className="sp" />
           <span className="hint">↵ send · ⇧↵ newline</span>
           {!voice.recording && <button type="button" className="send" onClick={() => void send()} disabled={!canSend} aria-label="Send"><Icon name="send" size={16} /></button>}
