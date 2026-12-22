@@ -4642,7 +4642,12 @@ async def test_live_command_off_disables():
         b, ticks = live_bot(d, ["14:00 Bash: ls"])
         await b.on_command("/task live task")
         await b.on_command("/live")
-        assert "on" in b.tg.last()
+        assert "on" in b.tg.last() and "/live" not in b.tg.last()
+        choices = dict(b.tg.sent[-1][2][0])
+        await b.on_callback({"id": "off", "data": choices["Turn off"]})
+        assert not b.live_enabled()
+        await b.on_callback({"id": "on", "data": choices["Turn on"]})
+        assert b.live_enabled()
         await b.on_command("/live off")
         assert "off" in b.tg.last() and b.store.kv_get("live_progress") == "0"
         n = len(b.tg.sent)
@@ -6236,7 +6241,8 @@ async def test_trace_command_links_to_the_web_ui_task_view_without_a_token():
             msg = b.tg.sent[-1][1]
             assert "echo hi" in msg and f"http://127.0.0.1:{p.port}/ui/#/task/ABC-7" in msg
             assert "#t=" not in msg and "token" not in msg.lower() and "/trace?task" not in msg and "key" not in msg.lower()      # nothing secret in the link
-            await b.on_command("/trace NOPE"); assert "Usage: /trace" in b.tg.sent[-1][1]
+            await b.on_command("/trace NOPE")
+            assert "Which task" in b.tg.last() and "/trace" not in b.tg.last()
             b.portal = None                                                           # no portal running: the steps, no link
             await b.on_command("/trace ABC-7")
             assert "echo hi" in b.tg.sent[-1][1] and "Live view" not in b.tg.sent[-1][1]
@@ -11548,7 +11554,7 @@ async def test_orchid_card_keep_local_and_routing_override_never_reach_orchid():
             # /route: auto restores the rules, orchid still needs the card, local is final
             assert "auto" in b.orchid.set_override(OTID, "auto") and b.store.kv_get(f"orchid:route:{OTID}") is None
             assert "Start on the Orchid card" in b.orchid.set_override(OTID, "orchid") and posts(fake) == []
-            assert b.orchid.set_override(OTID, "maybe").startswith("Usage") and b.orchid.set_override("NOPE-1", "local").startswith("I don't have")
+            assert "automatic routing" in b.orchid.set_override(OTID, "maybe") and b.orchid.set_override("NOPE-1", "local").startswith("I don't have")
         finally:
             fake.stop()
     # rules decide: wrong size, a local rule, or an unknown repo all stay local with no card
@@ -23165,9 +23171,14 @@ async def test_requested_remote_command_survives_unconfigured_orchid_without_loc
         assert not b.turns and task["repo"] == "demo" and task["status"] == "waiting"
         view = webui.task_detail(b, task)
         assert view["execution"]["blocked"] and view["execution"]["publication"] == "private"
-        assert "/route T-1 local" in view["execution"]["next"]
-        await b.on_command("/route T-1 local")
-        assert not b.turns
+        assert "approval" in view["execution"]["next"] and "/route" not in b.tg.last()
+        cb = {"id": "tap", "data": dict(b.tg.sent[-1][2][0])["Keep local"]}
+        b.store.kv_set_json("orchid:dispatch:T-1", {"phase": "sent"})
+        await b.on_callback(cb)
+        assert b.store.kv_get("orchid:route:T-1") == "orchid" and not b.turns
+        b.store.kv_set("orchid:dispatch:T-1", None)
+        await b.on_callback(cb)
+        assert b.store.kv_get("orchid:route:T-1") == "local" and not b.turns
         await b.resume_task("T-1")
         assert len(b.turns) == 1 and b.turns[0].task_id == "T-1"
         b.store.close()
@@ -24095,6 +24106,92 @@ async def test_followup_uses_only_the_implementation_branch_across_repos_and_res
         subprocess.run(["git", "-C", str(primary), "switch", "-q", "-c", "different"], check=True)
         assert not await allowed("Bash", command="git rev-parse HEAD")
         assert await allowed("mcp__workbot__report_progress")
+        b.store.close()
+
+
+@test
+async def test_owner_decisions_do_not_require_commands():
+    from friday import prompts, investigation
+    for rules in (prompts.team_rules(), prompts.work_rules(), investigation.RULES):
+        assert prompts.OWNER_INTERACTION_RULE in rules
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        b.team.batch = [{"text": "Continue.", "via": "web"}]
+        await b.team.send("Nothing started.\nRun this in the chat: `/allowchanges T-8 3`", final=False)
+        assert "Nothing started." in b.tg.last() and "/allowchanges" not in b.tg.last()
+        for instruction in ("Please type /route T-8 local", "Paste `/allowchanges T-8 3`", "Send /attach 123", "Run `git push`"):
+            assert "No permission granted" in await b.ask(instruction)
+            assert "/" not in prompts.owner_reply(instruction)
+        for evidence in ("I ran `git status`.", "Use /tmp/report.json as input.", "GET /status returned 200."):
+            assert prompts.owner_reply(evidence) == evidence
+        b.store.close()
+
+
+@test
+async def test_followup_pr_with_scoped_constraints_keeps_implementation():
+    from friday import investigation
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        tid = "T-8"
+        b.store.create_task(tid, "adhoc", "Export", {"mode": "implement"}, status="pr_open")
+        b.team.turn_active = True
+        b.team.batch = [{"text": "Cool. Add it as a follow-up PR."}]
+        notes = "Split the fix into a follow-up PR. No changed failure paths, no logging changes."
+        await b.team.tools["message_task"]({"id": tid, "text": notes})
+        assert not b.change_hold(tid) and not b.store.details(tid).get("investigations")
+        assert [t.task_id for t in b.turns] == [tid] and notes in b.turns[0].prompt
+        for text in ("No change.", "No changes to this task", "Without any code edits", "Just inspect", "Read-only"):
+            assert investigation.observation_only(text), text
+        b.store.close()
+
+
+@test
+async def test_read_only_hold_offers_current_owner_buttons_without_resuming():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        tid = "T-8"
+        b.store.create_task(tid, "adhoc", "Export", {"mode": "implement"}, status="pr_open")
+        key = f"change_hold:{tid}"
+        b.store.invalidate_turns(tid)
+        generation = b.store.turn_generation(tid)
+        b.store.kv_set_json(key, {"generation": generation, "investigation": "T-2"})
+
+        def card():
+            mid, text, rows = b.tg.sent[-1]
+            assert "read-only" in text and "/allowchanges" not in text
+            choices = {label: data for row in rows for label, data in row}
+            assert set(choices) == {"Allow changes", "Keep read-only"}
+            return {label: {"id": "tap", "data": data, "message": {"message_id": mid, "text": text}}
+                    for label, data in choices.items()}
+
+        await b.recover()
+        first = card()
+        await b.on_callback(first["Keep read-only"])
+        await b.on_callback(first["Allow changes"])
+        assert b.change_hold(tid) and not b.turns
+        sent = len(b.tg.sent)
+        await b.recover()
+        assert len(b.tg.sent) == sent
+        b.team.turn_active = True
+        b.team.batch = [{"text": "Continue on T-8"}]
+        out = await b.team.tools["message_task"]({"id": tid, "text": "Continue on T-8"})
+        assert "read-only" in out and "/allowchanges" not in out and len(b.tg.sent) == sent + 1
+        second = card()
+        b.store.invalidate_turns(tid)
+        b.store.kv_set_json(key, {"generation": b.store.turn_generation(tid)})
+        await b.on_callback(second["Allow changes"])
+        assert b.change_hold(tid)
+        await b.resume_task(tid)
+        current = card()
+        b.handing_off.add(tid)
+        await b.on_callback(current["Allow changes"])
+        assert b.change_hold(tid)
+        b.handing_off.clear()
+        await b.on_callback(current["Allow changes"])
+        assert not b.change_hold(tid) and not b.turns
+        after = b.store.turn_generation(tid)
+        await b.on_callback(current["Allow changes"])
+        assert b.store.turn_generation(tid) == after and not b.turns
         b.store.close()
 
 

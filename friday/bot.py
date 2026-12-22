@@ -96,7 +96,7 @@ from friday import jira as jiramod
 from friday.jira import backlog_tickets, done_keys, list_open_tickets, ticket_details  # noqa: F401  (backlog_tickets: replaced in tests)
 from friday.prompts import (
     CONFLICT_HEAD, chat_context, conflict_prompt, dead_jobs_prompt, TRIAGE_PROMPT, TRIAGE_SCHEMA, continue_prompt, fix_prompt, initial_prompt, seed_context,
-    jira_ticket_block, ship_prompt, side_prompt, work_rules, SKIP_TESTING_HEAD, skip_testing_reminder, test_prompt,
+    jira_ticket_block, owner_reply, ship_prompt, side_prompt, work_rules, SKIP_TESTING_HEAD, skip_testing_reminder, test_prompt,
 )
 from friday.safety import dataaccess
 from friday.safety import devpolicy
@@ -537,6 +537,8 @@ class Bot:
         return self.store.details(tid).get("mode") in ("investigate", "diagnose_fix")
 
     def task_buttons(self, tid: str, status: str, actions: str | None = None) -> list[list[tuple[str, str]]] | None:
+        if status not in CLOSED and (choices := self.change_buttons(tid)):
+            return choices
         if status in ("review", "waiting") and (self.investigating(tid) or self.store.details(tid).get("mode") == "verify"):
             rows = [[("💬 Follow-up", f"k:{tid}:hint"), ("✅ Done", f"k:{tid}:done")]]
             offer = self.store.kv_json(f"investigation:offer:{tid}", {})
@@ -619,7 +621,7 @@ class Bot:
         )
         async def notify(args: dict) -> dict:
             tid = sess.tid
-            await bot.say(tid, f"ℹ️ {args['text']}", kind="notify")
+            await bot.say(tid, f"ℹ️ {owner_reply(args['text'])}", kind="notify")
             if tid != "chat":
                 bot.store.add_event(tid, "note", short(args["text"], 300))
             return {"content": [{"type": "text", "text": "sent"}]}
@@ -1058,6 +1060,8 @@ class Bot:
 
     # ── human-in-the-loop primitives ──
     async def ask(self, text: str, choices: list[str] | None = None, tid: str = "chat", side: bool = False) -> str:
+        if owner_reply(text.removeprefix("❓ ")) != text.removeprefix("❓ "):
+            return "No permission granted. Use the approval controls instead of asking the owner to run commands."
         qid = "a" + str(uuid.uuid4().int)
         question = re.sub(r"^[❓✏️]*\s*(?:\[[^\]]*\]\s*)?", "", text)
         fut = self._register_wait(qid, tid, "question", question, ASK_TIMEOUT)
@@ -2218,7 +2222,7 @@ class Bot:
         if task and (blocked := execution.blocked(self, task)):
             self.store.set_status(tid, "waiting", priority=0)
             self.store.add_event(tid, "note", blocked)
-            await self.say(tid, blocked + " Nothing started locally.", kind="status")
+            await self.say(tid, blocked + " Nothing started locally.", self._local_choice(tid), kind="status")
             return
         if task and not prwatch.verification_current(self.store, tid):
             self.store.set_status(tid, "interrupted")
@@ -2714,6 +2718,7 @@ class Bot:
         btns = self.task_buttons(tid, status, actions) if status and tid != "chat" and not stopped else None
         if stopped and (not text.strip() or text.strip() == "(no summary)"):
             text = "(cut off before it said anything)"
+        text = owner_reply(text)
         await self.say(tid, f"{head}\n\n{text[:3500]}{self.pr_footer(tid, text[:3500])}{self.testing_footer(tid, status, btns)}", btns, kind=kind)
 
     def testing_footer(self, tid: str, status: str | None, btns: list | None) -> str:
@@ -3548,13 +3553,12 @@ class Bot:
         A ticket covered by a task linked to it is refused: an open linked task always, a finished one unless `followup` (the owner's
         explicit /work KEY), so an old triage card's Start can't start the ticket a second time."""
         key = key.upper()
-        if held := self.change_hold(key):
-            await self.reply(held)
+        if held := await self.offer_change_hold(key):
             return held
         if other := self.store.linked_owner(key, CLOSED if followup else LINK_RELEASED):
             open_ = self.store.get(other)["status"] not in CLOSED
             why = (f"{key} is covered by {other}, which is linked to it, so I won't start it as a separate task. "
-                   + (f"Tell {other} instead." if open_ else f"Use /work {key} for a follow-up, or reopen {other}."))
+                   + (f"Tell {other} instead." if open_ else f"I can start a follow-up for {key} or reopen {other}."))
             await self.reply(why)
             return why
         row = self.store.get(key)
@@ -3613,8 +3617,8 @@ class Bot:
             await self.reply(f"I don't have a task called {tid}.")
         elif row["status"] in CLOSED:
             await self.say(tid, "Reopen this task before resuming work.", kind="status")
-        elif held := self.change_hold(tid):
-            await self.say(tid, held, kind="status")
+        elif await self.offer_change_hold(tid):
+            return
         elif extra and await self.observe_instead(tid, extra):
             return
         elif row["status"] in ("queued", "working", "shipping"):
@@ -3631,7 +3635,7 @@ class Bot:
         n = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 15
         row = self.store.resolve(raw) if raw else None
         if row is None:
-            await self.tg.send(f"Usage: /trace TASK [n]  (e.g. /trace {config.example_ticket()} 25)")
+            await self.tg.send("Which task should I show the recent steps for?")
             return
         tid = row["id"]
         if not row["session_id"]:
@@ -3760,7 +3764,7 @@ class Bot:
         await self.say(tid, text, kind="report")
 
     async def start_ship(self, tid: str, note: str = "") -> str:
-        if held := self.change_hold(tid):
+        if held := await self.offer_change_hold(tid):
             return held
         if self.store.details(tid).get("mode") == "verify":
             return "This is verification only. Follow up on the original implementation."
@@ -3839,7 +3843,7 @@ class Bot:
 
     async def start_test(self, tid: str) -> str:
         """Queue dev testing on a local branch or a linked verification for one open Orchid PR."""
-        if held := self.change_hold(tid):
+        if held := await self.offer_change_hold(tid):
             return held
         if self.store.details(tid).get("mode") == "verify":
             return "This is verification only. Follow up on the original implementation."
@@ -3883,7 +3887,7 @@ class Bot:
         return "queued"
 
     async def start_fix(self, tid: str, receipt: str = "") -> str:
-        if held := self.change_hold(tid):
+        if held := await self.offer_change_hold(tid):
             return held
         if self.store.details(tid).get("mode") == "verify":
             return "This is verification only. Follow up on the original implementation."
@@ -4333,8 +4337,7 @@ class Bot:
                                 "You can read its history or reopen it for new work.", kind="status")
             return "closed"
         if tid != "chat":
-            if held := self.change_hold(tid):
-                await self.say(tid, held, kind="status")
+            if await self.offer_change_hold(tid):
                 return "held"
             if await self.observe_instead(tid, text):
                 return "investigation"
@@ -4502,6 +4505,10 @@ class Bot:
             if mid and edit:
                 await self.tg.edit(mid, f"{orig}\n\n{label}")
 
+        if data in ("live:on", "live:off"):
+            self.store.kv_set("live_progress", "1" if data == "live:on" else "0")
+            await mark(f"Live progress messages are {data[5:]}.")
+            return
         if data.startswith("wi:"):
             from friday import workchat
             label, edit = await workchat.tap(self, data)
@@ -4573,7 +4580,25 @@ class Bot:
             return
         if data.startswith("k:"):
             _, tid, action = data.split(":", 2)
-            if action == "focus":
+            if action.startswith("local-"):
+                if not self._local_choice(tid) or action != f"local-{self.store.turn_generation(tid)}" or self.busy_task(tid):
+                    await mark("This choice has expired.", edit=False)
+                    return
+                await mark(self._set_route(tid, "local"))
+            elif action.startswith(("allowchanges-", "readonly-")):
+                choices = self.change_buttons(tid)
+                if not choices or data not in {value for _, value in choices[0]} or self.closed_status(tid):
+                    await mark("This choice has expired.", edit=False)
+                    return
+                hold = self.store.kv_json(f"change_hold:{tid}")
+                if action.startswith("readonly-"):
+                    hold["declines"] = hold.get("declines", 0) + 1
+                    self.store.kv_set_json(f"change_hold:{tid}", hold)
+                    await mark(f"Kept {tid} read-only.")
+                else:
+                    why = self.allow_changes(tid, hold["generation"])
+                    await mark(why or f"Changes allowed on {tid}. Nothing started.", edit=not why)
+            elif action == "focus":
                 if self.store.get(tid):
                     self.store.kv_set("focus", tid)
                     await mark(f"🎯 focus: {tid}", edit=False)
@@ -4635,7 +4660,7 @@ class Bot:
                 self.store.add_event(tid, "note", "PR feedback ignored")
                 await mark("🙈 ignored")
             elif action == "handoff":
-                r = self.start_handoff(tid)
+                r = await self.offer_change_hold(tid) or self.start_handoff(tid)
                 await mark("📣 handing off…" if r == "started" else r, edit=False)
             elif action == "hint":
                 self.store.kv_set("focus", tid)
@@ -4683,7 +4708,7 @@ class Bot:
     def tasks_text(self) -> tuple[str, list[list[tuple[str, str]]] | None]:
         rows = self.store.open_tasks()
         if not rows:
-            return "I have nothing open right now. Tell me what to work on, or /triage to check Jira.", None
+            return "I have nothing open right now. I can check Jira or start something new.", None
         lines, shown = task_lines(self.store)
         btns = [[(f"🎯 {r['id']}", f"k:{r['id']}:focus"), (f"▶️ {r['id']}", f"k:{r['id']}:resume"),
                  (f"✅ {r['id']}", f"k:{r['id']}:done")] for r in shown]
@@ -4696,7 +4721,7 @@ class Bot:
         if cmd in ("/brief", "/remind"):
             from friday import workchat
             if not await workchat.handle(self, (cmd + " " + arg).strip()):
-                await self.tg.send("Use /brief or /remind followed by a work item and time.")
+                await self.tg.send("Which work item and time should I use?")
             return
         if cmd in AUDITED_COMMANDS:
             audit.action("command", cmd=cmd, arg=arg[:80])
@@ -4764,12 +4789,12 @@ class Bot:
         elif cmd in ("/task", "/investigate"):
             arg, no_test = split_no_test(arg)
             if not arg:
-                await self.tg.send("usage: /task [--no-test] <description>")
+                await self.tg.send("What should I work on?")
                 return
             if arg.split(maxsplit=1)[0] in ("--orchid", "--orchid-check"):
                 parts = arg.split(maxsplit=2)
                 if cmd != "/task" or no_test or len(parts) != 3 or not re.fullmatch(r"[\w][\w.-]*", parts[1]):
-                    await self.reply("Use /task --orchid REPO DESCRIPTION for an enabled repository. Investigations and --no-test work stay local.")
+                    await self.reply("Which repository and task should Orchid work on? Investigations and work without tests stay local.")
                     return
                 await self.new_adhoc_task(parts[2], parts[1], mode="implement", request_orchid=True,
                                           review_only=parts[0] == "--orchid-check")
@@ -4808,7 +4833,7 @@ class Bot:
             tid = arg.split()[0].upper() if arg else ""
             row = self.store.resolve(tid) if tid else None
             if row is None:
-                await self.tg.send("Usage: /learn ID – read that task's transcript now and write down any lessons.")
+                await self.tg.send("Which task should I learn from?")
             else:
                 n = await self.learner.reflect(row["id"], force=True)
                 await self.tg.send(f"📓 {row['id']}: {n} new lesson(s)." if n else f"📓 {row['id']}: nothing worth writing down.")
@@ -4866,14 +4891,7 @@ class Bot:
         elif cmd == "/route" and arg:
             key, _, val = arg.partition(" ")
             tid = key.upper()
-            if self.orchid is not None:
-                await self.reply(self.orchid.set_override(tid, val))
-            elif (val.strip().lower() == "local" and self.store.get(tid) and not execution.committed(self.store, tid)):
-                self.store.kv_set(f"orchid:route:{tid}", "local")
-                self.store.kv_set(f"orchid:confirmed:{tid}", None)
-                await self.reply(f"{tid} will stay local. Nothing started.")
-            else:
-                await self.reply("Orchid is off. Reconnect before changing the route of an existing run.")
+            await self.reply(self._set_route(tid, val))
             if (self.orchid and val.strip().lower() == "orchid" and not self.busy_task(key.upper())
                     and self.orchid.awaiting(key.upper())):
                 await self.orchid.offer(key.upper())
@@ -4903,8 +4921,8 @@ class Bot:
             a = arg.lower()
             if a in ("on", "off"):
                 self.store.kv_set("live_progress", "1" if a == "on" else "0")
-            await self.tg.send(f"Live progress messages are {'on' if self.live_enabled() else 'off'}"
-                               + ("" if a in ("on", "off") else " (use /live on or /live off)."))
+            buttons = None if a in ("on", "off") else [[("Turn on", "live:on"), ("Turn off", "live:off")]]
+            await self.tg.send(f"Live progress messages are {'on' if self.live_enabled() else 'off'}.", buttons)
         elif cmd == "/pause":
             await self.set_paused(True)
             await self.tg.send(self.pause_summary())
@@ -4921,9 +4939,25 @@ class Bot:
             self.stop_event.set()
             self.wake.set()
         else:
-            await self.tg.send("I don't know that shortcut. Just tell me what you need, or see /help.")
+            await self.tg.send("I don't know that shortcut. Just tell me what you need.")
 
     # ── small actions shared by commands and the teammate's tools ──
+    def _local_choice(self, tid: str) -> list | None:
+        row = self.store.get(tid)
+        if (row and row["status"] == "waiting" and not self.change_hold(tid)
+                and not execution.committed(self.store, tid) and execution.blocked(self, row)):
+            return [[("Keep local", f"k:{tid}:local-{self.store.turn_generation(tid)}")]]
+        return None
+
+    def _set_route(self, tid: str, val: str) -> str:
+        if self.orchid is not None:
+            return self.orchid.set_override(tid, val)
+        if val.strip().lower() == "local" and self.store.get(tid) and not execution.committed(self.store, tid):
+            self.store.kv_set(f"orchid:route:{tid}", "local")
+            self.store.kv_set(f"orchid:confirmed:{tid}", None)
+            return f"{tid} will stay local. Nothing started."
+        return "Orchid is off. I need to reconnect before changing the route of an existing run."
+
     async def _implement_findings(self, tid: str, digest: str, *, local: bool) -> str:
         offer = self.store.kv_json(f"investigation:offer:{tid}", {})
         row = self.store.get(tid)
@@ -5022,7 +5056,8 @@ class Bot:
                 if await self.orchid.offer(tid):
                     return tid
             self.store.set_status(tid, "waiting")
-            await self.say(tid, f"Orchid cannot take this request. Nothing has started. Check the repository or choose /route {tid} local.", kind="status")
+            await self.say(tid, "Orchid cannot take this request. Nothing has started. I can keep it local instead.",
+                           self._local_choice(tid), kind="status")
             return tid
         t = self.enqueue_turn(tid, "work", None, PRIO_NORMAL)
         label = "Read-only investigation queued" if self.investigating(tid) else "Local task queued" if local or skip_testing else "Got it, I've queued this"
@@ -5034,9 +5069,28 @@ class Bot:
         if not item:
             return ""
         child = item.get("investigation")
-        where = f" Continue in {child}." if child else ""
-        return (f"{tid} is read-only by request.{where} To allow future changes, "
-                f"use /allowchanges {tid} {item['generation']}. Nothing resumes automatically.")
+        where = f" Linked investigation · {child}." if child else ""
+        return f"{tid} is read-only.{where} Earlier actions may still have taken effect. Allowing changes won’t restart work."
+
+    def change_buttons(self, tid: str) -> list[list[tuple[str, str]]] | None:
+        hold = self.store.kv_json(f"change_hold:{tid}")
+        if not hold:
+            return None
+        version = f"{hold['generation']}-{hold.get('declines', 0)}"
+        return [[("Allow changes", f"k:{tid}:allowchanges-{version}"),
+                 ("Keep read-only", f"k:{tid}:readonly-{version}")]]
+
+    async def offer_change_hold(self, tid: str, *, startup: bool = False) -> str:
+        text = self.change_hold(tid)
+        if not text or self.closed_status(tid):
+            return text
+        key = f"change_prompt:{tid}"
+        generation = str(self.store.kv_json(f"change_hold:{tid}")["generation"])
+        if startup and self.store.kv_get(key) == generation:
+            return text
+        if await self.say(tid, text, self.change_buttons(tid), kind="status"):
+            self.store.kv_set(key, generation)
+        return text
 
     def allow_changes(self, tid: str, generation: int | str) -> str:
         """Lift only the reviewed hold. Never restart work, restore a card or clear a remote Stop."""
@@ -5065,8 +5119,7 @@ class Bot:
                 self.store.merge_details(tid, mode="investigate", intent=intent)
                 self.store.add_event(tid, "note", "Owner narrowed the diagnosis. No automatic implementation.")
             return False
-        if held := self.change_hold(tid):
-            await self.say(tid, held, kind="status")
+        if await self.offer_change_hold(tid):
             return True
         await self.stop_sessions(tid, observe=True)
         hold = self.store.kv_json(f"change_hold:{tid}")
@@ -5075,8 +5128,7 @@ class Bot:
         child = await self.new_adhoc_task(text, row["repo"] or "", mode="investigate", local=True, parent=tid)
         if hold == self.store.kv_json(f"change_hold:{tid}"):
             self.store.kv_set_json(f"change_hold:{tid}", {**hold, "investigation": child})
-        note = self.change_hold(tid) or f"Investigation queued as {child}."
-        await self.say(tid, note + " Earlier effects may remain. Check the task history for stop receipts.", kind="status")
+        await self.offer_change_hold(tid)
         return True
 
     def scheduled_stop_message(self, tid: str) -> str:
@@ -5660,7 +5712,7 @@ class Bot:
             a, b = b, a                                   # session first
         tid, raw = a.upper(), b.lower()
         if not raw:
-            await self.reply("usage: /attach <TICKET> <session id>  (either order; or just /attach <session id> for a new job, or /attach alone to pick one)")
+            await self.offer_sessions(tid or None)
             return
         sid, why = attach.resolve_sid(self.work_dir, raw, self.projects_root)
         if sid is None:
@@ -5785,7 +5837,8 @@ class Bot:
                     self.attach_waits.discard(tid)
                     await self.attach_session(tid, sid)
                     return
-            await self.say(tid, f"⌛ Session {sid[:8]}… was still open after {ATTACH_WAIT_H}h, so I stopped waiting. /attach {tid} {sid[:8]} once it's closed.", kind="status")
+            await self.say(tid, f"⌛ Session {sid[:8]}… was still open after {ATTACH_WAIT_H}h, so I stopped waiting.",
+                           [[("Try again", f"a:{tid}:{sid}")]], kind="status")
         finally:
             self.attach_waits.discard(tid)
 
@@ -5794,7 +5847,7 @@ class Bot:
         owned = self.store.session_ids()
         recent = await asyncio.to_thread(attach.recent_sessions, self.work_dir, owned, 5, self.projects_root)
         if not recent:
-            await self.reply("I found no recent Claude Code sessions of yours to attach. Send /attach <ticket> <session id>.")
+            await self.reply("I found no recent Claude Code sessions of yours to attach.")
             return
         lines, rows = [], []
         for i, r in enumerate(recent, 1):
@@ -5802,8 +5855,7 @@ class Bot:
             lines.append(f"{i}. {r['sid'][:8]} · last active {when}\n   {short(r['prompt'].splitlines()[0], 110)}")
             rows.append([(f"{i}. {r['sid'][:8]} ({when})", f"a:{key or '-'}:{r['sid']}")])
         target = key or "a new workbot job"
-        await self.reply(f"🔗 Which session should I attach to {target}?\n\n" + "\n".join(lines)
-                         + "\n\n(Not listed? Send /attach " + (key or "") + " <session id>.)", rows)
+        await self.reply(f"🔗 Which session should I attach to {target}?\n\n" + "\n".join(lines), rows)
 
     ATTACHED_ONEOFF: dict[str, str] = {}   # {task id: session uuid} bound by hand once; filled only for a one-off migration
 
@@ -5938,6 +5990,9 @@ class Bot:
                                 "I'm resuming it and telling it to re-run them in the foreground.", kind="status")
         if n:
             await self.tg.send(f"📥 I'm back, and I've restored the {n} task(s) I had queued.")
+        if startup:
+            for key in self.store.kv_keys("change_hold:"):
+                await self.offer_change_hold(key.removeprefix("change_hold:"), startup=True)
 
     def _supervised_loops(self):
         from friday import reminders
@@ -5966,7 +6021,7 @@ class Bot:
         moved, backup = self.learner.migrate()
         if moved:
             await self.tg.send(f"📓 I moved {moved} notes file(s) into the work notes (state/notes/work). The originals are backed up in {backup}.")
-        await self.tg.send(f"👋 I'm online ({dt.datetime.now():%a %H:%M}). Just talk to me, by text, like you would on Slack; /help lists the shortcuts.")
+        await self.tg.send(f"👋 I'm online ({dt.datetime.now():%a %H:%M}). Just tell me what you need.")
         await self.recover()
         try:
             await self.ensure_attached_repos()
