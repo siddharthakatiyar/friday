@@ -24158,6 +24158,35 @@ async def test_owner_decisions_do_not_require_commands():
 
 
 @test
+async def test_stack_followup_keeps_base_protection_scoped():
+    from friday import investigation
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        tid = "T-43"
+        b.store.create_task(tid, "adhoc", "Feature", {"mode": "implement"}, status="review")
+        b.team.turn_active = True
+        owner = "stack this over #86"
+        notes = "Restack PR #74 on top of PR #86's branch. Do not touch #86's branch or commits."
+        send = b.team.tools["message_task"]
+        for request in ("Should I stack this over #86?", "stack trace over #86", "Don't stack this over #86",
+                        "Stack this over #86, read only", "stack this over #86?"):
+            assert investigation.classify(request)["outcome"] == "investigate", request
+        for request, brief in ((owner, notes + " No code changes."), ("retry", notes),
+                               (owner, "Do not touch anything."), ("Stack this over #87", notes)):
+            b.team.batch = [{"text": request}]
+            assert "error" in await send({"id": tid, "text": brief})
+            assert not b.turns and not b.change_hold(tid)
+        for request in (owner, "Please restack PR #74 on top of #86", "Rebase it onto PR #86"):
+            b.team.batch = [{"text": request}]
+            result = await send({"id": tid, "text": notes.replace("'", "’")})
+            assert [t.task_id for t in b.turns] == [tid], result
+            assert b.turns[0].prompt.startswith(request) and "Do not touch #86’s branch" in b.turns[0].prompt
+            assert not b.change_hold(tid) and not b.store.details(tid).get("investigations")
+            b.turns.clear()
+        b.store.close()
+
+
+@test
 async def test_scoped_followup_uses_owner_direction_and_preserves_constraints():
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))

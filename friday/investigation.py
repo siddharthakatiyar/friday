@@ -67,6 +67,9 @@ _READ_ONLY = re.compile(
 _DIAGNOSIS = re.compile(
     r"\b(?:investigat(?:e|ion)|diagnos(?:e|is)|debug|troubleshoot|trace|root cause|find (?:out )?(?:the )?cause|"
     r"why|what happened|look into|figure out|pata karo|kyun|kyon)\b|क्यों", re.I)
+_STACK_REQUEST = re.compile(
+    r"^(?:(?:can|could|will|would) you |please )*(?:re-?stack|stack|rebase) "
+    r"(?:this(?: pr)?|it|(?:pr )?#\d+) (?:over|on top of|on|onto) (?:pr )?#(?P<base>\d+)[.!]?$", re.I)
 _ACTION = re.compile(
     r"\b(?:fix|implement|update|add|build|create|change|modify|edit|remove|replace|rename|make|write|refactor|"
     r"tweak|repair|patch|deploy|smoke[- ]?test|verify on dev|upgrade|migrate|ship|revert|port|set up|install)\b", re.I)
@@ -80,13 +83,17 @@ def _directions(description: str) -> str:
 
 def scoped_change_notes(owner: str, description: str) -> bool:
     request = re.sub(r"^(?:(?:can|could|will|would) you |please )*", "", _directions(owner).strip())
-    if not _ACTION.match(request) or request.startswith(("fix for ", "change in ")):
+    stacking = _STACK_REQUEST.fullmatch(request)
+    if not stacking and (not _ACTION.match(request) or request.startswith(("fix for ", "change in "))):
         return False
     direct = _directions(description)
     scoped = re.sub(r"\b(?:verify|check|inspect|confirm) read[ -]?only (?=whether|if|that|how)", "verify ", direct)
     scoped = re.sub(r"\b(?:do not|don't|never) touch (?:the |this |that )?(?:[\w-]+(?::[\w-]+)* ){0,4}"
                     r"(?:job|fixture|record|queue|database|deployment|container|branch|file|table)\b", "preserve", scoped)
-    return scoped != direct and not observation_only(scoped) and bool(_ACTION.search(scoped))
+    if stacking:
+        base = stacking["base"]
+        scoped = re.sub(rf"\b(?:do not|don't|never) touch (?:pr )?#{base}'s (?:branch|commits?)\b", "preserve", scoped)
+    return scoped != direct and not observation_only(scoped) and bool(stacking or _ACTION.search(scoped))
 
 
 def observation_only(description: str) -> bool:
@@ -127,7 +134,7 @@ def classify(description: str, mode: str = "", *, local: bool = False, remote: b
     elif _DIAGNOSIS.search(direct):
         combined = re.search(r"\b(?:and|then|&)\s+(?:please\s+)?(?:fix|implement|repair|patch)\b", direct)
         mode, reason = ("diagnose_fix" if combined else "investigate"), "diagnosis first"
-    elif mode == "implement" or _ACTION.search(direct) or private:
+    elif mode == "implement" or _ACTION.search(direct) or _STACK_REQUEST.fullmatch(direct.strip()) or private:
         mode, reason = "implement", "requested change"
     else:
         mode, reason = "investigate", "scope unclear, observe first"
