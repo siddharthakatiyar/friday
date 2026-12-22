@@ -234,7 +234,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
               {linked && <button type="button" className="tlink" onClick={() => void unlinkTicket(linked)} title={`Remove the link to ${linked}`}>unlink</button>}<span className={`st ${tone}`}><i />{paused && running ? "Paused" : running ? "Working" : statusLabel(task)}</span>
               {testingOff && <span className="st off notest" title="Testing is off: it implements only (no dev deploy or smoke test) until you tap Test">testing off</span>}</div>
             <h1>{title}</h1>
-            <p className="tvoice"><Linkify text={taskVoice(task, d, paused)} /></p>
+            <p className="tvoice"><Linkify text={taskVoice({ ...task, running }, d, paused)} /></p>
           </div>
           <div className="tact" role="toolbar" aria-label="Task actions">
             <button type="button" className="btn sm" onClick={() => view(ticketKey)}><Icon name="ticket" size={14} /><span className="l">View ticket</span></button>
@@ -268,8 +268,8 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
             {d.orchid_snapshot.sha && <> · candidate <code title={d.orchid_snapshot.sha}>{d.orchid_snapshot.sha.slice(0, 12)}</code></>}</>}
           {d.orchid_state === "BLOCKED" && " · Check the latest finding below. Stop Orchid before taking over locally."}
           {d.orchid_state === "Reviewed privately" && " · No branch pushed. No PR opened."}</div>}
-        {d && <ReviewEvidence key={id} detail={d} task={id} reload={loadDetail} select={(taskId) => go({ kind: "task", id: taskId })} />}
-        {d?.rules && <TaskMemory key={id} id={id} view={d.rules} jobs={d.learning || []} reload={loadDetail} />}
+        {d && <ReviewEvidence key={`review:${id}`} detail={d} task={id} reload={loadDetail} select={(taskId) => go({ kind: "task", id: taskId })} />}
+        {d?.rules && <TaskMemory key={`rules:${id}`} id={id} view={d.rules} jobs={d.learning || []} reload={loadDetail} />}
         {d?.orchid && <RunEvidence key={[id, d.orchid_state, d.orchid_snapshot?.sha].join(":")} id={id} />}
         <div className="meta">
           <div className="cell w2"><label>Repo · branch</label><div className="v mono"><Icon name="branch" size={14} />{d?.repo || task.repo || "—"}</div><div className="sub">{d?.branch || task.branch || "no branch yet"}</div></div>

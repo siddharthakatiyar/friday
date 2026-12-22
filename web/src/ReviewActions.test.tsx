@@ -3,7 +3,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { api } from "./api";
 import { ReviewEvidence } from "./TaskMeta";
-import type { PrEvidence } from "./types";
+import { TaskView } from "./TaskView";
+import type { Task, TaskDetail, PrEvidence } from "./types";
 import { ConfirmCtx, PromptCtx } from "./ui";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -63,4 +64,28 @@ it("labels the last configured result separately from repository protection", ()
   open({ ...current, last_green: { at: 50, head, configured: true } });
   expect(screen.getByText(/Configured checks passed on/)).toBeTruthy();
   expect(screen.queryByText(/Required checks passed on/)).toBeNull();
+});
+
+it("keeps one expanded review when a running PR task refreshes with work rules", async () => {
+  const task = { id: "T-32", status: "pr_open", running: true, title: "Update export", rev: 1 } as Task;
+  const detail = { ...task, events: [], messages: [], cost: 0, prs: [url], pr_evidence: [current],
+    execution: { next: "Watch linked pull requests", related: [], files: [], tests: [] },
+    rules: { applied: { repos: [], lines: ["Run tests"] } } } as unknown as TaskDetail;
+  vi.spyOn(api, "trace").mockRejectedValue(new Error("No trace"));
+  vi.spyOn(api, "task").mockResolvedValueOnce(detail).mockResolvedValueOnce({ ...detail, percent: 42 })
+    .mockResolvedValue({ ...detail, running: false });
+  const view = render(<TaskView task={task} rowKey="a" lastMessageId={0} paused={false} />);
+  const summary = await screen.findByText(/Review & verification/);
+  fireEvent.click(summary);
+  view.rerender(<TaskView task={task} rowKey="b" lastMessageId={1} paused={false} />);
+  await screen.findByText("42%");
+  expect(screen.getAllByText(/Review & verification/)).toHaveLength(1);
+  expect(screen.getByText(/Review & verification/)).toBe(summary);
+  expect(summary.closest("details")?.open).toBe(true);
+  expect(screen.getByText("Working on it.")).toBeTruthy();
+  expect(screen.queryByText(/Watch linked pull requests/)).toBeNull();
+  view.rerender(<TaskView task={task} rowKey="c" lastMessageId={2} paused={false} />);
+  expect(await screen.findByText("Watch linked pull requests")).toBeTruthy();
+  expect(screen.getByText(/watching it for CI/)).toBeTruthy();
+  expect(screen.getByText(/Review & verification/)).toBe(summary);
 });

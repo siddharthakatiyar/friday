@@ -35,17 +35,19 @@ export function PrCell({ pr, prs }: { pr: PrHeader; prs: string[] }) {
   );
 }
 
-export function ExecutionChoice({ detail, select }: { detail: Pick<TaskDetail, "execution" | "intent" | "request">;
+export function ExecutionChoice({ detail, select }: {
+  detail: Partial<Pick<TaskDetail, "execution" | "intent" | "request" | "running" | "status" | "change_hold">>;
   select: (id: string) => void }) {
   const { execution: view, intent, request } = detail;
   if (!view && !intent && !request) return null;
+  const workingOnPr = detail.running && detail.status === "pr_open" && !detail.change_hold && !view?.blocked;
   const budget = view?.budget;
   return <section className="review-evidence" aria-label="Work instructions">
     {view && <>
       <strong>{view.executor}{view.blocked && " · unavailable"}</strong> · {view.reason}
       {view.repo && <> · <code>{view.repo}{view.base && " @ " + view.base}</code></>}
       <div>Publication · {view.publication}</div>
-      {view.next && <div role={view.blocked ? "status" : undefined}>{view.next}</div>}
+      {view.next && !workingOnPr && <div role={view.blocked ? "status" : undefined}>{view.next}</div>}
       {view.related.map(id => <button key={id} type="button" className="btn sm" onClick={() => select(id)}>Open {id}</button>)}
     </>}
     <details><summary>Original request and linked evidence</summary>
