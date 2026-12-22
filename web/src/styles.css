@@ -296,7 +296,7 @@ kbd { font: 500 9px var(--mono); color: var(--text-3); border: 1px solid var(--l
 
 /* composer */
 .dock { flex: none; padding: 6px 0 22px; }
-.pane.chat > .dock { padding: 6px max(32px, calc((100% - 780px) / 2)) 22px; }
+.pane.chat .dock { padding: 6px max(32px, calc((100% - 780px) / 2)) 22px; }
 .sugs { display: flex; gap: 18px; padding: 0 0 10px 72px; font: italic 400 12.5px var(--serif); color: var(--text-3); flex-wrap: wrap; }
 .sugs button { color: var(--text-3); border-bottom: 1px dotted var(--line-3); transition: .15s; }
 .sugs button:hover:not(:disabled) { color: var(--text); }
@@ -772,3 +772,46 @@ body { font-size: 13px; }
   .msg .tools { opacity: 1; position: static; flex-wrap: wrap; grid-column: 2; margin-top: 6px; }
   .msg .tools button { min-height: 32px; }
 }
+
+.decision-line { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 10px; }
+.decision-index { font: 500 10px var(--mono); color: var(--text-3); }
+.decision-line summary, .work-rail details.dsec summary { cursor: pointer; font: 500 13px/1.5 var(--sans); overflow-wrap: anywhere; }
+.decision-line details > div { margin: 8px 0; }
+.decision-line .tklink { text-align: left; overflow-wrap: anywhere; }
+.brief-view { flex: 1; min-height: 0; overflow: auto; padding: 12px 0 20px; overflow-wrap: anywhere; }
+.brief-view h2 { margin: 12px 0 6px; font: 500 18px/1.3 var(--sans); }
+.brief-view p { color: var(--text-2); margin: 4px 0 12px; }
+.brief-tools { display: flex; align-items: center; gap: 14px; }
+.brief-row { border-top: 1px solid var(--line); padding: 12px 0; font: 400 14px/1.55 var(--sans); }
+.brief-row button { text-align: left; }
+.brief-row button:hover { text-decoration: underline; text-underline-offset: 3px; }
+.brief-row .tklink, .brief-row code { font: 500 11px/1.5 var(--mono); }
+.brief-row p { font-size: 12px; margin-bottom: 0; }
+.chat-tools { display: contents; }
+.compact-chat { display: none; }
+.brief-row .tklink + .tklink { margin-left: 10px; }
+@media (min-width: 1181px) and (min-height: 660px) {
+  .app.with-desk:has(.chat-tools.inspecting) { --chat-height: clamp(255px, 35dvh, 380px); }
+  .with-desk .main:has(.chat-tools.inspecting) { overflow: visible; }
+  .with-desk .pane.chat:has(.chat-tools.inspecting) { position: static; }
+  .with-desk .chat-tools.inspecting {
+    display: block; position: absolute; left: 100%; top: -41px; width: var(--activity-width);
+    height: var(--chat-height); overflow: auto; padding: 14px 15px;
+    background: var(--bg-1); border-left: 1px solid var(--line); border-bottom: 1px solid var(--line);
+  }
+  .with-desk .chat-tools.inspecting .compact-chat { display: block; }
+  .compact-chat p { margin: 8px 0; font: 400 13px/1.5 var(--sans); overflow-wrap: anywhere; color: var(--text-2); }
+  .with-desk .chat-tools.inspecting .dock { padding: 6px 0; }
+  .chat-tools.inspecting .comp { margin: 0; }
+  .chat-tools.inspecting .sugs { padding: 0 0 8px; gap: 8px; }
+  .chat-tools.inspecting .hint { display: none; }
+  .app.with-desk:has(.chat-tools.inspecting) .ws-slot-right > .desk { margin-top: var(--chat-height); }
+}
+
+.view > .ww-wrap { max-height: min(42dvh, 480px); overflow: auto; overscroll-behavior: contain; }
+@media (max-height: 620px) {
+  .view > .ww-wrap { max-height: 25dvh; }
+}
+.model-picker { min-width: 0; flex: 1; }
+.model-picker .model-control span { color: var(--text-2); font-size: 12px; }
+.model-picker .model-control select { background: var(--bg-1); }

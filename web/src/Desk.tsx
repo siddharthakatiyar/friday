@@ -1,5 +1,10 @@
+import { RunningActivityList, RunningActivityRow, buildRunningActivity } from "./ActivityEvidence";
+import { useEvidencePins } from "./evidencePins";
+import { prLabel } from "./TaskMeta";
+import { DecisionList } from "./DecisionList";
+import { decisionGroups } from "./attention";
 /* "On my desk": what she is holding right now. A quiet right-hand rail: what waits on the owner, what she is running, what is out for review. */
-import { DecisionLink, WorkLink, dailyIssues, stamp } from "./workUI";
+import { WorkLink, dailyIssues, stamp } from "./workUI";
 import type { WorkDay } from "./workTypes";
 import { EMPTY } from "./copy";
 import { deskEmpty, deskKey, deskOf, kindWord, type Desk as DeskData } from "./deskData";
@@ -9,11 +14,6 @@ import { pendingCount, useLessonsCtx } from "./lessons";
 import { useShell } from "./shellctx";
 import { Linkify, TicketActions } from "./TicketCtx";
 import { errText, useNotify } from "./ui";
-
-function Seg({ percent }: { percent: number }) {
-  const n = 20, f = Math.round((percent / 100) * n);
-  return <div className="segs" role="img" aria-label={`${percent} percent`}>{Array.from({ length: n }, (_, i) => <i key={i} className={`${i < f ? "f" : ""} ${i === f ? "h" : ""}`} />)}</div>;
-}
 
 export function DeskView({ desk, go, onUnreview, lessons = 0, onLessons }: { desk: DeskData; go: (id: string) => void; onUnreview?: (id: string) => void; lessons?: number; onLessons?: () => void }) {
   return (
@@ -34,16 +34,27 @@ export function DeskView({ desk, go, onUnreview, lessons = 0, onLessons }: { des
       )}
       {desk.running.length > 0 && (
         <section className="dsec run" aria-label="Running">
-          <div className="eyebrow work"><i />Running</div>
-          {desk.running.map((r) => (
-            <div className="ditem" key={r.task}>
-              {r.percent != null && <div className="big">{r.percent}<small>%</small></div>}
-              <div className="dtitle">{r.title}</div>
-              {r.percent != null && <Seg percent={r.percent} />}
-              {r.repo && <p className="mono">{r.repo}{r.branch ? ` · ${r.branch}` : ""}</p>}
-              <div className="dlinks"><button type="button" className="tklink" onClick={() => go(r.task)}>{deskKey(r)}<Icon name="chev" size={11} /></button><TicketActions id={r.ticket || r.task} /></div>
-            </div>
-          ))}
+          <div className="eyebrow work"><i />Running · {desk.running.length}</div>
+          {desk.running.map((r) => {
+            const model = buildRunningActivity({
+              taskId: r.task,
+              title: r.title,
+              task: {
+                id: r.task, title: r.title, status: "working", source: "", running: true,
+                needs: false, ready: null, percent: r.percent, repo: r.repo, branch: r.branch,
+                updated: "", prs: 0, rev: 0, handed_off: false, ticket: r.ticket,
+              },
+            });
+            return model ? (
+              <RunningActivityRow
+                key={r.task}
+                model={model}
+                compact
+                onNavigate={(route) => { if (route.kind === "task") go(route.id); }}
+                extraActions={<TicketActions id={r.ticket || r.task} />}
+              />
+            ) : null;
+          })}
         </section>
       )}
       {desk.review.length > 0 && (
@@ -78,8 +89,11 @@ export function DeskView({ desk, go, onUnreview, lessons = 0, onLessons }: { des
 }
 
 function BriefRail({ day, onUnreview, lessons }: { day: WorkDay; onUnreview: (id: string) => void; lessons: number }) {
-  const { go, state } = useShell();
+  const { go, state, live, paused } = useShell();
   const c = day.counts;
+  const { pins, toggle } = useEvidencePins();
+  const notify = useNotify();
+  const count = decisionGroups(day).length;
   const focus = day.focus[0];
   const missing = day.coverage.filter(s => !["current", "no linked PRs", "all merged", "off"].includes(s.state));
   const notes = [...missing.map(s => s.source + " " + s.state), ...dailyIssues(state?.daily)];
@@ -88,12 +102,21 @@ function BriefRail({ day, onUnreview, lessons }: { day: WorkDay; onUnreview: (id
   return <aside className="desk work-rail" aria-label="On my desk">
     <div className="desk-h">
       <button type="button" className="tklink" onClick={() => go({ kind: "desk" })}>My workday <Icon name="chev" size={13} /></button>
-      <p>{c.decisions} decisions · {c.changed} changes</p>
+      <p>{count} need{count === 1 ? "s" : ""} you · {c.changed} changes</p>
     </div>
-    {c.decisions > 0 && <section className="dsec call" aria-label="Your call">
-      <div className="eyebrow"><i />Your call</div>
-      {day.decisions.slice(0, 3).map(item => <div className="ditem" key={item.id}><DecisionLink item={item} /></div>)}
-      {c.decisions > 3 && <button className="tklink" onClick={() => go({ kind: "desk" })}>+ {c.decisions - 3} more</button>}
+    {count > 0 && <section className="dsec call" aria-label="Needs you">
+      <div className="eyebrow"><i />Needs you · {count}</div>
+      <DecisionList day={day} rail />
+    </section>}
+    {pins.length > 0 && <section className="dsec" aria-label="Pinned evidence">
+      <div className="eyebrow plain">Pinned evidence</div>
+      {pins.map(pin => <div className="ditem" key={pin.task + pin.url}>
+        <a className="tklink" href={pin.url} target="_blank" rel="noopener noreferrer">{prLabel(pin.url)}</a>
+        <p>At pin time · {pin.head.slice(0, 10) || "head unavailable"}</p>
+        <div className="dlinks"><button type="button" onClick={() => go({ kind: "task", id: pin.task })}>{pin.task}</button>
+          <button type="button" aria-label={"Unpin " + prLabel(pin.url)}
+            onClick={() => { if (!toggle(pin)) notify("Couldn’t remove this pin.", "error"); }}>Unpin</button></div>
+      </div>)}
     </section>}
     <section className="dsec run">
       <div className="eyebrow work"><i />Focus next</div>
@@ -102,17 +125,33 @@ function BriefRail({ day, onUnreview, lessons }: { day: WorkDay; onUnreview: (id
       </div>}
       <button type="button" className="tklink" onClick={() => go({ kind: "desk", section: "new" })}>+ New follow-up</button>
     </section>
-    {([["Running", day.running], ["Waiting", day.waiting]] as const).map(([name, entries]) => entries.length > 0 &&
-      <section className="dsec rev" key={name} aria-label={name}>
-        <div className="eyebrow plain"><i />{name} · {entries.length}</div>
-        {entries.map(item => <div className="ditem" key={item.id}>
+    <RunningActivityList
+      entries={day.running}
+      state={state}
+      live={live}
+      paused={paused}
+      zone={day.zone}
+      reviewTasks={review}
+      onNavigate={go}
+      onUnreview={onUnreview}
+    />
+    {day.waiting.length > 0 &&
+      <section className="dsec rev" aria-label="Waiting">
+        <div className="eyebrow plain"><i />Waiting · {day.waiting.length}</div>
+        {day.waiting.map(item => <div className="ditem" key={item.id}>
           <WorkLink entry={item} />
           <p>{item.waiting_for || item.reason}{item.next ? " · " + stamp(item.next) : ""}</p>
           {item.type === "task" && <div className="dlinks"><TicketActions id={item.task} />
             {review.has(item.task) && <button type="button" onClick={() => onUnreview(item.task)}
               aria-label={"Move " + item.task + " back to in progress"}><Icon name="back" size={13} /></button>}</div>}
         </div>)}
-      </section>)}
+      </section>}
+    {day.changed.length > 0 && <details className="dsec">
+      <summary>Changes · {day.changed.length}</summary>
+      {day.changed.map(item => <div className="ditem" key={item.id}><WorkLink entry={item} />
+        <p>{item.updated ? stamp(item.updated) : item.reason}</p>
+      </div>)}
+    </details>}
     {notes.length > 0 && <section className="dsec">
       <button type="button" className="tklink" onClick={() => go({ kind: "desk", section: "health" })}>
         {notes.join(" · ")}

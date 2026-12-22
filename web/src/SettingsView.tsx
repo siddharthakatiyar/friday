@@ -28,22 +28,47 @@ export function SettingsView() {
     const choices = d.choices;
     const review = s.review_enabled !== false;
     const selected = [s.implementation, ...(review ? s.reviewers : []), ...(s.plan ? [s.plan] : [])];
-    const family = (model: ModelChoice) => choices.find(c => key(c) === key(model))?.family;
+    const choice = (model: ModelChoice) => choices.find(c => key(c) === key(model));
+    const family = (model: ModelChoice) => choice(model)?.family;
+    const stale = (model: ModelChoice) => Object.entries(model.options ?? {}).some(([id, value]) =>
+      !choice(model)?.controls?.some(c => c.id === id && c.values.includes(value)));
     const issue = selected.some(m => !family(m)) ? "A selected model is unavailable. Choose another model or refresh."
+      : selected.some(stale) ? "A model option changed in T3. Reset its options or choose a different model."
       : !d.ranked && s.reviewers.some(r => family(r) === family(s.implementation)) ? "Choose reviewers from a different provider family than the implementation model."
       : new Set(s.reviewers.map(r => r.instance)).size !== s.reviewers.length ? "Use each reviewer provider only once."
       : s.timeout < 60 || s.timeout > 7200 ? "Choose a timeout between 1 and 120 minutes." : "";
     const dirty = JSON.stringify(s) !== JSON.stringify(d.settings);
     function picker(label: string, value: ModelChoice, change: (m: ModelChoice) => void) {
-      return <label className="model-row"><span>{label}</span>
-        <select value={key(value)} onChange={e => {
-          const next = choices.find(m => key(m) === e.target.value);
-          if (next) change({ instance: next.instance, model: next.model });
-        }}>
-          {!family(value) && <option disabled value={key(value)}>{title(value)} (unavailable)</option>}
-          {choices.map(c => <option key={key(c)} value={key(c)}>{title(c)}</option>)}
-        </select>
-      </label>;
+      const active = choice(value);
+      const base = { instance: value.instance, model: value.model };
+      return <div className="model-picker">
+        <label className="model-row"><span>{label}</span>
+          <select value={key(value)} onChange={e => {
+            const next = choices.find(m => key(m) === e.target.value);
+            if (next) change({ instance: next.instance, model: next.model });
+          }}>
+            {!active && <option disabled value={key(value)}>{title(value)} (unavailable)</option>}
+            {choices.map(c => <option disabled={label === "Planning" && c.billing === "api"} key={key(c)} value={key(c)}>{title(c)}{c.billing === "api" ? " · API billed" : ""}</option>)}
+          </select>
+        </label>
+        {active?.billing === "api" && <p>{active.estimated_usd ? "Estimated $" + active.estimated_usd + " per attempt." : "Estimate unavailable."} Actual spend can exceed this amount. Project approval and budget are required.</p>}
+        {active?.controls?.map(control => {
+          const index = control.values.findIndex(v => v === value.options?.[control.id]);
+          return <label className="model-row model-control" key={control.id}><span>{control.label}</span>
+            <select aria-label={label + " · " + control.label} value={index} onChange={e => {
+              const options = { ...value.options };
+              const next = control.values[Number(e.target.value)];
+              if (next === undefined) delete options[control.id];
+              else options[control.id] = next;
+              change(Object.keys(options).length ? { ...base, options } : base);
+            }}>
+              <option value={-1}>T3 default{control.default !== undefined ? " · " + control.default : ""}</option>
+              {control.values.map((v, i) => <option key={i} value={i}>{typeof v === "boolean" ? v ? "On" : "Off" : v}</option>)}
+            </select>
+          </label>;
+        })}
+        {value.options && <button type="button" className="tklink" onClick={() => change(base)}>Reset {label.toLowerCase()} options</button>}
+      </div>;
     }
     const next = choices.find(c => family(s.implementation) !== c.family && !s.reviewers.some(r => r.instance === c.instance));
     return <form onSubmit={e => { e.preventDefault(); if (!issue && dirty) void request(true); }}>
@@ -54,6 +79,10 @@ export function SettingsView() {
         {picker("Implementation & revisions", s.implementation, m => setDraft({ ...s, implementation: m }))}
         {s.plan && picker("Planning", s.plan, m => setDraft({ ...s, plan: m }))}
       </fieldset>
+      {!!d.unavailable?.length && <details>
+        <summary>Unavailable T3 providers · {d.unavailable.length}</summary>
+        {d.unavailable.map(p => <p key={p.instance}><code>{p.instance}</code> · {p.reason}{p.models?.length ? " · " + p.models.join(", ") : ""}</p>)}
+      </details>}
       <h2>Code review</h2>
       {typeof d.settings.review_enabled === "boolean" && <>
         <label className="settle-row">

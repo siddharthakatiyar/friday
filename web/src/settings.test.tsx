@@ -71,3 +71,30 @@ it("leaves ranked routing locked but allows changing automatic review", async ()
   fireEvent.click(screen.getByText("Save changes"));
   await waitFor(() => expect(save).toHaveBeenCalledWith(settings, { ...settings, review_enabled: false }));
 });
+
+it("keeps typed T3 options per role and drops overrides when switching models", async () => {
+  const implementation = { instance: "antigravity_2", model: "gemini-4-neon" };
+  const reviewer = { instance: "codex", model: "astra" };
+  const settings = { implementation, plan: { instance: implementation.instance, model: "other" }, reviewers: [reviewer], timeout: 900, settle: true };
+  const doc = { settings, defaults: settings, ranked: false, last_resort: false,
+    unavailable: [{ instance: "offline", reason: "Not ready in T3" }],
+    choices: [{ ...implementation, family: "google", billing: "api", estimated_usd: 0.45, controls: [
+      { id: "thought_level", label: "Reasoning", values: ["low", "high"] },
+      { id: "fast", label: "Fast", values: [false, true] }] },
+      { instance: implementation.instance, model: "other", family: "google", controls: [{ id: "thought_level", label: "Reasoning", values: ["low"] }] }, { ...reviewer, family: "openai" }] };
+  vi.spyOn(api, "settings").mockResolvedValue(doc);
+  const save = vi.spyOn(api, "saveSettings").mockResolvedValue(doc);
+  render(<SettingsView />);
+  const planning = await screen.findByLabelText("Planning");
+  expect(screen.getByText("offline")).toBeTruthy();
+  expect(screen.getByText(/Estimated .0.45 per attempt/)).toBeTruthy();
+  expect((planning.querySelector("option") as HTMLOptionElement).disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText("Planning · Reasoning"), { target: { value: "0" } });
+  fireEvent.change(planning, { target: { value: "codex/astra" } });
+  expect(screen.queryByLabelText("Planning · Reasoning")).toBeNull();
+  fireEvent.change(screen.getByLabelText("Implementation & revisions · Reasoning"), { target: { value: "1" } });
+  fireEvent.change(screen.getByLabelText("Implementation & revisions · Fast"), { target: { value: "0" } });
+  fireEvent.click(screen.getByText("Save changes"));
+  await waitFor(() => expect(save).toHaveBeenCalledWith(settings, { ...settings, plan: reviewer,
+    implementation: { ...implementation, options: { thought_level: "high", fast: false } } }));
+});

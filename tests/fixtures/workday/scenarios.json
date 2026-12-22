@@ -10,6 +10,8 @@
     "test_jira_create_lost_reply_reopens_and_reconciles_exact_label_once",
     "test_morning_refresh_rotates_pool_and_persists_last_success",
     "test_mentions_checkpoint_pages_before_fair_triage_and_recover_missing_verdicts",
+    "test_workday_presentation_twelve_task_fixture",
+    "test_workday_presentation_mirrors_attention_classification",
     "test_workday_unifies_owner_decisions_and_is_not_acknowledged_by_a_read",
     "test_jira_board_only_a_proven_empty_query_marks_offboard_never_done",
     "test_workday_coverage_comparison_runs_read_only_and_reports_real_scope",
@@ -108,7 +110,9 @@
     "test_local_pr_feedback_private_choices_and_fresh_fix_receipt",
     "test_configured_pr_checks_are_exact_and_queued_green_alerts_require_a_current_result",
     "test_jira_handoff_needs_a_complete_recognized_comment_collection",
-    "test_orchid_reconciliation_removes_only_the_acknowledged_correction"
+    "test_orchid_reconciliation_removes_only_the_acknowledged_correction",
+    "test_task_detail_retire_card_binds_exact_web_card_across_multiple_prs_and_real_click",
+    "test_task_detail_retire_card_rejects_stale_controls_and_changed_head_epoch_generation_or_membership"
   ],
   "Work without code": [
     "test_focus_actions_bind_to_the_displayed_commitment_and_new_dates_override_prior_snoozes",

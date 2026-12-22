@@ -180,7 +180,7 @@ export function Sidebar({ tasks, plans = [], route, go, unread, bot, live, theme
             return (
               <div key={g.id} className={`group g-${g.id}`}>
                 <button type="button" className={`gh ${g.id === "needs" ? "need" : ""} ${expanded ? "open" : ""}`} onClick={() => setOpen({ ...open, [g.id]: !open[g.id] })} aria-expanded={expanded}>
-                  <Icon name="chev" size={11} /><span>{g.label}</span><b>{rows.length + prow.length}</b>
+                  <Icon name="chev" size={11} /><span>{g.label}</span><b>{g.id === "needs" && !filtering && needs ? needs : rows.length + prow.length}</b>
                 </button>
                 {expanded && prow.map((p) => <PlanRowView key={p.id} p={p} sel={selPlan === p.id} go={go} />)}
                 {expanded && rows.map((t) => { const lab = taskLabel(t); return (

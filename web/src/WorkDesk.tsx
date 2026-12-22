@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { DecisionList } from "./DecisionList";
+import { decisionGroups } from "./attention";
+import { useEffect, useState } from "react";
 import { useShell } from "./shellctx";
 import type { State } from "./types";
 import { WorkDrafts, WorkSearchView, ItemView, NewFollowUp } from "./WorkJournal";
@@ -54,6 +56,7 @@ function Brief({ day, actions }: { day: WorkDay; actions: WorkActions }) {
   const { go, state } = useShell();
   const issues = dailyIssues(state?.daily);
   const c = day.counts;
+  const count = decisionGroups(day).length;
   const quiet = (day.preferences.quiet_until || 0) * 1000 > Date.now();
   const [off, setOff] = useState("");
   const days = day.preferences.days_off ?? [];
@@ -61,7 +64,7 @@ function Brief({ day, actions }: { day: WorkDay; actions: WorkActions }) {
     op: "preferences", version: day.preferences.version || 0, day_off, off,
   });
   return <>
-    <p className="work-lead">{c.decisions} decisions · {c.decision_tasks} affected tasks · {c.running} running · {c.queued} queued · {c.waiting} waiting · {c.promises} promises</p>
+    <p className="work-lead">{count} decisions · {c.decision_tasks} affected tasks · {c.running} running · {c.queued} queued · {c.waiting} waiting · {c.promises} promises</p>
     <div className="work-ops">
       <button onClick={() => go({ kind: "desk", section: "health" })}>
         {[...day.coverage.map(s => s.source + " " + s.state), ...issues].join(" · ")}
@@ -85,13 +88,7 @@ function Brief({ day, actions }: { day: WorkDay; actions: WorkActions }) {
       Check {day.recovery.length} delivery receipts</button>}
     <section><h2>Needs a decision</h2>
       {!c.decisions && <p>No open decisions in the local record.</p>}
-      {day.decisions.slice(0, 3).map(item => <article className="work-row" key={item.id}>
-        <DecisionLink item={item} />
-        {item.expires && <p>Expires {stamp(item.expires)} · action waits for your answer</p>}
-      </article>)}
-      {c.decisions > 3 && <details><summary>{c.decisions - 3} more decisions</summary>
-        {day.decisions.slice(3).map(item => <article className="work-row" key={item.id}><DecisionLink item={item} /></article>)}
-      </details>}
+      <DecisionList day={day} />
     </section>
     {!!day.updates?.length && <details><summary>Task updates · {day.updates.length}</summary>
       {day.updates.map(item => <article className="work-row" key={item.id}><DecisionLink item={item} /></article>)}
@@ -121,7 +118,7 @@ function Brief({ day, actions }: { day: WorkDay; actions: WorkActions }) {
   </>;
 }
 
-function CoverageCheck() {
+export function CoverageCheck({ expanded = false }: { expanded?: boolean }) {
   const [data, set] = useState<WorkComparison | null>(null);
   const [busy, loading] = useState(false);
   const [error, failed] = useState(false);
@@ -138,7 +135,8 @@ function CoverageCheck() {
         item: item.item || undefined, text: item.kind.replace(/_/g, " ") + (item.quality ? " · " + item.quality : "") }} />
     </li>)}</ul>;
   }
-  return <details>
+  useEffect(() => { if (expanded) void compare(); }, [expanded]);
+  return <details open={expanded || undefined}>
     <summary>Compare Desk coverage</summary>
     <p>Apply the previous and current rules to the same saved work. This reads local records without contacting providers.</p>
     <button type="button" className="btn sm" disabled={busy} onClick={compare}>{busy ? "Comparing…" : "Compare coverage"}</button>

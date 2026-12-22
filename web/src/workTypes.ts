@@ -25,6 +25,7 @@ export interface WorkCall {
   id: string; task: string; kind: string; text: string; plan?: string; item?: string; expires?: number; due?: number | null;
 }
 export interface WorkDay {
+  presentation?: { groups: { task: string; items: string[] }[]; updates: string[] };
   updates?: WorkCall[];
   counts: { decisions: number; decision_tasks: number; running: number; open: number; queued: number;
     waiting: number; focus: number; changed: number; promises: number };

@@ -1,3 +1,4 @@
+import { SpokenBrief } from "./SpokenBrief";
 import { attentionCount } from "./attention";
 import { countsOf, greeting, mastLine } from "./copy";
 import { cacheHit, tokens } from "./format";
@@ -65,8 +66,8 @@ export function CacheBreakdown({ rows }: { rows: ProviderCache[] }) {
 }
 
 /** The top of the conversation: a time-aware greeting, one honest sentence about where things stand, and the readout. */
-export function Masthead() {
-  const { owner, state } = useShell();
+export function Masthead({ caption = "", meeting = false }: { caption?: string; meeting?: boolean }) {
+  const { owner, state, live } = useShell();
   const tasks = (state?.tasks ?? []).filter((t) => t.context !== "personal");
   const day = state?.workday;
   const c = day ? { needs: attentionCount(state), working: day.counts.running, queued: day.counts.queued } : countsOf(tasks, groupOf);
@@ -86,6 +87,7 @@ export function Masthead() {
           <h1>{greeting()}{name ? <>, <em>{name}.</em></> : <em>.</em>}</h1>
           <p>{state ? <Linkify text={summary} /> : "One moment. I’m getting my bearings."}</p>
         </div>
+        {day && !meeting && <SpokenBrief caption={caption} enabled={live && !!day.presentation} />}
       </div>
       <details className="activity-details">
         <summary>Activity and usage</summary>

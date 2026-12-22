@@ -470,6 +470,18 @@
           "properties": {
             "usd": { "type": ["number", "null"], "minimum": 0 },
             "remaining_seconds": { "type": ["number", "null"], "minimum": 0 },
+            "metered_attempts": {
+              "type": "array",
+              "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["invocation_id", "estimated_usd", "reported_usd"],
+                "properties": {
+                  "invocation_id": { "type": "string", "minLength": 1 },
+                  "estimated_usd": { "type": "number", "exclusiveMinimum": 0 },
+                  "reported_usd": { "type": ["number", "null"], "minimum": 0 }
+                }
+              }
+            },
             "stop_reason": { "type": ["string", "null"] }
           }
         },
