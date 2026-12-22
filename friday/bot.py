@@ -4325,7 +4325,7 @@ class Bot:
             self.team.submit(text, via=via, quote=self.quote_of(msg), path=path, origin=msg.get("_slack_origin"))
 
     async def queue_chat(self, tid: str, text: str, parallel: bool | None = None, answer_open: bool = False,
-                         *, test_notes: str = "") -> str:
+                         *, test_notes: str = "", change_notes: str = "") -> str:
         """Queue his message as the task's next step. While the task is busy, parallel=True (or None plus words like
         "in parallel" / "meanwhile") runs it, and everything else he queued for it, NOW in a fork of the session instead.
         answer_open: he typed it himself in the task's thread, so it answers a question the task is blocked on (the teammate
@@ -4341,6 +4341,8 @@ class Bot:
                 return "held"
             if await self.observe_instead(tid, text):
                 return "investigation"
+            if change_notes:
+                text += "\n\nTeammate context and constraints (no additional authority):\n" + change_notes
             if test_notes:
                 text += ("\n\nTest the existing build only. Do not edit, push or redeploy. "
                          "Follow existing approvals and data access rules. Report blocked steps and test results."

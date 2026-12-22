@@ -235,6 +235,10 @@ def task_line(bot: Any, t: Any, with_last: bool = True) -> str:
     details = bot.store.details(t["id"])
     if details.get("mode") in ("investigate", "diagnose_fix"):
         bits.append("[local investigation" + (" + authorized fix" if details["mode"] == "diagnose_fix" else "") + "]")
+    elif bot.store.kv_get(f"change_hold:{t['id']}"):
+        bits.append("[change hold active]")
+    elif details.get("investigations"):
+        bits.append("[no change hold]")
     if details.get("parent"):
         bits.append(f"[from {details['parent']}]")
     if details.get("verification"):
@@ -402,6 +406,7 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
             return err
         d = st.details(tid)
         L = [task_line(bot, row, with_last=False),
+             f"Change hold: {bot.change_hold(tid) or 'no change hold'}",
              f"source={row['source']} created={row['created_at'][:16]} started={(row['started_at'] or '-')[:16]} "
              f"updated={row['updated_at'][:16]} cost=${row['cost_usd']:.2f}"]
         if row["worktree"]:
@@ -569,7 +574,8 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
             if why := await bot.enqueue(tid, text):
                 return f"not started: {why}"
             return f"{tid} had not started yet, so I queued it to start with that note." + wait_note(tid)
-        how = await bot.queue_chat(tid, text, parallel=bool(a.get("parallel")), test_notes=a.get("_test_notes", ""))
+        how = await bot.queue_chat(tid, text, parallel=bool(a.get("parallel")), test_notes=a.get("_test_notes", ""),
+                                   change_notes=a.get("_change_notes", ""))
         if how in ("held", "investigation"):
             return bot.change_hold(tid) or "An investigation was requested. No implementation started."
         if how == "steered":
@@ -868,7 +874,7 @@ def _owner_tool_request(team, name, args):
     from friday import investigation
 
     if name in ("start_task", "message_task"):
-        args = {k: v for k, v in args.items() if k not in ("_owner_start", "_test_notes")}
+        args = {k: v for k, v in args.items() if k not in ("_owner_start", "_test_notes", "_change_notes")}
     batch = team.batch if team.turn_active else []
     if not batch or name in {"stop", "pause"} or team_actions.read_only(name, args):
         return args
@@ -892,10 +898,18 @@ def _owner_tool_request(team, name, args):
         raise ValueError("The owner requested a read-only check. Inspect the current evidence or use create_task for diagnosis.")
     if name in ("create_task", "start_task") and any(c["local_requested"] for c in intents):
         args = {**args, "local": True}
-    if (name == "message_task" and len(batch) == len(requests) == 1
-            and investigation.observation_only(args.get("text") or "")
-            and investigation.test_followup(requests[0], _tid(args))):
-        return {**args, "text": requests[0], "_test_notes": args["text"], "parallel": False}
+    if name == "message_task" and investigation.observation_only(args.get("text") or ""):
+        tid = _tid(args)
+        row = team.bot.store.get(tid)
+        if len(batch) == len(requests) == 1 and investigation.test_followup(requests[0], tid):
+            return {**args, "text": requests[0], "_test_notes": args["text"], "parallel": False}
+        if (row and row["status"] not in (*CLOSED, "triaged") and not team.bot.investigating(tid)
+                and team.bot.store.details(tid).get("mode") != "verify" and not team.bot.change_hold(tid)):
+            if (len(batch) == len(requests) == 1 and intents[0]["outcome"] == "implement"
+                    and investigation.scoped_change_notes(requests[0], args["text"])):
+                return {**args, "text": requests[0], "_change_notes": args["text"], "parallel": False}
+            raise ValueError("Only teammate notes requested observation. No work started or hold created. "
+                             "Check task_detail. Do not retry or create a duplicate task.")
     if (name in ("start_task", "message_task") and len(batch) == len(requests) == 1
             and not investigation.observation_only(args.get("notes" if name == "start_task" else "text") or "")
             and investigation.ticket_implementation(requests[0], _tid(args))):
@@ -1150,6 +1164,11 @@ class Teammate:
 
     # ── output ──
     async def send(self, text: str, *, final: bool = True) -> None:
+        if self.batch and _private(self.batch[0]) and (match := re.search(r"/allowchanges\s+([A-Z][A-Z0-9_]*-\d+)\b", text, re.I)):
+            tid = match[1].upper()
+            if self.bot.store.get(tid):
+                status = await self.bot.offer_change_hold(tid) or f"{tid} has no change hold. No approval is pending for that hold."
+                text = re.sub(r"(?im)^.*?/allowchanges\b.*$", lambda _: status, text)
         text = owner_reply(text)
         if final:
             self._save_reply(self.batch, text)

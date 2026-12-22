@@ -77,6 +77,17 @@ def _directions(description: str) -> str:
     return re.sub(r'''(?ms)^\s*>[^\n]*|~~~.*?~~~|\x60{3}.*?\x60{3}|"[^"]*"|“[^”]*”|(?<!\w)'[^'\n]+'(?!\w)|\x60[^\x60]*\x60''', " ", text)
 
 
+def scoped_change_notes(owner: str, description: str) -> bool:
+    request = re.sub(r"^(?:(?:can|could|will|would) you |please )*", "", _directions(owner).strip())
+    if not _ACTION.match(request) or request.startswith(("fix for ", "change in ")):
+        return False
+    direct = _directions(description)
+    scoped = re.sub(r"\b(?:verify|check|inspect|confirm) read[ -]?only (?=whether|if|that|how)", "verify ", direct)
+    scoped = re.sub(r"\b(?:do not|don't|never) touch (?:the |this |that )?(?:[\w-]+ ){0,4}"
+                    r"(?:job|fixture|record|queue|database|deployment|container|branch|file|table)\b", "preserve", scoped)
+    return scoped != direct and not observation_only(scoped) and bool(_ACTION.search(scoped))
+
+
 def observation_only(description: str) -> bool:
     """An explicit narrowing takes precedence over steering, unblocking a worker or requesting a revision."""
     direct = _directions(description)

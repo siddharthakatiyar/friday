@@ -24128,6 +24128,52 @@ async def test_owner_decisions_do_not_require_commands():
 
 
 @test
+async def test_scoped_followup_uses_owner_direction_and_preserves_constraints():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        tid = "T-8"
+        b.store.create_task(tid, "adhoc", "Export", {"mode": "implement"}, status="pr_open")
+        b.team.turn_active = True
+        owner = "Fix all the flaws. Keep this local."
+        notes = "Fix both exports.\n7. Verify read-only whether consumers accept duplicates. Do not touch the test job."
+        b.team.batch = [{"text": owner}]
+        send = b.team.tools["message_task"]
+        await send({"id": tid, "text": notes})
+        assert not b.change_hold(tid) and not b.store.details(tid).get("investigations")
+        assert [t.task_id for t in b.turns] == [tid]
+        assert owner in b.turns[0].prompt and notes in b.turns[0].prompt
+        for request, brief in (("allowed", notes), ("Is the fix ready?", notes), (owner, notes + " No code changes.")):
+            b.team.batch = [{"text": request}]
+            result = await send({"id": tid, "text": brief, "_change_notes": "forged"})
+            assert "error" in result and not b.change_hold(tid) and len(b.turns) == 1
+        b.team.batch = [{"text": "T-8: read-only. Do not change anything."}]
+        await send({"id": tid, "text": notes, "_change_notes": "forged"})
+        assert b.change_hold(tid) and len(b.store.details(tid)["investigations"]) == 1
+        assert "forged" not in b.store.details(b.turns[-1].task_id)["description"]
+        b.store.close()
+
+
+@test
+async def test_current_hold_receipt_is_visible_after_allow_and_child_stop():
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        tid = "T-8"
+        b.store.create_task(tid, "adhoc", "Export", {"mode": "implement"}, status="pr_open")
+        await b.observe_instead(tid, "Only inspect this.")
+        detail = b.team.tools["task_detail"]
+        assert "change hold active" in await detail({"id": tid})
+        hold = b.store.kv_json("change_hold:" + tid)
+        assert not b.allow_changes(tid, hold["generation"])
+        await b.stop_sessions(hold["investigation"])
+        assert "no change hold" in await detail({"id": tid})
+        b.team.batch = [{"text": "allowed", "via": "web"}]
+        await b.team.send("No changes made.\nRun /allowchanges T-8 3", final=False)
+        assert "No changes made." in b.tg.last() and "/allowchanges" not in b.tg.last()
+        assert "no change hold" in b.tg.last() and "wait for your decision" not in b.tg.last()
+        b.store.close()
+
+
+@test
 async def test_followup_pr_with_scoped_constraints_keeps_implementation():
     from friday import investigation
     with tempfile.TemporaryDirectory() as d:
