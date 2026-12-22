@@ -44,6 +44,19 @@ def disposition(store, tid, url) -> str | None:
     return None
 
 
+def decision_token(store, tid, url) -> str | None:
+    if url not in store.pr_urls(tid):
+        return None
+    fp = watch(store, tid, url)
+    head = fp.get("head")
+    if fp.get("state") != "CLOSED" or fp.get("stale") or not isinstance(head, str) or not head:
+        return None
+    token = _token(store, tid, url, fp.get("epoch"), head)
+    if fp.get("decision_token") != token or fp.get("disposition_token") == token:
+        return None
+    return token
+
+
 def decide(store, tid, action, token) -> bool:
     if action not in {"superseded", "abandoned"}:
         return False

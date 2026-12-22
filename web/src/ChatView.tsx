@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react";
 import { api } from "./api";
+import { BriefView, useBriefView } from "./BriefView";
+import { workspaceEvent, workspaceViews } from "./workspace";
 import { Composer } from "./Composer";
 import { useComposerDraft } from "./composerDraft";
 import { EMPTY } from "./copy";
@@ -23,6 +25,19 @@ const SUGGEST = ["What needs me right now?", "Where do we stand?", "Summarise to
 
 export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, enabled, maxUpload }: Props) {
   const notify = useNotify();
+  const view = useBriefView();
+  const [expanded, setExpanded] = useState(false);
+  const inspecting = view.page?.kind === "task" || (view.page?.kind === "brief" && view.page.selected !== undefined);
+  const showing = !!view.page && !expanded;
+  useEffect(() => setExpanded(false), [view.page, view.proposal]);
+  useEffect(() => {
+    const choose = (event: Event) => {
+      const name = (event as CustomEvent).detail;
+      if (workspaceViews.includes(name)) view.navigate(name);
+    };
+    window.addEventListener(workspaceEvent, choose);
+    return () => window.removeEventListener(workspaceEvent, choose);
+  }, [view.navigate]);
   const list = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const { draft: { files, quote }, read, update } = useComposerDraft();
@@ -31,8 +46,8 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
 
   useLayoutEffect(() => {
     const el = list.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [messages, thinking]);
+    if (el && !showing && stick.current) el.scrollTop = el.scrollHeight;
+  }, [messages, thinking, showing]);
 
   const addFiles = useCallback((fl: FileList | File[]) => {
     const ok: File[] = [];
@@ -59,6 +74,7 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
       }
     }
     await api.send(text, rt, request, fs.length || undefined);
+    if (showing) view.close();
     stick.current = true;
   }
 
@@ -75,8 +91,10 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
   let lastDay = "";
   return (
     <section className="pane chat" onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDrag(true); } }} onDragLeave={(e) => { if (e.currentTarget === e.target) setDrag(false); }} onDrop={onDrop}>
-      <Masthead />
-      <div className="messages" ref={list} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }} role="log" aria-live="polite" aria-label="Conversation">
+      <Masthead meeting={view.page?.kind === "meeting"} caption={showing ? view.caption : undefined} />
+      {!expanded && <BriefView view={view} />}
+      {expanded && view.page && <div className="col"><button className="tklink" onClick={() => setExpanded(false)}>Return to {view.page.title}</button></div>}
+      <div className="messages" hidden={showing} ref={list} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }} role="log" aria-live="polite" aria-label="Conversation">
         {hasMore && <button className="ghost older" onClick={() => void loadOlder().catch((e) => notify(errText(e), "error"))}>Load earlier messages</button>}
         {messages.length === 0 && <p className="empty">{EMPTY.chat}</p>}
         {messages.map((m) => {
@@ -93,12 +111,19 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
         {catchingUp && <p className="empty" role="status">Catching up on missed messages…</p>}
         {thinking && <Thinking />}
       </div>
+      <div className={inspecting && showing ? "chat-tools inspecting" : "chat-tools"}>
+      {inspecting && showing && <div className="compact-chat">
+        <button type="button" className="tklink" onClick={() => setExpanded(true)}>Expand conversation</button>
+        <p>{thinking ? "Thinking…" : messages.length ? "Latest message · " + dayLabel(parseLocal(messages[messages.length - 1].ts)) : "Conversation"}</p>
+      </div>}
       {enabled ? (
-        <Composer placeholder="Tell me what you need…" suggest={SUGGEST} onSend={send} onVoice={() => { stick.current = true; }}
+        <Composer placeholder="Tell me what you need…" suggest={showing ? ["Back", "Show decisions", "Show changes"] : SUGGEST} onSend={send}
+          onView={view.navigate} viewSnapshot={showing ? view.snapshot : null} onVoice={() => { if (showing) view.close(); stick.current = true; }}
           files={files} setFiles={(files) => update({ files })} addFiles={addFiles} quote={quote} onClearQuote={() => update({ quote: null })} focusKey="chat" />
       ) : (
         <p className="notice">The chat is not served here. Set <code>chat.adapter = "web"</code> in friday.toml and restart; tasks still work.</p>
       )}
+      </div>
       {drag && <div className="drop" aria-hidden>Drop files to attach</div>}
     </section>
   );

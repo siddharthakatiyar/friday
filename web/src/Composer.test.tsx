@@ -8,7 +8,7 @@ import { api } from "./api";
 import { NotifyCtx } from "./ui";
 import { ShellCtx, type ShellApi } from "./shellctx";
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); sessionStorage.clear(); });
 
 function Box({ scope, send }: { scope: string; send: (text: string, files: File[], id: string) => Promise<void> }) {
   const [files, setFiles] = useState<File[]>([]);
@@ -89,4 +89,123 @@ it("recovers a late upload failure after leaving chat, with the next quote and f
   await enter();
   expect(sent.mock.calls[1]).toEqual(["Please check draft B", 2, expect.any(String), 1]);
   expect(sent.mock.calls[1][2]).not.toEqual(rid);
+});
+
+function conversation() {
+  const messages = [1, 2].map(id => ({ id, seq: id, rev: 1, ts: "2026-12-20T12:00:00", role: "bot" as const,
+    text: "Item " + id, edited: false, buttons: null, attach: null, reply_to: null }));
+  return render(<NotifyCtx.Provider value={vi.fn()}><ChatView messages={messages}
+    hasMore={false} loadOlder={async () => undefined} thinking={false} enabled maxUpload={5000} /></NotifyCtx.Provider>);
+}
+
+const tap = async (name: string | RegExp) => act(async () => {
+  fireEvent.click(screen.getByRole("button", { name }));
+});
+
+it("keeps workspace requests local before sync without swallowing ordinary chat or targeting suggestions at replies", async () => {
+  const send = vi.spyOn(api, "send").mockResolvedValue({ ok: true, id: 4 });
+  conversation();
+  const area = screen.getByPlaceholderText("Tell me what you need…") as HTMLTextAreaElement;
+  const type = (value: string) => fireEvent.change(area, { target: { value } });
+  await tap(/what needs me right now/i);
+  type("Show decisions");
+  await tap("Send");
+  expect(area.value).toBe("Show decisions");
+  type("stop talking");
+  await tap("Send");
+  expect(send).not.toHaveBeenCalled();
+  for (const phrase of ["stop", "back", "show the first one", "pin the api pr"]) {
+    type(phrase);
+    await tap("Send");
+    expect(send).toHaveBeenLastCalledWith(phrase, undefined, expect.any(String), undefined);
+  }
+  fireEvent.click(screen.getAllByLabelText("Reply to this message")[0]);
+  await tap(/where do we stand/i);
+  expect(send.mock.calls.at(-1)?.[1]).toBeUndefined();
+  expect(screen.getByText(/Replying to .*Item 1/)).toBeTruthy();
+  await tap("Cancel reply");
+});
+
+function microphone() {
+  const stop = vi.fn();
+  const stream = { getTracks: () => [{ stop }] };
+  vi.stubGlobal("navigator", Object.create(navigator, { mediaDevices: { value: { getUserMedia: async () => stream } } }));
+  vi.stubGlobal("MediaRecorder", class {
+    stream = stream;
+    state = "inactive";
+    onstop?: () => void;
+    ondataavailable?: (event: { data: Blob }) => void;
+    start() { this.state = "recording"; }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({ data: new Blob(["test"]) });
+      queueMicrotask(() => this.onstop?.());
+    }
+  });
+}
+
+it.each([true, false])("sends voice to the original reply and clears only that quote, changed=%s", async changed => {
+  microphone();
+  const upload = vi.spyOn(api, "taskAudio").mockImplementation(async (_, __, ___, request_id, reply_to) =>
+    ({ request_id, reply_to, state: "review", text: "show decisions" }));
+  vi.spyOn(api, "voiceDecision").mockImplementation(async request_id => ({ request_id, state: "delivered" }));
+  conversation();
+  fireEvent.click(screen.getAllByLabelText("Reply to this message")[0]);
+  await tap("Record a voice note");
+  if (changed) fireEvent.click(screen.getAllByLabelText("Reply to this message")[1]);
+  const stop = screen.getByLabelText("Stop and review the voice note");
+  await act(async () => { fireEvent.click(stop); fireEvent.click(stop); });
+  expect(upload).toHaveBeenCalledTimes(1);
+  expect(upload.mock.calls[0][4]).toBe(1);
+  await tap("Send transcript");
+  expect(!!screen.queryByText(/Replying to .*Item 2/)).toBe(changed);
+  expect(screen.queryByText(/Replying to .*Item 1/)).toBeNull();
+  if (changed) await tap("Cancel reply");
+});
+
+it("keeps a failed voice navigation editable even when a new quote is selected", async () => {
+  microphone();
+  vi.spyOn(api, "taskAudio").mockImplementation(async (_, __, ___, request_id) =>
+    ({ request_id, state: "review", text: "Show the second one" }));
+  const decide = vi.spyOn(api, "voiceDecision").mockImplementation(async request_id => ({ request_id, state: "cancelled" }));
+  const navigate = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+  const page = { kind: "brief" as const };
+  const box = (quoted: boolean) => <NotifyCtx.Provider value={vi.fn()}>
+    <Composer placeholder="message" onSend={vi.fn()} onVoice={vi.fn()} onView={navigate}
+      viewSnapshot={page} quote={quoted ? { id: 7, text: "Other" } : null} />
+  </NotifyCtx.Provider>;
+  const root = render(box(false));
+  await tap("Record a voice note");
+  await tap("Stop and review the voice note");
+  root.rerender(box(true));
+  await tap("Show on screen");
+  expect(decide).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText(/review the transcript/i), { target: { value: "Show the first one" } });
+  await tap("Show on screen");
+  expect(decide).toHaveBeenCalledWith(expect.any(String), "cancel", "Show the first one");
+});
+
+it("retains the next draft if retry wins the send lock and disables retries during recording", async () => {
+  microphone();
+  let finish!: () => void;
+  const send = vi.fn().mockRejectedValueOnce(new Error("offline"))
+    .mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; })).mockResolvedValue(undefined);
+  render(<NotifyCtx.Provider value={vi.fn()}><Composer scope="lock" placeholder="message" onSend={send} onVoice={vi.fn()} /></NotifyCtx.Provider>);
+  const area = screen.getByPlaceholderText("message") as HTMLTextAreaElement;
+  fireEvent.change(area, { target: { value: "first" } });
+  await tap("Send");
+  await tap("Record a voice note");
+  expect((screen.getByText("Retry send") as HTMLButtonElement).disabled).toBe(true);
+  await tap("Discard the recording");
+  const next = screen.getByPlaceholderText("message") as HTMLTextAreaElement;
+  fireEvent.change(next, { target: { value: "second" } });
+  act(() => {
+    fireEvent.click(screen.getByText("Retry send"));
+    fireEvent.keyDown(next, { key: "Enter" });
+  });
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(next.value).toBe("second");
+  await act(async () => finish());
+  await tap("Send");
+  expect(send.mock.calls[2][0]).toBe("second");
 });

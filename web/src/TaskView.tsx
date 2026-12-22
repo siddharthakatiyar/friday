@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { EvidenceTimeline, RunningActivityRow, buildRunningActivity, cacheTaskDetail, isWorkTask, taskRevisionKey } from "./ActivityEvidence";
 import { api } from "./api";
 import { Composer } from "./Composer";
 import { EMPTY, taskVoice } from "./copy";
@@ -20,7 +21,7 @@ import { RunEvidence } from "./RunEvidence";
 import { errText, useConfirm, useNotify, usePrompt, type ConfirmSpec } from "./ui";
 
 type Item =
-  | { key: string; t: number; type: "event"; kind: string; text: string }
+  | { key: string; t: number; type: "event"; index: number; kind: string; text: string }
   | { key: string; t: number; type: "bot"; id: number; text: string; attach?: string; buttons: [string, string][][] | null }
   | { key: string; t: number; type: "trace"; ev: TraceEvent };
 
@@ -39,9 +40,9 @@ const ACTION: Record<string, { label: string; tone?: string; confirm?: ConfirmSp
 };
 
 /** One row of the timeline: a node on the rule, and what happened. */
-function Row({ time, node, kind, children }: { time: number; node: string; kind: string; children: React.ReactNode }) {
+function Row({ time, node, kind, eventIndex, highlighted, children }: { time: number; node: string; kind: string; eventIndex?: number; highlighted?: boolean; children: React.ReactNode }) {
   return (
-    <div className={`ev k-${kind}`}>
+    <div className={`ev k-${kind}${highlighted ? " ev-highlight" : ""}`} data-event-index={eventIndex}>
       <time className="tm" title={time ? new Date(time).toLocaleString() : ""}>{time ? (Date.now() - time < 86400000 ? hm(time) : when(time)) : ""}</time>
       <div className="nd"><i className={node} /></div>
       <div>{children}</div>
@@ -74,9 +75,11 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   const confirm = useConfirm();
   const prompt = usePrompt();
   const { site, view, draft } = useTickets();
-  const { go, plans: planInfo } = useShell();
+  const { go, plans: planInfo, state, live } = useShell();
   const planning = useRef(false);
   const [d, setD] = useState<TaskDetail | null>(null);
+  const [detailError, setDetailError] = useState("");
+  const [highlightedEvent, setHighlightedEvent] = useState<number | null>(null);
   const [trace, setTrace] = useState<TraceEvent[]>([]);
   const [total, setTotal] = useState(0);
   const next = useRef<number>(-1);
@@ -86,9 +89,26 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   const [show, setShow] = useState({ steps: true, output: false, thinking: false, prompts: false });
 
   const id = task.id;
+  const activeId = useRef(id);
+  activeId.current = id;
+  const taskRef = useRef(task);
+  taskRef.current = task;
 
   const loadDetail = useCallback(async () => {
-    try { setD(await api.task(id)); } catch (e) { notify(errText(e), "error"); }
+    try {
+      const detail = await api.task(id);
+      if (activeId.current !== id) return;
+      setD(detail);
+      setDetailError("");
+      if (isWorkTask(taskRef.current) && isWorkTask(detail as { context?: string })) {
+        cacheTaskDetail(detail, taskRevisionKey(taskRef.current));
+      }
+    } catch (e) {
+      if (activeId.current !== id) return;
+      const msg = errText(e);
+      setDetailError(msg);
+      notify(msg, "error");
+    }
   }, [id, notify]);
 
   const loadTrace = useCallback(async (reset: boolean) => {
@@ -105,7 +125,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
     } catch { /* the stream will bring the next change */ }
   }, [id]);
 
-  useEffect(() => { setD(null); setTrace([]); next.current = -1; revRef.current = task.rev; stick.current = true; void loadDetail(); void loadTrace(true); // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { setD(null); setDetailError(""); setHighlightedEvent(null); setTrace([]); next.current = -1; revRef.current = task.rev; stick.current = true; void loadDetail(); void loadTrace(true); // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, loadDetail, loadTrace]);
   useEffect(() => { const h = window.setTimeout(() => void loadDetail(), 300); return () => window.clearTimeout(h); }, [rowKey, lastMessageId, loadDetail]);
   useEffect(() => { if (task.rev !== revRef.current) { revRef.current = task.rev; void loadTrace(false); } }, [task.rev, loadTrace]);
@@ -113,7 +133,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   const all = useMemo<Item[]>(() => {
     if (!d) return [];
     const out: Item[] = [
-      ...d.events.map((e, i): Item => ({ key: `e${i}`, t: e.t, type: "event", kind: e.kind, text: e.text })),
+      ...d.events.map((e, i): Item => ({ key: `e${i}`, t: e.t, type: "event", index: i, kind: e.kind, text: e.text })),
       ...d.messages.map((m): Item => ({ key: `m${m.id}`, t: m.t, type: "bot", id: m.id, text: m.text, attach: m.attach?.name, buttons: m.buttons })),
       ...trace.map((ev): Item => ({ key: `t${ev.n}`, t: Date.parse(ev.ts) || 0, type: "trace", ev })),
     ];
@@ -212,7 +232,37 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
     void loadDetail();
   }, [loadDetail]);
 
+  const jumpToEvent = useCallback((eventIndex: number) => {
+    stick.current = false;
+    setHighlightedEvent(eventIndex);
+    const target = box.current?.querySelector<HTMLElement>(`[data-event-index="${eventIndex}"]`);
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ block: "nearest" });
+    }
+  }, []);
+
   const running = d?.running ?? task.running;
+  const workOnly = isWorkTask(task) && isWorkTask(d as { context?: string } | null);
+  const runningEntry = state?.workday?.running.find((entry) => entry.task === id) ?? null;
+  const runningModel = useMemo(
+    () => (workOnly && running
+      ? buildRunningActivity({
+          taskId: id,
+          entry: runningEntry,
+          task,
+          detail: d,
+          detailState: detailError && !d ? "unavailable" : d ? "fresh" : "unloaded",
+          recovery: state?.workday?.recovery,
+          learning: state?.learning,
+          paused,
+          continuingInOrchid: Boolean(state?.bot.pause?.continuing?.includes(id)),
+          live,
+          zone: state?.workday?.zone,
+          inTaskView: true,
+        })
+      : null),
+    [workOnly, running, id, runningEntry, task, d, detailError, state, paused, live],
+  );
   const testingOff = (d?.testing ?? task.testing) === false;
   const tone = paused && running ? "paused" : running ? "work" : task.needs ? "need" : task.status === "queued" || task.status === "triaged" ? "queued" : task.status === "discontinued" ? "off" : task.status === "done" || task.status === "skipped" ? "done" : "work";
   const title = d?.title || task.title || "(untitled)";
@@ -271,6 +321,14 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
         {d && <ReviewEvidence key={`review:${id}`} detail={d} task={id} reload={loadDetail} select={(taskId) => go({ kind: "task", id: taskId })} />}
         {d?.rules && <TaskMemory key={`rules:${id}`} id={id} view={d.rules} jobs={d.learning || []} reload={loadDetail} />}
         {d?.orchid && <RunEvidence key={[id, d.orchid_state, d.orchid_snapshot?.sha].join(":")} id={id} />}
+        {workOnly && runningModel && (
+          <RunningActivityRow
+            model={runningModel}
+            zone={state?.workday?.zone}
+            onNavigate={go}
+            onOpenEvent={jumpToEvent}
+          />
+        )}
         <div className="meta">
           <div className="cell w2"><label>Repo · branch</label><div className="v mono"><Icon name="branch" size={14} />{d?.repo || task.repo || "—"}</div><div className="sub">{d?.branch || task.branch || "no branch yet"}</div></div>
           <div className="cell"><label>Progress</label><div className="v mono">{percent != null ? `${percent}%` : "—"}</div>{percent != null && <div className="segs">{segs(24, Math.round((percent / 100) * 24))}</div>}</div>
@@ -280,6 +338,21 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
           <div className="cell">{d?.orchid ? <><label>Orchid tokens</label><div className="v mono">{d.orchid_tokens?.toLocaleString() || "—"}</div></> : <TokensCell t={d?.tokens} />}</div>
           <div className="cell w2"><label>{prCellLabel(d?.prs ?? [])}</label>{d?.pr ? <PrCell pr={d.pr} prs={d.prs} /> : <div className="v none">No PR yet. Not before it’s ready.</div>}</div>
         </div>
+        {workOnly && (
+          <EvidenceTimeline
+            taskId={id}
+            detail={d}
+            task={task}
+            recovery={state?.workday?.recovery}
+            site={site}
+            live={live}
+            zone={state?.workday?.zone}
+            loading={!d && !detailError}
+            loadError={detailError}
+            onNavigate={go}
+            onOpenEvent={jumpToEvent}
+          />
+        )}
         {(d?.plan || (d?.plans?.length ?? 0) > 0) && (
           <p className="tplans">
             {d?.plan && <button type="button" className="tklink" onClick={() => go({ kind: "plan", id: d.plan!.id })} title={d.plan.title}>
@@ -320,10 +393,10 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
                   </Row>
                 );
               }
-              if (it.kind === "answer") return <Row key={it.key} time={it.t} node="you" kind="you"><div className="youm"><div className="who">YOU</div><div className="txt">{it.text.replace(/^\(chat\) /, "")}</div></div></Row>;
-              if (it.kind === "turn") return <Row key={it.key} time={it.t} node="tu" kind="turn"><div className="turn">{it.text}</div></Row>;
-              if (it.kind === "note") return <Row key={it.key} time={it.t} node="dot" kind="note"><div className="note"><Markdown text={it.text} /></div></Row>;
-              return <Row key={it.key} time={it.t} node="sq" kind="step"><div className="step"><span className="vb">{it.kind}</span><span className="tg">{it.text}</span></div></Row>;
+              if (it.kind === "answer") return <Row key={it.key} time={it.t} node="you" kind="you" eventIndex={it.index} highlighted={highlightedEvent === it.index}><div className="youm"><div className="who">YOU</div><div className="txt">{it.text.replace(/^\(chat\) /, "")}</div></div></Row>;
+              if (it.kind === "turn") return <Row key={it.key} time={it.t} node="tu" kind="turn" eventIndex={it.index} highlighted={highlightedEvent === it.index}><div className="turn">{it.text}</div></Row>;
+              if (it.kind === "note") return <Row key={it.key} time={it.t} node="dot" kind="note" eventIndex={it.index} highlighted={highlightedEvent === it.index}><div className="note"><Markdown text={it.text} /></div></Row>;
+              return <Row key={it.key} time={it.t} node="sq" kind="step" eventIndex={it.index} highlighted={highlightedEvent === it.index}><div className="step"><span className="vb">{it.kind}</span><span className="tg">{it.text}</span></div></Row>;
             })}
           </div>
         </div>

@@ -25,6 +25,11 @@ export function RunEvidence({ id }: { id: string }) {
       {report.allowance && <p>Feedback round {report.allowance.feedback_revision} · {report.allowance.revision_attempts} attempts this round
         {" "}· {report.allowance.retries_remaining} automatic retries left · {report.allowance.lifetime_attempts} lifetime</p>}
       {remaining != null && <p>Time left at refresh · {Math.ceil(remaining)} seconds</p>}
+      {report.budget_status?.metered_attempts?.map((call, i) => <p key={call.invocation_id}>
+        API call {i + 1} · estimated ${call.estimated_usd} · {call.reported_usd == null
+          ? "cost unknown, reservation held"
+          : "reported $" + call.reported_usd + (call.reported_usd > call.estimated_usd ? " · over estimate" : "")}
+      </p>)}
       {report.budget_status?.stop_reason && <p>{report.budget_status.stop_reason}</p>}
       {report.history.length === 0 && <p>No attempts started.</p>}
       {report.history.slice().reverse().map(a => <section key={a.attempt_number}>

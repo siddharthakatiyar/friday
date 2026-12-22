@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
+import { ChatView } from "./ChatView";
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { api } from "./api";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { api, ApiError } from "./api";
 import { ConfirmCtx } from "./ui";
 import { ShellCtx } from "./shellctx";
 import { WorkDesk } from "./WorkDesk";
@@ -47,7 +48,7 @@ it("keeps acknowledgment explicit and separates decisions from tasks and extra d
   const post = vi.spyOn(api, "work").mockResolvedValue({ result: {} });
   const { go, refresh } = open("brief", initial, false);
   expect(screen.getByText(/4 decisions · 1 affected/)).toBeTruthy();
-  expect(screen.getByText("1 more decisions")).toBeTruthy();
+  expect(screen.getByText("1 more decision")).toBeTruthy();
   expect(screen.getByText(/Offline/)).toBeTruthy();
   expect(screen.getByText("Jira partial")).toBeTruthy();
   click(/Which branch 0/);
@@ -278,4 +279,236 @@ it("treats merged PR coverage as settled and routes a daily problem from the com
   view.rerender(rail({ maintenance: { state: "uncertain", attempts: 1 } }));
   click(/Maintenance needs review/);
   expect(go).toHaveBeenCalledWith({ kind: "desk", section: "health" });
+});
+
+it("holds the numbered brief steady, preserves the draft and pins evidence without sending", async () => {
+  const url = "https://github.com/team/frontend/pull/4";
+  const task = { id: "T-2", title: "Export", context: "work" };
+  const decisions = [initial.decisions[0], ...[url, url + "1"].map(link => ({
+    id: "closed:T-2:" + link, task: "T-2", kind: "closed_pr", text: "Closed without merging",
+  }))];
+  const send = vi.spyOn(api, "send");
+  const work = vi.spyOn(api, "work");
+  const get = vi.spyOn(api, "task").mockResolvedValue({ id: "T-2", context: "work", pr_evidence: [
+    { url, head: "ab12345", state: "CLOSED", summary: "Checks passed" },
+  ] } as Awaited<ReturnType<typeof api.task>>);
+  const go = vi.fn();
+  const frame = (calls: typeof decisions) => <ShellCtx.Provider value={{ owner: "Brief", live: true,
+    state: { tasks: [task], bot: {}, needs: [], workday: { ...initial, decisions: calls } } as unknown as State,
+    route: { kind: "chat" }, go, paused: false, palette: vi.fn() }}>
+    <ChatView messages={[]} hasMore={false} loadOlder={vi.fn()} thinking={false} enabled maxUpload={1000} />
+    <Desk />
+  </ShellCtx.Provider>;
+  const root = render(frame(decisions));
+  const area = screen.getByPlaceholderText("Tell me what you need…");
+  fireEvent.change(area, { target: { value: "My draft" } });
+  click(/what needs me right now/i);
+  await screen.findByRole("region", { name: "Work brief" });
+  expect((area as HTMLTextAreaElement).value).toBe("My draft");
+  root.rerender(frame([...decisions].reverse()));
+  fireEvent.change(area, { target: { value: "show me the second one" } });
+  fireEvent.keyDown(area, { key: "Enter" });
+  await screen.findByText("Evidence unavailable");
+  fireEvent.change(area, { target: { value: "show me the first one" } });
+  fireEvent.keyDown(area, { key: "Enter" });
+  expect((area as HTMLTextAreaElement).value).toBe("show me the first one");
+  fireEvent.change(area, { target: { value: "Keep the frontend one on screen" } });
+  fireEvent.keyDown(area, { key: "Enter" });
+  expect(screen.queryByLabelText("Pinned evidence")).toBeNull();
+  expect((area as HTMLTextAreaElement).value).toBe("Keep the frontend one on screen");
+  click("Pin frontend#4");
+  expect(screen.getByLabelText("Pinned evidence")).toBeTruthy();
+  expect(get).toHaveBeenCalledWith("T-2");
+  fireEvent.change(area, { target: { value: "My draft" } });
+  click("Back");
+  click("Back");
+  expect(screen.getByPlaceholderText("Tell me what you need…")).toBe(area);
+  expect((area as HTMLTextAreaElement).value).toBe("My draft");
+  expect(screen.getByLabelText("Pinned evidence")).toBeTruthy();
+  expect(go).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+  expect(work).not.toHaveBeenCalled();
+  fireEvent.change(area, { target: { value: "" } });
+  click("Unpin frontend#4");
+  root.rerender(frame(decisions.slice(0, 2)));
+  click(/what needs me right now/i);
+  fireEvent.click(within(screen.getByLabelText("Work brief")).getByRole("button", { name: "T-2 · Closed without merging" }));
+  await screen.findByRole("button", { name: "Pin frontend#4" });
+  fireEvent.change(area, { target: { value: "Keep the frontend one on screen." } });
+  fireEvent.keyDown(area, { key: "Enter" });
+  expect(screen.getByLabelText("Pinned evidence")).toBeTruthy();
+  expect(send).not.toHaveBeenCalled();
+  expect(work).not.toHaveBeenCalled();
+  click("Back");
+  click("Back");
+  click("Unpin frontend#4");
+});
+
+it("keeps recovered voice navigation local and refuses an ordinal from a previous session", async () => {
+  sessionStorage.setItem("friday.voice.chat", "recovered");
+  vi.spyOn(api, "receipt").mockResolvedValue({ request_id: "recovered", state: "review", text: "show the second one" });
+  const decision = vi.spyOn(api, "voiceDecision").mockResolvedValue({ request_id: "recovered", state: "cancelled" });
+  const send = vi.spyOn(api, "send");
+  render(<ShellCtx.Provider value={{ owner: "Brief", live: true,
+    state: { tasks: [], bot: {}, needs: [], workday: initial } as unknown as State,
+    route: { kind: "chat" }, go: vi.fn(), paused: false, palette: vi.fn() }}>
+    <ChatView messages={[]} hasMore={false} loadOlder={vi.fn()} thinking={false} enabled maxUpload={1000} />
+  </ShellCtx.Provider>);
+  expect(await screen.findByRole("button", { name: "Send transcript" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Show on screen" })).toBeNull();
+  expect(screen.queryByLabelText("Work brief")).toBeNull();
+  expect(decision).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText(/review the transcript/i), { target: { value: "What needs me?" } });
+  click("Show on screen");
+  expect(screen.getByLabelText("Work brief")).toBeTruthy();
+  await waitFor(() => expect(decision).toHaveBeenCalledWith("recovered", "cancel", "What needs me?"));
+  expect(send).not.toHaveBeenCalled();
+});
+
+function workspace() {
+  const state = { bot: {}, needs: [], workday: initial, tasks: [
+    { id: "T-1", context: "personal", title: "Private", ticket: "ABC-9" },
+    { id: "T-2", context: "work", title: "Export", ticket: "ABC-9" },
+    { id: "T-3", context: "work", title: "Import", ticket: "ABC-9" },
+  ] } as unknown as State;
+  const send = vi.spyOn(api, "send");
+  const work = vi.spyOn(api, "work");
+  render(<ShellCtx.Provider value={{ owner: "Reviewer", live: true, state,
+    route: { kind: "chat" }, go: vi.fn(), paused: false, palette: vi.fn() }}>
+    <ChatView messages={[]} hasMore={false} loadOlder={vi.fn()} thinking={false} enabled maxUpload={1000} />
+  </ShellCtx.Provider>);
+  const area = screen.getByPlaceholderText("Tell me what you need…") as HTMLTextAreaElement;
+  function ask(value: string) {
+    fireEvent.change(area, { target: { value } });
+    fireEvent.keyDown(area, { key: "Enter" });
+    expect(send).not.toHaveBeenCalled();
+    expect(work).not.toHaveBeenCalled();
+  }
+  return { ask, area };
+}
+
+const card = { message_id: 72, data: "k:T-2:abandoned:fixture" };
+const currentPR = { url: "https://github.com/team/frontend/pull/72", head: "123abcd", state: "CLOSED",
+  summary: "Closed", retire_card: card };
+const taskInfo = (change = {}) => ({ id: "T-2", context: "work", branch: "fix", repo: "frontend", status: "review",
+  prs: [currentPR.url], pr_evidence: [{ ...currentPR, ...change }] } as Awaited<ReturnType<typeof api.task>>);
+
+it("offers labeled work choices, preserves history and refuses personal matches", async () => {
+  const details = vi.spyOn(api, "task").mockResolvedValue(taskInfo());
+  const { ask, area } = workspace();
+  ask("show T-1");
+  expect(area.value).toBe("show T-1");
+  ask("Show decisions");
+  ask("list PRs for ABC-9");
+  expect(screen.queryByText(/Private/)).toBeNull();
+  expect(details).not.toHaveBeenCalled();
+  click("T-2 · Export");
+  await screen.findByLabelText("Pin frontend#72");
+  expect(details).toHaveBeenCalledWith("T-2");
+  ask("Back");
+  expect(screen.getByText("Choose a task")).toBeTruthy();
+  ask("Back");
+  expect(screen.getByText("Needs you")).toBeTruthy();
+  ask("Back");
+  expect(screen.queryByLabelText("Work brief")).toBeNull();
+});
+
+it.each(["current", "replaced", "stale", "revoked", "new card"])("rechecks and submits one explicit retirement only for a matching card, %s", async scenario => {
+  const change = scenario === "replaced" ? { head: "newhead" } : scenario === "stale" ? { stale: true } :
+    scenario === "revoked" ? { retire_card: null } : scenario === "new card" ? { retire_card: { ...card, message_id: 73 } } : {};
+  vi.spyOn(api, "task").mockResolvedValueOnce(taskInfo()).mockResolvedValue(taskInfo(change));
+  vi.spyOn(api, "receipt").mockRejectedValue(new ApiError(404, "unknown"));
+  const submit = vi.spyOn(api, "click").mockResolvedValue({ ok: true });
+  const { ask } = workspace();
+  ask("Show T-2");
+  await screen.findByLabelText("Pin frontend#72");
+  ask("Keep the frontend one on screen.");
+  ask("Retire that change");
+  expect(screen.getByText("Retire frontend#72 from T-2?")).toBeTruthy();
+  click("Cancel");
+  expect(submit).not.toHaveBeenCalled();
+  ask("Retire that change");
+  expect(submit).not.toHaveBeenCalled();
+  const confirm = screen.getByText("Mark abandoned");
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
+  if (scenario === "current") {
+    await screen.findByText(/Requested. Check the task/);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledWith(card.message_id, card.data, expect.any(String));
+  } else {
+    await screen.findByText(/PR or task changed/);
+    expect(submit).not.toHaveBeenCalled();
+  }
+  click("Close");
+  click("Unpin frontend#72");
+});
+
+it("reads past decisions, today and coverage without creating an acknowledgment", async () => {
+  const saved = vi.spyOn(api, "searchWork").mockResolvedValue({ count: 0, rows: [], projects: [] });
+  const diff = { previous: 1, current: 2, added: [], removed: [] };
+  const compare = vi.spyOn(api, "compareWork").mockResolvedValue({ at: 1800000000, decisions: diff, watches: diff, gaps: [] });
+  const { ask } = workspace();
+  ask("What did we decide?");
+  await screen.findByText(/Past decisions are context/);
+  expect(saved.mock.calls.map(c => c[0].kind)).toEqual(["approval", "decision"]);
+  ask("What's changed since this morning?");
+  await screen.findByText(/Today’s saved updates/);
+  expect(saved.mock.calls[2][0].date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  ask("Compare coverage");
+  await screen.findByText(/Decisions · 1 before/);
+  expect(compare).toHaveBeenCalledOnce();
+  ask("Brief me");
+  expect(screen.getByText("Work briefing")).toBeTruthy();
+});
+
+it("reconciles a missing click response and an existing receipt without resubmission", async () => {
+  const submitted = vi.spyOn(api, "click").mockRejectedValue(new Error("lost response"));
+  const check = vi.spyOn(api, "receipt").mockRejectedValueOnce(new ApiError(404, "unknown"))
+    .mockImplementation(async request_id => ({ request_id, state: "queued" }));
+  vi.spyOn(api, "task").mockResolvedValue(taskInfo());
+  const { ask } = workspace();
+  ask("Show T-2");
+  await screen.findByText("Retire frontend#72");
+  for (let i = 0; i < 2; i++) {
+    click("Retire frontend#72");
+    click("Mark abandoned");
+    await screen.findByText(/Already requested · queued/);
+    click("Close");
+  }
+  expect(submitted).toHaveBeenCalledTimes(1);
+  expect(check).toHaveBeenCalledTimes(3);
+  expect(new Set(check.mock.calls.map(([id]) => id))).toEqual(new Set([submitted.mock.calls[0][2]]));
+});
+
+it("distinguishes a previous visit from the workday acknowledgment", async () => {
+  sessionStorage.setItem("friday.lastVisit.Reviewer", "10000");
+  const row = { key: "a", kind: "task", state: "done", at: 10500, title: "Later", source: "T-2", task: "T-2", repo: "", person: "" };
+  vi.spyOn(api, "searchWork").mockResolvedValue({ rows: [row, { ...row, key: "b", at: 9000, title: "Earlier" }], count: 2, projects: [] });
+  const { ask } = workspace();
+  ask("What changed since I left?");
+  await screen.findByText("Later");
+  expect(screen.queryByText("Earlier")).toBeNull();
+  ask("Show changes");
+  expect(screen.getByText(/since your last acknowledgment/)).toBeTruthy();
+});
+
+it("isolates the visible retirement from a hidden or previous selection", async () => {
+  const info = taskInfo();
+  const other = { ...currentPR, url: currentPR.url.replace("frontend", "api"), retire_card: { ...card, message_id: 77 } };
+  vi.spyOn(api, "task").mockResolvedValue({ ...info, pr_evidence: [currentPR, other] });
+  const send = vi.spyOn(api, "send");
+  const { ask, area } = workspace();
+  ask("Show T-2");
+  await screen.findByLabelText("Pin frontend#72");
+  ask("Keep the frontend one on screen.");
+  click("Expand conversation");
+  ask("Retire that change");
+  expect(area.value).toBe("Retire that change");
+  expect(send).not.toHaveBeenCalled();
+  click(/Return to /);
+  click("Retire api#72");
+  ask("Retire that change");
+  expect(screen.getByText("Retire api#72 from T-2?")).toBeTruthy();
+  expect(area.value).toBe("Retire that change");
 });

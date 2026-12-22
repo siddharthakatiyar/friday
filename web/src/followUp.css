@@ -1,0 +1,23 @@
+.sb-followup.on {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--work) 52%, var(--line-2));
+  background: color-mix(in srgb, var(--work) 10%, var(--bg-2));
+}
+
+.sb-followup.on .sb-state {
+  color: var(--work);
+}
+
+.sb-followup.listening {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--err) 55%, var(--line-2));
+  background: color-mix(in srgb, var(--err) 10%, var(--bg-2));
+}
+
+.sb-followup.listening .sb-state {
+  color: var(--err);
+}
+
+.followup-bar {
+  padding-bottom: 6px;
+}

@@ -75,7 +75,7 @@ from friday import handoff, inbox, jira, knowledge, learn, prompts, prwatch, rul
 from friday import voice, workday, workitems
 from friday.config import short
 from friday.executors.orchid_ledger import costs as orchid_costs
-from friday.db import CLOSED, LINK_RELEASED, ticket_key_of
+from friday.db import CLOSED, LINK_RELEASED, STATUSES, ticket_key_of
 from friday.web import portal, ticketdraft
 from friday.web.backlog import Backlog
 from friday.web.hub import hub_of
@@ -83,7 +83,10 @@ from friday.web.hub import hub_of
 log = logging.getLogger("workbot")
 
 STATIC = Path(__file__).resolve().parent / "static"
-UPLOAD_PATHS = ("/api/web/upload", "/api/web/audio")
+UPLOAD_PATHS = ("/api/web/upload", "/api/web/audio", "/api/web/meeting-note")
+MEETING_NOTE_MAX_SECONDS = 60
+MEETING_NOTE_TIMEOUT_SECONDS = 60
+MEETING_CONSENT_HEADER = "x-friday-meeting-consent"
 TASK_VOICE_MARGIN = 10.0            # seconds a task voice note leaves of the portal's UPLOAD_TIMEOUT for routing and the answer
 STOP_GRACE = 1.0                  # on shutdown, how long open streams get to say goodbye before their connections are cut
 STOP_CUT_WAIT = 0.5                 # ... and how long stop() then waits for the cut connections to report closed
@@ -104,6 +107,7 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 
 UI_HEADER = "x-friday"               # the custom request header every POST and the event stream must carry (value "1")
 HARDEN = f"Content-Security-Policy: {CSP}\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
 WEB_ADAPTER_API = ("feed_text", "feed_file", "feed_click", "stage_upload", "file_path", "sweep")     # what makes an adapter "the web one"
+_ACTIVE_RETIRE_STATUSES = frozenset(s for s in STATUSES if s not in (*CLOSED, "triaged"))
 INLINE_MIME = {"image/png", "image/jpeg", "image/gif", "image/webp", "audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav"}
 CTYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".json": "application/json",
           ".png": "image/png", ".ico": "image/x-icon", ".woff2": "font/woff2", ".txt": "text/plain"}
@@ -278,6 +282,44 @@ def _epoch(ts: str | None) -> int:
         return 0
 
 
+def _web_chat(bot: Any) -> Any | None:
+    from friday.chat.webchat import WebChat
+    tg = getattr(bot, "tg", None)
+    for _ in range(4):
+        if isinstance(tg, WebChat):
+            return tg
+        inner = getattr(tg, "inner", None)
+        if inner is None or inner is tg:
+            break
+        tg = inner
+    tg = getattr(bot, "tg", None)
+    return tg if tg is not None and all(callable(getattr(tg, n, None)) for n in WEB_ADAPTER_API) else None
+
+
+def _retire_card(bot: Any, row: Any, msgs: list[dict], url: str) -> dict | None:
+    tid = row["id"]
+    if row["context"] != "work" or row["status"] not in _ACTIVE_RETIRE_STATUSES or _web_chat(bot) is None:
+        return None
+    token = prwatch.decision_token(bot.store, tid, url)
+    if not token:
+        return None
+    expected = f"k:{tid}:abandoned:{token}"
+    for msg in reversed(msgs):
+        mid = msg.get("id")
+        if msg.get("role") != "bot" or msg.get("edited") or type(mid) is not int or mid <= 0:
+            continue
+        buttons = msg.get("buttons")
+        if not isinstance(buttons, list):
+            continue
+        for line in buttons:
+            if not isinstance(line, list):
+                continue
+            for btn in line:
+                if isinstance(btn, (list, tuple)) and len(btn) == 2 and btn[1] == expected:
+                    return {"message_id": mid, "data": expected}
+    return None
+
+
 def task_detail(bot: Any, row: Any) -> dict:
     from friday import execution
     st, tid = bot.store, row["id"]
@@ -298,6 +340,10 @@ def task_detail(bot: Any, row: Any) -> dict:
         actions = [a for a in actions if a in ("stop", "done", "discontinue", "reopen", "skip")]
     ev = st.db.execute("SELECT ts, kind, text FROM events WHERE task_id = ? ORDER BY id DESC LIMIT 200", (tid,)).fetchall()[::-1]
     msgs = [{**m, "t": _epoch(m["ts"]), "text": trace.redact(m["text"])} for m in st.chat_for_task(tid)]
+    pr_evidence = [
+        {**item, **({"retire_card": card} if (card := _retire_card(bot, row, msgs, item["url"])) else {})}
+        for item in prwatch.details(st, tid)
+    ]
     return {"id": tid, "title": row["title"] or "", "status": row["status"], "running": view["running"], "source": row["source"],
             "automatic_wait": st.kv_json(f"orchid:wait:{tid}") if row["status"] not in CLOSED else None, "board": st.kv_json(f"board:{tid}"),
             "board_closure": row["status"] == "done" and bool(st.kv_get(f"board_closure:{tid}")),
@@ -314,7 +360,7 @@ def task_detail(bot: Any, row: Any) -> dict:
             "handoff": [{"name": handoff.STEP_NAMES.get(name, name), "status": step.get("status"),
                          "detail": trace.redact(step.get("detail", ""))}
                         for name, step in (st.kv_json(f"handoff:{tid}") or {}).get("steps", {}).items()],
-            "pr_evidence": prwatch.details(st, tid), "verification": prwatch.verification_details(st, tid),
+            "pr_evidence": pr_evidence, "verification": prwatch.verification_details(st, tid),
             "verifications": st.details(tid).get("verifications", []),
             "orchid": bot.orchid_bound(tid), "orchid_state": "Reviewed privately" if binding.get("private_review") else binding.get("state"),
             "orchid_snapshot": st.kv_json(f"orchid:snapshot:{tid}", None) if bot.orchid_bound(tid) else None,
@@ -487,24 +533,18 @@ class WebUI:
 
     def precheck(self, method: str, path: str, headers: dict[str, str]) -> bytes | None:
         """Called before a large upload body is read: refuse the foreign ones without buffering anything."""
-        return self.guard(method, path, headers)
+        if (err := self.guard(method, path, headers)) is not None:
+            return err
+        if method == "POST" and path == "/api/web/meeting-note" and headers.get(MEETING_CONSENT_HEADER) != "1":
+            return self._json(400, {"error": "Explicit participant consent is required before transcribing a meeting note."})
+        return None
 
     # ── plumbing ──
     @property
     def chat(self) -> Any | None:
         """The web adapter, or None when another chat is configured. `registry.build` may wrap the adapter (friday/chat/guard.py `Guarded`),
         so look through wrappers (`.inner`), and accept anything that has the web adapter's methods."""
-        from friday.chat.webchat import WebChat
-        tg = self.bot.tg
-        for _ in range(4):
-            if isinstance(tg, WebChat):
-                return tg
-            inner = getattr(tg, "inner", None)
-            if inner is None or inner is tg:
-                break
-            tg = inner
-        tg = self.bot.tg
-        return tg if tg is not None and all(callable(getattr(tg, n, None)) for n in WEB_ADAPTER_API) else None
+        return _web_chat(self.bot)
 
     def _json(self, status: int, obj: Any, extra: str = "") -> bytes:
         return self.portal._resp(status, json.dumps(obj, ensure_ascii=False).encode(), extra=extra)
@@ -689,6 +729,8 @@ class WebUI:
     # ── POST ──
     async def _post(self, path: str, q: dict, body: bytes, headers: dict[str, str], sess: dict) -> bytes:
         bot = self.bot
+        if path == "/api/web/meeting-note":
+            return await self._meeting_note(q, headers, body)
         if path in UPLOAD_PATHS:
             return await self._upload(path, q, body)
         if (headers.get("content-type") or "").split(";")[0].strip().lower() != "application/json":
@@ -787,7 +829,7 @@ class WebUI:
             return self._json(503, {"error": "This Orchid server does not support worker settings."})
         except OrchidError:
             return self._json(503, {"error": "Could not reach Orchid or T3 Code. Check the connection and retry."})
-        return self._json(200, {k: doc[k] for k in ("settings", "choices", "defaults", "ranked", "last_resort")})
+        return self._json(200, {k: doc[k] for k in ("settings", "choices", "defaults", "ranked", "last_resort", "unavailable") if k in doc})
 
     async def _link_ticket(self, data: dict) -> bytes:
         """POST /api/web/link-ticket: the owner links a Jira ticket to a task ({task, key}) or removes the link ({task, unlink: true}).
@@ -1110,6 +1152,50 @@ class WebUI:
         if receipt["marker"]:
             out.update(state="created", request_id=rid, task=receipt["task"])
         return self._json(200, out)
+
+    @staticmethod
+    def _meeting_note_cfg() -> Any:
+        from dataclasses import replace
+        cfg = config.VOICE
+        secs = max(1, min(int(cfg.max_seconds), MEETING_NOTE_MAX_SECONDS))
+        tout = max(1, min(int(cfg.timeout_seconds), MEETING_NOTE_TIMEOUT_SECONDS))
+        return replace(cfg, max_seconds=secs, timeout_seconds=tout)
+
+    async def _meeting_note(self, q: dict, headers: dict[str, str], body: bytes) -> bytes:
+        if headers.get(MEETING_CONSENT_HEADER) != "1" or q.get("consent") != ["1"]:
+            return self._json(400, {"error": "Explicit participant consent is required before transcribing a meeting note."})
+        if any(k not in ("consent", "mime") for k in q):
+            return self._json(400, {"error": "Unsupported query parameter for meeting note transcription."})
+        if getattr(config.VOICE, "backend", "faster-whisper") != "faster-whisper":
+            return self._json(503, {"error": "Local faster-whisper transcription is required for meeting notes."})
+        meeting_cfg = self._meeting_note_cfg()
+        cap = voice.max_bytes(meeting_cfg, config.MAX_DOC_BYTES)
+        if not body:
+            return self._json(400, {"error": "empty recording"})
+        if len(body) > cap:
+            return self._json(413, {"error": f"that meeting note is too big (limit {cap / 1048576:.1f} MB, max {meeting_cfg.max_seconds} s)"})
+        from friday.chat.webchat import sniff_audio
+        if sniff_audio(body[:16]) is None:
+            return self._json(400, {"error": "that is not an audio recording"})
+        ready, hint = voice.status(meeting_cfg)
+        if not ready:
+            return self._json(503, {"error": hint})
+        started = portal.REQUEST_START.get(None) or time.monotonic()
+        budget = min(float(meeting_cfg.timeout_seconds), portal.UPLOAD_TIMEOUT - TASK_VOICE_MARGIN - (time.monotonic() - started))
+        if budget <= 0:
+            return self._json(503, {"error": "Another voice note is being transcribed right now. Try this one again in a moment."})
+        inbox_dir = self.bot.inbox_dir
+        harden.ensure_dir(inbox_dir, inbox_dir)
+        tmp = inbox_dir / f"meeting-note-{uuid.uuid4().hex}.audio"
+        try:
+            await voice.write_private(tmp, body)
+            res = await voice.transcribe(tmp, meeting_cfg, budget=budget)
+        finally:
+            tmp.unlink(missing_ok=True)
+        if not res.ok:
+            status = 503 if res.error in ("off", "missing", "busy") else 413 if res.error == "too_long" else 422
+            return self._json(status, {"error": voice.explain(res)})
+        return self._json(200, {"ok": True, "text": res.text, "seconds": res.seconds, "language": res.language, "ephemeral": True})
 
     async def _upload(self, path: str, q: dict, body: bytes) -> bytes:
         if path.endswith("/audio"):

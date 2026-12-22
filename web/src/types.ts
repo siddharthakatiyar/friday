@@ -82,10 +82,12 @@ interface EvidenceGate {
 export interface OrchidEvidence {
   task_id: string; candidate_status: string; candidate?: Candidate | null; last_verified?: Candidate | null;
   allowance?: { feedback_revision: number; retries_remaining: number; lifetime_attempts: number; revision_attempts: number };
-  budget_status?: { remaining_seconds: number | null; stop_reason?: string | null; usd: number | null } | null;
+  budget_status?: { remaining_seconds?: number | null; stop_reason?: string | null; usd?: number | null;
+    metered_attempts?: { invocation_id: string; estimated_usd: number; reported_usd: number | null }[] } | null;
   history: { attempt_number: number; candidate: Candidate | null; gates: EvidenceGate[] }[];
 }
 export interface PrEvidence {
+  retire_card?: { message_id: number; data: string };
   url: string; summary: string; state?: string | null; head?: string | null; stale?: boolean;
   mergeable?: string | null; disposition?: string | null; at?: number | null; inline_at?: number | null;
   branch?: string | null; base?: string | null; last_good?: number | null;
@@ -94,6 +96,7 @@ export interface PrEvidence {
     links: string[]; revision_state?: string | null; investigation?: string | null; draft?: string | null } | null;
 }
 export interface TaskDetail {
+  context?: string;
   rules?: RulePreview | null; learning?: LearningReceipt[];
   pr_evidence?: PrEvidence[];
   handoff?: { name: string; status: string; detail: string }[];
@@ -132,13 +135,15 @@ export interface VoiceInfo { ready: boolean; hint: string; max_seconds: number }
 /** Whether the owner can ask Orchid for plans here (Orchid on), and the repos it may plan for. */
 export interface PlansInfo { enabled: boolean; repos: string[] }
 export interface Me { user: string; chat: boolean; max_upload: number; owner: string; adapter: string; jira_site?: string; voice?: VoiceInfo; orchid_plans?: PlansInfo }
-export interface ModelChoice { instance: string; model: string }
+export interface ModelChoice { instance: string; model: string; options?: Record<string, string | boolean> }
+export interface ModelControl { id: string; label: string; values: (string | boolean)[]; default?: string | boolean }
 export interface WorkerSettings {
   implementation: ModelChoice; reviewers: ModelChoice[]; plan: ModelChoice | null; timeout: number; settle: boolean;
   review_enabled?: boolean;
 }
 export interface SettingsData {
-  settings: WorkerSettings; defaults: WorkerSettings; choices: (ModelChoice & { family: string })[];
+  settings: WorkerSettings; defaults: WorkerSettings; choices: (ModelChoice & { family: string; billing?: string; estimated_usd?: number; controls?: ModelControl[] })[];
+  unavailable?: { instance: string; reason: string; models?: string[] }[];
   ranked: boolean; last_resort: boolean;
 }
 export type Route = { kind: "desk"; section?: string } | { kind: "settings" } | { kind: "chat" } | { kind: "task"; id: string } | { kind: "lessons" } | { kind: "plan"; id: string };

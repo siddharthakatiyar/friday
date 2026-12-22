@@ -486,7 +486,7 @@ def card_text(tid: str, c: Compiled, *, reason: str = "") -> str:
     b = s["budget"]
     amount = ("no paid calls" if b.get("usd") == 0 else f"${b['usd']:g} task ceiling" if "usd" in b else "task dollar limit unset")
     lines.append(f"**Budget** · {b['attempts']} attempts per revision · {b.get('wall_clock_seconds', 0)} s from first attempt · {amount}. "
-                 "Only verified unmetered routes can start without a paid-call reservation.")
+                 "Approved metered workers reserve estimates. Actual spend can exceed the budget.")
     if s.get("publication") == "pull_request":
         lines.append("Starting authorizes Orchid to push this branch and open or update a PR after review. Check any companion configuration changes first.")
     else:

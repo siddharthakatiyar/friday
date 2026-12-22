@@ -7,8 +7,22 @@ import { useShell } from "./shellctx";
 import { useNotify } from "./ui";
 import type { VoiceInfo } from "./types";
 import { useVoice, voiceSupported } from "./useVoice";
+import { hasAudioTabCoordination, isSpeaking, stopSpeaking } from "./SpokenBrief";
+import {
+  FOLLOW_UP_ECHO_GUARD_MS,
+  FOLLOW_UP_WINDOW_SECONDS,
+  disarmFollowUp,
+  disarmFollowUpStateOnly,
+  getFollowUpState,
+  isContextBoundView,
+  registerFollowUpCanceller,
+  setFollowUpPhase,
+  useFollowUpState,
+} from "./followUp";
+import { viewRequest } from "./workspace";
 import { useTaskVoice } from "./taskVoice";
 import { useComposerDraft, type Quote, type Snapshot } from "./composerDraft";
+import "./followUp.css";
 
 function Thumb({ file }: { file: File }) {
   const url = useMemo(() => URL.createObjectURL(file), [file]);
@@ -22,6 +36,8 @@ interface Props {
   placeholder: string;
   onSend: (text: string, files: File[], request: string, replyTo?: number) => Promise<void>;
   onVoice?: (text: string) => void;
+  onView?: (text: string) => boolean;
+  viewSnapshot?: { kind: string; selected?: number } | null;
   files?: File[];
   setFiles?: (f: File[]) => void;
   addFiles?: (f: FileList | File[]) => void;
@@ -36,12 +52,25 @@ interface Props {
 
 let uid = 0;
 
-export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, addFiles, quote, onClearQuote, focusKey, suggest, scope }: Props) {
+export function Composer({ placeholder, onSend, onVoice, onView, viewSnapshot, files = [], setFiles, addFiles, quote, onClearQuote, focusKey, suggest, scope }: Props) {
   const { draft: { text, retry, busy }, read, update } = useComposerDraft(scope);
   const area = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const voice = useVoice();
-  const hear = useTaskVoice(scope ?? "", (t) => onVoice?.(t), quote?.id);
+  const captured = useRef<{ page: Props["viewSnapshot"]; at: number; replyTo?: number }>();
+  const recordingTransition = useRef(false);
+  const [transitioning, setTransitioning] = useState(false);
+  const followUp = useFollowUpState();
+  const [followUpRecording, setFollowUpRecording] = useState(false);
+  const followUpActiveRef = useRef(false);
+  const echoTimer = useRef<number | undefined>(undefined);
+  const lastSpeechSeq = useRef(followUp.speechSeq);
+  const hear = useTaskVoice(scope ?? "", (t) => {
+    const replyTo = captured.current?.replyTo;
+    if (replyTo && read().quote?.id === replyTo) onClearQuote?.();
+    onVoice?.(t);
+  }, captured.current?.replyTo);
+  const blocked = busy || transitioning || voice.recording || hear.phase === "transcribing";
   const notify = useNotify();
   const shellVoice = useShell().voice;
   const [rechecked, setRechecked] = useState<VoiceInfo | null>(null);   // set up since the page loaded? asked again on a tap
@@ -61,10 +90,65 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
   useEffect(() => { setListening(`${me.current}:focus`, focused && text.length > 0); }, [focused, text]);
   useEffect(() => { const id = me.current; return () => { setListening(`${id}:focus`, false); setListening(`${id}:mic`, false); }; }, []);
 
-  async function deliver(draft: Snapshot) {
-    if (read().busy) return;
-    update({ busy: true });
+  function localRequest(value: string, page: Props["viewSnapshot"]) {
+    if (!onView || scope) return null;
+    const request = viewRequest(value);
+    if (!page && request && request.kind !== "retire" && isContextBoundView(request.kind)) return null;
+    return request;
+  }
+
+  function clearFollowUp(disarm = false) {
+    window.clearTimeout(echoTimer.current);
+    echoTimer.current = undefined;
+    if (followUpActiveRef.current) {
+      followUpActiveRef.current = false;
+      setFollowUpRecording(false);
+      voice.cancel();
+    }
+    setFollowUpPhase("idle", 0);
+    if (disarm) disarmFollowUp();
+  }
+
+  const clearFollowUpRef = useRef(clearFollowUp);
+  clearFollowUpRef.current = clearFollowUp;
+
+  useEffect(() => {
+    if (scope || !onVoice || !voiceSupported()) return;
+    const unregister = registerFollowUpCanceller(() => clearFollowUpRef.current(false));
+    return () => {
+      unregister();
+      window.clearTimeout(echoTimer.current);
+      echoTimer.current = undefined;
+      followUpActiveRef.current = false;
+      setFollowUpPhase("idle", 0);
+    };
+  }, [scope, onVoice]);
+
+  useEffect(() => {
+    if (scope || (!followUpRecording && followUp.phase === "idle")) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") clearFollowUpRef.current(true);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [scope, followUpRecording, followUp.phase]);
+
+  useEffect(() => {
+    if (!voice.recording && followUpActiveRef.current && !recordingTransition.current) {
+      followUpActiveRef.current = false;
+      setFollowUpRecording(false);
+      setFollowUpPhase("idle", 0);
+    }
+  }, [voice.recording]);
+
+  async function deliver(draft: Snapshot, detach = false) {
+    if (blocked || read().busy || recordingTransition.current) return;
+    update(detach ? { busy: true, text: "" } : { busy: true });
     try {
+      if (detach) {
+        setFiles?.([]);
+        if (quote) onClearQuote?.();
+      }
       await onSend(draft.text, draft.files, draft.id, draft.replyTo);
       update({ retry: read().retry.filter((x) => x.id !== draft.id) });
     } catch (e) {
@@ -77,22 +161,29 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
   }
 
   async function send() {
+    if (!scope && followUp.phase === "settling") clearFollowUp(false);
     const t = text.trim();
-    if ((!t && !files.length) || busy) return;
+    if ((!t && !files.length) || blocked || read().busy || recordingTransition.current) return;
     if (files.length > 32 || t.length > 20000) {
       notify("Use up to 32 files and 20,000 characters per message.", "error");
       return;
     }
+    if (!files.length && !quote && localRequest(t, viewSnapshot)) {
+      if (!viewSnapshot && viewRequest(t)?.kind === "retire") { notify("Choose a visible PR first."); return; }
+      if (onView?.(t)) update({ text: "" });
+      return;
+    }
+    if (onView && /^stop[.?!]*$/i.test(t)) stopSpeaking();
     // Detach exactly this snapshot. Completion of this request cannot clear a later draft.
     const snapshot = { id: crypto.randomUUID(), text: t, files: [...files], replyTo: quote?.id };
-    update({ text: "" });
-    setFiles?.([]);
-    if (quote) onClearQuote?.();
-    await deliver(snapshot);
+    await deliver(snapshot, true);
   }
 
   async function suggested(s: string) {
-    if (!busy) await deliver({ id: crypto.randomUUID(), text: s, files: [], replyTo: quote?.id });
+    if (blocked || read().busy) return;
+    if (!scope && followUp.phase === "settling") clearFollowUp(false);
+    if (localRequest(s, viewSnapshot)) onView?.(s);
+    else await deliver({ id: crypto.randomUUID(), text: s, files: [] });
   }
 
   function key(e: KeyboardEvent<HTMLTextAreaElement>) {
@@ -105,32 +196,164 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
   }
 
   async function toggleRecording() {
-    if (voice.recording) {
-      const blob = await voice.stop();
-      if (blob && onVoice) {
-        update({ busy: true });
-        try { await hear.send(blob); }
-        catch (e) { notify(e instanceof Error ? e.message : String(e), "error"); }
-        finally { update({ busy: false }); }
+    if (recordingTransition.current || (!voice.recording && (read().busy || hear.phase !== "idle"))) return;
+    if (!voice.recording && !scope && followUp.phase === "settling") clearFollowUp(false);
+    recordingTransition.current = true;
+    setTransitioning(true);
+    try {
+      if (voice.recording) {
+        if (followUpActiveRef.current) {
+          followUpActiveRef.current = false;
+          setFollowUpRecording(false);
+          setFollowUpPhase("idle", 0);
+        }
+        const blob = await voice.stop();
+        if (blob && onVoice) await hear.send(blob);
+        return;
       }
-      return;
+      if (stt && !stt.ready) {
+        const now = await api.me().then((m) => m.voice ?? null).catch(() => null);
+        if (!area.current) return;
+        if (now) setRechecked(now);
+        if (!now?.ready) { notify((now ?? stt).hint || "Voice notes aren’t set up on this Mac.", "error"); return; }
+      }
+      captured.current = { page: viewSnapshot, at: Date.now(), replyTo: quote?.id };
+      try {
+        await voice.start();
+      } catch (e) {
+        const msg = e instanceof Error && /another tab|hidden/i.test(e.message)
+          ? e.message
+          : "The browser didn’t give me the microphone.";
+        notify(msg, "error");
+      }
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e), "error");
+    } finally {
+      recordingTransition.current = false;
+      setTransitioning(false);
     }
-    if (stt && !stt.ready) {
-      const now = await api.me().then((m) => m.voice ?? null).catch(() => null);
-      if (now) setRechecked(now);
-      if (!now?.ready) { notify((now ?? stt).hint || "Voice notes aren’t set up on this Mac.", "error"); return; }
-    }
-    try { await voice.start(); } catch { notify("The browser didn’t give me the microphone.", "error"); }
   }
 
   // a note is never longer than the server takes: at the limit it stops and goes, as if the owner had tapped stop
   const limit = stt?.max_seconds ?? 0;
+  const followUpLimit = limit > 1 ? Math.min(FOLLOW_UP_WINDOW_SECONDS, limit - 1) : FOLLOW_UP_WINDOW_SECONDS;
   const auto = useRef(toggleRecording);
   auto.current = toggleRecording;
   useEffect(() => { if (voice.recording && limit > 0 && voice.seconds >= limit - 1) void auto.current(); }, [voice.recording, voice.seconds, limit]);
 
+  async function beginFollowUp() {
+    echoTimer.current = undefined;
+    const latest = getFollowUpState();
+    if (
+      scope ||
+      !onVoice ||
+      !voiceSupported() ||
+      !latest.armed ||
+      latest.phase !== "settling" ||
+      !hasAudioTabCoordination() ||
+      document.hidden ||
+      isSpeaking() ||
+      recordingTransition.current ||
+      voice.recording ||
+      read().busy ||
+      hear.phase !== "idle" ||
+      read().text.trim().length > 0
+    ) {
+      setFollowUpPhase("idle", 0);
+      return;
+    }
+    if (stt && !stt.ready) {
+      notify(stt.hint || "Voice notes aren’t set up on this Mac.", "error");
+      disarmFollowUp();
+      return;
+    }
+    recordingTransition.current = true;
+    setTransitioning(true);
+    followUpActiveRef.current = true;
+    setFollowUpRecording(true);
+    setFollowUpPhase("listening", followUpLimit, followUpLimit);
+    captured.current = { page: viewSnapshot, at: Date.now(), replyTo: quote?.id };
+    try {
+      await voice.start();
+      if (!followUpActiveRef.current) {
+        setFollowUpRecording(false);
+        setFollowUpPhase("idle", 0);
+      }
+    } catch (e) {
+      followUpActiveRef.current = false;
+      setFollowUpRecording(false);
+      disarmFollowUp();
+      const msg = e instanceof Error && /another tab|hidden/i.test(e.message)
+        ? e.message
+        : "The browser didn’t give me the microphone.";
+      notify(msg, "error");
+    } finally {
+      recordingTransition.current = false;
+      setTransitioning(false);
+    }
+  }
+
+  const beginFollowUpRef = useRef(beginFollowUp);
+  beginFollowUpRef.current = beginFollowUp;
+
+  useEffect(() => {
+    if (followUp.speechSeq === lastSpeechSeq.current) return;
+    lastSpeechSeq.current = followUp.speechSeq;
+    if (
+      scope ||
+      !onVoice ||
+      !voiceSupported() ||
+      !followUp.armed ||
+      !hasAudioTabCoordination() ||
+      document.hidden ||
+      isSpeaking() ||
+      recordingTransition.current ||
+      voice.recording ||
+      read().busy ||
+      hear.phase !== "idle" ||
+      read().text.trim().length > 0
+    ) {
+      return;
+    }
+    if (stt && !stt.ready) {
+      notify(stt.hint || "Voice notes aren’t set up on this Mac.", "error");
+      disarmFollowUp();
+      return;
+    }
+    window.clearTimeout(echoTimer.current);
+    setFollowUpPhase("settling", followUpLimit, followUpLimit);
+    echoTimer.current = window.setTimeout(() => {
+      void beginFollowUpRef.current();
+    }, FOLLOW_UP_ECHO_GUARD_MS);
+  }, [followUp.speechSeq, followUp.armed, followUpLimit, scope, onVoice, voice.recording, hear.phase, stt, read, notify]);
+
+  useEffect(() => {
+    if (!followUpRecording || !voice.recording) return;
+    const remaining = Math.max(0, followUpLimit - voice.seconds);
+    if (voice.seconds >= followUpLimit) {
+      followUpActiveRef.current = false;
+      setFollowUpRecording(false);
+      disarmFollowUpStateOnly();
+      void auto.current();
+      return;
+    }
+    setFollowUpPhase("listening", remaining, followUpLimit);
+  }, [followUpRecording, voice.recording, voice.seconds, followUpLimit]);
+
+  const local = !hear.destination && !captured.current?.replyTo && localRequest(hear.text, captured.current?.page);
+  function useLocalView() {
+    if (!local || !onView) return;
+    const snapshot = captured.current;
+    if (isContextBoundView(local.kind) &&
+        (!snapshot || snapshot.page !== viewSnapshot || !snapshot.page || Date.now() - snapshot.at > 120000)) {
+      notify("Open a fresh brief before referring to a numbered item.");
+      return;
+    }
+    if (onView(hear.text)) void hear.cancel();
+  }
+
   const mm = `${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, "0")}`;
-  const canSend = !busy && (!!text.trim() || files.length > 0);
+  const canSend = !blocked && (!!text.trim() || files.length > 0);
   return (
     <div className="dock">
       {hear.phase === "transcribing" && <div role="status" className="quote-bar">Transcribing voice note…
@@ -138,7 +361,8 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
       {hear.phase === "review" && <div className="voice-review">
         {hear.destination && <p>{hear.destination}</p>}
         <label>Review the transcript before sending<textarea value={hear.text} onChange={(e) => hear.edit(e.target.value)} /></label>
-        <button type="button" className="mini" disabled={!hear.text.trim()} onClick={() => void hear.confirm()}>Send transcript</button>
+        {local ? <button type="button" className="mini" onClick={useLocalView}>Show on screen</button> :
+          <button type="button" className="mini" disabled={!hear.text.trim()} onClick={() => void hear.confirm()}>Send transcript</button>}
         <button type="button" className="mini" onClick={() => void hear.cancel()}>Discard recording</button>
       </div>}
       {hear.phase === "expired" && <div role="status" className="voice-review">
@@ -153,11 +377,17 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
       {retry.map((previous) => (
         <div className="quote-bar" role="status" key={previous.id}>
           <span>Unsent · {previous.text.slice(0, 100)} {previous.files.map((f) => f.name).join(", ")}</span>
-          <button type="button" className="mini" disabled={busy} onClick={() => void deliver(previous)}>Retry send</button>
+          <button type="button" className="mini" disabled={blocked} onClick={() => void deliver(previous)}>Retry send</button>
           <button type="button" className="mini" disabled={busy} onClick={() => update({ retry: read().retry.filter((d) => d !== previous) })}>Dismiss</button>
         </div>
       ))}
-      {suggest && suggest.length > 0 && !voice.recording && <div className="sugs" aria-label="Suggestions">{suggest.map((s) => <button type="button" key={s} onClick={() => void suggested(s)} disabled={busy}>{s.toLowerCase()}</button>)}</div>}
+      {!scope && followUp.phase === "settling" && !voice.recording && (
+        <div role="status" className="quote-bar followup-bar">
+          <span>Follow-up listening starting…</span>
+          <button type="button" className="mini" onClick={() => clearFollowUp(true)}>Cancel follow-up</button>
+        </div>
+      )}
+      {suggest && suggest.length > 0 && !voice.recording && <div className="sugs" aria-label="Suggestions">{suggest.map((s) => <button type="button" key={s} onClick={() => void suggested(s)} disabled={blocked}>{s.toLowerCase()}</button>)}</div>}
       <div className={`comp ${scope ? "scoped" : ""}`}>
         {scope && <div className="replyto"><Icon name="chat" size={12} />To <b>{scope}</b> only<span className="sp" />nothing else sees this</div>}
         {quote && (
@@ -175,9 +405,20 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
           </ul>
         )}
         {voice.recording ? (
-          <div className="rec" role="status"><span className="tmr">Recording {mm}</span><span className="lbl">{limit > 0 && voice.seconds >= limit - 15 ? `Stops at ${Math.floor(limit / 60)}:${String(limit % 60).padStart(2, "0")}.` : "Say it the way you’d say it to me."}</span></div>
+          <div className="rec" role="status">
+            <span className="tmr">
+              {followUpRecording ? `Follow-up ${Math.max(0, followUpLimit - voice.seconds)}s` : `Recording ${mm}`}
+            </span>
+            <span className="lbl">
+              {followUpRecording
+                ? "Listening briefly. Review before sending."
+                : limit > 0 && voice.seconds >= limit - 15
+                  ? `Stops at ${Math.floor(limit / 60)}:${String(limit % 60).padStart(2, "0")}.`
+                  : "Say it the way you’d say it to me."}
+            </span>
+          </div>
         ) : (
-          <textarea ref={area} value={text} onChange={(e) => update({ text: e.target.value })} onKeyDown={key} onPaste={paste} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} rows={1} placeholder={placeholder} aria-label={placeholder} />
+          <textarea ref={area} value={text} onChange={(e) => { if (!scope && followUp.phase === "settling") clearFollowUp(false); update({ text: e.target.value }); }} onKeyDown={key} onPaste={paste} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} rows={1} placeholder={placeholder} aria-label={placeholder} />
         )}
         <div className="ctools">
           {addFiles && (
@@ -186,10 +427,10 @@ export function Composer({ placeholder, onSend, onVoice, files = [], setFiles, a
               <button type="button" className="ibtn" onClick={() => picker.current?.click()} title="Attach files (or drop or paste them)" aria-label="Attach files"><Icon name="clip" size={17} /></button>
             </>
           )}
-          {onVoice && voiceSupported() && (
+          {onVoice && (viewSnapshot?.kind !== "meeting" || voice.recording) && voiceSupported() && (
             <>
-              {voice.recording && <button type="button" className="ibtn" onClick={voice.cancel} title="Discard the recording" aria-label="Discard the recording"><Icon name="close" size={16} /></button>}
-              <button type="button" className={`ibtn ${voice.recording ? "on" : ""}`} onClick={() => void toggleRecording()} disabled={(busy || hear.phase !== "idle") && !voice.recording} title={voice.recording ? "Stop and review the voice note" : stt && !stt.ready ? "Voice notes aren’t set up on this Mac" : "Record a voice note"} aria-label={voice.recording ? "Stop and review the voice note" : "Record a voice note"}><Icon name={voice.recording ? "stop" : "mic"} size={17} /></button>
+              {voice.recording && <button type="button" className="ibtn" onClick={() => followUpRecording ? clearFollowUp(true) : voice.cancel()} title="Discard the recording" aria-label="Discard the recording"><Icon name="close" size={16} /></button>}
+              <button type="button" className={`ibtn ${voice.recording ? "on" : ""}`} onClick={() => void toggleRecording()} disabled={transitioning || ((busy || hear.phase !== "idle") && !voice.recording)} title={voice.recording ? "Stop and review the voice note" : stt && !stt.ready ? "Voice notes aren’t set up on this Mac" : "Record a voice note"} aria-label={voice.recording ? "Stop and review the voice note" : "Record a voice note"}><Icon name={voice.recording ? "stop" : "mic"} size={17} /></button>
             </>
           )}
           <span className="sp" />

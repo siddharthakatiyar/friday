@@ -25718,6 +25718,417 @@ async def test_reminder_preserves_weekday_names_in_ticket_keys_and_pr_urls():
         b.store.close()
 
 
+@test
+async def test_workday_presentation_twelve_task_fixture():
+    from friday import prwatch, workday, workitems as wi
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        b = new_bot(root)
+        st = b.store
+        now = dt.datetime(2026, 12, 22, 10, 0)
+        stamp = now.timestamp()
+        passive_statuses = ("review", "review", "review", "review", "waiting", "waiting", "waiting", "interrupted", "interrupted", "interrupted")
+        for idx, status in enumerate(passive_statuses, 1):
+            st.create_task(f"ABC-{idx}", "jira", f"Routine update {idx}", status=status)
+        conflict_pr = "https://github.com/acme/backend/pull/101"
+        st.create_task("ABC-101", "jira", "Resolve auth merge conflict", status="pr_open")
+        st.update("ABC-101", pr_url=conflict_pr)
+        st.kv_set_json(f"conflict:{conflict_pr}", {"stuck": True})
+        st.kv_set_json(f"pr_state:{conflict_pr}", {"state": "OPEN"})
+        closed_prs = [
+            f"https://github.com/acme/{repo}/pull/{num}"
+            for num, repo in ((201, "api"), (202, "worker"), (203, "frontend"), (204, "shared"))
+        ]
+        st.create_task("ABC-102", "jira", "Checkout migration", status="pr_open")
+        b.add_prs("ABC-102", closed_prs)
+        for idx, url in enumerate(closed_prs, 1):
+            head = f"{idx:040x}"
+            tok = prwatch._token(st, "ABC-102", url, idx, head)
+            st.kv_set_json(f"pr_watch:ABC-102:{url}", {"state": "CLOSED", "head": head, "epoch": idx, "at": stamp, "decision_token": tok})
+
+        view = workday.project(b, now)
+        pres = json.loads(json.dumps(view["presentation"]))
+        assert set(pres.keys()) == {"groups", "updates"}
+        assert view["counts"]["open"] == 12
+        assert view["counts"]["decisions"] == 15
+        assert view["counts"]["decision_tasks"] == 12
+        assert len(view["decisions"]) == 15
+        assert len(pres["updates"]) == 10
+        assert set(pres["updates"]) == {f"status:ABC-{i}" for i in range(1, 11)}
+        assert len(pres["groups"]) == 2
+        assert all(set(g.keys()) == {"task", "items"} and isinstance(g["task"], str) and isinstance(g["items"], list) for g in pres["groups"])
+        assert sum(len(g["items"]) for g in pres["groups"]) == 5
+        by_task = {g["task"]: g["items"] for g in pres["groups"]}
+        assert by_task["ABC-101"] == [f"conflict:ABC-101:{conflict_pr}"]
+        assert set(by_task["ABC-102"]) == {f"closed:ABC-102:{url}" for url in closed_prs}
+        flat = [*pres["updates"], *(cid for g in pres["groups"] for cid in g["items"])]
+        assert len(flat) == len(set(flat)) == len(view["decisions"])
+        assert set(flat) == {d["id"] for d in view["decisions"]}
+
+        state = webui.web_state(b)
+        assert state["workday"]["presentation"] == view["presentation"]
+        assert len(state["workday"]["decisions"]) == 15
+        assert len(state["needs"]) == 15
+        assert len(state["tasks"]) == 12
+        assert state["workday"]["ack"] == view["ack"]
+        assert st.kv_get("work:ack") is None and st.kv_get("work:choices") is None
+        repeat = workday.project(b, now)
+        assert repeat == view
+
+        st.close()
+        b = new_bot(root)
+        st = b.store
+        reloaded = workday.project(b, now)
+        assert reloaded["presentation"] == view["presentation"]
+        assert reloaded["counts"] == view["counts"]
+        assert reloaded["ack"] == view["ack"]
+        assert webui.web_state(b)["workday"]["presentation"] == view["presentation"]
+
+        retired_url = closed_prs[2]
+        token = prwatch._token(st, "ABC-102", retired_url, 3, f"{3:040x}")
+        assert prwatch.decide(st, "ABC-102", "abandoned", token)
+        after_retire = workday.project(b, now)
+        assert len(after_retire["decisions"]) == 14
+        assert len(after_retire["presentation"]["updates"]) == 10
+        assert len(after_retire["presentation"]["groups"]) == 2
+        assert sum(len(g["items"]) for g in after_retire["presentation"]["groups"]) == 4
+        retired_group = next(g for g in after_retire["presentation"]["groups"] if g["task"] == "ABC-102")
+        assert set(retired_group["items"]) == {f"closed:ABC-102:{u}" for u in closed_prs if u != retired_url}
+
+        st.merge_details("ABC-1", due="2026-12-26T10:00:00Z")
+        after_due = workday.project(b, now)
+        assert "status:ABC-1" not in after_due["presentation"]["updates"]
+        assert len(after_due["presentation"]["updates"]) == 9
+        assert {"task": "ABC-1", "items": ["status:ABC-1"]} in after_due["presentation"]["groups"]
+        assert len(after_due["presentation"]["groups"]) == 3
+
+        b.ask_order = ["q-abc2"]
+        b.ask_info["q-abc2"] = ("ABC-2", "Which environment should deploy first?")
+        b.pending["q-abc2"] = asyncio.get_running_loop().create_future()
+        after_ask = workday.project(b, now)
+        assert "status:ABC-2" not in after_ask["presentation"]["updates"]
+        assert len(after_ask["presentation"]["updates"]) == 8
+        assert {"task": "ABC-2", "items": ["q-abc2"]} in after_ask["presentation"]["groups"]
+        assert len(after_ask["presentation"]["groups"]) == 4
+
+        q_item = wi.create(st, "question", "src-q3", "ABC-3", {"title": "Ship EU config too?"}, stamp)
+        after_wi_q = workday.project(b, now)
+        assert {"task": "ABC-3", "items": ["question:" + q_item["id"]]} in after_wi_q["presentation"]["groups"]
+        assert len(after_wi_q["presentation"]["groups"]) == 5
+        st.close()
+
+
+@test
+async def test_workday_presentation_mirrors_attention_classification():
+    from friday import workday, workitems as wi
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        st = b.store
+        now = dt.datetime(2026, 12, 22, 11, 0)
+        stamp = now.timestamp()
+        for tid, status in (("U-1", "review"), ("U-2", "waiting"), ("U-3", "interrupted")):
+            st.create_task(tid, "jira", f"Background {tid}", status=status)
+        view = workday.project(b, now)
+        assert view["counts"]["decisions"] == 3
+        assert view["presentation"] == {"groups": [], "updates": ["status:U-1", "status:U-2", "status:U-3"]}
+        assert "3 decisions · 3 affected tasks" in workday.brief(view)
+        st.close()
+
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        st = b.store
+        now = dt.datetime(2026, 12, 22, 11, 0)
+        stamp = now.timestamp()
+        for tid, status in (("A", "review"), ("B", "error"), ("C", "waiting"), ("D", "pr_open")):
+            st.create_task(tid, "jira", f"Task {tid}", status=status)
+        custom = [
+            {"task": "A", "id": "status:A", "kind": "review", "text": "Review", "due": 1},
+            {"task": "B", "id": "status:B", "kind": "error", "text": "Failed"},
+            {"task": "C", "id": "status:C", "kind": "waiting", "text": "Review"},
+            {"task": "C", "id": "p1", "kind": "approval", "text": "Allow?"},
+            {"task": "C", "id": "p2", "kind": "approval", "text": "Allow?"},
+            {"task": "D", "id": "pr1", "kind": "closed_pr", "text": "Retire?"},
+            {"task": "D", "id": "pr2", "kind": "closed_pr", "text": "Retire?"},
+        ]
+        view = workday.project(b, now, decisions=custom)
+        pres = view["presentation"]
+        assert view["counts"]["decisions"] == 7
+        assert pres["updates"] == ["status:C"]
+        assert len(pres["groups"]) == 5
+        assert sum(len(g["items"]) for g in pres["groups"]) == 6
+        assert {"task": "A", "items": ["status:A"]} in pres["groups"]
+        assert {"task": "B", "items": ["status:B"]} in pres["groups"]
+        assert {"task": "C", "items": ["p1"]} in pres["groups"]
+        assert {"task": "C", "items": ["p2"]} in pres["groups"]
+        assert {"task": "D", "items": ["pr1", "pr2"]} in pres["groups"]
+        st.close()
+
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        st = b.store
+        now = dt.datetime(2026, 12, 22, 11, 0)
+        stamp = now.timestamp()
+        st.create_task("E-1", "jira", "Expiring review", status="review")
+        st.create_task("E-2", "jira", "Running waiting", status="waiting")
+        st.create_task("E-3", "jira", "Conflict waiting", status="waiting")
+        st.create_task("E-4", "jira", "Triage question", {"question": "Which service?"}, status="triaged")
+        st.create_task("E-5", "jira", "Status mismatch", status="pr_open")
+        st.db.execute(
+            "INSERT INTO decisions(id,task_id,generation,kind,summary,expires) VALUES(?,?,?,?,?,?)",
+            ("status:E-1", "E-1", 0, "review", "Expiring", stamp + 3600),
+        )
+        b.slots["E-2"] = b.make_session("E-2")
+        q_global = wi.create(st, "question", "src-global-q", "", {"title": "Deploy freeze Friday?"}, stamp)
+        due_global = wi.create(
+            st, "promise", "src-global-p", "",
+            {"title": "Send status note", "direction": "owe", "person": "Sam", "due": stamp - 60, "zone": "Asia/Kolkata", "pr": ""},
+            stamp - 120, state="notified",
+        )
+        custom = [
+            {"task": "E-1", "id": "status:E-1", "kind": "review", "text": "Review"},
+            {"task": "E-2", "id": "status:E-2", "kind": "waiting", "text": "Waiting"},
+            {"task": "E-3", "id": "status:E-3", "kind": "waiting", "text": "Waiting"},
+            {"task": "E-3", "id": "conflict:E-3:u", "kind": "conflict", "text": "Conflict"},
+            {"task": "E-5", "id": "status:E-5", "kind": "review", "text": "Mismatch"},
+        ]
+        view = workday.project(b, now, decisions=custom)
+        pres = view["presentation"]
+        assert pres["updates"] == []
+        group_set = {(g["task"], tuple(g["items"])) for g in pres["groups"]}
+        assert ("E-1", ("status:E-1",)) in group_set
+        assert ("E-2", ("status:E-2",)) in group_set
+        assert ("E-3", ("status:E-3",)) in group_set
+        assert ("E-3", ("conflict:E-3:u",)) in group_set
+        assert ("E-4", ("status:E-4",)) in group_set
+        assert ("E-5", ("status:E-5",)) in group_set
+        assert ("", ("question:" + q_global["id"],)) in group_set
+        assert ("", ("due:" + due_global["id"],)) in group_set
+        assert len(pres["groups"]) == 8
+        comp = workday.compare(b, now)
+        assert set(comp.keys()) == {"at", "decisions", "watches", "gaps"}
+        st.close()
+
+
+@test
+async def test_task_detail_retire_card_binds_exact_web_card_across_multiple_prs_and_real_click():
+    from friday import prwatch
+    from friday.web import portal, webui
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        st = b.store
+        tid = "ABC-201"
+        st.create_task(tid, "jira", "Checkout migration", status="pr_open")
+        api_url = "https://github.com/acme/api/pull/201"
+        worker_url = "https://github.com/acme/worker/pull/202"
+        frontend_url = "https://github.com/acme/frontend/pull/203"
+        open_url = "https://github.com/acme/shared/pull/204"
+        b.add_prs(tid, [api_url, worker_url, frontend_url, open_url])
+        h1, h2, h3, h4 = [f"{i:040x}" for i in range(1, 5)]
+
+        prwatch.snapshot(st, tid, api_url, pr_json(state="CLOSED", headRefOid=h1), [])
+        prwatch.snapshot(st, tid, worker_url, pr_json(state="CLOSED", headRefOid=h2), [])
+        prwatch.snapshot(st, tid, open_url, pr_json(state="OPEN", headRefOid=h4), [])
+        await prwatch.flush(b)
+        prwatch.snapshot(st, tid, frontend_url, pr_json(state="CLOSED", headRefOid=h3), [])
+
+        fp_api = prwatch.watch(st, tid, api_url)
+        fp_worker = prwatch.watch(st, tid, worker_url)
+        fp_front = prwatch.watch(st, tid, frontend_url)
+        tok_api = prwatch._token(st, tid, api_url, fp_api["epoch"], h1)
+        tok_worker = prwatch._token(st, tid, worker_url, fp_worker["epoch"], h2)
+        tok_front = prwatch._token(st, tid, frontend_url, fp_front["epoch"], h3)
+
+        before_counts = (
+            st.db.execute("SELECT COUNT(*) FROM chat_log").fetchone()[0],
+            st.db.execute("SELECT COUNT(*) FROM events").fetchone()[0],
+            st.db.execute("SELECT COUNT(*) FROM owner_inbox").fetchone()[0],
+        )
+
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            origin = {"origin": f"http://127.0.0.1:{p.port}"}
+            code, _, body = await whttp(p.port, "GET", f"/api/web/task?id={tid}")
+            assert code == 200
+            detail = json.loads(body)
+            after_counts = (
+                st.db.execute("SELECT COUNT(*) FROM chat_log").fetchone()[0],
+                st.db.execute("SELECT COUNT(*) FROM events").fetchone()[0],
+                st.db.execute("SELECT COUNT(*) FROM owner_inbox").fetchone()[0],
+            )
+            assert after_counts == before_counts
+
+            by_url = {item["url"]: item for item in detail["pr_evidence"]}
+            msgs_by_id = {m["id"]: m for m in detail["messages"]}
+            api_card = by_url[api_url]["retire_card"]
+            worker_card = by_url[worker_url]["retire_card"]
+            assert api_card["data"] == f"k:{tid}:abandoned:{tok_api}"
+            assert worker_card["data"] == f"k:{tid}:abandoned:{tok_worker}"
+            assert api_card["message_id"] != worker_card["message_id"]
+            assert msgs_by_id[api_card["message_id"]]["role"] == "bot"
+            assert msgs_by_id[api_card["message_id"]]["edited"] is False
+            assert msgs_by_id[worker_card["message_id"]]["role"] == "bot"
+            assert "retire_card" not in by_url[frontend_url]
+            assert "retire_card" not in by_url[open_url]
+
+            code, _, click_body = await whttp(
+                p.port, "POST", "/api/web/click",
+                body={"message_id": api_card["message_id"], "data": api_card["data"], "request_id": "retire-api-1"},
+                **origin,
+            )
+            assert code == 200 and json.loads(click_body)["ok"] is True
+            (update,) = await b.tg.updates(None, timeout=1)
+            await b.dispatch_receipt(update)
+
+            assert prwatch.disposition(st, tid, api_url) == "abandoned"
+            edited_card = st.chat_get(api_card["message_id"])
+            assert edited_card["edited"] is True and edited_card["buttons"] is None
+
+            code, _, body = await whttp(p.port, "GET", f"/api/web/task?id={tid}")
+            assert code == 200
+            after_click = {item["url"]: item for item in json.loads(body)["pr_evidence"]}
+            assert after_click[api_url]["disposition"] == "abandoned"
+            assert "retire_card" not in after_click[api_url]
+            assert after_click[worker_url]["retire_card"] == worker_card
+            assert "retire_card" not in after_click[frontend_url]
+
+            code, _, replay_body = await whttp(
+                p.port, "POST", "/api/web/click",
+                body={"message_id": api_card["message_id"], "data": api_card["data"], "request_id": "retire-api-2"},
+                **origin,
+            )
+            assert code == 400 and json.loads(replay_body)["ok"] is False
+
+            await prwatch.flush(b)
+            flushed = {item["url"]: item for item in webui.task_detail(b, st.get(tid))["pr_evidence"]}
+            first_front_card = flushed[frontend_url]["retire_card"]
+            assert first_front_card["data"] == f"k:{tid}:abandoned:{tok_front}"
+            newer_mid = await b.say(tid, "Duplicate card", [[("Abandoned", f"k:{tid}:abandoned:{tok_front}")]], kind="pr")
+            assert newer_mid > first_front_card["message_id"]
+            newest = {item["url"]: item for item in webui.task_detail(b, st.get(tid))["pr_evidence"]}
+            assert newest[frontend_url]["retire_card"] == {"message_id": newer_mid, "data": f"k:{tid}:abandoned:{tok_front}"}
+        finally:
+            await p.stop()
+        st.close()
+
+
+@test
+async def test_task_detail_retire_card_rejects_stale_controls_and_changed_head_epoch_generation_or_membership():
+    from friday import prwatch
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        st = b.store
+        tid = "ABC-202"
+        url = "https://github.com/acme/frontend/pull/301"
+        other_url = "https://github.com/acme/backend/pull/302"
+        st.create_task(tid, "jira", "Retire boundaries", status="pr_open")
+        b.add_prs(tid, [url])
+        head_a, head_b = "a" * 40, "b" * 40
+
+        def card_for(task_id=tid, target_url=url):
+            detail = webui.task_detail(b, st.get(task_id))
+            return next(item for item in detail["pr_evidence"] if item["url"] == target_url).get("retire_card")
+
+        prwatch.snapshot(st, tid, url, pr_json(state="CLOSED", headRefOid=head_a), [])
+        await prwatch.flush(b)
+        initial = card_for()
+        tok_a = prwatch.decision_token(st, tid, url)
+        assert initial is not None and initial["data"] == f"k:{tid}:abandoned:{tok_a}"
+
+        prwatch.stale(st, tid, url)
+        assert card_for() is None
+        prwatch.snapshot(st, tid, url, pr_json(state="CLOSED", headRefOid=head_a), [])
+        assert card_for() == initial
+
+        assert st.chat_edit(initial["message_id"], "Closed card edited")
+        assert card_for() is None
+
+        forged_user = st.chat_add("user", "forged", [[("Abandoned", f"k:{tid}:abandoned:{tok_a}")]])
+        st.map_msg(forged_user, tid, "pr")
+        assert card_for() is None
+
+        superseded_only = await b.say(tid, "Superseded only", [[("Superseded", f"k:{tid}:superseded:{tok_a}")]], kind="pr")
+        assert superseded_only and card_for() is None
+
+        unmapped_bot = st.chat_add("bot", "unmapped", [[("Abandoned", f"k:{tid}:abandoned:{tok_a}")]])
+        assert unmapped_bot and card_for() is None
+
+        st.create_task("ABC-203", "jira", "Other task", status="review")
+        wrong_task_bot = st.chat_add("bot", "wrong task", [[("Abandoned", f"k:{tid}:abandoned:{tok_a}")]])
+        st.map_msg(wrong_task_bot, "ABC-203", "pr")
+        assert card_for() is None
+
+        live_mid = await b.say(tid, "Restored card", [[("Superseded", f"k:{tid}:superseded:{tok_a}"), ("Abandoned", f"k:{tid}:abandoned:{tok_a}")]], kind="pr")
+        assert card_for() == {"message_id": live_mid, "data": f"k:{tid}:abandoned:{tok_a}"}
+
+        for status in ("triaged", "done", "skipped", "discontinued"):
+            st.update(tid, status=status)
+            assert card_for() is None
+        for status in ("review", "pr_open", "waiting", "error"):
+            st.update(tid, status=status)
+            assert card_for() == {"message_id": live_mid, "data": f"k:{tid}:abandoned:{tok_a}"}
+
+        st.update(tid, context="personal")
+        assert card_for() is None
+        st.update(tid, context="work")
+        assert card_for() == {"message_id": live_mid, "data": f"k:{tid}:abandoned:{tok_a}"}
+
+        prwatch.snapshot(st, tid, url, pr_json(state="CLOSED", headRefOid=head_b), [])
+        assert card_for() is None
+        await prwatch.flush(b)
+        card_b = card_for()
+        tok_b = prwatch.decision_token(st, tid, url)
+        assert card_b is not None and card_b["message_id"] != live_mid and card_b["data"] == f"k:{tid}:abandoned:{tok_b}"
+
+        prwatch.snapshot(st, tid, url, pr_json(state="OPEN", headRefOid=head_b), [])
+        assert card_for() is None
+        prwatch.snapshot(st, tid, url, pr_json(state="CLOSED", headRefOid=head_b), [])
+        assert card_for() is None
+        await prwatch.flush(b)
+        card_reclosed = card_for()
+        tok_reclosed = prwatch.decision_token(st, tid, url)
+        assert card_reclosed is not None and card_reclosed["message_id"] != card_b["message_id"]
+        assert card_reclosed["data"] == f"k:{tid}:abandoned:{tok_reclosed}" and tok_reclosed != tok_b
+
+        assert prwatch.decide(st, tid, "superseded", tok_reclosed)
+        assert st.chat_get(card_reclosed["message_id"])["buttons"] is not None
+        assert card_for() is None
+
+        st.create_task("ABC-204", "jira", "Generation check", status="review")
+        b.add_prs("ABC-204", [url])
+        prwatch.snapshot(st, "ABC-204", url, pr_json(state="CLOSED", headRefOid=head_a), [])
+        await prwatch.flush(b)
+        assert card_for("ABC-204", url) is not None
+        st.invalidate_turns("ABC-204")
+        assert prwatch.decision_token(st, "ABC-204", url) is None
+        assert card_for("ABC-204", url) is None
+
+        st.create_task("ABC-205", "jira", "Membership check", status="review")
+        b.add_prs("ABC-205", [url])
+        prwatch.snapshot(st, "ABC-205", url, pr_json(state="CLOSED", headRefOid=head_a), [])
+        await prwatch.flush(b)
+        assert card_for("ABC-205", url) is not None
+        b.add_prs("ABC-205", [other_url])
+        assert prwatch.decision_token(st, "ABC-205", url) is None
+        assert card_for("ABC-205", url) is None
+
+        nonweb_dir = Path(d) / "nonweb"
+        nonweb_dir.mkdir()
+        b_nonweb = new_bot(nonweb_dir)
+        b_nonweb.store.create_task("ABC-206", "jira", "Non-web adapter", status="review")
+        b_nonweb.add_prs("ABC-206", [url])
+        prwatch.snapshot(b_nonweb.store, "ABC-206", url, pr_json(state="CLOSED", headRefOid=head_a), [])
+        tok_nw = prwatch.decision_token(b_nonweb.store, "ABC-206", url)
+        mid_nw = b_nonweb.store.chat_add("bot", "card", [[("Abandoned", f"k:ABC-206:abandoned:{tok_nw}")]])
+        b_nonweb.store.map_msg(mid_nw, "ABC-206", "pr")
+        nw_detail = webui.task_detail(b_nonweb, b_nonweb.store.get("ABC-206"))
+        assert "retire_card" not in nw_detail["pr_evidence"][0]
+        b_nonweb.store.close()
+        st.close()
+
+
 if __name__ == "__main__":
     ran = set(PASSED + FAILED)
     if not SCENARIOS or any(not group for group in SCENARIOS.values()) or WORKDAY_NAMES - ran:

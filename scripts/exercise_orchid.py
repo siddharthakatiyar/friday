@@ -102,8 +102,8 @@ async def exercise(root, checkout):
         settings = WorkerSettings(engine, base)
 
         async def choices():
-            return [dict(instance=i.instance_id, model=m, family=i.provider_family)
-                    for i in engine.config.instances for m in i.models]
+            return [dict(instance=i.instance_id, model=m, family=i.provider_family, controls=[])
+                    for i in engine.config.instances for m in i.models], []
 
         patch.setattr(settings, "discover", choices)
         with client_for(base, _loop(rig, review_enabled=settings.review_enabled), settings) as client:

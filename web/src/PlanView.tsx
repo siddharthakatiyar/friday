@@ -103,7 +103,7 @@ export function PlanView({ id, rowKey = "", go }: { id: string; rowKey?: string;
             {p.budget?.attempts && <p className="quiet small">Per child · {p.budget.attempts} attempts per revision
               {p.budget.wall_clock_seconds ? ` · ${p.budget.wall_clock_seconds}s from first attempt` : ""}
               {p.budget.usd == null ? " · dollar ceiling unset" : ` · $${p.budget.usd} ceiling`}.
-              {" "}Whole plan · {p.max_total_usd == null ? "no paid allowance" : `$${p.max_total_usd} ceiling`}. Paid calls require a guaranteed bound.</p>}
+              {" "}Whole plan · {p.max_total_usd == null ? "no paid allowance" : `$${p.max_total_usd} ceiling`}. Approved metered workers reserve estimates. Actual spend can exceed these limits.</p>}
             {p.status_reason && <p className={`preason ${TONE[p.status] === "need" ? "need" : ""}`} role="status">{p.status_reason}</p>}
             {d.gone && <p className="preason need" role="status">Orchid no longer has this plan (its database was probably rebuilt). I stopped following it; ask for it again if you still want it.</p>}
             {!d.gone && d.unverified && <p className="preason need" role="status">Orchid reported revision {d.unverified.revision} ({planStatusLabel(d.unverified.status)}), but I couldn’t read it yet, so it can’t be approved here. This is revision {p.revision}.</p>}

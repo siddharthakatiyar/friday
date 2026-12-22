@@ -206,6 +206,36 @@ def _order(item):
             not item.get("unblocks"), item.get("updated") or 0, item["id"])
 
 
+_PASSIVE_STATUSES = frozenset(("review", "waiting", "interrupted"))
+
+
+def _presentation(calls, rows, bot):
+    conflict_tasks = {
+        c["task"] for c in calls
+        if c.get("task") and not c.get("plan") and not c.get("item") and c.get("kind") == "conflict"
+    }
+    updates = []
+    groups = {}
+    for call in calls:
+        tid = call.get("task") or ""
+        kind = call.get("kind") or ""
+        cid = call["id"]
+        task = rows.get(tid)
+        if (cid == f"status:{tid}" and task is not None and task["status"] == kind
+                and kind in _PASSIVE_STATUSES and not call.get("due") and not call.get("expires")
+                and tid not in conflict_tasks and tid not in bot.slots
+                and not call.get("plan") and not call.get("item")):
+            updates.append(cid)
+            continue
+        key = ("closed_pr", tid) if kind == "closed_pr" and tid else ("item", cid)
+        group = groups.get(key)
+        if group is None:
+            groups[key] = {"task": tid, "items": [cid]}
+        else:
+            group["items"].append(cid)
+    return {"groups": list(groups.values()), "updates": updates}
+
+
 def project(bot, now=None, *, decisions=None):
     now = now or dt.datetime.now()
     stamp = now.timestamp()
@@ -357,7 +387,8 @@ def project(bot, now=None, *, decisions=None):
             "changed": changed, "hidden": hidden, "coverage": _coverage(bot, observations, stamp),
             "recovery": recovery(bot), "voice_reviews": list(_voice_reviews(st)), "zone": zone, "ack": inbox.fingerprint(journal), "journal": journal,
             "preferences": {**st.kv_json("work:preferences", {}),
-                            "days_off": sorted(day for day in wi.days_off(st) if day >= now.date().isoformat())}}
+                            "days_off": sorted(day for day in wi.days_off(st) if day >= now.date().isoformat())},
+            "presentation": _presentation(calls, rows, bot)}
 
 
 def brief(view, *, detailed=False):
