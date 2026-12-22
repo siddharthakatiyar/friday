@@ -1,8 +1,15 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { SettingsView } from "./SettingsView";
 import { api } from "./api";
+
+function choose(button: HTMLElement, model: string) {
+  fireEvent.click(button);
+  const dialog = within(screen.getByRole("dialog"));
+  fireEvent.click(dialog.getByText(model));
+  fireEvent.click(dialog.getByText("Choose model"));
+}
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -16,9 +23,9 @@ it("checks reviewer independence and saves the selected T3 model and settlement 
   const save = vi.spyOn(api, "saveSettings").mockResolvedValue(doc);
   render(<SettingsView />);
   const reviewer = await screen.findByLabelText("Primary reviewer");
-  fireEvent.change(reviewer, {target:{value:"claudeAgent/sonnet"}});
+  choose(reviewer, "sonnet");
   expect(screen.getByRole("alert").textContent).toContain("different provider family");
-  fireEvent.change(reviewer, {target:{value:"codex/astra"}});
+  choose(reviewer, "astra");
   fireEvent.click(screen.getByRole("checkbox"));
   fireEvent.click(screen.getByText("Save changes"));
   await waitFor(() => expect(save).toHaveBeenCalledWith(settings, { ...settings, reviewers:[c], settle:false }));
@@ -46,13 +53,13 @@ it("can turn off review with a missing reviewer and retains the order for re-ena
   expect(screen.getByRole("alert").textContent).toContain("unavailable");
   fireEvent.click(toggle);
   expect(screen.queryByRole("alert")).toBeNull();
-  expect(screen.queryByRole("combobox", { name: "Primary reviewer" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Primary reviewer" })).toBeNull();
   expect(screen.getByText(/wait unpublished/)).toBeTruthy();
   fireEvent.click(screen.getByText("Save changes"));
   await waitFor(() => expect(save).toHaveBeenCalledWith(settings, off));
   await waitFor(() => expect((toggle as HTMLInputElement).disabled).toBe(false));
   fireEvent.click(toggle);
-  expect((screen.getByLabelText("Primary reviewer") as HTMLSelectElement).value).toBe("codex/astra");
+  expect(screen.getByLabelText("Primary reviewer").textContent).toContain("astra");
   fireEvent.click(screen.getByText("Save changes"));
   await waitFor(() => expect(save).toHaveBeenCalledWith(off, settings));
 });
@@ -88,9 +95,12 @@ it("keeps typed T3 options per role and drops overrides when switching models", 
   const planning = await screen.findByLabelText("Planning");
   expect(screen.getByText("offline")).toBeTruthy();
   expect(screen.getByText(/Estimated .0.45 per attempt/)).toBeTruthy();
-  expect((planning.querySelector("option") as HTMLOptionElement).disabled).toBe(true);
+  fireEvent.click(planning);
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText("gemini-4-neon · API billed").closest("button")?.disabled).toBe(true);
+  fireEvent.click(dialog.getByText("Cancel"));
   fireEvent.change(screen.getByLabelText("Planning · Reasoning"), { target: { value: "0" } });
-  fireEvent.change(planning, { target: { value: "codex/astra" } });
+  choose(planning, "astra");
   expect(screen.queryByLabelText("Planning · Reasoning")).toBeNull();
   fireEvent.change(screen.getByLabelText("Implementation & revisions · Reasoning"), { target: { value: "1" } });
   fireEvent.change(screen.getByLabelText("Implementation & revisions · Fast"), { target: { value: "0" } });
@@ -110,10 +120,13 @@ it("shows additional T3 models without allowing blocked selections", async () =>
   });
   render(<SettingsView />);
   const picker = await screen.findByLabelText("Implementation & revisions") as HTMLSelectElement;
-  const option = Array.from(picker.options).find(o => o.text === "codex · astra");
+  fireEvent.click(picker);
+  const dialog = within(screen.getByRole("dialog"));
+  const option = dialog.getByText("astra").closest("button");
   expect(option?.disabled).toBe(true);
+  fireEvent.click(dialog.getByText("Cancel"));
   fireEvent.click(screen.getByText("T3 catalog · 3 models · 2 selectable"));
   fireEvent.change(screen.getByLabelText("Search T3 models"), { target: { value: "ASTRA" } });
   expect(screen.getAllByRole("listitem").map(row => row.textContent)).toEqual(["codex · astraOutside allowlist"]);
-  expect(option?.parentElement?.getAttribute("label")).toContain("Outside allowlist");
+  expect(option?.title).toContain("Outside allowlist");
 });

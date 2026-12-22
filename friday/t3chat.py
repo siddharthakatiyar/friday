@@ -14,6 +14,7 @@ from friday.executors.t3 import LAUNCH_TAG, PROJECTION_TAG, RUNTIME_MODE, TERMIN
 from friday.executors.t3_wire import T3Wire
 
 PREFIX = "t3:"
+DEFAULT = "t3:claudeAgent:claude-sonnet-5-5"
 THREAD = "chat:t3:thread"
 
 
@@ -56,7 +57,10 @@ def catalog(doc):
             slug = item.get("slug") if isinstance(item, dict) else None
             if isinstance(slug, str) and re.fullmatch(r"[\w./:-]{1,128}", slug):
                 base = f"{PREFIX}{instance}:{slug}"
-                choices[base] = f"T3 · {instance} · {slug}"
+                label = item.get("name")
+                if not isinstance(label, str) or not label.isprintable() or len(label) > 100 or not label.strip():
+                    label = slug
+                choices[base] = f"T3 · {instance} · {label}"
                 for key, value in reasoning(item):
                     choices[f"{base}|{key}={value}"] = f"{choices[base]} · {value}"
     return choices
@@ -158,7 +162,7 @@ async def invoke(team, specs, name, args):
 async def answer(team, batch, selected):
     from friday.teammate import build_tools, team_rules
     if any(m.get("path") for m in batch):
-        return "T3 chat cannot read local attachments. Switch to native Claude for this message."
+        return "T3 chat cannot read local attachments. Paste the relevant text into the chat."
     store = team.bot.store
     run = None
     try:

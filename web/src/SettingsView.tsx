@@ -1,3 +1,5 @@
+import { ModelPicker } from "./ModelPicker";
+import { useShell } from "./shellctx";
 import { useEffect, useState } from "react";
 import { api } from "./api";
 import type { ModelChoice, SettingsData, WorkerSettings } from "./types";
@@ -27,6 +29,7 @@ export function SettingsView() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const notify = useNotify();
+  const catalog = useShell().state?.chat_models?.choices;
   async function request(save = false) {
     setBusy(true);
     setError("");
@@ -56,19 +59,41 @@ export function SettingsView() {
     function picker(label: string, value: ModelChoice, change: (m: ModelChoice) => void) {
       const active = choice(value);
       const base = { instance: value.instance, model: value.model };
+      const id = (m: ModelChoice) => "t3:" + m.instance + ":" + m.model;
+      const entries: Record<string, string> = {};
+      const blocked: Record<string, string> = {};
+      const routes = new Map<string, ModelChoice>();
+      let current = id(value);
+      for (const c of choices) {
+        const route = id(c);
+        const title = (catalog?.[route] ?? c.model) + (c.billing === "api" ? " · API billed" : "");
+        entries[route] = title;
+        if (label === "Planning" && c.billing === "api") blocked[route] = "API planning is unavailable";
+        const options = route === id(value) ? { ...value.options } : {};
+        const control = c.controls?.find(o => ["thought_level", "effort", "reasoningEffort", "variant"].includes(o.id));
+        if (control) {
+          delete options[control.id];
+          for (const level of control.values) {
+            if (typeof level !== "string") continue;
+            const variant = route + "|" + control.id + "=" + level;
+            entries[variant] = title + " · " + level;
+            routes.set(variant, { instance: c.instance, model: c.model, options: { ...options, [control.id]: level } });
+            if (route === id(value) && value.options?.[control.id] === level) current = variant;
+          }
+        }
+        routes.set(route, { instance: c.instance, model: c.model, ...(Object.keys(options).length ? { options } : {}) });
+      }
+      for (const group of d.unavailable ?? []) for (const model of group.models ?? []) {
+        const route = id({ instance: group.instance, model });
+        if (entries[route]) continue;
+        entries[route] = catalog?.[route] ?? model;
+        blocked[route] = group.reason;
+      }
       return <div className="model-picker">
-        <label className="model-row"><span>{label}</span>
-          <select value={key(value)} onChange={e => {
-            const next = choices.find(m => key(m) === e.target.value);
-            if (next) change({ instance: next.instance, model: next.model });
-          }}>
-            {!active && <option disabled value={key(value)}>{title(value)} (unavailable)</option>}
-            {choices.map(c => <option disabled={label === "Planning" && c.billing === "api"} key={key(c)} value={key(c)}>{title(c)}{c.billing === "api" ? " · API billed" : ""}</option>)}
-            {d.unavailable?.map(p => p.models?.length ? <optgroup key={p.instance} label={p.instance + " · " + p.reason}>
-              {p.models.map(model => <option disabled key={model} value={"blocked:" + p.instance + "/" + model}>{p.instance} · {model}</option>)}
-            </optgroup> : null)}
-          </select>
-        </label>
+        <div className="model-row"><span>{label}</span>
+          <ModelPicker roleLabel={label} models={{ choices: entries, selected: current, busy }} disabled={busy || d.ranked}
+            blocked={blocked} change={route => { const next = routes.get(route); if (next) change(next); }} />
+        </div>
         {active?.billing === "api" && <p>{active.estimated_usd ? "Estimated $" + active.estimated_usd + " per attempt." : "Estimate unavailable."} Actual spend can exceed this amount. Project approval and budget are required.</p>}
         {active?.controls?.map(control => {
           const index = control.values.findIndex(v => v === value.options?.[control.id]);

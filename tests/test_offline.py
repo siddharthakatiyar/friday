@@ -8798,15 +8798,15 @@ async def test_t3_chat_uses_guarded_tools_and_resumes_without_changing_workers()
         try:
             assert b"400" in (await choose("t3:other:gpt-test", initial)).splitlines()[0]
             assert b"200" in (await choose(model, initial)).splitlines()[0]
-            assert team.options().model == initial and b.executor is ex
+            assert team.options().model != model and b.executor is ex
             for _ in range(2):
                 team.submit("check tasks")
                 await team.run_turn(team._take_batch())
                 team.send.assert_awaited_with("ready")
             assert len(fake.launches) == 1 and "T3-1" in prompts[1]
             assert fake.launches[0]["runtimeMode"] == "approval-required"
-            assert b"200" in (await choose(initial, model)).splitlines()[0]
-            assert b.store.kv_get(t3chat.THREAD) is None
+            assert b"400" in (await choose("sonnet", model)).splitlines()[0]
+            assert team.chat_models()["selected"] == model
         finally:
             await fake.stop()
 
@@ -8828,13 +8828,13 @@ async def test_t3_chat_rejects_unpinned_sessions_before_sending_and_never_falls_
             await t3chat.refresh(b.team)
             assert b.team.t3_models and not b.team.t3_error
             b.team.send = AsyncMock()
-            b.team.attempt = AsyncMock()
+            b.team.ensure_client = AsyncMock()
             for route in ("t3:codex:gpt-test|effort=unknown", "t3:codex:gpt-test"):
                 b.store.kv_set("chat:t3:selected", route)
                 b.team.submit("check tasks")
                 await b.team.run_turn(b.team._take_batch())
                 assert "did not retry" in b.team.send.await_args.args[0]
-            b.team.attempt.assert_not_awaited()
+            b.team.ensure_client.assert_not_awaited()
             assert len(fake.launches) == 1 and not any(c["type"] == "message.dispatch" for c in fake.commands)
             assert not b.store.kv_get(t3chat.THREAD)
         finally:
@@ -9503,37 +9503,36 @@ async def test_small_calls_use_the_layer_renderer_and_keep_the_prefix_across_cal
 
 
 @test
-async def test_chat_model_switch_is_native_persistent_and_idle_only():
+async def test_chat_model_switch_is_t3_only_persistent_and_idle_only():
     from friday.web import portal, webui
-    from unittest.mock import AsyncMock
+    from unittest.mock import patch, AsyncMock
     with tempfile.TemporaryDirectory() as d:
         bot = new_bot(Path(d))
         team = bot.team
         ui = webui.WebUI(portal.Portal(bot))
         initial = webui.web_state(bot)["chat_models"]["selected"]
-        client = team.sess.client = AsyncMock()
-        client.get_server_info.return_value = {"models": [{"value": "opus", "displayName": "Opus"}, {"value": "bad id"}]}
-        await team._refresh_models()
-        assert team.chat_models()["choices"]["opus"] == "Opus" and "bad id" not in team.chat_models()["choices"]
+        assert initial == "t3:claudeAgent:claude-sonnet-5-5"
+        other = "t3:codex:test"
+        team.t3_models = {initial: "Claude", other: "Test"}
+        bot.store.kv_set("chat:model", "opus")
+        assert set(team.chat_models()["choices"]) == {initial, other}
 
         async def change(model, previous=initial):
-            return await ui._post("/api/web/chat-model", {}, json.dumps(dict(previous=previous, model=model)).encode(),
-                                  {"content-type": "application/json"}, {})
+            with patch("friday.t3chat.refresh", AsyncMock()):
+                return await ui._post("/api/web/chat-model", {}, json.dumps(dict(previous=previous, model=model)).encode(),
+                                      {"content-type": "application/json"}, {})
 
-        assert b"400" in (await change("codex")).splitlines()[0]
+        assert b"400" in (await change("opus")).splitlines()[0]
         team.turn_active = True
-        assert b"409" in (await change("opus")).splitlines()[0]
+        assert b"409" in (await change(other)).splitlines()[0]
         team.turn_active = False
-        assert b"200" in (await change("opus")).splitlines()[0]
-        assert team.options().model == "opus"
+        assert b"200" in (await change(other)).splitlines()[0]
+        assert bot.store.kv_get("chat:t3:selected") == other
         assert b"409" in (await change(initial)).splitlines()[0]
-        await team._apply_model()
-        await team._apply_model()
-        client.set_model.assert_awaited_once_with("opus")
-        assert b"200" in (await change(initial, "opus")).splitlines()[0]
-        assert team.options().model == initial
+        assert b"200" in (await change(initial, other)).splitlines()[0]
 
 
+@test
 async def test_teammate_sends_the_full_snapshot_first_then_a_diff_and_full_again_after_a_reset():
     with tempfile.TemporaryDirectory() as d:
         b = new_bot(Path(d))
@@ -13524,6 +13523,28 @@ def web_bot(tmp: Path):
     b.tg = WebChat(b)
     b.tg.files_dir = tmp / "web-files"
     return b
+
+
+@test
+async def test_web_chat_routes_default_through_t3_without_native_fallback():
+    from unittest.mock import AsyncMock, patch
+    from friday import t3chat
+    with tempfile.TemporaryDirectory() as d:
+        bot = web_bot(Path(d))
+        team = bot.team
+        team.send = AsyncMock()
+        team.ensure_client = AsyncMock()
+        bot.store.kv_set("chat:model", "opus")
+        with patch("friday.t3chat.answer", AsyncMock(side_effect=[t3chat.T3Error("offline"), "ok"])) as answer:
+            for _ in range(2):
+                team.submit("status")
+                batch = team._take_batch()
+                await team.run_turn(batch)
+                answer.assert_awaited_with(team, batch, t3chat.DEFAULT)
+            assert answer.await_count == 2
+            team.send.assert_awaited_with("ok")
+            team.ensure_client.assert_not_awaited()
+            assert team._t3_route([{"origin": {"channel": "D1"}}]) is None
 
 
 async def whttp(port, method, path, *, origin=None, body=None, host=None, headers=None, raw=None, ui=True, ctype=None):

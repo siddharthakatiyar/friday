@@ -1,3 +1,4 @@
+import { ModelPicker } from "./ModelPicker";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
 import { size } from "./format";
 import { api } from "./api";
@@ -33,6 +34,10 @@ function Thumb({ file }: { file: File }) {
 export type { Quote } from "./composerDraft";
 
 interface Props {
+  voiceStage?: boolean;
+  enterStage?: () => void;
+  stageMic?: React.RefObject<HTMLButtonElement>;
+  onRecording?: (active: boolean) => void;
   placeholder: string;
   onSend: (text: string, files: File[], request: string, replyTo?: number) => Promise<void>;
   onVoice?: (text: string) => void;
@@ -52,11 +57,21 @@ interface Props {
 
 let uid = 0;
 
-export function Composer({ placeholder, onSend, onVoice, onView, viewSnapshot, files = [], setFiles, addFiles, quote, onClearQuote, focusKey, suggest, scope }: Props) {
+export function Composer({ voiceStage, enterStage, stageMic, onRecording, placeholder, onSend, onVoice, onView, viewSnapshot, files = [], setFiles, addFiles, quote, onClearQuote, focusKey, suggest, scope }: Props) {
   const { draft: { text, retry, busy }, read, update } = useComposerDraft(scope);
   const area = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const voice = useVoice();
+  useEffect(() => { onRecording?.(voice.recording); }, [voice.recording, onRecording]);
+  const previousStage = useRef(voiceStage);
+  useEffect(() => {
+    if (previousStage.current && !voiceStage) {
+      stopSpeaking();
+      clearFollowUp(true);
+      voice.cancel();
+    }
+    previousStage.current = voiceStage;
+  }, [voiceStage]);
   const captured = useRef<{ page: Props["viewSnapshot"]; at: number; replyTo?: number }>();
   const recordingTransition = useRef(false);
   const [transitioning, setTransitioning] = useState(false);
@@ -74,20 +89,8 @@ export function Composer({ placeholder, onSend, onVoice, onView, viewSnapshot, f
   const notify = useNotify();
   const { voice: shellVoice, state, live } = useShell();
   const models = !scope && onView ? state?.chat_models : undefined;
-  const [candidate, setCandidate] = useState<string>();
-  const groups = new Map<string, [string, string][]>();
-  for (const [id, label] of Object.entries(models?.choices ?? {})) {
-    if (id.includes("|") && id !== models?.selected) continue;
-    const group = id.startsWith("t3:") ? "T3 · " + id.split(":")[1] : "Native Claude";
-    if (!groups.has(group)) groups.set(group, []);
-    groups.get(group)!.push([id, label]);
-  }
-  const base = candidate?.split("|")[0];
-  const efforts = Object.keys(models?.choices ?? {}).filter(id => id.startsWith(base + "|"));
-  useEffect(() => { setCandidate(undefined); }, [models?.selected]);
   async function changeModel(model: string) {
     if (!live || !models || read().busy || models.busy) return;
-    setCandidate(undefined);
     update({ busy: true });
     try {
       const next = await api.chatModel(models.selected, model);
@@ -445,20 +448,14 @@ export function Composer({ placeholder, onSend, onVoice, onView, viewSnapshot, f
         ) : (
           <textarea ref={area} value={text} onChange={(e) => { if (!scope && followUp.phase === "settling") clearFollowUp(false); update({ text: e.target.value }); }} onKeyDown={key} onPaste={paste} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} rows={1} placeholder={placeholder} aria-label={placeholder} />
         )}
-        {models && candidate && models.choices[candidate] && <div className="chat-provider" role="group" aria-label="Confirm T3 chat model">
-          <strong>{models.choices[candidate]}</strong>
-          {!!efforts.length && <select className="chat-model" aria-label="T3 reasoning effort" value={candidate}
-            onChange={e => setCandidate(e.target.value)}>
-            <option value={base}>Default effort</option>
-            {efforts.map(id => <option key={id} value={id}>{id.split("=")[1]}</option>)}
-          </select>}
-          <p>This provider receives your messages and Friday’s work context in a separate T3 thread. Provider charges may apply. Native T3 tools follow T3 permissions. Attachments require native Claude.</p>
-          <button type="button" className="btn" disabled={!live || models.busy || blocked} onClick={() => void changeModel(candidate)}>Use for chat</button>
-          <button type="button" className="btn" onClick={() => setCandidate(undefined)}>Cancel</button>
-        </div>}
-        {models?.t3_error && <div className="chat-provider" role="status">T3 unavailable. Check the connection or select native Claude.</div>}
+        {models?.t3_error && <div className="chat-provider" role="status">T3 unavailable. Check the connection.</div>}
         <div className="ctools">
-          {addFiles && (
+          {enterStage && !voiceStage && <button type="button" className="ibtn enter-voice" aria-label="Open voice view" title="Voice view" onClick={enterStage}>
+            <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+              <path d="M3 10v4m4.5-8v12M12 3v18m4.5-14v10M21 10v4" />
+            </svg>
+          </button>}
+          {addFiles && !models && (
             <>
               <input ref={picker} type="file" multiple hidden onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
               <button type="button" className="ibtn" onClick={() => picker.current?.click()} title="Attach files (or drop or paste them)" aria-label="Attach files"><Icon name="clip" size={17} /></button>
@@ -467,18 +464,10 @@ export function Composer({ placeholder, onSend, onVoice, onView, viewSnapshot, f
           {onVoice && (viewSnapshot?.kind !== "meeting" || voice.recording) && voiceSupported() && (
             <>
               {voice.recording && <button type="button" className="ibtn" onClick={() => followUpRecording ? clearFollowUp(true) : voice.cancel()} title="Discard the recording" aria-label="Discard the recording"><Icon name="close" size={16} /></button>}
-              <button type="button" className={`ibtn ${voice.recording ? "on" : ""}`} onClick={() => void toggleRecording()} disabled={transitioning || ((busy || hear.phase !== "idle") && !voice.recording)} title={voice.recording ? "Stop and review the voice note" : stt && !stt.ready ? "Voice notes aren’t set up on this Mac" : "Record a voice note"} aria-label={voice.recording ? "Stop and review the voice note" : "Record a voice note"}><Icon name={voice.recording ? "stop" : "mic"} size={17} /></button>
+              <button type="button" ref={stageMic} className={`ibtn recording-toggle ${voice.recording ? "on" : ""}`} onClick={() => void toggleRecording()} disabled={transitioning || ((busy || hear.phase !== "idle") && !voice.recording)} title={voice.recording ? "Stop and review the voice note" : stt && !stt.ready ? "Voice notes aren’t set up on this Mac" : "Record a voice note"} aria-label={voice.recording ? "Stop and review the voice note" : "Record a voice note"}><Icon name={voice.recording ? "stop" : "mic"} size={17} /></button>
             </>
           )}
-          {models && !voice.recording && <select className="chat-model" aria-label="Friday chat model"
-            title={models.busy ? "Available when Friday finishes this turn" : "Friday chat · independent of Orchid"}
-            value={models.selected} disabled={!live || models.busy || blocked || hear.phase !== "idle"}
-            onChange={e => e.target.value.startsWith("t3:") ? setCandidate(e.target.value) : void changeModel(e.target.value)}>
-            {!Object.hasOwn(models.choices, models.selected) && <option disabled value={models.selected}>{models.selected} (unavailable)</option>}
-            {Array.from(groups, ([group, entries]) => <optgroup key={group} label={group}>
-              {entries.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-            </optgroup>)}
-          </select>}
+          {models && !voice.recording && <ModelPicker models={models} change={changeModel} disabled={!live || models.busy || blocked || hear.phase !== "idle"} />}
           <span className="sp" />
           <span className="hint">↵ send · ⇧↵ newline</span>
           {!voice.recording && <button type="button" className="send" onClick={() => void send()} disabled={!canSend} aria-label="Send"><Icon name="send" size={16} /></button>}

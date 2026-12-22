@@ -751,11 +751,7 @@ class WebUI:
             with bot.store._tx():
                 if current["selected"] != model:
                     bot.store.kv_set(t3chat.THREAD, None)
-                if model.startswith(t3chat.PREFIX):
-                    bot.store.kv_set("chat:t3:selected", model)
-                else:
-                    bot.store.kv_set("chat:t3:selected", None)
-                    bot.store.kv_set("chat:model", None if model == config.MODEL else model)
+                bot.store.kv_set("chat:t3:selected", model)
             return self._json(200, bot.team.chat_models())
         if path == "/api/web/orchid-settings":
             if set(data) != {"previous", "settings"}:

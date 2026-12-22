@@ -1,3 +1,8 @@
+import { Ring } from "./Presence";
+import { useShell } from "./shellctx";
+import { Icon } from "./icons";
+import { voiceSupported } from "./useVoice";
+import "./voiceStage.css";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react";
 import { api } from "./api";
 import { BriefView, useBriefView } from "./BriefView";
@@ -25,10 +30,39 @@ const SUGGEST = ["What needs me right now?", "Where do we stand?", "Summarise to
 
 export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, enabled, maxUpload }: Props) {
   const notify = useNotify();
+  const { state, live } = useShell();
+  const [stage, setStage] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [revealed, setRevealed] = useState(false);
+  const mic = useRef<HTMLButtonElement>(null);
+  const ring = useRef<HTMLButtonElement>(null);
+  const entry = useRef<HTMLElement | null>(null);
+  const running = state?.workday?.running ?? [];
+  const last = messages[messages.length - 1];
   const view = useBriefView();
   const [expanded, setExpanded] = useState(false);
   const inspecting = view.page?.kind === "task" || (view.page?.kind === "brief" && view.page.selected !== undefined);
   const showing = !!view.page && !expanded;
+  const side = stage && (showing || revealed);
+  useEffect(() => {
+    if (stage && (thinking || running.length)) setRevealed(true);
+  }, [stage, thinking, running.length]);
+  useEffect(() => {
+    if (stage && last?.role === "bot") setRevealed(true);
+  }, [last?.id, last?.rev]);
+  useLayoutEffect(() => {
+    if (stage) ring.current?.focus();
+    else if (entry.current) {
+      document.querySelector<HTMLButtonElement>(".enter-voice")?.focus();
+      entry.current = null;
+    }
+  }, [stage]);
+  function enter() {
+    entry.current = document.activeElement as HTMLElement;
+    setRevealed(false);
+    setStage(true);
+  }
+  const phase = recording ? "Listening" : !live ? "Offline" : thinking ? "Thinking" : running.length ? "Working" : "Ready";
   useEffect(() => setExpanded(false), [view.page, view.proposal]);
   useEffect(() => {
     const choose = (event: Event) => {
@@ -47,22 +81,27 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
   useLayoutEffect(() => {
     const el = list.current;
     if (el && !showing && stick.current) el.scrollTop = el.scrollHeight;
-  }, [messages, thinking, showing]);
+  }, [messages, thinking, showing, stage, side]);
 
   const addFiles = useCallback((fl: FileList | File[]) => {
+    if (state?.chat_models) { notify("T3 chat accepts text and voice. Paste the relevant text here.", "error"); return; }
     const ok: File[] = [];
     for (const f of Array.from(fl)) {
       if (f.size > maxUpload) notify(`${f.name} is ${size(f.size)}; the limit is ${size(maxUpload)}.`, "error");
       else ok.push(f);
     }
     if (ok.length) update({ files: [...read().files, ...ok] });
-  }, [maxUpload, notify, read, update]);
+  }, [maxUpload, notify, read, update, state?.chat_models]);
 
   useEffect(() => {
-    const onKey = (e: globalThis.KeyboardEvent) => { if (e.key === "Escape") update({ quote: null }); };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || document.querySelector('[role="dialog"],dialog[open]')) return;
+      if (stage) setStage(false);
+      else update({ quote: null });
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [update]);
+  }, [update, stage]);
 
   async function send(text: string, fs: File[], request: string, rt?: number) {
     if (fs.length) {
@@ -90,11 +129,38 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
 
   let lastDay = "";
   return (
-    <section className="pane chat" onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDrag(true); } }} onDragLeave={(e) => { if (e.currentTarget === e.target) setDrag(false); }} onDrop={onDrop}>
+    <section className={`pane chat${stage ? " voice-stage" : ""}${side ? " voice-side" : ""}`} onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDrag(true); } }} onDragLeave={(e) => { if (e.currentTarget === e.target) setDrag(false); }} onDrop={onDrop}>
+      {stage && <>
+        <header className="stage-bar">
+          <span>F.R.I.D.A.Y.</span>
+          <button type="button" className="btn" onClick={() => {
+            if (showing) view.close();
+            setRevealed(!side);
+          }}>{side ? "Focus voice" : "Show conversation"}</button>
+          <button type="button" className="ibtn" aria-label="Exit voice view" onClick={() => setStage(false)}><Icon name="close" size={18} /></button>
+        </header>
+        <div className="stage-presence">
+          <button type="button" ref={ring} className="stage-ring" aria-label={recording ? "Stop and review" : "Speak to Friday"}
+            aria-disabled={!voiceSupported()} onClick={() => {
+              if (mic.current) mic.current.click();
+              else notify("Microphone unavailable. You can still type here.");
+            }}>
+            <Ring size={370} ticks={144} lw={1.4} />
+            <Icon name={recording ? "stop" : "mic"} size={32} />
+          </button>
+          <div className="stage-status"><span role="status">{phase}</span>
+            <p>{recording ? "Tap to review" : thinking ? "Working on your request" : running.length ?
+              running.length + (running.length === 1 ? " active task" : " active tasks") : voiceSupported() ? "Tap to talk" : "Microphone unavailable"}</p>
+          </div>
+          {side && !!running.length && <button className="stage-work" onClick={() => view.navigate("show " + (running[0].task || running[0].id))}>
+            {running[0].task || running[0].id} · {running[0].title}
+          </button>}
+        </div>
+      </>}
       <Masthead meeting={view.page?.kind === "meeting"} caption={showing ? view.caption : undefined} />
       {!expanded && <BriefView view={view} />}
       {expanded && view.page && <div className="col"><button className="tklink" onClick={() => setExpanded(false)}>Return to {view.page.title}</button></div>}
-      <div className="messages" hidden={showing} ref={list} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }} role="log" aria-live="polite" aria-label="Conversation">
+      <div className="messages" hidden={showing || (stage && !side)} ref={list} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }} role="log" aria-live="polite" aria-label="Conversation">
         {hasMore && <button className="ghost older" onClick={() => void loadOlder().catch((e) => notify(errText(e), "error"))}>Load earlier messages</button>}
         {messages.length === 0 && <p className="empty">{EMPTY.chat}</p>}
         {messages.map((m) => {
@@ -111,13 +177,13 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
         {catchingUp && <p className="empty" role="status">Catching up on missed messages…</p>}
         {thinking && <Thinking />}
       </div>
-      <div className={inspecting && showing ? "chat-tools inspecting" : "chat-tools"}>
-      {inspecting && showing && <div className="compact-chat">
+      <div className={!stage && inspecting && showing ? "chat-tools inspecting" : "chat-tools"}>
+      {!stage && inspecting && showing && <div className="compact-chat">
         <button type="button" className="tklink" onClick={() => setExpanded(true)}>Expand conversation</button>
         <p>{thinking ? "Thinking…" : messages.length ? "Latest message · " + dayLabel(parseLocal(messages[messages.length - 1].ts)) : "Conversation"}</p>
       </div>}
       {enabled ? (
-        <Composer placeholder="Tell me what you need…" suggest={showing ? ["Back", "Show decisions", "Show changes"] : SUGGEST} onSend={send}
+        <Composer voiceStage={stage} enterStage={enter} stageMic={mic} onRecording={setRecording} placeholder="Tell me what you need…" suggest={showing ? ["Back", "Show decisions", "Show changes"] : SUGGEST} onSend={send}
           onView={view.navigate} viewSnapshot={showing ? view.snapshot : null} onVoice={() => { if (showing) view.close(); stick.current = true; }}
           files={files} setFiles={(files) => update({ files })} addFiles={addFiles} quote={quote} onClearQuote={() => update({ quote: null })} focusKey="chat" />
       ) : (

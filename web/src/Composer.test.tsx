@@ -210,9 +210,13 @@ it("retains the next draft if retry wins the send lock and disables retries duri
   expect(send.mock.calls[2][0]).toBe("second");
 });
 
-it("switches Friday chat independently and keeps the draft", async () => {
-  const chat_models = { selected: "sonnet", choices: { sonnet: "Sonnet", opus: "Opus" }, busy: false };
-  const change = vi.spyOn(api, "chatModel").mockResolvedValue({ ...chat_models, selected: "opus" });
+it("shows only T3 models, filters by provider, saves favorites and keeps the draft", async () => {
+  const selected = "t3:claudeAgent:sonnet";
+  const id = "t3:antigravity_2:gemini-4-neon";
+  const high = id + "|thought_level=high";
+  const chat_models = { selected, choices: { opus: "Hidden SDK", [selected]: "T3 · claudeAgent · Sonnet",
+    [id]: "T3 · antigravity_2 · Gemini Neon", [high]: "Neon high" }, busy: false };
+  const change = vi.spyOn(api, "chatModel").mockResolvedValue({ ...chat_models, selected: high });
   const save = vi.spyOn(api, "saveSettings");
   const shell = { live: true, state: { chat_models } } as unknown as ShellApi;
   render(<ShellCtx.Provider value={shell}><NotifyCtx.Provider value={vi.fn()}>
@@ -220,26 +224,43 @@ it("switches Friday chat independently and keeps the draft", async () => {
   </NotifyCtx.Provider></ShellCtx.Provider>);
   const draft = screen.getByLabelText("chat draft") as HTMLTextAreaElement;
   fireEvent.change(draft, { target: { value: "keep me" } });
-  await act(async () => { fireEvent.change(screen.getByLabelText("Friday chat model"), { target: { value: "opus" } }); });
-  expect(change).toHaveBeenCalledWith("sonnet", "opus");
-  expect(save).not.toHaveBeenCalled();
-  expect(draft.value).toBe("keep me");
-});
-
-it("requires confirmation before switching to a T3 provider", async () => {
-  const id = "t3:antigravity_2:gemini-4-neon";
-  const chat_models = { selected: "sonnet", choices: { sonnet: "Sonnet", [id]: "T3 · antigravity_2 · gemini-4-neon", [id + "|thought_level=high"]: "Neon high" }, busy: false };
-  const change = vi.spyOn(api, "chatModel").mockResolvedValue({ ...chat_models, selected: id });
-  const shell = { live: true, state: { chat_models } } as unknown as ShellApi;
-  render(<ShellCtx.Provider value={shell}><NotifyCtx.Provider value={vi.fn()}>
-    <Composer placeholder="chat draft" onSend={vi.fn()} onView={() => false} />
-  </NotifyCtx.Provider></ShellCtx.Provider>);
   const picker = screen.getByLabelText("Friday chat model");
-  fireEvent.change(picker, { target: { value: id } });
+  fireEvent.click(picker);
+  expect(screen.queryByText("Hidden SDK")).toBeNull();
+  fireEvent.click(screen.getByLabelText("Antigravity A2"));
+  fireEvent.click(screen.getByLabelText("Favorite Gemini Neon"));
   fireEvent.click(screen.getByText("Cancel"));
   expect(change).not.toHaveBeenCalled();
-  fireEvent.change(picker, { target: { value: id } });
-  fireEvent.change(screen.getByLabelText("T3 reasoning effort"), { target: { value: id + "|thought_level=high" } });
+  fireEvent.click(picker);
+  fireEvent.click(screen.getByLabelText("Favorites"));
+  fireEvent.change(screen.getByLabelText("Search models"), {target: { value: "neON" }});
+  fireEvent.click(screen.getByText("Gemini Neon"));
+  fireEvent.click(screen.getByText("High"));
   await act(async () => { fireEvent.click(screen.getByText("Use for chat")); });
-  expect(change).toHaveBeenCalledWith("sonnet", id + "|thought_level=high");
+  expect(change).toHaveBeenCalledWith(selected, high);
+  expect(save).not.toHaveBeenCalled();
+  expect(draft.value).toBe("keep me");
+  localStorage.removeItem("friday.t3.favorites.v1");
+});
+
+it("opens voice full screen, reveals work, refocuses and exits without losing a draft", () => {
+  const chat = (thinking: boolean) => <NotifyCtx.Provider value={vi.fn()}><ChatView messages={[]}
+    hasMore={false} loadOlder={async () => undefined} thinking={thinking} enabled maxUpload={5000} /></NotifyCtx.Provider>;
+  const ui = render(chat(false));
+  const text = screen.getByPlaceholderText("Tell me what you need…") as HTMLTextAreaElement;
+  fireEvent.change(text, { target: { value: "draft preserved" } });
+  fireEvent.click(screen.getByLabelText("Open voice view"));
+  expect(document.querySelector(".voice-stage")).toBeTruthy();
+  expect(screen.getByLabelText("Conversation").hidden).toBe(true);
+  ui.rerender(chat(true));
+  expect(document.querySelector(".voice-side")).toBeTruthy();
+  expect(screen.getByLabelText("Conversation").hidden).toBe(false);
+  ui.rerender(chat(false));
+  fireEvent.click(screen.getByText("Focus voice"));
+  expect(document.querySelector(".voice-side")).toBeNull();
+  fireEvent.click(screen.getByLabelText("Exit voice view"));
+  expect(document.querySelector(".voice-stage")).toBeNull();
+  expect(screen.getByPlaceholderText("Tell me what you need…")).toBe(text);
+  expect(text.value).toBe("draft preserved");
+  fireEvent.change(text, {target: {value: ""}});
 });

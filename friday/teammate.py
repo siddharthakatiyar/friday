@@ -1034,7 +1034,6 @@ class Teammate:
         self.bot = bot
         self.t3_models: dict[str, str] = {}
         self.t3_error = False
-        self.connected_model = MODEL
         self.pending: list[dict] = []     # messages waiting for the next turn
         self.wake = asyncio.Event()
         self.mcp, self.tools = build_team_mcp(bot, self)   # tools: name -> async fn(args) -> text (what the MCP handlers call)
@@ -1282,31 +1281,9 @@ class Teammate:
 
     # ── session ──
     def chat_models(self) -> dict:
-        models = self.bot.store.kv_json("chat:models", {"sonnet": "Sonnet", "opus": "Opus", "haiku": "Haiku"})
-        selected = self.bot.store.kv_get("chat:t3:selected") or self.bot.store.kv_get("chat:model") or MODEL
-        return {"selected": selected, "choices": {MODEL: f"{MODEL} (configured)", **models, **self.t3_models},
+        from friday import t3chat
+        return {"selected": self.bot.store.kv_get("chat:t3:selected") or t3chat.DEFAULT, "choices": self.t3_models,
                 "busy": self.active, "t3_error": self.t3_error}
-
-    async def _refresh_models(self) -> None:
-        if not hasattr(self.sess.client, "get_server_info"):
-            return
-        info = await self.sess.client.get_server_info()
-        models = {}
-        for row in (info or {}).get("models") or []:
-            if not isinstance(row, dict):
-                continue
-            key = row.get("value")
-            if isinstance(key, str) and re.fullmatch(r"(?:sonnet|haiku|opus|fable|claude-[a-zA-Z0-9.-]+)", key):
-                label = row.get("displayName")
-                models[key] = label[:80] if isinstance(label, str) and label else key
-        if models:
-            self.bot.store.kv_set_json("chat:models", models)
-
-    async def _apply_model(self) -> None:
-        selected = self.bot.store.kv_get("chat:model") or MODEL
-        if selected != self.connected_model:
-            await self.sess.client.set_model(selected)
-            self.connected_model = selected
 
     def options(self, resume: str | None = None, session_id: str | None = None) -> ClaudeAgentOptions:
         bot, sess = self.bot, self.sess
@@ -1328,18 +1305,16 @@ class Teammate:
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[hook], timeout=PERM_TIMEOUT + 120, on_failure="block")]},
             mcp_servers={"team": self.mcp},
             system_prompt={"type": "preset", "preset": "claude_code", "append": team_rules()},
-            model=self.bot.store.kv_get("chat:model") or MODEL, effort=bot.effort, resume=resume, session_id=session_id,
+            model=MODEL, effort=bot.effort, resume=resume, session_id=session_id,
             stderr=lambda line: log.debug("cli: %s", line),
         )
 
     async def _connect(self, **kw: Any) -> None:
         self.sess.cost_fresh = bool(kw.get("session_id")) and not kw.get("resume")
         options = self.options(**kw)
-        self.connected_model = options.model
         self.sess.client = ClaudeSDKClient(options)
         self.sess.epoch = self.bot.account_epoch
         await self.sess.client.connect()
-        await self._refresh_models()
 
     @property
     def private_session(self) -> bool:
@@ -1404,8 +1379,26 @@ class Teammate:
                                 "I've got your message and will answer then.", final=False)
             await asyncio.sleep(max(0.01, min(RL_POLL, bot.rl_until - time.time())))
 
+    def _t3_route(self, batch: list[dict]) -> str | None:
+        if destination(batch[0]) is not None:
+            return None
+        from friday.web.webui import _web_chat
+        if _web_chat(self.bot) is not None:
+            return self.chat_models()["selected"]
+        return self.bot.store.kv_get("chat:t3:selected")
+
     async def attempt(self, batch: list[dict]):
         bot, sess = self.bot, self.sess
+        if selected := self._t3_route(batch):
+            from friday import t3chat
+            self.idle_compact_at = None
+            await self._drop()
+            try:
+                async with asyncio.timeout(TURN_TIMEOUT):
+                    return await t3chat.answer(self, batch, selected)
+            except Exception as exc:
+                log.warning("T3 chat failed (%s)", type(exc).__name__)
+                return ""
         if sess.client and sess.epoch != bot.account_epoch:
             await self._drop()                    # the Claude login was switched: reconnect on the new one
         mode = await self.ensure_client()
@@ -1505,7 +1498,6 @@ class Teammate:
     async def _query(self, prompt: str):
         try:
             async with asyncio.timeout(TURN_TIMEOUT):
-                await self._apply_model()
                 return await self.bot.run_prompt(self.sess, prompt)
         except TimeoutError:
             await self._drop()
@@ -1534,29 +1526,16 @@ class Teammate:
         calls_before = len(self.sess.calls)
         typing: asyncio.Task | None = None
         try:
-            selected = bot.store.kv_get("chat:t3:selected") if where is None else None
-            if selected:
-                from friday import t3chat
-                self.idle_compact_at = None
-                await self._drop()
-                typing = asyncio.create_task(self._typing_loop())
-                try:
-                    async with asyncio.timeout(TURN_TIMEOUT):
-                        text = await t3chat.answer(self, batch, selected)
-                except Exception as exc:
-                    log.warning("T3 chat failed (%s)", type(exc).__name__)
-                    if team_actions.pending(self, batch):
-                        await self._interrupted(batch)
-                        return
-                    text = "T3 could not complete this turn. Check the selected model or switch providers. I did not retry."
-                if team_actions.uncertain(self, batch):
-                    await self._interrupted(batch)
-                else:
-                    await self.send(text)
-                return
-            await self._wait_rate_limit()
+            if not self._t3_route(batch):
+                await self._wait_rate_limit()
             typing = asyncio.create_task(self._typing_loop())
             out = await self.attempt(batch)
+            if isinstance(out, str):
+                if team_actions.uncertain(self, batch) or (not out and team_actions.pending(self, batch)):
+                    await self._interrupted(batch)
+                else:
+                    await self.send(out or "T3 could not complete this turn. Check the selected model or switch providers. I did not retry.")
+                return
             if await self._hold_failed_action(batch, out):
                 return
             if bot.is_auth_failed(out):
