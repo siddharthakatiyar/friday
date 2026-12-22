@@ -8764,6 +8764,118 @@ async def t3_turn(b, ex, prompt="do the thing", tid="T3-1"):
 
 
 @t3_test
+async def test_t3_chat_uses_guarded_tools_and_resumes_without_changing_workers():
+    from friday import t3chat
+    from friday.web import portal, webui
+    from unittest.mock import AsyncMock
+    import re
+    with tempfile.TemporaryDirectory() as d:
+        fake, ex, b = await t3_setup(d)
+        path = Path(b.store.path).parent / "t3-chat.json"
+        path.touch(mode=0o600)
+        path.write_text(json.dumps(dict(url=fake.url + "/ws", token=fake.token, project="proj-1")))
+        team = b.team
+        ui = webui.WebUI(portal.Portal(b))
+        await t3chat.refresh(team)
+        model = "t3:codex:gpt-test"
+        assert model in team.chat_models()["choices"]
+        initial = team.chat_models()["selected"]
+        async def choose(target, old):
+            return await ui._post("/api/web/chat-model", {}, json.dumps(dict(previous=old, model=target)).encode(),
+                                  {"content-type": "application/json"}, {})
+        prompts = []
+
+        async def script(f, th, text):
+            prompts.append(text)
+            nonce = re.findall(r'"turn":"([a-f0-9]{32})"', text)[-1]
+            if len(prompts) == 1:
+                assert await f.request(th, "native") == "decline"
+                f.complete(th, json.dumps(dict(turn=nonce, tool="list_tasks", args={})))
+            else:
+                f.complete(th, json.dumps(dict(turn=nonce, reply="ready")))
+        fake.on_turn = script
+        team.send = AsyncMock()
+        try:
+            assert b"400" in (await choose("t3:other:gpt-test", initial)).splitlines()[0]
+            assert b"200" in (await choose(model, initial)).splitlines()[0]
+            assert team.options().model == initial and b.executor is ex
+            for _ in range(2):
+                team.submit("check tasks")
+                await team.run_turn(team._take_batch())
+                team.send.assert_awaited_with("ready")
+            assert len(fake.launches) == 1 and "T3-1" in prompts[1]
+            assert fake.launches[0]["runtimeMode"] == "approval-required"
+            assert b"200" in (await choose(initial, model)).splitlines()[0]
+            assert b.store.kv_get(t3chat.THREAD) is None
+        finally:
+            await fake.stop()
+
+
+@t3_test
+async def test_t3_chat_rejects_unpinned_sessions_before_sending_and_never_falls_back():
+    from friday import t3chat, teammate
+    from unittest.mock import AsyncMock
+    with tempfile.TemporaryDirectory() as d:
+        fake, ex, b = await t3_setup(d, runtime_mode="full-access")
+        path = Path(b.store.path).parent / "t3-chat.json"
+        try:
+            path.write_text(json.dumps(dict(url=fake.url + "/ws", token=fake.token, project="proj-1")))
+            path.chmod(0o644)
+            assert teammate.secret_path(str(path))
+            await t3chat.refresh(b.team)
+            assert not b.team.t3_models and b.team.t3_error
+            path.chmod(0o600)
+            await t3chat.refresh(b.team)
+            assert b.team.t3_models and not b.team.t3_error
+            b.team.send = AsyncMock()
+            b.team.attempt = AsyncMock()
+            for route in ("t3:codex:gpt-test|effort=unknown", "t3:codex:gpt-test"):
+                b.store.kv_set("chat:t3:selected", route)
+                b.team.submit("check tasks")
+                await b.team.run_turn(b.team._take_batch())
+                assert "did not retry" in b.team.send.await_args.args[0]
+            b.team.attempt.assert_not_awaited()
+            assert len(fake.launches) == 1 and not any(c["type"] == "message.dispatch" for c in fake.commands)
+            assert not b.store.kv_get(t3chat.THREAD)
+        finally:
+            await fake.stop()
+
+
+@test
+def test_t3_chat_catalog_scopes_effort_to_ready_providers_and_known_options():
+    from friday import t3chat
+    provider = {"instanceId": "a2", "status": "ready", "enabled": True, "models": [
+        {"slug": "neon", "capabilities": {"optionDescriptors": [
+            {"type": "select", "id": "thought_level", "options": [{"id": "high"}, {"id": "bad|value"}]},
+            {"type": "select", "id": "agent", "options": [{"id": "unrelated"}]}]}},
+        {"slug": "bad model"}]}
+    choices = t3chat.catalog({"providers": [provider, dict(provider, instanceId="off", enabled=False),
+                                         dict(provider, instanceId="missing", status="offline")]})
+    assert set(choices) == {"t3:a2:neon", "t3:a2:neon|thought_level=high"}
+
+
+@t3_test
+async def test_t3_chat_refuses_invalid_arguments_and_policy_denials():
+    from friday import t3chat, teammate
+    from unittest.mock import AsyncMock
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        specs = teammate.build_tools(b)
+        b.team.tools["message_task"] = AsyncMock()
+        b.gate_hook = AsyncMock(return_value={"hookSpecificOutput": {"permissionDecision": "deny"}})
+        for args in ({}, {"id": "T-1", "text": "go", "_owner_start": True}, {"id": "T-1", "text": "go", "parallel": "yes"},
+                     {"id": "T-1", "text": "go"}):
+            try:
+                await t3chat.invoke(b.team, specs, "message_task", args)
+            except t3chat.T3Error:
+                pass
+            else:
+                assert False
+        b.gate_hook.assert_awaited_once()
+        b.team.tools["message_task"].assert_not_awaited()
+
+
+@t3_test
 async def test_t3_session_runs_to_completion_pinned_and_records_usage():
     with tempfile.TemporaryDirectory() as d:
         fake, ex, b = await t3_setup(d)

@@ -739,13 +739,23 @@ class WebUI:
         if data is None:
             return self._json(400, {"error": "bad json"})
         if path == "/api/web/chat-model":
-            current = bot.team.chat_models()
+            from friday import t3chat
             model = data.get("model")
+            if isinstance(model, str) and model.startswith(t3chat.PREFIX):
+                await t3chat.refresh(bot.team)
+            current = bot.team.chat_models()
             if set(data) != {"previous", "model"} or not isinstance(model, str) or model not in current["choices"]:
                 return self._json(400, {"error": "Choose a Friday chat model from the list."})
             if current["busy"] or data["previous"] != current["selected"]:
                 return self._json(409, {"error": "Friday is busy or the model changed. Check the picker and try again."})
-            bot.store.kv_set("chat:model", None if model == config.MODEL else model)
+            with bot.store._tx():
+                if current["selected"] != model:
+                    bot.store.kv_set(t3chat.THREAD, None)
+                if model.startswith(t3chat.PREFIX):
+                    bot.store.kv_set("chat:t3:selected", model)
+                else:
+                    bot.store.kv_set("chat:t3:selected", None)
+                    bot.store.kv_set("chat:model", None if model == config.MODEL else model)
             return self._json(200, bot.team.chat_models())
         if path == "/api/web/orchid-settings":
             if set(data) != {"previous", "settings"}:
@@ -1381,8 +1391,13 @@ class WebUI:
 
     async def _watch_loop(self) -> None:
         self._last = ""
+        from friday import t3chat
+        next_catalog = 0.0
         while self.hub.watching:
             try:
+                if time.monotonic() >= next_catalog:
+                    next_catalog = time.monotonic() + 120
+                    self.bot.spawn(t3chat.refresh(self.bot.team))
                 state = web_state(self.bot)
                 blob = json.dumps(state, sort_keys=True)
                 if blob != self._last:

@@ -225,3 +225,21 @@ it("switches Friday chat independently and keeps the draft", async () => {
   expect(save).not.toHaveBeenCalled();
   expect(draft.value).toBe("keep me");
 });
+
+it("requires confirmation before switching to a T3 provider", async () => {
+  const id = "t3:antigravity_2:gemini-4-neon";
+  const chat_models = { selected: "sonnet", choices: { sonnet: "Sonnet", [id]: "T3 · antigravity_2 · gemini-4-neon", [id + "|thought_level=high"]: "Neon high" }, busy: false };
+  const change = vi.spyOn(api, "chatModel").mockResolvedValue({ ...chat_models, selected: id });
+  const shell = { live: true, state: { chat_models } } as unknown as ShellApi;
+  render(<ShellCtx.Provider value={shell}><NotifyCtx.Provider value={vi.fn()}>
+    <Composer placeholder="chat draft" onSend={vi.fn()} onView={() => false} />
+  </NotifyCtx.Provider></ShellCtx.Provider>);
+  const picker = screen.getByLabelText("Friday chat model");
+  fireEvent.change(picker, { target: { value: id } });
+  fireEvent.click(screen.getByText("Cancel"));
+  expect(change).not.toHaveBeenCalled();
+  fireEvent.change(picker, { target: { value: id } });
+  fireEvent.change(screen.getByLabelText("T3 reasoning effort"), { target: { value: id + "|thought_level=high" } });
+  await act(async () => { fireEvent.click(screen.getByText("Use for chat")); });
+  expect(change).toHaveBeenCalledWith("sonnet", id + "|thought_level=high");
+});

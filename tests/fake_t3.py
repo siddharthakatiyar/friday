@@ -169,7 +169,10 @@ class FakeT3:
             await ws.send(json.dumps({"_tag": "Exit", "requestId": rid, "exit": {"_tag": "Failure", "cause": [{"_tag": "Die", "defect": defect}]}}))
 
         try:
-            if tag == "orchestration.launchThread":
+            if tag == "server.getConfig":
+                await done({"providers": [{"instanceId": self.instance, "enabled": True, "status": "ready",
+                                           "models": [{"slug": self.model}]}]})
+            elif tag == "orchestration.launchThread":
                 self.launches.append(p)
                 if p.get("reuseExistingThread") and not p.get("threadId"):
                     return await ws.send(json.dumps({"_tag": "Exit", "requestId": rid, "exit": {"_tag": "Failure", "cause": [

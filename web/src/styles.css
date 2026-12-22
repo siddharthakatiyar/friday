@@ -816,7 +816,7 @@ body { font-size: 13px; }
 .model-picker .model-control span { color: var(--text-2); font-size: 12px; }
 .model-picker .model-control select { background: var(--bg-1); }
 
-.ctools .chat-model {
+:is(.ctools, .chat-provider) .chat-model {
   min-width: 0;
   max-width: min(42%, 210px);
   margin-left: 4px;
@@ -840,3 +840,7 @@ body { font-size: 13px; }
 .model-catalog ul { max-height: 32vh; overflow: auto; list-style: none; margin: 0; padding: 0; }
 .model-catalog li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .model-catalog li span { color: var(--text-2); font-size: 12px; }
+
+.chat-provider { padding: 10px 14px; color: var(--text-2); font-size: 12px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.chat-provider p { margin: 5px 0 10px; line-height: 1.5; }
+.chat-provider .btn + .btn { margin-left: 6px; }

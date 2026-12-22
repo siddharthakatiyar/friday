@@ -74,8 +74,20 @@ export function Composer({ placeholder, onSend, onVoice, onView, viewSnapshot, f
   const notify = useNotify();
   const { voice: shellVoice, state, live } = useShell();
   const models = !scope && onView ? state?.chat_models : undefined;
+  const [candidate, setCandidate] = useState<string>();
+  const groups = new Map<string, [string, string][]>();
+  for (const [id, label] of Object.entries(models?.choices ?? {})) {
+    if (id.includes("|") && id !== models?.selected) continue;
+    const group = id.startsWith("t3:") ? "T3 · " + id.split(":")[1] : "Native Claude";
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group)!.push([id, label]);
+  }
+  const base = candidate?.split("|")[0];
+  const efforts = Object.keys(models?.choices ?? {}).filter(id => id.startsWith(base + "|"));
+  useEffect(() => { setCandidate(undefined); }, [models?.selected]);
   async function changeModel(model: string) {
-    if (!models || read().busy || models.busy) return;
+    if (!live || !models || read().busy || models.busy) return;
+    setCandidate(undefined);
     update({ busy: true });
     try {
       const next = await api.chatModel(models.selected, model);
@@ -433,6 +445,18 @@ export function Composer({ placeholder, onSend, onVoice, onView, viewSnapshot, f
         ) : (
           <textarea ref={area} value={text} onChange={(e) => { if (!scope && followUp.phase === "settling") clearFollowUp(false); update({ text: e.target.value }); }} onKeyDown={key} onPaste={paste} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} rows={1} placeholder={placeholder} aria-label={placeholder} />
         )}
+        {models && candidate && models.choices[candidate] && <div className="chat-provider" role="group" aria-label="Confirm T3 chat model">
+          <strong>{models.choices[candidate]}</strong>
+          {!!efforts.length && <select className="chat-model" aria-label="T3 reasoning effort" value={candidate}
+            onChange={e => setCandidate(e.target.value)}>
+            <option value={base}>Default effort</option>
+            {efforts.map(id => <option key={id} value={id}>{id.split("=")[1]}</option>)}
+          </select>}
+          <p>This provider receives your messages and Friday’s work context in a separate T3 thread. Provider charges may apply. Native T3 tools follow T3 permissions. Attachments require native Claude.</p>
+          <button type="button" className="btn" disabled={!live || models.busy || blocked} onClick={() => void changeModel(candidate)}>Use for chat</button>
+          <button type="button" className="btn" onClick={() => setCandidate(undefined)}>Cancel</button>
+        </div>}
+        {models?.t3_error && <div className="chat-provider" role="status">T3 unavailable. Check the connection or select native Claude.</div>}
         <div className="ctools">
           {addFiles && (
             <>
@@ -447,11 +471,13 @@ export function Composer({ placeholder, onSend, onVoice, onView, viewSnapshot, f
             </>
           )}
           {models && !voice.recording && <select className="chat-model" aria-label="Friday chat model"
-            title={models.busy ? "Available when Friday finishes this turn" : "Friday chat · Claude Agent SDK · independent of Orchid"}
+            title={models.busy ? "Available when Friday finishes this turn" : "Friday chat · independent of Orchid"}
             value={models.selected} disabled={!live || models.busy || blocked || hear.phase !== "idle"}
-            onChange={e => void changeModel(e.target.value)}>
+            onChange={e => e.target.value.startsWith("t3:") ? setCandidate(e.target.value) : void changeModel(e.target.value)}>
             {!Object.hasOwn(models.choices, models.selected) && <option disabled value={models.selected}>{models.selected} (unavailable)</option>}
-            {Object.entries(models.choices).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            {Array.from(groups, ([group, entries]) => <optgroup key={group} label={group}>
+              {entries.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </optgroup>)}
           </select>}
           <span className="sp" />
           <span className="hint">↵ send · ⇧↵ newline</span>

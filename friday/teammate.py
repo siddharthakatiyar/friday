@@ -74,7 +74,7 @@ TEAM_TOOLS = (
 
 SECRET_SUFFIX = {".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3", ".env"}
 SECRET_PARTS = {".ssh", ".aws", ".gnupg"}
-SECRET_NAMES = {".claude.json", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "credentials", "credentials.json", "id_rsa",
+SECRET_NAMES = {"t3-chat.json", ".claude.json", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "credentials", "credentials.json", "id_rsa",
                 "id_ed25519", "id_ecdsa", "api-testing.json"}
 SAFE_READERS = {"cat", "ls", "head", "tail", "grep", "egrep", "rg", "wc", "sort", "uniq", "cut", "tr", "jq", "date", "pwd",
                 "echo", "printf", "which", "stat", "file", "du", "df", "basename", "dirname", "realpath", "tree", "diff",
@@ -1032,6 +1032,8 @@ class Teammate:
         Session = mod.Session
         self.outcome_cls = mod.Outcome
         self.bot = bot
+        self.t3_models: dict[str, str] = {}
+        self.t3_error = False
         self.connected_model = MODEL
         self.pending: list[dict] = []     # messages waiting for the next turn
         self.wake = asyncio.Event()
@@ -1281,8 +1283,9 @@ class Teammate:
     # ── session ──
     def chat_models(self) -> dict:
         models = self.bot.store.kv_json("chat:models", {"sonnet": "Sonnet", "opus": "Opus", "haiku": "Haiku"})
-        selected = self.bot.store.kv_get("chat:model") or MODEL
-        return {"selected": selected, "choices": {MODEL: f"{MODEL} (configured)", **models}, "busy": self.active}
+        selected = self.bot.store.kv_get("chat:t3:selected") or self.bot.store.kv_get("chat:model") or MODEL
+        return {"selected": selected, "choices": {MODEL: f"{MODEL} (configured)", **models, **self.t3_models},
+                "busy": self.active, "t3_error": self.t3_error}
 
     async def _refresh_models(self) -> None:
         if not hasattr(self.sess.client, "get_server_info"):
@@ -1531,6 +1534,26 @@ class Teammate:
         calls_before = len(self.sess.calls)
         typing: asyncio.Task | None = None
         try:
+            selected = bot.store.kv_get("chat:t3:selected") if where is None else None
+            if selected:
+                from friday import t3chat
+                self.idle_compact_at = None
+                await self._drop()
+                typing = asyncio.create_task(self._typing_loop())
+                try:
+                    async with asyncio.timeout(TURN_TIMEOUT):
+                        text = await t3chat.answer(self, batch, selected)
+                except Exception as exc:
+                    log.warning("T3 chat failed (%s)", type(exc).__name__)
+                    if team_actions.pending(self, batch):
+                        await self._interrupted(batch)
+                        return
+                    text = "T3 could not complete this turn. Check the selected model or switch providers. I did not retry."
+                if team_actions.uncertain(self, batch):
+                    await self._interrupted(batch)
+                else:
+                    await self.send(text)
+                return
             await self._wait_rate_limit()
             typing = asyncio.create_task(self._typing_loop())
             out = await self.attempt(batch)
@@ -1618,6 +1641,7 @@ class Teammate:
                     self.idle_compact_at = None
                     await self._drop()
                     bot.store.kv_set(SESSION_KV, None)
+                    bot.store.kv_set("chat:t3:thread", None)
                 if time.monotonic() >= next_delivery:
                     await self._flush_replies()
                     next_delivery = time.monotonic() + DELIVERY_RETRY
