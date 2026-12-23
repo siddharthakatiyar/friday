@@ -265,14 +265,16 @@ it("keeps voice centered while working and hides the conversation without losing
   fireEvent.change(text, {target: {value: ""}});
 });
 
-it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions", "natural", "fallback"])("continues across two hands-free turns and stops on %s", async stop => {
+it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions", "natural", "fallback", "missing", "unavailable", "nonlatin"])("continues across two hands-free turns and stops on %s", async stop => {
   vi.useFakeTimers();
   try {
     const track = { enabled: true, stop: vi.fn() };
     const capture = vi.fn(async () => ({ getTracks: () => [track] }));
     const port = { onmessage: null as null | ((event: { data: Float32Array }) => void) };
     const source = { connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() };
-    const natural = stop === "natural" || stop === "fallback";
+    const natural = stop !== "unavailable";
+    const ended = source as typeof source & { onended?: () => void };
+    if (!["interrupt", "echo", "playback", "natural"].includes(stop)) source.start.mockImplementation(() => ended.onended?.());
     const speech = vi.spyOn(api, "speech").mockResolvedValue(new ArrayBuffer(4));
     if (stop === "fallback") speech.mockRejectedValue(new Error("unavailable"));
     vi.stubGlobal("AudioContext", class {
@@ -295,7 +297,7 @@ it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions", "
     });
     const decide = vi.spyOn(api, "voiceDecision").mockImplementation(async request_id =>
       ({ request_id, state: "delivered", destination: "teammate/one" }));
-    vi.spyOn(api, "receipt").mockImplementation(async request_id => ({ request_id, state: "delivered", answer: "Here’s the update." }));
+    vi.spyOn(api, "receipt").mockImplementation(async request_id => ({ request_id, state: "delivered", answer: "Written details.", spoken: "Here’s the update." }));
     const shell = { live: true, voice: { ready: true, natural, max_seconds: 120 } } as ShellApi;
     render(<ShellCtx.Provider value={shell}><NotifyCtx.Provider value={vi.fn()}><ChatView messages={[]} hasMore={false} loadOlder={async () => undefined}
       thinking={false} enabled maxUpload={5000} /></NotifyCtx.Provider></ShellCtx.Provider>);
@@ -305,12 +307,14 @@ it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions", "
     };
     act(() => { feed(100, 0); feed(2, .1); feed(50, 0); });
     expect(upload).not.toHaveBeenCalled();
-    if (natural) {
+    if (["natural", "fallback", "missing", "unavailable", "nonlatin"].includes(stop)) {
       vi.spyOn(api, "receipt").mockImplementation(async request_id => ({
-        request_id, state: "delivered", answer: "Details for ticket ABC-12", spoken: "It's waiting for you.", display: true,
+        request_id, state: "delivered", answer: "Details for ticket ABC-12", spoken: stop === "missing" ? undefined : stop === "nonlatin" ? "नमस्ते" : "It's waiting for you.", display: stop === "natural",
       }));
       await act(async () => { feed(9, .1); feed(24, 0); await vi.advanceTimersByTimeAsync(600); });
-      expect(speech).toHaveBeenCalledWith("It's waiting for you.", expect.any(AbortSignal));
+      if (["unavailable", "nonlatin"].includes(stop)) expect(speech).not.toHaveBeenCalled();
+      else expect(speech).toHaveBeenCalledWith(stop === "missing" ? "I’ve put the details on screen." : "It's waiting for you.", expect.any(AbortSignal));
+      expect(speak).not.toHaveBeenCalled();
       expect(screen.getByLabelText("Latest answer").textContent).toContain("ABC-12");
       if (stop === "natural") {
         expect(source.start).toHaveBeenCalledOnce();
@@ -318,8 +322,6 @@ it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions", "
         await act(async () => { fireEvent.click(screen.getByLabelText("Interrupt reply")); });
         expect(source.stop).toHaveBeenCalledOnce();
         expect(source.disconnect).toHaveBeenCalledOnce();
-      } else {
-        expect(speak).toHaveBeenCalledWith("It's waiting for you.", expect.any(String));
       }
       await act(async () => { await vi.advanceTimersByTimeAsync(600); });
       expect(screen.getByText("Listening")).toBeTruthy();
@@ -334,7 +336,7 @@ it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions", "
       expect(decide).not.toHaveBeenCalled();
       vi.spyOn(api, "receipt").mockImplementation(async request_id => ({request_id, state: "delivered", answer: "The results", spoken: "Two things came up.", display: true}));
       await act(async () => { feed(24, 0); await vi.advanceTimersByTimeAsync(1100); });
-      expect(speak).toHaveBeenCalledWith("Two things came up.", expect.any(String));
+      expect(speech).toHaveBeenCalledWith("Two things came up.", expect.any(AbortSignal));
       expect(screen.getByLabelText("Latest answer").textContent).toContain("The results");
       expect(screen.getByLabelText("Conversation").hidden).toBe(true);
       fireEvent.click(screen.getByText("Focus voice"));
@@ -345,9 +347,9 @@ it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions", "
     if (stop === "interrupt" || stop === "echo" || stop === "playback") {
       const hold = vi.fn();
       vi.stubGlobal("speechSynthesis", { pause: hold });
-      let finish!: () => void;
-      speak.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(true); }));
-      const cut = vi.spyOn(playback, "stopSpeaking").mockImplementation(() => finish());
+      const finish = () => ended.onended?.();
+      source.start.mockImplementationOnce(() => {}).mockImplementation(finish);
+      const cut = source.stop;
       await act(async () => { feed(9, .1); feed(24, 0); });
       await act(async () => { await vi.advanceTimersByTimeAsync(500); });
       expect(screen.getByText("Speaking")).toBeTruthy();
@@ -395,7 +397,8 @@ it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions", "
       expect(decide).toHaveBeenCalledTimes(i);
       expect(decide).toHaveBeenLastCalledWith(upload.mock.calls[i-1][3], "send", "How is the project?");
       await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
-      expect(speak).toHaveBeenCalledTimes(i);
+      expect(speech).toHaveBeenCalledTimes(i);
+      expect(speak).not.toHaveBeenCalled();
       expect(track.enabled).toBe(true);
     }
     expect(capture).toHaveBeenCalledTimes(1);

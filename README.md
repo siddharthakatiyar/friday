@@ -372,7 +372,7 @@ strict CSP (no inline script, no CDN, nothing external). An old `state/portal.to
 
 The waveform opens a full-screen conversation. While you speak, local captions preview what Friday hears. After a pause, the final transcript goes to the selected chat provider. Use the microphone button outside this view for a note you can review before sending.
 
-Friday can give a short spoken answer while showing the details on screen. With voice notes enabled, the browser uses its local voice if the optional neural voice is unavailable. To install the English neural voice on another Mac, use a separate environment and the [Kokoro ONNX model files](https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0).
+Friday can give a short spoken answer while showing the details on screen. Hands-free mode uses a single local English voice blended from Bella and Sarah. Written answers stay in chat. If neural playback is unavailable, Friday shows the answer and keeps listening without switching to browser speech. To install the English neural voice on another Mac, use a separate environment and the [Kokoro ONNX model files](https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0).
 
 ```bash
 voice_dir="$HOME/.local/share/friday/voice-kokoro"

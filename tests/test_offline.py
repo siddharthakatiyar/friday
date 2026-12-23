@@ -8841,7 +8841,7 @@ async def test_t3_chat_uses_guarded_tools_and_resumes_without_changing_workers()
             saved = b.store.kv_json(t3chat.THREAD)
             b.store.kv_set_json(t3chat.THREAD, {"route": ["proj-1", model], "thread": settled[-1]["threadId"]})
             async def visual(f, th, text):
-                assert '"display":true' in text
+                assert '"display":true' in text and "two independent answers" in text
                 nonce = re.findall(r'"turn":"([a-f0-9]{32})"', text)[-1]
                 f.complete(th, json.dumps(dict(turn=nonce, reply="results", spoken="There are two things to look at.", display=True)))
             fake.on_turn = visual
@@ -9621,6 +9621,10 @@ async def test_teammate_sends_the_full_snapshot_first_then_a_diff_and_full_again
         from friday import teammate
         same = "\n".join(f"line {i} with some padding text" for i in range(30))
         assert "(no change)" in teammate.snapshot_delta(same, same)
+        before = '<workbot_state as_of="Sun 20 Dec 2026 23:59">\n' + same
+        after = '<workbot_state as_of="Mon 21 Dec 2026 00:00">\n' + same
+        rollover = teammate.snapshot_delta(before, after, dt.datetime(2026, 12, 21))
+        assert rollover.count("<workbot_state") == 1 and "00:00" in rollover and "23:59" not in rollover
         edited = same.replace("line 7 with", "line 7 changed")
         dd = teammate.snapshot_delta(same, edited)
         assert "- line 7 with some padding text" in dd and "+ line 7 changed some padding text" in dd and "line 8" not in dd
@@ -21343,6 +21347,20 @@ async def test_file_batch_is_atomic_and_resumable_with_full_instruction():
             assert len(list(b.inbox_dir.glob("batch-*"))) == 2
         finally:
             await p.stop()
+
+
+@test
+def test_voice_receipts_never_share_a_turn_with_chat_or_another_recording():
+    with tempfile.TemporaryDirectory() as d:
+        team = web_bot(Path(d)).team
+        for text in ("one", "two", "voice-a", "voice-b", "three"):
+            voice = text.startswith("voice")
+            team.submit(text, via="voice" if voice else "text")
+            if voice:
+                team.pending[-1]["request_id"] = text
+        for expected in (["one", "two"], ["voice-a"], ["voice-b"], ["three"]):
+            assert [item["text"] for item in team._take_batch()] == expected
+        assert not team.pending
 
 
 @test

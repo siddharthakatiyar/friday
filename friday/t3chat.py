@@ -231,14 +231,18 @@ async def answer(team, batch, selected):
             reply = {"turn": nonce, "reply": "your answer"}
             if voice_id:
                 guidance += (
-                    " This is a live conversation. Write spoken as what you'd actually say aloud, usually one or two "
-                    "short sentences under 300 characters. Match the owner's language. Use everyday names for the work. "
+                    " Write two independent answers. The reply field is the persistent written chat answer. "
+                    "Make it self-contained with useful evidence, exact identifiers and links when relevant. "
+                    "The spoken field is only for audio. Answer like a colleague in a live conversation. "
+                    "Lead with the outcome or the decision that matters. Use one or two short sentences, usually under "
+                    "220 characters. Use natural contractions, everyday names and pauses. Skip introductions and recaps. "
+                    "Never read the chat answer aloud or put a speech transcript in chat. Match the owner's language. "
                     "Keep links, markdown, file paths, ticket numbers, lists and log lines out of speech unless explicitly requested. "
                     "Keep the meaning, caveats and approval boundaries identical to reply. Put details in reply. "
                     'Use "display":true only for useful visuals, comparisons, links, precise references or requests to show something. '
                     "Speak directly, as in 'The build passed, but I haven’t checked the deployment yet.' Never invent a status."
                 )
-                reply.update(spoken="what to say aloud", display=False)
+                reply.update(reply="written answer with details", spoken="short conversational answer", display=False)
             result = await run.exchange(prompt + "\n" + guidance + "\nReply with exactly one JSON object, no markdown. Use "
                                         + json.dumps(reply, separators=(",", ":")) + ' or {"turn":"' + nonce +
                                         '","tool":"name","args":{}}.')

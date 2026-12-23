@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, ApiError } from "./api";
-import { acquireMicLock, releaseMicLock, speakConversation, stopSpeaking } from "./SpokenBrief";
+import { acquireMicLock, releaseMicLock } from "./SpokenBrief";
 import { disarmFollowUp, FOLLOW_UP_ECHO_GUARD_MS, isContextBoundView } from "./followUp";
 import { setListening } from "./listening";
 import { SpeechTurns } from "./speechTurns";
@@ -64,7 +64,7 @@ export class Conversation {
     if (this.source) {
       this.source.stop();
       this.source.onended?.(new Event("ended"));
-    } else if (this.ownsSpeech) stopSpeaking();
+    }
   }
 
   private async renderVoice(text: string) {
@@ -77,7 +77,7 @@ export class Conversation {
     }
   }
 
-  private async playReply(text: string, buffer?: AudioBuffer) {
+  private async playReply(buffer: AudioBuffer) {
     if (buffer && this.audio) {
       try {
         const source = this.source = this.audio.createBufferSource();
@@ -98,7 +98,7 @@ export class Conversation {
         this.source = undefined;
       }
     }
-    return speakConversation(text, this.id);
+    return false;
   }
 
   private fail = (error: unknown) => {
@@ -110,7 +110,7 @@ export class Conversation {
       if (!this.live || !window.AudioContext || !navigator.mediaDevices?.getUserMedia) throw new Error("Voice is unavailable. You can still type.");
       disarmFollowUp();
       this.status("Connecting");
-      const audio = this.audio = new AudioContext({ sampleRate: 16000 });
+      const audio = this.audio = new AudioContext({ sampleRate: 24000 });
       await audio.resume();
       if (!this.live) return;
       if (!await acquireMicLock(this.id)) throw new Error("Another tab or recording is using audio.");
@@ -287,7 +287,8 @@ export class Conversation {
       this.context().show(answer, this.muted || visual);
     }
     if (answer && !this.muted) {
-      const narration = spoken || answer;
+      const narration = intent ? answer : spoken || "I’ve put the details on screen.";
+      if (!intent && !spoken) this.context().show(answer, true);
       const buffer = await this.renderVoice(narration);
       if (!this.live) return;
       if (this.muted) {
@@ -295,10 +296,16 @@ export class Conversation {
         this.listen();
         return;
       }
+      if (!buffer) {
+        this.soundUnavailable = true;
+        if (!intent) this.context().show(answer, true);
+        this.listen();
+        return;
+      }
       this.ownsSpeech = true;
       this.status("Speaking");
       const ready = this.listen(narration);
-      try { this.soundUnavailable = !await this.playReply(narration, buffer); }
+      try { this.soundUnavailable = !await this.playReply(buffer); }
       finally { this.ownsSpeech = false; }
       await delay(FOLLOW_UP_ECHO_GUARD_MS);
       if (this.live && this.soundUnavailable && !intent) this.context().show(answer, true);
