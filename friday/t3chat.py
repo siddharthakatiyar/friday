@@ -173,6 +173,12 @@ async def invoke(team, specs, name, args):
     return await team.tools[name](args)
 
 
+def _decode_reply(raw):
+    raw = raw.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.DOTALL)
+    return json.loads(fenced.group(1) if fenced else raw)
+
+
 async def answer(team, batch, selected):
     from friday.teammate import build_tools, team_rules
     if any(m.get("path") for m in batch):
@@ -217,7 +223,7 @@ async def answer(team, batch, selected):
         for _ in range(16):
             nonce = uuid.uuid4().hex
             guidance = (
-                "Talk to the owner like a thoughtful colleague. Answer what they just asked in plain language. "
+                "Keep using the JSON protocol after every tool result. Inside reply, talk to the owner like a thoughtful colleague. Answer what they just asked in plain language. "
                 "Use contractions, vary your phrasing, and skip canned greetings, report headings and routine offers to help. "
                 "Say what happened, what is still uncertain and what matters next. Ask at most one question, only if needed. "
                 "Never claim an action without its result."
@@ -236,9 +242,24 @@ async def answer(team, batch, selected):
             result = await run.exchange(prompt + "\n" + guidance + "\nReply with exactly one JSON object, no markdown. Use "
                                         + json.dumps(reply, separators=(",", ":")) + ' or {"turn":"' + nonce +
                                         '","tool":"name","args":{}}.')
-            raw = result.result.strip()
-            fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.DOTALL)
-            obj = json.loads(fenced.group(1) if fenced else raw)
+            try:
+                obj = _decode_reply(result.result)
+            except json.JSONDecodeError:
+                nonce = uuid.uuid4().hex
+                reply["turn"] = nonce
+                corrected = await run.exchange(
+                    "Format your previous answer for Friday. Preserve its facts and caveats. "
+                    "Do not perform any work, use tools, repeat actions or request a tool. "
+                    "Return only a final answer as one JSON object, no markdown wrapper. "
+                    + json.dumps(reply, separators=(",", ":"))
+                )
+                try:
+                    obj = _decode_reply(corrected.result)
+                except json.JSONDecodeError:
+                    obj = None
+                if not isinstance(obj, dict) or "reply" not in obj or not obj.keys() <= reply.keys():
+                    await run.settle()
+                    raise T3Error("T3 chat could not format the answer")
             if not isinstance(obj, dict) or obj.get("turn") != nonce:
                 raise T3Error("Invalid T3 chat reply")
             spoken = obj.pop("spoken", None) if voice_id and "reply" in obj else None

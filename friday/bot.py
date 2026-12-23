@@ -2720,7 +2720,7 @@ class Bot:
         if stopped and (not text.strip() or text.strip() == "(no summary)"):
             text = "(cut off before it said anything)"
         text = owner_reply(text)
-        await self.say(tid, f"{head}\n\n{text[:3500]}{self.pr_footer(tid, text[:3500])}{self.testing_footer(tid, status, btns)}", btns, kind=kind)
+        await self.say(tid, f"{head}\n\n{text}{self.pr_footer(tid, text)}{self.testing_footer(tid, status, btns)}", btns, kind=kind)
 
     def testing_footer(self, tid: str, status: str | None, btns: list | None) -> str:
         """A report on a task whose testing is off says so (nothing was deployed or smoke-tested), and points at 🧪 Test when it is offered."""

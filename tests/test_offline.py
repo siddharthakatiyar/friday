@@ -3163,6 +3163,12 @@ async def test_team_tools_call_existing_functions():
         det = await tools["task_detail"]({"id": "t-2"})
         assert "PR https://github.com/acme-org/acme-frontend/pull/64" in det and "holds deploy slot(s): dev1-host:alice" in det \
             and "Fixed the race" in det and "recent events" in det
+        b.store.update("T-2", summary="a" * 4000)
+        b.store.kv_set("lastreport:T-2", "a" * 4000 + "Which scope?")
+        assert "Which scope?" in await tools["task_detail"]({"id": "T-2"})
+        b.store.update("T-2", summary="b" * 4000)
+        assert "Which scope?" not in await tools["task_detail"]({"id": "T-2"})
+        b.store.update("T-2", summary="Fixed the race")
         assert (await tools["task_detail"]({"id": "NOPE-1"})).startswith("error: no task called NOPE-1")
         assert "T-1 working" in await tools["digest"]({}) or "Digest" in await tools["digest"]({})
         await tools["focus"]({"id": "t-1"})
@@ -8807,6 +8813,31 @@ async def test_t3_chat_uses_guarded_tools_and_resumes_without_changing_workers()
             settled = [c for c in fake.commands if c["type"] == "thread.settle"]
             assert len(settled) == 2 and settled[-1]["expectedLatestRunId"] == fake.runs[settled[-1]["threadId"]]
             assert settled[0]["expectedLatestRunId"] != settled[1]["expectedLatestRunId"]
+            repair_prompts = []
+            prior_calls = len(team.sess.calls)
+
+            async def malformed(f, th, text):
+                repair_prompts.append(text)
+                nonce = re.findall(r'"turn":"([a-f0-9]{32})"', text)[-1]
+                if len(repair_prompts) == 1:
+                    f.complete(th, json.dumps(dict(turn=nonce, tool="list_tasks", args={})))
+                elif len(repair_prompts) in (2, 4):
+                    f.complete(th, "Both tasks are waiting.")
+                elif len(repair_prompts) == 3:
+                    assert "Format your previous answer" in text
+                    f.complete(th, json.dumps(dict(turn=nonce, reply="Both tasks are waiting.")))
+                else:
+                    f.complete(th, json.dumps(dict(turn=nonce, tool="list_tasks", args={})))
+
+            fake.on_turn = malformed
+            team.submit("status on both?")
+            await team.run_turn(team._take_batch())
+            team.send.assert_awaited_with("Both tasks are waiting.")
+            assert len(repair_prompts) == 3
+            team.submit("check again")
+            await team.run_turn(team._take_batch())
+            assert len(team.sess.calls) == prior_calls + 1
+            assert len(repair_prompts) == 5 and "did not retry" in team.send.await_args.args[0]
             saved = b.store.kv_json(t3chat.THREAD)
             b.store.kv_set_json(t3chat.THREAD, {"route": ["proj-1", model], "thread": settled[-1]["threadId"]})
             async def visual(f, th, text):
@@ -18427,7 +18458,7 @@ async def test_every_pr_link_is_shown_in_reports_and_the_task_view():
         assert "Pull requests (6):" in msg and all(f"[{u.split('/')[4]}#{u.rsplit('/', 1)[1]}]({u})" in msg for u in urls), msg
         long_text = "x" * 5000                                                                 # the report text is capped; the links never are
         await b.report(None, "ABC-1649", result("s"), long_text, "pr_open", "report")
-        assert all(u in b.tg.last() for u in urls)
+        assert long_text in b.tg.last() and all(u in b.tg.last() for u in urls)
         # one PR already in the text: no extra footer; a task without PRs: none
         b.store.create_task("T-9", "adhoc", "one", status="pr_open")
         b.store.update("T-9", pr_url="https://github.com/acme-org/calc/pull/5")

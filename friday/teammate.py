@@ -445,7 +445,12 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         if d.get("extra_context"):
             L.append("extra context: " + short(d["extra_context"], 500))
         if row["summary"]:
-            L.append("last summary:\n" + row["summary"][-1500:])
+            summary = row["summary"]
+            if len(summary) == 4000:
+                report = st.kv_get(f"lastreport:{tid}") or ""
+                if report.startswith(summary):
+                    summary = report
+            L.append("last summary:\n" + summary[-1500:])
         ev = st.recent_events(tid, 12)
         L.append("recent events:\n" + ("\n".join(f"  {e['ts'][5:16]} {e['kind']}: {short(e['text'], 200)}" for e in ev) or "  (none)"))
         return "\n".join(L)
@@ -1541,7 +1546,7 @@ class Teammate:
                 if team_actions.uncertain(self, batch) or (not out and team_actions.pending(self, batch)):
                     await self._interrupted(batch)
                 else:
-                    await self.send(out or "T3 could not complete this turn. Check the selected model or switch providers. I did not retry.")
+                    await self.send(out or "I couldn’t verify the reply from T3. I did not retry your request.")
                 return
             if await self._hold_failed_action(batch, out):
                 return
