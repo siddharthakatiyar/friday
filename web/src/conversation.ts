@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, ApiError } from "./api";
-import { acquireMicLock, releaseMicLock, speakConversation, stopSpeaking } from "./SpokenBrief";
+import { holdReply, acquireMicLock, releaseMicLock, speakConversation, stopSpeaking } from "./SpokenBrief";
 import { disarmFollowUp, FOLLOW_UP_ECHO_GUARD_MS, isContextBoundView } from "./followUp";
 import { setListening } from "./listening";
 import { SpeechTurns } from "./speechTurns";
@@ -12,7 +12,7 @@ interface Context {
   page: unknown;
   navigate: (text: string) => boolean;
   caption?: string;
-  show: () => void;
+  show: (answer: string, display: boolean) => void;
   limit: number;
   enabled: boolean;
   model?: string;
@@ -79,13 +79,24 @@ export class Conversation {
 
   private listen(reply = "") {
     if (!this.live || !this.node || !this.audio) return;
-    const detector = new SpeechTurns(this.audio.sampleRate, Math.min(this.context().limit, 120) - .25);
+    const rate = this.audio.sampleRate;
+    const create = () => new SpeechTurns(rate, Math.min(this.context().limit, 120) - .25);
+    let detector = create();
     let page: unknown;
-    this.stream?.getTracks().forEach(t => { t.enabled = true; });
     let guarding = !!reply;
+    let probe = 0;
+    let continuing = 0;
+    let confirmed = false;
+    let frames = 0;
+    let previewing = false;
+    let echoFloor = .028;
+    let peak = 0;
+    this.stream?.getTracks().forEach(t => { t.enabled = true; });
     const ready = () => {
+      if (!this.live || confirmed) return;
+      if (guarding) reply = "";
       guarding = false;
-      if (!this.live || detector.talking) return;
+      detector = create();
       this.status("Listening", this.soundUnavailable && !this.muted ? "Local voice unavailable. Replies appear on screen." : undefined);
       setListening(this.id, true);
     };
@@ -93,17 +104,50 @@ export class Conversation {
     this.node.port.onmessage = ({ data }) => {
       if (!this.live || !this.node) return;
       try {
-        const talking = detector.talking;
+        if (guarding && !this.ownsSpeech) return;
         const blob = detector.push(data, guarding);
-        if (!talking && detector.talking) {
-          if (guarding) {
-            this.interrupt();
-            setListening(this.id, true);
-          } else reply = "";
+        if (guarding) {
+          let energy = 0;
+          for (const sample of data) energy += sample * sample;
+          const level = Math.sqrt(energy / data.length);
+          if (!probe) {
+            if (!detector.talking) return;
+            if (level < echoFloor || !holdReply(true)) { detector = create(); return; }
+            peak = level;
+            continuing = 0;
+            probe = 1;
+            return;
+          }
+          probe++;
+          if (probe > 6 && level > .013) continuing++;
+          if (probe < 12) return;
+          probe = 0;
+          if (continuing < 3 || !window.speechSynthesis?.paused) {
+            echoFloor = Math.max(echoFloor, Math.min(.16, peak * 1.25));
+            detector = create();
+            holdReply(false);
+            return;
+          }
+          guarding = false;
+          this.interrupt();
+          setListening(this.id, true);
+        }
+        if (!detector.talking) return;
+        if (!confirmed) {
+          confirmed = true;
           page = this.context().page;
           this.status("Hearing you");
         }
-        if (!blob) return;
+        if (!blob) {
+          if (++frames % 35 === 0 && !previewing && rate === 16000) {
+            previewing = true;
+            void api.voicePreview(detector.preview(), this.ctl.signal).then(({ text }) => {
+              if (this.live && frames >= 0 && text) this.status("Hearing you", text);
+            }).catch(() => {}).finally(() => { previewing = false; });
+          }
+          return;
+        }
+        frames = -1;
         this.node.port.onmessage = null;
         this.stream?.getTracks().forEach(t => { t.enabled = false; });
         setListening(this.id, false);
@@ -136,9 +180,11 @@ export class Conversation {
       this.stop();
       return;
     }
-    const words = (value: string) => " " + value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
+    const words = (value: string) => " " + value.toLowerCase().replace(/[’']/g, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
     const heard = words(text);
-    if (reply && (words(reply) === heard || (heard.trim().includes(" ") && words(reply).includes(heard)))) {
+    const tokens = heard.trim().split(" ");
+    const spoken = new Set(words(reply).trim().split(" "));
+    if (reply && (words(reply).includes(heard) || tokens.filter(w => spoken.has(w)).length >= tokens.length * .5)) {
       await api.voiceDecision(id, "cancel", "");
       this.pending = undefined;
       this.listen();
@@ -146,6 +192,7 @@ export class Conversation {
     }
     const intent = viewRequest(text);
     let answer = "";
+    let display: boolean | undefined;
     if (intent) {
       await api.voiceDecision(id, "cancel", "");
       this.pending = undefined;
@@ -159,7 +206,7 @@ export class Conversation {
       }
     } else {
       this.status("Thinking");
-      this.context().show();
+      this.context().show("", false);
       this.pending = undefined;
       let receipt = await api.voiceDecision(id, "send", text);
       const until = Date.now() + 180000;
@@ -167,7 +214,7 @@ export class Conversation {
         if (receipt.request_id !== id || !["accepted", "routing", "delivered"].includes(receipt.state)) {
           throw new Error("Check the conversation before trying again.");
         }
-        if (receipt.answer) { answer = receipt.answer; break; }
+        if (receipt.answer) { answer = receipt.answer; display = receipt.display; break; }
         if (receipt.state === "delivered" && !receipt.destination?.startsWith("teammate/")) break;
         if (Date.now() >= until) throw new Error("Still waiting for a reply. Check the conversation.");
         await delay(500);
@@ -176,6 +223,10 @@ export class Conversation {
       }
     }
     if (!this.live) return;
+    if (!intent && answer) {
+      const visual = display ?? (answer.length > 240 || /https?:|```|\n[-*] |\n\d+\. /.test(answer));
+      this.context().show(answer, this.muted || visual);
+    }
     if (answer && !this.muted) {
       this.ownsSpeech = true;
       this.status("Speaking");
@@ -183,6 +234,7 @@ export class Conversation {
       try { this.soundUnavailable = !await speakConversation(answer, this.id); }
       finally { this.ownsSpeech = false; }
       await delay(FOLLOW_UP_ECHO_GUARD_MS);
+      if (this.live && this.soundUnavailable && !intent) this.context().show(answer, true);
       ready?.();
       return;
     }

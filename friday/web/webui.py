@@ -83,7 +83,7 @@ from friday.web.hub import hub_of
 log = logging.getLogger("workbot")
 
 STATIC = Path(__file__).resolve().parent / "static"
-UPLOAD_PATHS = ("/api/web/upload", "/api/web/audio", "/api/web/meeting-note")
+UPLOAD_PATHS = ("/api/web/upload", "/api/web/audio", "/api/web/meeting-note", "/api/web/voice-preview")
 MEETING_NOTE_MAX_SECONDS = 60
 MEETING_NOTE_TIMEOUT_SECONDS = 60
 MEETING_CONSENT_HEADER = "x-friday-meeting-consent"
@@ -491,6 +491,8 @@ class EventStream:
 
 class WebUI:
     def __init__(self, p: "portal.Portal") -> None:
+        from friday.voice_preview import Captions
+        self.captions = Captions()
         self.portal, self.bot = p, p.bot
         self.hub = hub_of(p.bot)
         self._watch: asyncio.Task | None = None
@@ -729,6 +731,17 @@ class WebUI:
     # ── POST ──
     async def _post(self, path: str, q: dict, body: bytes, headers: dict[str, str], sess: dict) -> bytes:
         bot = self.bot
+        if path == "/api/web/voice-preview":
+            from friday.voice_preview import pcm
+            if config.VOICE.backend != "faster-whisper" or not voice.status(config.VOICE)[0]:
+                return self._json(503, {"error": "Local transcription unavailable"})
+            try:
+                audio = pcm(body)
+            except ValueError:
+                return self._json(400, {"error": "Expected short mono PCM"})
+            if not audio or len(audio) > config.VOICE.max_seconds * 32000 or q:
+                return self._json(400, {"error": "Invalid preview"})
+            return self._json(200, {"text": await self.captions.read(audio, config.VOICE)})
         if path == "/api/web/meeting-note":
             return await self._meeting_note(q, headers, body)
         if path in UPLOAD_PATHS:
@@ -749,8 +762,6 @@ class WebUI:
             if current["busy"] or data["previous"] != current["selected"]:
                 return self._json(409, {"error": "Friday is busy or the model changed. Check the picker and try again."})
             with bot.store._tx():
-                if current["selected"] != model:
-                    bot.store.kv_set(t3chat.THREAD, None)
                 bot.store.kv_set("chat:t3:selected", model)
             return self._json(200, bot.team.chat_models())
         if path == "/api/web/orchid-settings":
@@ -1253,9 +1264,11 @@ class WebUI:
             else:
                 msg = saved.get("message", {})
                 rec.update(text=trace.redact(msg.get("text", "")), task=msg.get("_task", ""))
-                mid = self.bot.team.voice_answers.get(rid)
-                if mid and (answer := st.chat_get(mid)) and answer["role"] == "bot" and not answer.get("edited"):
-                    rec["answer"] = trace.redact(answer["text"])[:1200]
+                parts = [st.chat_get(mid) for mid in self.bot.team.voice_answers.get(rid, ())]
+                if parts and all(row and row["role"] == "bot" and not row.get("edited") for row in parts):
+                    rec["answer"] = trace.redact("".join(row["text"] for row in parts))
+                    if rid in self.bot.team.voice_display:
+                        rec["display"] = self.bot.team.voice_display[rid]
         return rec
 
     async def _review_voice(self, task: str, reply: str, rid: str, body: bytes) -> bytes:

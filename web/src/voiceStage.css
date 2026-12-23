@@ -54,3 +54,10 @@
   .stage-bar .btn { font-size:12px; padding:6px; min-height:38px; }
   .voice-side .stage-status p { font-size:15px; }
 }
+.pane.chat.voice-stage .chat-tools, .voice-stage .mast-wrap { display:none; }
+.voice-stage .stage-status { max-width:min(92%,640px); overflow-wrap:anywhere; }
+.voice-stage .stage-status p { max-height:20dvh; overflow:auto; text-wrap:pretty; }
+.voice-stage .voice-answer .say { max-width:65ch; margin:auto; }
+@media(max-width:760px) {
+  .voice-side .stage-status p { max-height:42px; }
+}

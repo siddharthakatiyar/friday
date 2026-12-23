@@ -8804,6 +8804,29 @@ async def test_t3_chat_uses_guarded_tools_and_resumes_without_changing_workers()
                 await team.run_turn(team._take_batch())
                 team.send.assert_awaited_with("ready")
             assert len(fake.launches) == 1 and "T3-1" in prompts[1]
+            settled = [c for c in fake.commands if c["type"] == "thread.settle"]
+            assert len(settled) == 2 and settled[-1]["expectedLatestRunId"] == fake.runs[settled[-1]["threadId"]]
+            assert settled[0]["expectedLatestRunId"] != settled[1]["expectedLatestRunId"]
+            saved = b.store.kv_json(t3chat.THREAD)
+            b.store.kv_set_json(t3chat.THREAD, {"route": ["proj-1", model], "thread": settled[-1]["threadId"]})
+            async def visual(f, th, text):
+                assert '"display":true' in text
+                nonce = re.findall(r'"turn":"([a-f0-9]{32})"', text)[-1]
+                f.complete(th, json.dumps(dict(turn=nonce, reply="results", display=True)))
+            fake.on_turn = visual
+            team.submit("show results", via="voice")
+            voice_batch = team._take_batch()
+            voice_batch[0]["request_id"] = "voice-example"
+            assert await t3chat.answer(team, voice_batch, model) == "results"
+            assert team.voice_display["voice-example"] is True
+            assert b.store.kv_json(t3chat.THREAD) == saved and len(fake.launches) == 1
+            try:
+                await t3chat.answer(team, voice_batch, "t3:other:missing")
+            except t3chat.T3Error:
+                pass
+            else:
+                raise AssertionError("unexpected route accepted")
+            assert b.store.kv_json(t3chat.THREAD) == saved
             assert fake.launches[0]["runtimeMode"] == "approval-required"
             assert b"400" in (await choose("sonnet", model)).splitlines()[0]
             assert team.chat_models()["selected"] == model
@@ -21206,6 +21229,32 @@ async def test_file_batch_is_atomic_and_resumable_with_full_instruction():
             await b.dispatch_receipt(update)
             assert len(b.team.pending) == 1 and instruction in b.team.pending[0]["text"]
             assert len(list(b.inbox_dir.glob("batch-*"))) == 2
+        finally:
+            await p.stop()
+
+
+@test
+async def test_preview_only_reads_bounded_pcm_without_dispatch():
+    from friday.web import portal
+    from friday import voice, voice_preview
+    from unittest.mock import AsyncMock
+    import struct
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            samples = bytes(32000)
+            data = struct.pack("<4sI8sIHHIIHH4sI", b"RIFF", len(samples)+36, b"WAVEfmt ", 16, 1, 1,
+                               16000, 32000, 2, 16, b"data", len(samples)) + samples
+            read = AsyncMock(return_value="draft")
+            with patched((voice, "status", lambda c: (True, "")), (voice_preview.Captions, "read", read)):
+                for raw in (data[:-1], data + bytes(400000), b"not audio"):
+                    assert (await whttp(p.port, "POST", "/api/web/voice-preview", raw=raw))[0] == 400
+                code, _, out = await whttp(p.port, "POST", "/api/web/voice-preview", raw=data)
+                assert code == 200 and json.loads(out) == {"text": "draft"}
+                assert read.await_count == 1 and not b.team.pending
+                assert not b.store.db.execute("SELECT 1 FROM owner_inbox").fetchone()
         finally:
             await p.stop()
 

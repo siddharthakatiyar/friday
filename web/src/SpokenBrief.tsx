@@ -215,8 +215,22 @@ function cancelInternal(forceSynthCancel: boolean, bumpToken = true): void {
   setSpeaking(false);
 }
 
+export function holdReply(hold: boolean) {
+  const synth = getSynth();
+  if (!synth || activeSession?.ownerId !== "conversation") return false;
+  try {
+    if (hold) synth.pause();
+    else synth.resume();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function stopSpeaking(): void {
+  const held = activeSession?.ownerId === "conversation" && getSynth()?.paused;
   cancelInternal(true, true);
+  if (held) getSynth()?.resume();
   cancelFollowUpWindow();
 }
 

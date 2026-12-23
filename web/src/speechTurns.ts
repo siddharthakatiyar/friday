@@ -31,6 +31,10 @@ export class SpeechTurns {
 
   constructor(private readonly rate: number, private readonly limit: number) {}
 
+  preview() {
+    return wav(this.frames.slice(-300), this.rate);
+  }
+
   push(frame: Float32Array, playback = false) {
     let energy = 0;
     for (const value of frame) energy += value * value;

@@ -1,3 +1,4 @@
+import { Markdown } from "./markdown";
 import { Ring } from "./Presence";
 import { useShell } from "./shellctx";
 import { Icon } from "./icons";
@@ -36,19 +37,12 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
   const [revealed, setRevealed] = useState(false);
   const ring = useRef<HTMLButtonElement>(null);
   const entry = useRef<HTMLElement | null>(null);
-  const running = state?.workday?.running ?? [];
-  const last = messages[messages.length - 1];
+  const [answer, setAnswer] = useState("");
   const view = useBriefView();
   const [expanded, setExpanded] = useState(false);
   const inspecting = view.page?.kind === "task" || (view.page?.kind === "brief" && view.page.selected !== undefined);
   const showing = !!view.page && !expanded;
-  const side = stage && (showing || revealed);
-  useEffect(() => {
-    if (stage && (thinking || running.length)) setRevealed(true);
-  }, [stage, thinking, running.length]);
-  useEffect(() => {
-    if (stage && last?.role === "bot") setRevealed(true);
-  }, [last?.id, last?.rev]);
+  const side = stage && (showing || (revealed && !!answer));
   useLayoutEffect(() => {
     if (stage) ring.current?.focus();
     else if (entry.current) {
@@ -58,6 +52,8 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
   }, [stage]);
   function enter() {
     entry.current = document.activeElement as HTMLElement;
+    if (view.page) view.close();
+    setAnswer("");
     setRevealed(false);
     flushSync(() => setStage(true));
     if (available) conversation.start();
@@ -79,7 +75,7 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
     enabled: stage && available, page: showing ? view.snapshot : null,
     navigate: view.navigate, caption: showing ? view.caption : undefined,
     limit: voice?.max_seconds ?? 120, model: state?.chat_models?.selected,
-    show: () => { if (showing) view.close(); setRevealed(true); stick.current = true; },
+    show: (text, display) => { if (showing) view.close(); setAnswer(text); setRevealed(display); stick.current = true; },
   });
   const { phase, start, pause, interrupt, muted } = conversation;
   const paused = phase === "Paused";
@@ -150,10 +146,10 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
           <span>F.R.I.D.A.Y.</span>
           <button className="btn" type="button" disabled={!available} onClick={paused ? start : pause}>{action}</button>
           <button className="btn" type="button" onClick={conversation.toggleSound}>{muted ? "Unmute replies" : "Mute replies"}</button>
-          <button type="button" className="btn" onClick={() => {
+          {(side || answer) && <button type="button" className="btn" onClick={() => {
             if (showing) view.close();
             setRevealed(!side);
-          }}>{side ? "Focus voice" : "Show conversation"}</button>
+          }}>{side ? "Focus voice" : "Show answer"}</button>}
           <button type="button" className="ibtn" aria-label="Exit voice view" onClick={() => setStage(false)}><Icon name="close" size={18} /></button>
         </header>
         <div className="stage-presence">
@@ -163,15 +159,15 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
             <Icon name={paused ? "mic" : "stop"} size={32} />
           </button>
           <div className="stage-status"><span role="status">{phase}</span><p>{guidance}</p></div>
-          {side && !!running.length && <button className="stage-work" onClick={() => view.navigate("show " + (running[0].task || running[0].id))}>
-            {running[0].task || running[0].id} · {running[0].title}
-          </button>}
         </div>
+        {side && !showing && <article aria-label="Latest answer" className="brief-view voice-answer">
+          <div className="say"><Markdown text={answer} /></div>
+        </article>}
       </>}
       <Masthead meeting={stage || view.page?.kind === "meeting"} caption={showing ? view.caption : undefined} />
       {!expanded && <BriefView view={view} />}
-      {expanded && view.page && <div className="col"><button className="tklink" onClick={() => setExpanded(false)}>Return to {view.page.title}</button></div>}
-      <div className="messages" hidden={showing || (stage && !side)} ref={list} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }} role="log" aria-live="polite" aria-label="Conversation">
+      {!stage && expanded && view.page && <div className="col"><button className="tklink" onClick={() => setExpanded(false)}>Return to {view.page.title}</button></div>}
+      <div className="messages" hidden={showing || stage} ref={list} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }} role="log" aria-live="polite" aria-label="Conversation">
         {hasMore && <button className="ghost older" onClick={() => void loadOlder().catch((e) => notify(errText(e), "error"))}>Load earlier messages</button>}
         {messages.length === 0 && <p className="empty">{EMPTY.chat}</p>}
         {messages.map((m) => {

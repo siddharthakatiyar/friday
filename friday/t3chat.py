@@ -120,7 +120,21 @@ class ChatRun(T3Run):
                 or any(r.get("status") == "pending" for r in doc.get("runtimeRequests") or [])):
             raise T3Error("T3 chat thread changed or is busy")
 
+    completed_run = None
+
+    def _on_terminal(self, p, replay):
+        if not replay and p.get("status") == "completed" and p.get("id") not in self._done_runs and not self.completed_run:
+            self.completed_run = p.get("id")
+        super()._on_terminal(p, replay)
+
+    async def settle(self):
+        if self.completed_run:
+            with suppress(Exception):
+                async with asyncio.timeout(3):
+                    await self._command({"type": "thread.settle", "expectedLatestRunId": self.completed_run})
+
     async def exchange(self, prompt):
+        self.completed_run = None
         await self.verify()
         self._resumed = False
         self._last_text = ""
@@ -173,8 +187,11 @@ async def answer(team, batch, selected):
         _, instance, model = base.split(":", 2)
         cfg = replace(cfg, instance=instance, model=model)
         saved = store.kv_json(THREAD, {})
-        route = [cfg.project_id, selected]
-        thread = saved.get("thread") if saved.get("route") == route else None
+        routes = saved.get("routes", {})
+        if saved.get("thread") and saved.get("route"):
+            routes[json.dumps(saved["route"])] = saved["thread"]
+        route = json.dumps([cfg.project_id, selected])
+        thread = routes.get(route)
         run = ChatRun(T3Executor(cfg), team.bot, SimpleNamespace(tid="chat"), str(uuid.uuid4()), thread)
         run.options = []
         if option:
@@ -187,6 +204,10 @@ async def answer(team, batch, selected):
             await run.attach()
         else:
             await run._launch()
+        await run.verify()
+        routes[route] = run.thread_id
+        store.kv_set_json(THREAD, {"routes": routes})
+        voice_id = batch[0].get("request_id") if len(batch) == 1 and batch[0].get("via") == "voice" else None
         specs = build_tools(team.bot)
         tools = {name: [desc, schema] for name, (desc, schema, _) in specs.items()}
         prompt = (team_rules() + "\nThis is Friday's T3 chat interface. Never use native tools, shell, files, MCP or subagents. "
@@ -195,7 +216,10 @@ async def answer(team, batch, selected):
         seen = set()
         for _ in range(16):
             nonce = uuid.uuid4().hex
-            result = await run.exchange(prompt + '\nReply with exactly one JSON object, no markdown. '
+            guidance = (' This is a spoken conversation. On final replies optionally add "display":true only when seeing '
+                        'the answer materially helps (tables, code, comparisons, links or explicit requests to show). '
+                        'Otherwise keep replies short and conversational. Lead with the spoken takeaway.' if voice_id else "")
+            result = await run.exchange(prompt + guidance + '\nReply with exactly one JSON object, no markdown. '
                                         'Use {"turn":"' + nonce + '","reply":"your answer"} or {"turn":"' + nonce +
                                         '","tool":"name","args":{}}. Never claim an action without its result.')
             raw = result.result.strip()
@@ -203,8 +227,13 @@ async def answer(team, batch, selected):
             obj = json.loads(fenced.group(1) if fenced else raw)
             if not isinstance(obj, dict) or obj.get("turn") != nonce:
                 raise T3Error("Invalid T3 chat reply")
+            display = obj.pop("display", None) if voice_id and "reply" in obj else None
             if set(obj) == {"turn", "reply"} and isinstance(obj["reply"], str) and obj["reply"].strip():
-                store.kv_set_json(THREAD, {"route": route, "thread": run.thread_id})
+                if voice_id and type(display) is bool:
+                    team.voice_display[voice_id] = display
+                    while len(team.voice_display) > 32:
+                        del team.voice_display[next(iter(team.voice_display))]
+                await run.settle()
                 return obj["reply"].strip()
             if set(obj) != {"turn", "tool", "args"}:
                 raise T3Error("Invalid T3 chat request")
@@ -216,7 +245,6 @@ async def answer(team, batch, selected):
             prompt = json.dumps({"tool": obj["tool"], "result": value[:32000]})
         raise T3Error("T3 chat turn limit")
     except BaseException:
-        store.kv_set(THREAD, None)
         if run:
             with suppress(Exception):
                 async with asyncio.timeout(3):
