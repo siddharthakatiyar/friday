@@ -625,6 +625,11 @@ class WebUI:
         if path == "/api/web/me":
             chat = self.chat
             ready, hint = voice.status(config.VOICE)
+            if ready and config.VOICE.backend == "faster-whisper" and not self.stopping:
+                try:
+                    await self.captions.prepare(config.VOICE)
+                except OSError:
+                    log.warning("Voice preview could not start")
             return self._json(200, {"user": sess["user"], "chat": chat is not None, "max_upload": config.MAX_DOC_BYTES,
                                     "owner": config.OWNER_NAME, "adapter": config.CHAT, "jira_site": config.JIRA_SITE or "",
                                     "voice": {"ready": ready, "hint": hint, "max_seconds": config.VOICE.max_seconds},
@@ -1454,6 +1459,7 @@ class WebUI:
         accepted before the listener closed) is ended too; whatever is still open after STOP_GRACE (a stalled client, a socket that will not
         finish flushing) is cut. Never waits longer than STOP_GRACE + STOP_CUT_WAIT."""
         self.stopping = True
+        await self.captions.close()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + STOP_GRACE
         while pending := self._unclosed():

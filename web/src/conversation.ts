@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, ApiError } from "./api";
-import { holdReply, acquireMicLock, releaseMicLock, speakConversation, stopSpeaking } from "./SpokenBrief";
+import { acquireMicLock, releaseMicLock, speakConversation, stopSpeaking } from "./SpokenBrief";
 import { disarmFollowUp, FOLLOW_UP_ECHO_GUARD_MS, isContextBoundView } from "./followUp";
 import { setListening } from "./listening";
 import { SpeechTurns } from "./speechTurns";
@@ -18,6 +18,18 @@ interface Context {
   model?: string;
 }
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+const words = (text: string) => text.toLowerCase().replace(/[’']/g, "").match(/[\p{L}\p{N}]+/gu) ?? [];
+
+function distinctSpeech(text: string, reply: string) {
+  const heard = words(text);
+  const spoken = new Set(words(reply));
+  const novel = heard.filter(word => !spoken.has(word));
+  if (/^(thank you|thanks for watching|subscribe|you|okay|music|silence)$/i.test(heard.join(" "))) return [];
+  if (novel.length === 1 && heard.length === 1 && /^(stop|wait|pause|friday)$/.test(novel[0])) return novel;
+  if (novel.length < heard.length * .75 || new Set(novel).size < 2) return [];
+  return novel;
+}
 
 export class Conversation {
   private id = crypto.randomUUID();
@@ -84,81 +96,91 @@ export class Conversation {
     let detector = create();
     let page: unknown;
     let guarding = !!reply;
-    let probe = 0;
-    let continuing = 0;
     let confirmed = false;
     let frames = 0;
     let previewing = false;
-    let echoFloor = .028;
-    let peak = 0;
+    let candidate: string[] = [];
+    let evidence: string[] = [];
+    let caption = "";
+    let ended = false;
     this.stream?.getTracks().forEach(t => { t.enabled = true; });
     const ready = () => {
       if (!this.live || confirmed) return;
-      if (guarding) reply = "";
+      reply = "";
       guarding = false;
+      candidate = [];
+      frames = 0;
       detector = create();
       this.status("Listening", this.soundUnavailable && !this.muted ? "Local voice unavailable. Replies appear on screen." : undefined);
       setListening(this.id, true);
     };
     if (!guarding) ready();
-    this.node.port.onmessage = ({ data }) => {
-      if (!this.live || !this.node) return;
+    const preview = async () => {
+      const source = detector;
+      const overlap = guarding;
+      previewing = true;
       try {
-        if (guarding && !this.ownsSpeech) return;
-        const blob = detector.push(data, guarding);
-        if (guarding) {
-          let energy = 0;
-          for (const sample of data) energy += sample * sample;
-          const level = Math.sqrt(energy / data.length);
-          if (!probe) {
-            if (!detector.talking) return;
-            if (level < echoFloor || !holdReply(true)) { detector = create(); return; }
-            peak = level;
-            continuing = 0;
-            probe = 1;
-            return;
-          }
-          probe++;
-          if (probe > 6 && level > .013) continuing++;
-          if (probe < 12) return;
-          probe = 0;
-          if (continuing < 3 || !window.speechSynthesis?.paused) {
-            echoFloor = Math.max(echoFloor, Math.min(.16, peak * 1.25));
-            detector = create();
-            holdReply(false);
-            return;
-          }
+        const { text } = await api.voicePreview(source.preview(overlap ? 50 : 300), this.ctl.signal);
+        if (!this.live || ended || source !== detector || !text) return;
+        if (overlap) {
+          if (!guarding || !this.ownsSpeech) return;
+          const novel = distinctSpeech(text, reply);
+          const common = novel.filter(w => candidate.includes(w));
+          candidate = novel;
+          if (!common.length || (common.length < 2 && novel.length !== 1)) return;
+          evidence = common;
+          detector.keepRecent(65);
           guarding = false;
+          confirmed = true;
           this.interrupt();
           setListening(this.id, true);
         }
+        caption = text;
+        this.status("Hearing you", caption);
+      } catch {
+        if (this.live && !ended && !guarding && source === detector && !caption) this.status("Hearing you", "Live captions unavailable. Still recording.");
+      } finally {
+        previewing = false;
+      }
+    };
+    this.node.port.onmessage = ({ data }) => {
+      if (!this.live || !this.node || ended) return;
+      try {
+        if (guarding && !this.ownsSpeech) return;
+        const talking = detector.talking;
+        const blob = detector.push(data, guarding);
         if (!detector.talking) return;
-        if (!confirmed) {
+        if (!talking) page = this.context().page;
+        if (!guarding && !confirmed) {
           confirmed = true;
-          page = this.context().page;
           this.status("Hearing you");
         }
+        if (guarding) detector.keepRecent(80);
         if (!blob) {
-          if (++frames % 35 === 0 && !previewing && rate === 16000) {
-            previewing = true;
-            void api.voicePreview(detector.preview(), this.ctl.signal).then(({ text }) => {
-              if (this.live && frames >= 0 && text) this.status("Hearing you", text);
-            }).catch(() => {}).finally(() => { previewing = false; });
+          if (++frames >= 13 && !previewing) {
+            frames = 0;
+            void preview();
           }
           return;
         }
-        frames = -1;
+        if (guarding) {
+          detector = create();
+          candidate = [];
+          frames = 0;
+          return;
+        }
+        ended = true;
         this.node.port.onmessage = null;
         this.stream?.getTracks().forEach(t => { t.enabled = false; });
         setListening(this.id, false);
-        void this.turn(blob, page, reply).catch(this.fail);
+        void this.turn(blob, page, reply, evidence, caption).catch(this.fail);
       } catch (e) { this.fail(e); }
     };
     return ready;
   }
 
-  private async turn(blob: Blob, page: unknown, reply: string) {
-    this.status("Transcribing");
+  private async turn(blob: Blob, page: unknown, reply: string, evidence: string[], caption: string) {
+    this.status("Transcribing", caption);
     const id = this.pending = crypto.randomUUID();
     let draft;
     try {
@@ -180,11 +202,8 @@ export class Conversation {
       this.stop();
       return;
     }
-    const words = (value: string) => " " + value.toLowerCase().replace(/[’']/g, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
-    const heard = words(text);
-    const tokens = heard.trim().split(" ");
-    const spoken = new Set(words(reply).trim().split(" "));
-    if (reply && (words(reply).includes(heard) || tokens.filter(w => spoken.has(w)).length >= tokens.length * .5)) {
+    const finalWords = distinctSpeech(text, reply);
+    if (reply && (!evidence.some(word => finalWords.includes(word)) || words(text).length < 2)) {
       await api.voiceDecision(id, "cancel", "");
       this.pending = undefined;
       this.listen();
@@ -250,6 +269,11 @@ export function useConversation(context: Context) {
   const [hint, setHint] = useState("");
   const [muted, setMuted] = useState(false);
   const pause = () => active.current?.stop();
+  const previousModel = useRef(context.model);
+  useLayoutEffect(() => {
+    if (previousModel.current && previousModel.current !== context.model) pause();
+    previousModel.current = context.model;
+  }, [context.model]);
   useLayoutEffect(() => {
     if (!context.enabled) pause();
   }, [context.enabled]);
@@ -262,7 +286,7 @@ export function useConversation(context: Context) {
       window.removeEventListener("pagehide", pause);
       pause();
     };
-  }, [context.model]);
+  }, []);
   function start() {
     pause();
     const session = new Conversation(() => latest.current, (p, message) => {

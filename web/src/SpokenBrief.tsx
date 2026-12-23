@@ -215,22 +215,8 @@ function cancelInternal(forceSynthCancel: boolean, bumpToken = true): void {
   setSpeaking(false);
 }
 
-export function holdReply(hold: boolean) {
-  const synth = getSynth();
-  if (!synth || activeSession?.ownerId !== "conversation") return false;
-  try {
-    if (hold) synth.pause();
-    else synth.resume();
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function stopSpeaking(): void {
-  const held = activeSession?.ownerId === "conversation" && getSynth()?.paused;
   cancelInternal(true, true);
-  if (held) getSynth()?.resume();
   cancelFollowUpWindow();
 }
 
@@ -324,33 +310,47 @@ async function speakLocal(text: string, voice: SpeechSynthesisVoice, ownerId: st
     };
     activeSession = { token, ownerId, finish: () => finish(false) };
     setSpeaking(true);
-    timer = setTimeout(() => {
+    let remaining = text;
+    function play() {
+      if (settled || token !== currentToken || blocked() || document.hidden) return finish(false);
+      let end = remaining.length;
+      if (end > MAX_CAPTION_CHARS) {
+        const part = remaining.slice(0, MAX_CAPTION_CHARS);
+        const sentence = Math.max(part.lastIndexOf(". "), part.lastIndexOf("? "), part.lastIndexOf("! "));
+        const space = part.lastIndexOf(" ");
+        end = sentence >= 0 ? sentence + 1 : space > 0 ? space : MAX_CAPTION_CHARS;
+      }
+      const chunk = remaining.slice(0, end);
+      remaining = remaining.slice(end).trimStart();
+      timer = setTimeout(() => {
+        finish(false);
+        try { synth!.cancel(); } catch { return; }
+      }, Math.max(15000, chunk.length * 160));
       try {
-        synth.cancel();
+        const utterance = new SpeechSynthesisUtterance(chunk);
+        utterance.voice = voice;
+        if (voice.lang) utterance.lang = voice.lang;
+        utterance.onend = () => {
+          if (settled) return;
+          clearTimeout(timer);
+          if (remaining) play();
+          else finish(true);
+        };
+        utterance.onerror = () => finish(false);
+        synth!.speak(utterance);
       } catch {
         finish(false);
-        return;
       }
-      finish(false);
-    }, Math.max(15000, text.length * 160));
-    try {
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.voice = voice;
-      if (voice.lang) utterance.lang = voice.lang;
-      utterance.onend = () => finish(true);
-      utterance.onerror = () => finish(false);
-      synth.speak(utterance);
-    } catch {
-      finish(false);
     }
+    play();
   });
 }
 
 export async function speakConversation(text: string, micId: string) {
   const voice = pickLocalVoice();
   if (!voice || !hasAudioTabCoordination()) return false;
-  const spoken = sanitizeCaption(text.replace(/`{3}[\s\S]*?(?:`{3}|$)/g, "Code is on screen.")
-    .replace(/https?:\/\/\S+/g, "link").replace(/[*#`_]/g, ""));
+  const spoken = text.replace(/`{3}[\s\S]*?(?:`{3}|$)/g, "Code is on screen.")
+    .replace(/https?:\/\/\S+/g, "link").replace(/[*#`_]/g, "").replace(/\s+/g, " ").trim();
   if (spoken) await speakLocal(spoken, voice, "conversation", micId);
   return true;
 }

@@ -23,18 +23,31 @@ class Captions:
         self.process = None
         self.lock = asyncio.Lock()
 
+    async def prepare(self, cfg):
+        if self.process is not None and self.process.returncode is None:
+            return
+        async with self.lock:
+            if self.process is None or self.process.returncode is not None:
+                self.process = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "friday.voice_preview", "tiny" if voice.model_ready("tiny") else cfg.model, cfg.language or "",
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                    cwd=str(Path(__file__).resolve().parent.parent), env=voice._worker_env(), start_new_session=True)
+
+    async def close(self):
+        proc = self.process
+        if proc and proc.returncode is None:
+            voice._kill(proc)
+            await proc.wait()
+        self.process = None
+
     async def read(self, audio, cfg):
         if self.lock.locked():
             return ""
+        await self.prepare(cfg)
         async with self.lock:
             proc = self.process
             try:
-                async with asyncio.timeout(45):
-                    if proc is None or proc.returncode is not None:
-                        self.process = proc = await asyncio.create_subprocess_exec(
-                            sys.executable, "-m", "friday.voice_preview", "tiny" if voice.model_ready("tiny") else cfg.model, cfg.language or "",
-                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                            cwd=str(Path(__file__).resolve().parent.parent), env=voice._worker_env(), start_new_session=True)
+                async with asyncio.timeout(12):
                     proc.stdin.write(struct.pack("<I", len(audio)) + audio)
                     await proc.stdin.drain()
                     return json.loads(await proc.stdout.readline())["text"]
@@ -54,7 +67,7 @@ def worker():
     from faster_whisper import WhisperModel
     model = WhisperModel(sys.argv[1], device="cpu", compute_type="int8", local_files_only=True, cpu_threads=3)
     pipe = sys.stdin.buffer
-    while select.select([pipe], [], [], 60)[0]:
+    while select.select([pipe], [], [], 900)[0]:
         header = pipe.read(4)
         if not header:
             return

@@ -282,6 +282,7 @@ it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions"])(
     vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: capture } });
     vi.spyOn(playback, "acquireMicLock").mockReturnValue(true);
     const speak = vi.spyOn(playback, "speakConversation").mockResolvedValue(true);
+    const preview = vi.spyOn(api, "voicePreview").mockResolvedValue({text: ""});
     const upload = vi.spyOn(api, "taskAudio").mockImplementation(async (_, blob, __, request_id) => {
       expect(blob.type).toBe("audio/wav");
       return { request_id, state: "review", text: "How is the project?" };
@@ -298,7 +299,7 @@ it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions"])(
     act(() => { feed(100, 0); feed(2, .1); feed(50, 0); });
     expect(upload).not.toHaveBeenCalled();
     if (stop === "captions") {
-      const preview = vi.spyOn(api, "voicePreview").mockResolvedValue({text: "Interim words"});
+      preview.mockResolvedValue({text: "Interim words"});
       await act(async () => { feed(40, .1); });
       expect(screen.getByText("Interim words")).toBeTruthy();
       expect(preview).toHaveBeenCalledOnce();
@@ -313,8 +314,8 @@ it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions"])(
       return;
     }
     if (stop === "interrupt" || stop === "echo" || stop === "playback") {
-      vi.stubGlobal("speechSynthesis", { paused: true });
-      const hold = vi.spyOn(playback, "holdReply").mockReturnValue(true);
+      const hold = vi.fn();
+      vi.stubGlobal("speechSynthesis", { pause: hold });
       let finish!: () => void;
       speak.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(true); }));
       const cut = vi.spyOn(playback, "stopSpeaking").mockImplementation(() => finish());
@@ -324,12 +325,13 @@ it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions"])(
       expect(track.enabled).toBe(true);
       act(() => { feed(30, .015); feed(3, .1); feed(15, 0); });
       expect(cut).not.toHaveBeenCalled();
-      await act(async () => { feed(5, .1); });
-      expect(hold).toHaveBeenCalledWith(true);
+      preview.mockResolvedValue({text: "Here is the update."});
+      for (let i = 0; i < 4; i++) await act(async () => { feed(18, .1); });
+      expect(hold).not.toHaveBeenCalled();
       expect(cut).not.toHaveBeenCalled();
       if (stop === "playback") {
         await act(async () => { feed(30, 0); });
-        expect(hold).toHaveBeenLastCalledWith(false);
+        expect(hold).not.toHaveBeenCalled();
         expect(cut).not.toHaveBeenCalled();
         expect(upload).toHaveBeenCalledTimes(1);
         expect(screen.getByText("Speaking")).toBeTruthy();
@@ -337,7 +339,10 @@ it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions"])(
         fireEvent.click(screen.getByText("Pause voice"));
         return;
       }
-      await act(async () => { feed(11, .1); });
+      preview.mockResolvedValue({text: "Wait a minute"});
+      await act(async () => { feed(13, .1); });
+      expect(cut).not.toHaveBeenCalled();
+      await act(async () => { feed(13, .1); });
       expect(cut).toHaveBeenCalledOnce();
       expect(screen.getByText("Hearing you")).toBeTruthy();
       await act(async () => { await vi.advanceTimersByTimeAsync(500); });
@@ -346,7 +351,7 @@ it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions"])(
         ({ request_id, state: "review", text: stop === "echo" ? "Heres an update" : "Wait a minute" }));
       await act(async () => { feed(24, 0); });
       expect(upload).toHaveBeenCalledTimes(2);
-      expect(upload.mock.calls[1][1].size).toBe(44 + (14 + 11 + 24) * 640 * 2);
+      expect(upload.mock.calls[1][1].size).toBe(44 + (65 + 24) * 640 * 2);
       expect(decide.mock.calls.map(call => call[1])).toEqual(["send", stop === "echo" ? "cancel" : "send"]);
       await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
       expect(screen.getByText("Listening")).toBeTruthy();

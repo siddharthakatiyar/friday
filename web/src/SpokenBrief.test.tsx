@@ -710,3 +710,24 @@ it("only plays through the owning conversation's microphone lock", async () => {
     releaseMicLock("duplex");
   }
 });
+
+it("finishes long conversation replies and never resumes the queue after an interruption", async () => {
+  const synth = installSynth([makeVoice({})]);
+  installLocks();
+  expect(await acquireMicLock("long")).toBe(true);
+  try {
+    const text = "A complete sentence about the next project. ".repeat(13).trim();
+    const pending = speakConversation(text, "long");
+    for (let n = 0; n < synth.utterances.length && n < 12; n++) synth.utterances[n].onend?.();
+    await pending;
+    expect(synth.utterances.map(u => u.text).join(" ")).toBe(text);
+    const stopped = speakConversation(text, "long");
+    const count = synth.utterances.length;
+    stopSpeaking();
+    synth.utterances[count-1].onend?.();
+    await stopped;
+    expect(synth.utterances.length).toBe(count);
+  } finally {
+    releaseMicLock("long");
+  }
+});

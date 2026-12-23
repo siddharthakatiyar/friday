@@ -31,8 +31,23 @@ export class SpeechTurns {
 
   constructor(private readonly rate: number, private readonly limit: number) {}
 
-  preview() {
-    return wav(this.frames.slice(-300), this.rate);
+  preview(count = 300) {
+    const frames = this.frames.slice(-count);
+    if (this.rate === 16000) return wav(frames, this.rate);
+    const resampled = frames.map(frame => {
+      const output = new Float32Array(640);
+      for (let i = 0; i < output.length; i++) {
+        const at = i * frame.length / output.length;
+        const left = Math.floor(at);
+        output[i] = frame[left] + (at - left) * ((frame[left + 1] ?? frame[left]) - frame[left]);
+      }
+      return output;
+    });
+    return wav(resampled, 16000);
+  }
+
+  keepRecent(count: number) {
+    this.frames = this.frames.slice(-count);
   }
 
   push(frame: Float32Array, playback = false) {
