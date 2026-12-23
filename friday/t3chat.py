@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+from friday.chatweek import ChatWeek
 from friday.executors.t3 import LAUNCH_TAG, PROJECTION_TAG, RUNTIME_MODE, TERMINAL, T3Config, T3Error, T3Executor, T3Run
 from friday.executors.t3_wire import T3Wire
 
@@ -219,6 +220,13 @@ async def answer(team, batch, selected):
             routes[json.dumps(saved["route"])] = saved["thread"]
         route = json.dumps([cfg.project_id, selected])
         thread = routes.get(route)
+        weekly = None
+        if batch and all(m.get("via") == "text" and not m.get("origin") for m in batch):
+            weekly = ChatWeek(store, route, thread)
+            if recap := weekly.recap(batch):
+                return recap
+            if weekly.rotate:
+                thread = None
         run = ChatRun(T3Executor(cfg), team.bot, SimpleNamespace(tid="chat"), str(uuid.uuid4()), thread)
         run.options = []
         if option:
@@ -233,7 +241,10 @@ async def answer(team, batch, selected):
             await run._launch()
         await run.verify()
         routes[route] = run.thread_id
-        store.kv_set_json(THREAD, {"routes": routes})
+        with store._tx():
+            store.kv_set_json(THREAD, {"routes": routes})
+            if weekly:
+                weekly.attach(run.thread_id)
         voice_id = batch[0].get("request_id") if len(batch) == 1 and batch[0].get("via") == "voice" else None
         specs = build_tools(team.bot)
         tools = {name: [desc, schema] for name, (desc, schema, _) in specs.items()}
@@ -248,12 +259,14 @@ async def answer(team, batch, selected):
             team.last_snap = prior.snapshot
             catalog_text = "Same Friday tool schemas as before: " + ", ".join(tools)
         try:
-            request = team.build_prompt(batch, full=not reuse)
+            request = team.build_prompt(batch, note=weekly.note() if weekly else "", full=not reuse)
         finally:
             team.last_snap = None
 
         async def finish(text):
             await run.settle()
+            if weekly:
+                weekly.finish(batch, text)
             if run.anchor and not voice_id:
                 team._t3_context = SimpleNamespace(
                     route=route, thread=run.thread_id, anchor=run.anchor, snapshot=team.cur_snap,

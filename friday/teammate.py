@@ -1643,7 +1643,10 @@ class Teammate:
                     await self._drop()
                     bot.store.kv_set(SESSION_KV, None)
                     self._t3_context = None
-                    bot.store.kv_set("chat:t3:thread", None)
+                    from friday import chatweek, t3chat
+                    with bot.store._tx():
+                        bot.store.kv_set(t3chat.THREAD, None)
+                        bot.store.kv_set(chatweek.KEY, None)
                 if time.monotonic() >= next_delivery:
                     await self._flush_replies()
                     next_delivery = time.monotonic() + DELIVERY_RETRY
