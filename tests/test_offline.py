@@ -8817,31 +8817,35 @@ async def test_t3_chat_uses_guarded_tools_and_resumes_without_changing_workers()
             settled = [c for c in fake.commands if c["type"] == "thread.settle"]
             assert len(settled) == 2 and settled[-1]["expectedLatestRunId"] == fake.runs[settled[-1]["threadId"]]
             assert settled[0]["expectedLatestRunId"] != settled[1]["expectedLatestRunId"]
-            repair_prompts = []
+            exchanges = []
             prior_calls = len(team.sess.calls)
 
-            async def malformed(f, th, text):
-                repair_prompts.append(text)
+            async def direct(f, th, text):
+                exchanges.append(text)
+                assert "plain text. No JSON wrapper" in text
                 nonce = re.findall(r'"turn":"([a-f0-9]{32})"', text)[-1]
-                if len(repair_prompts) == 1:
+                if len(exchanges) == 1:
                     f.complete(th, json.dumps(dict(turn=nonce, tool="list_tasks", args={})))
-                elif len(repair_prompts) in (2, 4):
+                elif len(exchanges) == 2:
                     f.complete(th, "Both tasks are waiting.")
-                elif len(repair_prompts) == 3:
-                    assert "Format your previous answer" in text
-                    f.complete(th, json.dumps(dict(turn=nonce, reply="Both tasks are waiting.")))
+                elif len(exchanges) == 3:
+                    f.complete(th, "Yes.")
+                elif len(exchanges) == 4:
+                    f.complete(th, '{"turn":"broken","tool":"list_tasks",')
                 else:
-                    f.complete(th, json.dumps(dict(turn=nonce, tool="list_tasks", args={})))
+                    f.complete(th, json.dumps(dict(turn="stale", tool="list_tasks", args={})))
 
-            fake.on_turn = malformed
-            team.submit("status on both?")
-            await team.run_turn(team._take_batch())
-            team.send.assert_awaited_with("Both tasks are waiting.")
-            assert len(repair_prompts) == 3
-            team.submit("check again")
-            await team.run_turn(team._take_batch())
+            fake.on_turn = direct
+            for count, question, expected in ((2, "status on both?", "Both tasks are waiting."),
+                                               (3, "are you sure?", "Yes."), (4, "invalid", None), (5, "stale", None)):
+                team.submit(question)
+                await team.run_turn(team._take_batch())
+                assert len(exchanges) == count
+                if expected:
+                    team.send.assert_awaited_with(expected)
+                else:
+                    assert "did not retry" in team.send.await_args.args[0]
             assert len(team.sess.calls) == prior_calls + 1
-            assert len(repair_prompts) == 5 and "did not retry" in team.send.await_args.args[0]
             saved = b.store.kv_json(t3chat.THREAD)
             b.store.kv_set_json(t3chat.THREAD, {"route": ["proj-1", model], "thread": settled[-1]["threadId"]})
             async def visual(f, th, text):
