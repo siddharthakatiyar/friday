@@ -26265,6 +26265,39 @@ async def test_reminder_preserves_weekday_names_in_ticket_keys_and_pr_urls():
 
 
 @test
+async def test_workday_running_followup_needs_only_real_decisions():
+    from friday.web import webui
+    with tempfile.TemporaryDirectory() as d:
+        b = new_bot(Path(d))
+        tid = "T-46"
+        b.store.create_task(tid, "adhoc", "Update docs", status="review")
+        b.slots[tid] = b.make_session(tid)
+        state = webui.web_state(b)
+        task = next(t for t in state["tasks"] if t["id"] == tid)
+        assert task["running"] and not task["needs"] and task["status"] == "review"
+        day = state["workday"]
+        assert not state["needs"] and not day["decisions"] and not day["presentation"]["groups"]
+        assert day["counts"]["running"] == 1 and day["counts"]["decisions"] == 0
+        assert day["running"][0]["reason"] == "working"
+        b.pending["q1"] = asyncio.get_running_loop().create_future()
+        b.ask_order.append("q1")
+        b.ask_info["q1"] = (tid, "Which app?")
+        b.pending["p1"] = asyncio.get_running_loop().create_future()
+        b.card_info["p1"] = (tid, "approval", "Allow?")
+        state = webui.web_state(b)
+        assert state["tasks"][0]["needs"] and state["tasks"][0]["running"]
+        assert {n["id"] for n in state["needs"]} == {"q1", "p1"}
+        for key in ("q1", "p1"):
+            b.pending[key].cancel()
+        assert not webui.web_state(b)["needs"]
+        del b.slots[tid]
+        state = webui.web_state(b)
+        assert state["workday"]["presentation"]["updates"] == ["status:T-46"]
+        assert not state["tasks"][0]["running"] and b.store.get(tid)["status"] == "review"
+        b.store.close()
+
+
+@test
 async def test_workday_presentation_twelve_task_fixture():
     from friday import prwatch, workday, workitems as wi
     from friday.web import webui

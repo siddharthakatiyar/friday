@@ -303,12 +303,12 @@ def project(bot, now=None, *, decisions=None):
                  "evidence": urls, "due": due, "next": _timestamp(wait.get("next_probe_at") or wait.get("retry_at")),
                  "since": _timestamp(wait.get("since")) or when, "unblocks": bool(details.get("unblocks"))}
         if active:
-            running.append(entry)
+            running.append({**entry, "reason": "working"} if state in _PASSIVE_STATUSES else entry)
         if not decisions_by_task[tid] and not (wait or handed or hold or offboard):
             issue = (details.get("question") if state == "triaged" and not details.get("ready") else
                      "Review the result" if state == "review" else "Check the last attempt before resuming"
                      if state in ("interrupted", "error") else "Review the waiting task" if state == "waiting" else "")
-            if issue:
+            if issue and not (active and state in _PASSIVE_STATUSES and not due):
                 c = {"task": tid, "kind": state, "text": short(redact(str(issue)), 200), "id": f"status:{tid}",
                      "updated": when, "due": due}
                 calls.append(c)
