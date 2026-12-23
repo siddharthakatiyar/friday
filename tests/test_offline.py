@@ -822,7 +822,11 @@ async def test_send_path_and_tools():
 
 @test
 def test_prompt_contents():
+    from friday import investigation, prompts
     from friday.prompts import work_rules
+    for prompt in (work_rules(), prompts.team_rules(), investigation.RULES):
+        assert prompts.ANSWER_RULE in prompt
+    assert "Missing optional evidence alone does not require a reply" in investigation.RULES
     r = work_rules()
     for needle in ("WORKBOT: repo=", "send_photo", "login.sh", "3000", "3001", "ask_human", "Never merge a PR"):
         assert needle in r, needle

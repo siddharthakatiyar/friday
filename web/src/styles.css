@@ -827,3 +827,8 @@ body { font-size: 13px; }
 .model-catalog ul { max-height: 32vh; overflow: auto; list-style: none; margin: 0; padding: 0; }
 .model-catalog li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .model-catalog li span { color: var(--text-2); font-size: 12px; }
+
+.report-more { margin-top: 6px; min-width: 0; }
+.report-more > summary { width: fit-content; cursor: pointer; color: var(--text-2); font: 500 12px/1.7 var(--sans); }
+.report-more > summary:hover { color: var(--text); }
+.report-more[open] > summary { margin-bottom: 10px; }

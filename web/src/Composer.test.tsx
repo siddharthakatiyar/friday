@@ -3,6 +3,8 @@ import * as playback from "./SpokenBrief";
 import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { Message } from "./Message";
+import type { ChatMessage } from "./types";
 import { Composer } from "./Composer";
 import { ChatView } from "./ChatView";
 import { api } from "./api";
@@ -411,4 +413,51 @@ it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions", "
     expect(track.stop).toHaveBeenCalledOnce();
     expect(port.onmessage).toBeNull();
   } finally { vi.useRealTimers(); }
+});
+
+function renderReport(text: string, buttons: ChatMessage["buttons"]) {
+  const onClick = vi.fn();
+  const m: ChatMessage = { id: 50, seq: 50, rev: 1, ts: "2026-12-23 14:21:00", role: "bot",
+    text, buttons, attach: null, reply_to: null, edited: false };
+  const ui = render(<ShellCtx.Provider value={{ owner: "Sid" } as ShellApi}>
+    <Message m={m} byId={new Map()} onReply={vi.fn()} onClick={onClick} />
+  </ShellCtx.Provider>);
+  return { ...ui, onClick, m };
+}
+
+it("answers a completed investigation in chat and keeps its report and optional actions together", () => {
+  const lead = "👀 This is ready for you to look at (35 steps, $0.60)";
+  const answer = "The login change doesn’t affect either app. They sign in separately.";
+  const { container, onClick, m } = renderReport(lead + "\n\nInvestigation only. No changes made.\n\n" + answer +
+    "\n\n## Checkouts and freshness\n\nRepository metadata\n— T-50",
+    [[["💬 Follow-up", "k:T-50:hint"], ["✅ Done", "k:T-50:done"]]]);
+  expect(container.querySelector(".confirm")).toBeNull();
+  expect(container.querySelector(".say")?.textContent).toBe(answer);
+  const more = container.querySelector("details")!;
+  expect(more.open).toBe(false);
+  expect(more.textContent).toContain("Repository metadata");
+  fireEvent.click(screen.getByText("Full report · T-50"));
+  expect(more.open).toBe(true);
+  fireEvent.click(screen.getByText("Follow-up"));
+  expect(onClick).toHaveBeenCalledWith(m, "k:T-50:hint");
+});
+
+it.each(["ship", "test", "resume", "handoff", "implement-a1b2", "localfix-88"])("keeps optional %s controls out of decision cards", action => {
+  const { container } = renderReport("The build passed.", [[["Next step", "k:T-1:" + action]]]);
+  expect(container.querySelector(".confirm")).toBeNull();
+  expect(screen.getByText("The build passed.")).toBeTruthy();
+  expect(screen.getByText("Next step")).toBeTruthy();
+});
+
+it.each([
+  ["⏳ I need your input (2 steps, $0.02)\n\nWhich account?", "k:T-1:hint"],
+  ["Which account?", "q2:0"],
+  ["Allow this change?", "p1:y"],
+  ["Decide this PR", "k:T-1:abandoned:abc"],
+])("keeps required decisions visible for %s", (question, data) => {
+  const { container, m, onClick } = renderReport(question, [[["Choose", data]]]);
+  expect(container.querySelector(".confirm .eyebrow")?.textContent).toContain("Needs you");
+  expect(container.querySelector("details")).toBeNull();
+  fireEvent.click(screen.getByText("Choose"));
+  expect(onClick).toHaveBeenCalledWith(m, data);
 });

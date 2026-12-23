@@ -6,6 +6,7 @@ import { EMPTY, taskVoice } from "./copy";
 import { hm, when } from "./format";
 import { Icon } from "./icons";
 import { TaskLessons } from "./LessonsView";
+import { messagePresentation } from "./report";
 import { Markdown } from "./markdown";
 import { planRepoChoice, planStartSpec, planStatusLabel } from "./plans";
 import { useShell } from "./shellctx";
@@ -419,7 +420,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
             {visible.map((it) => {
               if (it.type === "trace") return <TraceRow key={it.key} it={it} />;
               if (it.type === "bot") {
-                const card = it.buttons?.some((r) => r.length);
+                const card = messagePresentation(it).decision;
                 return (
                   <Row key={it.key} time={it.t} node={card ? "ask" : "dot"} kind={card ? "ask" : "note"}>
                     {card ? (
@@ -428,7 +429,12 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
                         <Markdown text={it.text || it.attach || ""} />
                         <div className="btns">{it.buttons!.flatMap((row, ri) => row.map(([label, data], bi) => <button type="button" key={data} className={`btn ${ri === 0 && bi === 0 ? "pri" : ""}`} onClick={() => void tap(it.id, data)}>{label}</button>))}</div>
                       </div>
-                    ) : <div className="note"><Markdown text={it.text || (it.attach ? it.attach : "")} /></div>}
+                    ) : <div className="note">
+                      <Markdown text={it.text || it.attach || ""} />
+                      {it.buttons?.some(row => row.length) && <div className="btns">{it.buttons.flat().map(([label, data]) =>
+                        <button type="button" key={data} className="btn sm" onClick={() => void tap(it.id, data)}>{label}</button>
+                      )}</div>}
+                    </div>}
                   </Row>
                 );
               }
