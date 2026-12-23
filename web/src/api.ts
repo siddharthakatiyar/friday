@@ -90,6 +90,8 @@ export const api = {
   evidence: (id: string) => call<OrchidEvidence>("GET", `/api/web/orchid-evidence?id=${encodeURIComponent(id)}`),
   plan: (id: string) => call<PlanDetail>("GET", `/api/web/plan?id=${encodeURIComponent(id)}`),
   /** Ask Orchid for a plan of a task's work (its title and description) or of a typed objective; nothing runs until a revision is approved. */
+  devMigrations: (task: string) => call<{ items: { database: string; repo: string; head: string; branch: string; path: string; sql: string; digest: string; approval: string; state: string | null }[] }>("POST", "/api/web/dev-migration", { task }),
+  applyMigration: (task: string, approval: string) => call<{ message: string }>("POST", "/api/web/dev-migration", { task, approval, confirm: true }),
   planStart: (body: { task?: string; repo?: string; objective?: string; notes?: string; draft?: object }) =>
     call<{ ok: boolean; message: string; plan: string | null }>("POST", "/api/web/plan-start", { ...body, confirm: true }),
   /** Decide on the revision the page shows. A 409 means it moved on (or Orchid refused): reload and show the current one. */

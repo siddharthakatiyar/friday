@@ -493,6 +493,8 @@ class WebUI:
     def __init__(self, p: "portal.Portal") -> None:
         from friday.voice_preview import Captions
         from friday.speech import Speaker
+        from friday.dev_migrations import Approvals
+        self.migrations = Approvals()
         self.speaker = Speaker()
         self.captions = Captions()
         self.portal, self.bot = p, p.bot
@@ -832,6 +834,14 @@ class WebUI:
             return await self._link_ticket(data)
         if path == "/api/web/lesson":
             return await self._review_lesson(data)
+        if path == "/api/web/dev-migration":
+            import subprocess
+            try:
+                return self._json(200, await self.migrations.handle(bot, data))
+            except (OSError, subprocess.SubprocessError, UnicodeError, TimeoutError):
+                return self._json(409, {"error": "Couldn’t verify migration state. Check the task before retrying."})
+            except ValueError as exc:
+                return self._json(409, {"error": str(exc) or "Unsupported migration."})
         if path == "/api/web/plan-start":
             return await self._plan_start(data)
         if path == "/api/web/plan-action":

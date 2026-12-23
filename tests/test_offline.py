@@ -13581,6 +13581,86 @@ def web_bot(tmp: Path):
 
 
 @test
+def test_friday_additive_sql_is_rebuilt_not_passed_through():
+    from friday.dev_migrations import _compile
+    source = ("CREATE TABLE IF NOT EXISTS refresh_tokens (id BIGSERIAL PRIMARY KEY, user_id TEXT NOT NULL "
+              "REFERENCES users(user_id), mfa_verified BOOLEAN NOT NULL DEFAULT false, created_at timestamptz DEFAULT now());"
+              "CREATE INDEX IF NOT EXISTS idx_tokens ON refresh_tokens (user_id);")
+    sql = _compile(source)
+    assert 'CREATE TABLE public."refresh_tokens"' in sql and 'REFERENCES public."users"' in sql
+    assert "IF NOT EXISTS" not in sql and 'CREATE INDEX "idx_tokens"' in sql
+    assert _compile("ALTER TABLE users ADD COLUMN team_id UUID;").endswith('ADD COLUMN "team_id" uuid;')
+    for bad in ("DROP TABLE users", "UPDATE users SET id = 1", "CREATE TABLE t (id text DEFAULT evil())",
+                "CREATE INDEX x ON users (id)", "ALTER TABLE users ADD COLUMN id serial", "GRANT CREATE ON SCHEMA public TO dev",
+                "CREATE TABLE t (id text); DELETE FROM users", "CREATE TABLE t (id text); " + chr(92) + "i file",
+                "CREATE TABLE t (id text); CREATE INDEX idx ON t (id,evil())", "CREATE TABLE t (id text) INHERITS (users)"):
+        try:
+            _compile(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+
+@test
+async def test_friday_migrations_require_local_owner_and_current_single_use_preview():
+    from friday import dev_migrations as m
+    from friday.web import webui, portal
+    from unittest.mock import AsyncMock, patch
+    with tempfile.TemporaryDirectory() as d:
+        bot = web_bot(Path(d))
+        st = bot.store
+        tid = "T-46"
+        st.create_task(tid, "adhoc", "Migration", status="waiting")
+        st.update(tid, repo=m.COMMUNITY, worktree=d, branch="feature/demo")
+        st.kv_set("orchid:route:" + tid, "local")
+        bot.add_approved(tid, [m.COMMUNITY])
+        ui = webui.WebUI(portal.Portal(bot))
+        item = dict(database="jsmon", head="abc", path="a.sql", sql="CREATE TABLE demo (id integer);", digest="abc")
+        async def post(**fields):
+            out = await ui._post("/api/web/dev-migration", {}, json.dumps(dict(task=tid, **fields)).encode(),
+                                 {"content-type": "application/json"}, {})
+            return json.loads(out.split(b"\r\n\r\n", 1)[1])
+        async def preview():
+            return (await post())["items"][0]["approval"]
+        with patch.object(m, "_files", return_value=[item]) as files, patch.object(m, "_run", AsyncMock(return_value=0)) as run:
+            key = await preview()
+            assert "error" in await post(approval=key)
+            assert "error" in await post(approval=key, confirm=True, database="jsmon_org")
+            st.kv_set("orchid:route:" + tid, "orchid")
+            assert "error" in await post(approval=key, confirm=True)
+            assert "error" in await post()
+            st.kv_set("orchid:route:" + tid, "local")
+            with patch.object(bot, "orchid_bound", return_value=True):
+                assert "error" in await post()
+            with patch.object(bot, "change_hold", return_value="held"):
+                assert "error" in await post()
+            run.assert_not_called()
+            key = await preview()
+            files.return_value = [dict(item, head="changed")]
+            assert "error" in await post(approval=key, confirm=True)
+            assert run.await_count == 1
+            files.return_value = [item]
+            run.return_value = 1
+            assert "error" in await post(approval=await preview(), confirm=True)
+            assert run.await_count == 2
+            run.return_value = 0
+            key = await preview()
+            assert (await post(approval=key, confirm=True))["message"] == "Applied to dev jsmon"
+            assert "error" in await post(approval=key, confirm=True)
+            assert (await post())["items"][0]["state"] == "applied"
+            assert run.await_count == 4 and run.await_args.args[1] == item["sql"].encode()
+            assert run.await_args.args[0][-2:] == ["jsmon", "--friday-approved"]
+            files.return_value = [dict(item, database="jsmon_org", digest="org")]
+            run.side_effect = [0, 1]
+            key = await preview()
+            assert "unknown" in (await post(approval=key, confirm=True))["message"]
+            assert "error" in await post(approval=key, confirm=True)
+            assert (await post())["items"][0]["state"] == "unknown"
+            assert run.await_count == 6 and run.await_args.args[0][-2:] == ["jsmon_org", "--friday-approved"]
+        st.close()
+
+
+@test
 async def test_web_chat_routes_default_through_t3_without_native_fallback():
     from unittest.mock import AsyncMock, patch
     from friday import t3chat

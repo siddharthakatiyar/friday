@@ -70,6 +70,42 @@ function TraceRow({ it }: { it: Extract<Item, { type: "trace" }> }) {
 
 interface Props { task: Task; rowKey: string; lastMessageId: number; paused: boolean }
 
+function DevMigrations({ id }: { id: string }) {
+  const [items, setItems] = useState<Awaited<ReturnType<typeof api.devMigrations>>["items"]>([]);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function review(approval?: string) {
+    if (busy) return;
+    setBusy(true);
+    setMessage(approval ? "Confirm this migration on your Mac." : "Checking pinned commits…");
+    try {
+      if (approval) {
+        const result = await api.applyMigration(id, approval);
+        setMessage(result.message);
+        setItems(current => current.filter(item => item.approval !== approval));
+      } else {
+        const result = await api.devMigrations(id);
+        setItems(result.items);
+        setMessage(result.items.length ? "Each approval expires in five minutes. Existing objects cause a rollback." : "No supported migrations found on the pinned commits.");
+      }
+    } catch (e) {
+      setItems([]);
+      setMessage(e instanceof Error ? e.message : "Couldn’t verify migration status.");
+    } finally { setBusy(false); }
+  }
+  return <section>
+    <button className="btn sm" disabled={busy} onClick={() => void review()}>Review dev migrations</button>
+    <div className="sub" role="status">{message}</div>
+    {items.map(m => <details key={m.digest}>
+      <summary>Dev · {m.database} · {m.path}</summary>
+      <div className="sub">{m.repo} · {m.branch} · {m.head.slice(0, 10)} · {m.digest.slice(0, 12)}</div>
+      <pre style={{ overflowX: "auto" }}>{m.sql}</pre>
+      {m.state ? <span>{m.state === "applied" ? "Applied" : "Result unknown. Check the schema."}</span> :
+        <button className="btn sm" disabled={busy} onClick={() => void review(m.approval)}>Approve on {m.database}</button>}
+    </details>)}
+  </section>;
+}
+
 export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   const notify = useNotify();
   const confirm = useConfirm();
@@ -308,6 +344,9 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
             Open investigation {d.change_hold.investigation}</button>}{" "}
           {!isSettled(task.status) && <button className="btn sm" disabled={d.remote_active || d.running} onClick={() => void act("allow_changes")}>Lift hold</button>}
         </div>}
+        {live && d?.id === id && d.execution?.executor === "Local" && !d.change_hold && !running && !d.remote_active &&
+          task.context === "work" && ["waiting", "review", "pr_open"].includes(task.status) &&
+          ["jsmon-dev-backend-v2", "jsmon-dev-backend-v2-org"].includes(task.repo) && <DevMigrations key={id} id={id} />}
         {d && <ExecutionChoice detail={d} select={id => go({ kind: "task", id })} />}
         {!!d?.pending_revisions && <div className="sub" role="status">{d.pending_revisions} revisions awaiting receipts. Stop withdraws any unsent or pending changes.</div>}
         {d?.scope && <div className="sub" role="status">Scope · {d.scope.gate} · {d.scope.status}{d.scope.choice ? " · " + d.scope.choice : ""}{d.scope.status === "waiting" && " · Review the exact paths in the decision card below."}</div>}

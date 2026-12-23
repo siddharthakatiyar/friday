@@ -136,7 +136,9 @@ def data_access_rule() -> str:
             "postgres:// URL or .env credential for one, no redis-cli against a remote host, no `docker exec ... psql|redis-cli` on "
             "the dev hosts, no tunnels. Never edit db.sh, redis.sh, lib/, config/db.json or config/redis.json there. A local test "
             "database or Redis is fine: psql / createdb / redis-cli on this machine (socket or localhost, any role), or inside the "
-            "repo's own local docker compose.")
+            "repo's own local docker compose. For additive dev schema changes on a local Friday task, direct the owner to "
+            "Review dev migrations in the task view. Friday alone applies an individually approved pinned migration. "
+            "Never run migration commands yourself, delegate approval to Orchid, or treat chat as approval.")
 
 
 def work_rules() -> str:
