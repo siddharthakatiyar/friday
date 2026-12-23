@@ -452,7 +452,9 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
                 report = st.kv_get(f"lastreport:{tid}") or ""
                 if report.startswith(summary):
                     summary = report
-            L.append("last summary:\n" + summary[-1500:])
+            if len(summary) > 1500:
+                summary = summary[:950] + "\n[… middle omitted …]\n" + summary[-520:]
+            L.append("last summary:\n" + summary)
         ev = st.recent_events(tid, 12)
         L.append("recent events:\n" + ("\n".join(f"  {e['ts'][5:16]} {e['kind']}: {short(e['text'], 200)}" for e in ev) or "  (none)"))
         return "\n".join(L)
@@ -1640,6 +1642,7 @@ class Teammate:
                     self.idle_compact_at = None
                     await self._drop()
                     bot.store.kv_set(SESSION_KV, None)
+                    self._t3_context = None
                     bot.store.kv_set("chat:t3:thread", None)
                 if time.monotonic() >= next_delivery:
                     await self._flush_replies()

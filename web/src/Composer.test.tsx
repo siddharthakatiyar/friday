@@ -461,3 +461,30 @@ it.each([
   fireEvent.click(screen.getByText("Choose"));
   expect(onClick).toHaveBeenCalledWith(m, data);
 });
+
+it("keeps the answer and verification gap visible even after a metadata table", () => {
+  const { container } = renderReport("✅ All done (7 steps)\n\n## Checkouts\n\n| Repo | Branch |\n|---|---|\n| App | main |\n\n## Result\nThe fix is in.\n\nI couldn’t verify the deployment.\n\nBuild log\n— T-7", []);
+  const preview = container.querySelector(".say")!.textContent!;
+  expect(preview).toContain("The fix is in.");
+  expect(preview).toContain("I couldn’t verify the deployment.");
+  expect(preview).not.toContain("Repo");
+  expect(container.querySelector("details")!.textContent).toContain("Build log");
+});
+
+it("uses the answer for reply previews while keeping the original message id", () => {
+  const original: ChatMessage = { id: 8, seq: 8, rev: 1, ts: "2026-12-23 14:21:00", role: "bot",
+    text: "✅ All done (3 steps)\n\nBoth apps passed.\n\nBuild logs\n— T-8", buttons: [], attach: null, reply_to: null, edited: false };
+  const onReply = vi.fn();
+  const { container } = render(<ShellCtx.Provider value={{ owner: "Sid" } as ShellApi}>
+    <Message m={original} byId={new Map()} onReply={onReply} onClick={vi.fn()} />
+    <Message m={{ ...original, id: 9, role: "user", text: "Both?", reply_to: 8 }} byId={new Map([[8, original]])} onReply={onReply} onClick={vi.fn()} />
+  </ShellCtx.Provider>);
+  fireEvent.click(container.querySelector(".reply")!);
+  expect(onReply).toHaveBeenCalledWith({ id: 8, text: "Both apps passed." });
+  expect(container.querySelector(".replied")?.textContent).toBe("↩ Both apps passed.");
+});
+
+it("does not drop a bold answer as a heading", () => {
+  const { container } = renderReport("✅ Update (2 steps)\n\n**Neither app is deployed.**\n\nBuild logs\n— T-2", []);
+  expect(container.querySelector(".say")?.textContent).toBe("Neither app is deployed.");
+});

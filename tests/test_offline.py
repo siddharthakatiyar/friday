@@ -3170,6 +3170,9 @@ async def test_team_tools_call_existing_functions():
         b.store.update("T-2", summary="a" * 4000)
         b.store.kv_set("lastreport:T-2", "a" * 4000 + "Which scope?")
         assert "Which scope?" in await tools["task_detail"]({"id": "T-2"})
+        b.store.update("T-2", summary="Both apps are unaffected." + "a" * 2400 + "Still waiting for CI.")
+        detail = await tools["task_detail"]({"id": "T-2"})
+        assert "Both apps are unaffected." in detail and "middle omitted" in detail and "Still waiting for CI." in detail
         b.store.update("T-2", summary="b" * 4000)
         assert "Which scope?" not in await tools["task_detail"]({"id": "T-2"})
         b.store.update("T-2", summary="Fixed the race")
@@ -8814,6 +8817,9 @@ async def test_t3_chat_uses_guarded_tools_and_resumes_without_changing_workers()
                 await team.run_turn(team._take_batch())
                 team.send.assert_awaited_with("ready")
             assert len(fake.launches) == 1 and "T3-1" in prompts[1]
+            assert "<workbot_state " in prompts[0] and "<workbot_state_diff" in prompts[2]
+            assert "Same Friday tool schemas" in prompts[2] and len(prompts[2]) < len(prompts[0])
+            assert "Check task_detail for missing evidence" in prompts[2]
             settled = [c for c in fake.commands if c["type"] == "thread.settle"]
             assert len(settled) == 2 and settled[-1]["expectedLatestRunId"] == fake.runs[settled[-1]["threadId"]]
             assert settled[0]["expectedLatestRunId"] != settled[1]["expectedLatestRunId"]
@@ -8846,6 +8852,26 @@ async def test_t3_chat_uses_guarded_tools_and_resumes_without_changing_workers()
                 else:
                     assert "did not retry" in team.send.await_args.args[0]
             assert len(team.sess.calls) == prior_calls + 1
+            assert "<workbot_state " in exchanges[-1]
+            attempts = []
+            async def duplicate(f, th, text):
+                attempts.append(text)
+                nonce = re.findall(r'"turn":"([a-f0-9]{32})"', text)[-1]
+                if len(attempts) <= 2:
+                    task = "T3-1" if len(attempts) == 1 else " t3-1 "
+                    f.complete(th, json.dumps(dict(turn=nonce, tool="focus", args={"id": task})))
+                else:
+                    f.complete(th, "Focused on T3-1.")
+            fake.on_turn = duplicate
+            before = len(team.sess.calls)
+            team.submit("focus T3-1")
+            await team.run_turn(team._take_batch())
+            assert len(team.sess.calls) == before + 1 and b.focus == "T3-1"
+            assert "No new action" in attempts[-1]
+            fake.say(settled[-1]["threadId"], "external conversation")
+            team.submit("which task?")
+            await team.run_turn(team._take_batch())
+            assert "<workbot_state " in attempts[-1] and "Same Friday tool schemas" not in attempts[-1]
             saved = b.store.kv_json(t3chat.THREAD)
             b.store.kv_set_json(t3chat.THREAD, {"route": ["proj-1", model], "thread": settled[-1]["threadId"]})
             async def visual(f, th, text):

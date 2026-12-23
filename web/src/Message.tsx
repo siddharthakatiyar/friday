@@ -92,14 +92,16 @@ export function Message({ m, byId, onReply, onClick }: { m: ChatMessage; byId: M
   const { draft } = useTickets();
   const parent = m.reply_to ? byId.get(m.reply_to) : undefined;
   const bot = m.role === "bot";
+  const { decision, answer, details, task } = messagePresentation(m);
+  const quote = bot ? answer : m.text;
+  const parentQuote = parent?.role === "bot" ? messagePresentation(parent).answer : parent?.text;
   const tools = (
     <div className="tools">
       <button type="button" className="mini" onClick={() => draft({ message: { id: m.id, ts: m.ts } })}><Icon name="ticket" size={12} />Make this a ticket</button>
       {!bot && state?.workday && <button type="button" className="mini" onClick={() => go({ kind: "desk", section: "from-" + m.id })}>Save follow-up</button>}
-      <button type="button" className="mini ghost reply" onClick={() => onReply({ id: m.id, text: m.text || m.attach?.name || "message" })} aria-label="Reply to this message">Reply</button>
+      <button type="button" className="mini ghost reply" onClick={() => onReply({ id: m.id, text: quote || m.attach?.name || "message" })} aria-label="Reply to this message">Reply</button>
     </div>
   );
-  const { decision, answer, details, task } = messagePresentation(m);
   const actions = m.buttons?.some(row => row.length) && (
     <div className="btns">{m.buttons.flatMap(row => row.map(([label, data]) =>
       <button type="button" key={data} className="btn" onClick={() => onClick(m, data)}>{stripLead(label)}</button>
@@ -110,7 +112,7 @@ export function Message({ m, byId, onReply, onClick }: { m: ChatMessage; byId: M
       <time className="tm" dateTime={m.ts}>{hm(parseLocal(m.ts))}</time>
       <div className="mbody">
         <div className="who">{bot ? <><Glyph size={14} />F.R.I.D.A.Y.</> : (firstName(owner) || "You").toUpperCase()}{m.edited && <span className="ed">edited</span>}</div>
-        {parent && <div className="replied">↩ {parent.text.slice(0, 140) || (parent.attach?.name ?? "message")}</div>}
+        {parent && <div className="replied">↩ {parentQuote?.slice(0, 140) || (parent.attach?.name ?? "message")}</div>}
         {decision && bot ? (
           <div className="confirm brk">
             <div className="eyebrow"><i />{eyebrow(m.text)}</div>
