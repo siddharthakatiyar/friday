@@ -24671,6 +24671,39 @@ async def test_owner_decisions_do_not_require_commands():
 
 
 @test
+async def test_scoped_task_directions_with_documentation_and_server_side_limits():
+    from friday import investigation
+    cases = [
+        ("btw no need to add these refresh token and logout endpoints in docs. remove them",
+         "Remove the documentation for these two endpoints. Do not touch docs for any other endpoint."),
+        ("also, these should be called server side and not client side",
+         "Remove both docs entries. Do not change the endpoints, routes, behaviour or tests, and do not touch docs for any other endpoint. Move calls to server actions."),
+        ("Please update both exports.", "Update both exports. Never modify the API contract."),
+        ("Move this to the server. Update the client.", "Update the client. Don’t edit unrelated tests."),
+    ]
+    for tool, key in (("message_task", "text"), ("resume_task", "extra")):
+        for owner, notes in cases:
+            with tempfile.TemporaryDirectory() as d:
+                b = new_bot(Path(d))
+                tid = "T-46"
+                b.store.create_task(tid, "adhoc", "Existing implementation", {"mode": "implement"}, status="review")
+                b.team.turn_active = True
+                b.team.batch = [{"text": owner}]
+                assert investigation.observation_only(notes)
+                result = await b.team.tools[tool]({"id": tid, key: notes})
+                assert [t.task_id for t in b.turns] == [tid], result
+                assert b.turns[0].prompt.startswith(owner) and notes in b.turns[0].prompt
+                assert not b.change_hold(tid) and not b.store.details(tid).get("investigations")
+                b.store.close()
+    for owner in ("Should these be called server side?", "Is the change ready?", "Retry", "No need to add them",
+                  "They should be called server side?", 'He said "remove them".', "Fix for another problem"):
+        assert not investigation.scoped_change_notes(owner, cases[0][1]), owner
+    for limit in ("Do not change anything.", "Never edit files.", "Do not touch the code.", "Read-only.",
+                  "Only inspect.", "No changes.", "Do not change the implementation.", "Do not edit any files."):
+        assert not investigation.scoped_change_notes(cases[0][0], cases[0][1] + " " + limit), limit
+
+
+@test
 async def test_stack_followup_keeps_base_protection_scoped():
     from friday import investigation
     with tempfile.TemporaryDirectory() as d:

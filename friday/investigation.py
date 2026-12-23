@@ -84,15 +84,41 @@ def _directions(description: str) -> str:
     return re.sub(r'''(?ms)^\s*>[^\n]*|~~~.*?~~~|\x60{3}.*?\x60{3}|"[^"]*"|“[^”]*”|(?<!\w)'[^'\n]+'(?!\w)|\x60[^\x60]*\x60''', " ", text)
 
 
+_PLACEMENT = re.compile(
+    r"^(?:(?:also|btw|please|and)[, ]+)*(?:these|those|this|it|they|the [\w -]{1,55}) "
+    r"(?:should|must|need(?:s)? to) be (?:called|handled|run|executed|moved|done|rendered|processed) "
+    r"(?:on (?:the )?)?(?:server|client)(?:[ -]side)?(?:(?:,? (?:and )?)not (?:on (?:the )?)?(?:server|client)(?:[ -]side)?)?[.!]?$"
+)
+_SCOPED_LIMIT = re.compile(
+    r"\b(?:do not|don't|never) (?:touch|change|modify|edit) "
+    r"(?:(?:the|this|that|these|those|existing|other|unrelated) )*"
+    r"(?:docs?|documentation|endpoints?|routes?|tests?|behaviou?r|schemas?|apis?|interfaces?|contracts?|settings?|"
+    r"(?:[\w-]+(?::[\w-]+)* ){0,4}(?:job|fixture|record|queue|database|deployment|container|branch|file|table)s?)\b"
+)
+
+
+def _change_direction(request: str) -> bool:
+    if _PLACEMENT.fullmatch(request):
+        return True
+    if "?" in request and not re.match(r"^(?:can|could|will|would) you ", request):
+        return False
+    for clause in re.split(r"[.!;\n]+\s*|,\s+(?:then|and)\s+", request):
+        clause = re.sub(r"^(?:(?:can|could|will|would) you |(?:also|btw|please|then|and|hey|friday)[, ]+)*", "", clause.strip())
+        if _ACTION.match(clause) and not clause.startswith(("fix for ", "change in ")):
+            return True
+    return False
+
+
 def scoped_change_notes(owner: str, description: str) -> bool:
-    request = re.sub(r"^(?:(?:can|could|will|would) you |please )*", "", _directions(owner).strip())
+    request = _directions(owner).strip()
     stacking = _STACK_REQUEST.fullmatch(request)
-    if not stacking and (not _ACTION.match(request) or request.startswith(("fix for ", "change in "))):
+    if not stacking and not _change_direction(request):
         return False
     direct = _directions(description)
     scoped = re.sub(r"\b(?:verify|check|inspect|confirm) read[ -]?only (?=whether|if|that|how)", "verify ", direct)
-    scoped = re.sub(r"\b(?:do not|don't|never) touch (?:the |this |that )?(?:[\w-]+(?::[\w-]+)* ){0,4}"
-                    r"(?:job|fixture|record|queue|database|deployment|container|branch|file|table)\b", "preserve", scoped)
+    if re.search(r"\b(?:do not|don't|never) (?:touch|change|modify|edit) (?:the )?(?:all|any|anything|files|code|source|repo|project|implementation|task)\b", scoped):
+        return False
+    scoped = _SCOPED_LIMIT.sub("preserve", scoped)
     if stacking:
         base = stacking["base"]
         scoped = re.sub(rf"\b(?:do not|don't|never) touch (?:pr )?#{base}'s (?:branch|commits?)\b", "preserve", scoped)

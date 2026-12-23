@@ -923,10 +923,9 @@ def _owner_tool_request(team, name, args):
             return {"id": tid, "text": requests[0], "_test_notes": notes, "parallel": False}
         if (row and row["status"] not in (*CLOSED, "triaged") and not team.bot.investigating(tid)
                 and team.bot.store.details(tid).get("mode") != "verify" and not team.bot.change_hold(tid)):
-            if (len(batch) == len(requests) == 1 and intents[0]["outcome"] == "implement"
-                    and investigation.scoped_change_notes(requests[0], notes)):
+            if (len(batch) == len(requests) == 1 and investigation.scoped_change_notes(requests[0], notes)):
                 return {"id": tid, "text": requests[0], "_change_notes": notes, "parallel": False}
-            raise ValueError("Only teammate notes requested observation. No work started or hold created. "
+            raise ValueError("Your notes read as a blanket stop or the requested change is unclear. No work started or hold created. "
                              "Check task_detail. Do not retry or create a duplicate task.")
     if (name in ("start_task", "message_task") and len(batch) == len(requests) == 1
             and not investigation.observation_only(args.get("notes" if name == "start_task" else "text") or "")
