@@ -490,7 +490,7 @@ it("distinguishes a previous visit from the workday acknowledgment", async () =>
   await screen.findByText("Later");
   expect(screen.queryByText("Earlier")).toBeNull();
   ask("Show changes");
-  expect(screen.getByText(/since your last acknowledgment/)).toBeTruthy();
+  expect(screen.getByText(/since you last acknowledged your updates/)).toBeTruthy();
 });
 
 it("isolates the visible retirement from a hidden or previous selection", async () => {

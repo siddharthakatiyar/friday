@@ -16,6 +16,7 @@ interface Context {
   limit: number;
   enabled: boolean;
   model?: string;
+  natural?: boolean;
 }
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -40,6 +41,7 @@ export class Conversation {
   private pending?: string;
   muted = false;
   private ownsSpeech = false;
+  private source?: AudioBufferSourceNode;
   private soundUnavailable = false;
   private get live() { return !this.ctl.signal.aborted && !document.hidden && this.context().enabled; }
 
@@ -50,8 +52,8 @@ export class Conversation {
     this.ctl.abort();
     if (this.node) { this.node.port.onmessage = null; this.node.disconnect(); }
     this.stream?.getTracks().forEach(track => track.stop());
+    this.interrupt();
     void this.audio?.close().catch(() => {});
-    if (this.ownsSpeech) stopSpeaking();
     releaseMicLock(this.id);
     setListening(this.id, false);
     if (this.pending) void api.voiceDecision(this.pending, "cancel", "").catch(() => {});
@@ -59,7 +61,44 @@ export class Conversation {
   }
 
   interrupt() {
-    if (this.ownsSpeech) stopSpeaking();
+    if (this.source) {
+      this.source.stop();
+      this.source.onended?.(new Event("ended"));
+    } else if (this.ownsSpeech) stopSpeaking();
+  }
+
+  private async renderVoice(text: string) {
+    if (!this.audio || !this.context().natural || text.length > 360 || /[^\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]/u.test(text)) return;
+    try {
+      const audio = await api.speech(text, this.ctl.signal);
+      if (this.live) return await this.audio.decodeAudioData(audio);
+    } catch {
+      return;
+    }
+  }
+
+  private async playReply(text: string, buffer?: AudioBuffer) {
+    if (buffer && this.audio) {
+      try {
+        const source = this.source = this.audio.createBufferSource();
+        source.buffer = buffer;
+        source.connect(this.audio.destination);
+        await new Promise<void>(resolve => {
+          source.onended = () => {
+            source.onended = null;
+            source.disconnect();
+            resolve();
+          };
+          source.start();
+        });
+        return true;
+      } catch {
+        if (!this.live) return false;
+      } finally {
+        this.source = undefined;
+      }
+    }
+    return speakConversation(text, this.id);
   }
 
   private fail = (error: unknown) => {
@@ -211,6 +250,7 @@ export class Conversation {
     }
     const intent = viewRequest(text);
     let answer = "";
+    let spoken = "";
     let display: boolean | undefined;
     if (intent) {
       await api.voiceDecision(id, "cancel", "");
@@ -233,7 +273,7 @@ export class Conversation {
         if (receipt.request_id !== id || !["accepted", "routing", "delivered"].includes(receipt.state)) {
           throw new Error("Check the conversation before trying again.");
         }
-        if (receipt.answer) { answer = receipt.answer; display = receipt.display; break; }
+        if (receipt.answer) { answer = receipt.answer; spoken = receipt.spoken?.trim() || ""; display = receipt.display; break; }
         if (receipt.state === "delivered" && !receipt.destination?.startsWith("teammate/")) break;
         if (Date.now() >= until) throw new Error("Still waiting for a reply. Check the conversation.");
         await delay(500);
@@ -247,10 +287,18 @@ export class Conversation {
       this.context().show(answer, this.muted || visual);
     }
     if (answer && !this.muted) {
+      const narration = spoken || answer;
+      const buffer = await this.renderVoice(narration);
+      if (!this.live) return;
+      if (this.muted) {
+        if (!intent) this.context().show(answer, true);
+        this.listen();
+        return;
+      }
       this.ownsSpeech = true;
       this.status("Speaking");
-      const ready = this.listen(answer);
-      try { this.soundUnavailable = !await speakConversation(answer, this.id); }
+      const ready = this.listen(narration);
+      try { this.soundUnavailable = !await this.playReply(narration, buffer); }
       finally { this.ownsSpeech = false; }
       await delay(FOLLOW_UP_ECHO_GUARD_MS);
       if (this.live && this.soundUnavailable && !intent) this.context().show(answer, true);

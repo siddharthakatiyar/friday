@@ -265,13 +265,19 @@ it("keeps voice centered while working and hides the conversation without losing
   fireEvent.change(text, {target: {value: ""}});
 });
 
-it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions"])("continues across two hands-free turns and stops on %s", async stop => {
+it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions", "natural", "fallback"])("continues across two hands-free turns and stops on %s", async stop => {
   vi.useFakeTimers();
   try {
     const track = { enabled: true, stop: vi.fn() };
     const capture = vi.fn(async () => ({ getTracks: () => [track] }));
     const port = { onmessage: null as null | ((event: { data: Float32Array }) => void) };
+    const source = { connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() };
+    const natural = stop === "natural" || stop === "fallback";
+    const speech = vi.spyOn(api, "speech").mockResolvedValue(new ArrayBuffer(4));
+    if (stop === "fallback") speech.mockRejectedValue(new Error("unavailable"));
     vi.stubGlobal("AudioContext", class {
+      createBufferSource() { return source; }
+      async decodeAudioData() { return {}; }
       sampleRate = 16000;
       audioWorklet = { addModule: vi.fn() };
       async resume() {}
@@ -290,22 +296,45 @@ it.each(["pause", "exit", "hide", "interrupt", "echo", "playback", "captions"])(
     const decide = vi.spyOn(api, "voiceDecision").mockImplementation(async request_id =>
       ({ request_id, state: "delivered", destination: "teammate/one" }));
     vi.spyOn(api, "receipt").mockImplementation(async request_id => ({ request_id, state: "delivered", answer: "Here’s the update." }));
-    render(<NotifyCtx.Provider value={vi.fn()}><ChatView messages={[]} hasMore={false} loadOlder={async () => undefined}
-      thinking={false} enabled maxUpload={5000} /></NotifyCtx.Provider>);
+    const shell = { live: true, voice: { ready: true, natural, max_seconds: 120 } } as ShellApi;
+    render(<ShellCtx.Provider value={shell}><NotifyCtx.Provider value={vi.fn()}><ChatView messages={[]} hasMore={false} loadOlder={async () => undefined}
+      thinking={false} enabled maxUpload={5000} /></NotifyCtx.Provider></ShellCtx.Provider>);
     await act(async () => { fireEvent.click(screen.getByLabelText("Open voice view")); });
     const feed = (n: number, level: number) => {
       for (let i = 0; i < n; i++) port.onmessage?.({ data: new Float32Array(640).fill(level) });
     };
     act(() => { feed(100, 0); feed(2, .1); feed(50, 0); });
     expect(upload).not.toHaveBeenCalled();
+    if (natural) {
+      vi.spyOn(api, "receipt").mockImplementation(async request_id => ({
+        request_id, state: "delivered", answer: "Details for ticket ABC-12", spoken: "It's waiting for you.", display: true,
+      }));
+      await act(async () => { feed(9, .1); feed(24, 0); await vi.advanceTimersByTimeAsync(600); });
+      expect(speech).toHaveBeenCalledWith("It's waiting for you.", expect.any(AbortSignal));
+      expect(screen.getByLabelText("Latest answer").textContent).toContain("ABC-12");
+      if (stop === "natural") {
+        expect(source.start).toHaveBeenCalledOnce();
+        expect(speak).not.toHaveBeenCalled();
+        await act(async () => { fireEvent.click(screen.getByLabelText("Interrupt reply")); });
+        expect(source.stop).toHaveBeenCalledOnce();
+        expect(source.disconnect).toHaveBeenCalledOnce();
+      } else {
+        expect(speak).toHaveBeenCalledWith("It's waiting for you.", expect.any(String));
+      }
+      await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+      expect(screen.getByText("Listening")).toBeTruthy();
+      fireEvent.click(screen.getByText("Pause voice"));
+      return;
+    }
     if (stop === "captions") {
       preview.mockResolvedValue({text: "Interim words"});
       await act(async () => { feed(40, .1); });
       expect(screen.getByText("Interim words")).toBeTruthy();
       expect(preview).toHaveBeenCalledOnce();
       expect(decide).not.toHaveBeenCalled();
-      vi.spyOn(api, "receipt").mockImplementation(async request_id => ({request_id, state: "delivered", answer: "The results", display: true}));
+      vi.spyOn(api, "receipt").mockImplementation(async request_id => ({request_id, state: "delivered", answer: "The results", spoken: "Two things came up.", display: true}));
       await act(async () => { feed(24, 0); await vi.advanceTimersByTimeAsync(1100); });
+      expect(speak).toHaveBeenCalledWith("Two things came up.", expect.any(String));
       expect(screen.getByLabelText("Latest answer").textContent).toContain("The results");
       expect(screen.getByLabelText("Conversation").hidden).toBe(true);
       fireEvent.click(screen.getByText("Focus voice"));

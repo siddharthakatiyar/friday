@@ -8812,13 +8812,14 @@ async def test_t3_chat_uses_guarded_tools_and_resumes_without_changing_workers()
             async def visual(f, th, text):
                 assert '"display":true' in text
                 nonce = re.findall(r'"turn":"([a-f0-9]{32})"', text)[-1]
-                f.complete(th, json.dumps(dict(turn=nonce, reply="results", display=True)))
+                f.complete(th, json.dumps(dict(turn=nonce, reply="results", spoken="There are two things to look at.", display=True)))
             fake.on_turn = visual
             team.submit("show results", via="voice")
             voice_batch = team._take_batch()
             voice_batch[0]["request_id"] = "voice-example"
             assert await t3chat.answer(team, voice_batch, model) == "results"
             assert team.voice_display["voice-example"] is True
+            assert team.voice_spoken["voice-example"] == "There are two things to look at."
             assert b.store.kv_json(t3chat.THREAD) == saved and len(fake.launches) == 1
             try:
                 await t3chat.answer(team, voice_batch, "t3:other:missing")
@@ -21234,6 +21235,28 @@ async def test_file_batch_is_atomic_and_resumable_with_full_instruction():
 
 
 @test
+async def test_local_speech_is_bounded_private_and_never_routes_text():
+    from friday.web import portal
+    from friday import speech
+    from unittest.mock import AsyncMock
+    with tempfile.TemporaryDirectory() as d:
+        b = web_bot(Path(d))
+        p = portal.Portal(b, port=0)
+        await p.start()
+        try:
+            speak = AsyncMock(return_value=b"RIFF-synthetic")
+            with patched((speech.Speaker, "speak", speak)):
+                for bad in ("", "x" * 361, None):
+                    assert (await whttp(p.port, "POST", "/api/web/speak", body={"text": bad}))[0] == 400
+                code, _, out = await whttp(p.port, "POST", "/api/web/speak", body={"text": "Hi"})
+                assert code == 200 and out == b"RIFF-synthetic"
+                assert speak.await_count == 1 and not b.team.pending
+                assert not b.store.db.execute("SELECT 1 FROM owner_inbox").fetchone()
+        finally:
+            await p.stop()
+
+
+@test
 async def test_preview_only_reads_bounded_pcm_without_dispatch():
     from friday.web import portal
     from friday import voice, voice_preview
@@ -21277,9 +21300,11 @@ async def test_continuous_voice_receipt_only_returns_its_own_reply():
                 assert code == 200 and "answer" not in json.loads(data)
                 b.team.attempt = AsyncMock(return_value="Matched reply")
                 await b.team.run_turn(b.team._take_batch())
+                b.team.voice_spoken["spoken-1"] = "Here you go."
                 b.store.chat_add("bot", "Unrelated update")
                 rec = json.loads((await whttp(p.port, "GET", "/api/web/receipt?request_id=spoken-1"))[2])
                 assert rec.get("answer") == "Matched reply", list(rec)
+                assert rec.get("spoken") == "Here you go."
         finally:
             await p.stop()
 

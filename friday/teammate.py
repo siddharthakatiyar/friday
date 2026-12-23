@@ -1032,6 +1032,7 @@ class Teammate:
         Session = mod.Session
         self.outcome_cls = mod.Outcome
         self.bot = bot
+        self.voice_spoken: dict[str, str] = {}
         self.voice_display: dict[str, bool] = {}
         self.voice_answers: dict[str, tuple[int, ...]] = {}
         self.t3_models: dict[str, str] = {}

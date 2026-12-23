@@ -41,7 +41,7 @@ export interface HistoryPage { messages: ChatMessage[]; more: boolean; head_rev:
 
 export type JiraReceipt = { ok: boolean; key: string; url: string; task?: string; notes?: string[]; state?: "created" }
   | { ok: false; state: "checking"; marker: string };
-export interface VoiceReceipt { display?: boolean; answer?: string; destination?: string; state: string; text?: string; routed?: string; request_id: string; task?: string; target?: string; reply_to?: number | null }
+export interface VoiceReceipt { spoken?: string; display?: boolean; answer?: string; destination?: string; state: string; text?: string; routed?: string; request_id: string; task?: string; target?: string; reply_to?: number | null }
 export const api = {
   me: () => call<Me>("GET", "/api/web/me"),
   work: <T = WorkItem>(body: object) => call<{ result: T }>("POST", "/api/web/work", body),
@@ -100,6 +100,14 @@ export const api = {
   createTicket: (body: CreateBody) => call<JiraReceipt>("POST", "/api/web/create-ticket", body),
   checkTicket: (request_id: string) => call<JiraReceipt>("POST", "/api/web/check-ticket", { request_id }),
   receipt: (rid: string) => call<VoiceReceipt>("GET", "/api/web/receipt?request_id=" + encodeURIComponent(rid)),
+  speech: async (text: string, signal: AbortSignal) => {
+    const response = await fetch("/api/web/speak", {
+      method: "POST", cache: "no-store", credentials: "omit", signal,
+      headers: { ...UI_HEADER, "Content-Type": "application/json" }, body: JSON.stringify({ text }),
+    });
+    if (!response.ok) throw new Error("Local voice unavailable");
+    return response.arrayBuffer();
+  },
   voicePreview: (body: Blob, signal: AbortSignal) => call<{text: string}>("POST", "/api/web/voice-preview", body, {}, signal),
   taskAudio: (task: string, blob: Blob, signal: AbortSignal, request_id: string, reply_to?: number) =>
     call<VoiceReceipt>("POST", "/api/web/audio?" + new URLSearchParams({

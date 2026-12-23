@@ -216,19 +216,38 @@ async def answer(team, batch, selected):
         seen = set()
         for _ in range(16):
             nonce = uuid.uuid4().hex
-            guidance = (' This is a spoken conversation. On final replies optionally add "display":true only when seeing '
-                        'the answer materially helps (tables, code, comparisons, links or explicit requests to show). '
-                        'Otherwise keep replies short and conversational. Lead with the spoken takeaway.' if voice_id else "")
-            result = await run.exchange(prompt + guidance + '\nReply with exactly one JSON object, no markdown. '
-                                        'Use {"turn":"' + nonce + '","reply":"your answer"} or {"turn":"' + nonce +
-                                        '","tool":"name","args":{}}. Never claim an action without its result.')
+            guidance = (
+                "Talk to the owner like a thoughtful colleague. Answer what they just asked in plain language. "
+                "Use contractions, vary your phrasing, and skip canned greetings, report headings and routine offers to help. "
+                "Say what happened, what is still uncertain and what matters next. Ask at most one question, only if needed. "
+                "Never claim an action without its result."
+            )
+            reply = {"turn": nonce, "reply": "your answer"}
+            if voice_id:
+                guidance += (
+                    " This is a live conversation. Write spoken as what you'd actually say aloud, usually one or two "
+                    "short sentences under 300 characters. Match the owner's language. Use everyday names for the work. "
+                    "Keep links, markdown, file paths, ticket numbers, lists and log lines out of speech unless explicitly requested. "
+                    "Keep the meaning, caveats and approval boundaries identical to reply. Put details in reply. "
+                    'Use "display":true only for useful visuals, comparisons, links, precise references or requests to show something. '
+                    "Speak directly, as in 'The build passed, but I haven’t checked the deployment yet.' Never invent a status."
+                )
+                reply.update(spoken="what to say aloud", display=False)
+            result = await run.exchange(prompt + "\n" + guidance + "\nReply with exactly one JSON object, no markdown. Use "
+                                        + json.dumps(reply, separators=(",", ":")) + ' or {"turn":"' + nonce +
+                                        '","tool":"name","args":{}}.')
             raw = result.result.strip()
             fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.DOTALL)
             obj = json.loads(fenced.group(1) if fenced else raw)
             if not isinstance(obj, dict) or obj.get("turn") != nonce:
                 raise T3Error("Invalid T3 chat reply")
+            spoken = obj.pop("spoken", None) if voice_id and "reply" in obj else None
             display = obj.pop("display", None) if voice_id and "reply" in obj else None
             if set(obj) == {"turn", "reply"} and isinstance(obj["reply"], str) and obj["reply"].strip():
+                if voice_id and isinstance(spoken, str) and 0 < len(spoken.strip()) <= 360:
+                    team.voice_spoken[voice_id] = spoken.strip()
+                    while len(team.voice_spoken) > 32:
+                        del team.voice_spoken[next(iter(team.voice_spoken))]
                 if voice_id and type(display) is bool:
                     team.voice_display[voice_id] = display
                     while len(team.voice_display) > 32:

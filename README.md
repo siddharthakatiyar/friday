@@ -368,6 +368,25 @@ served back only as inline images or as downloads under `CSP: sandbox`. Staged f
 are deleted `[chat.web] attachment_retention_days` (default 90, `0` = keep) after their message; the text stays. The page itself runs under a
 strict CSP (no inline script, no CDN, nothing external). An old `state/portal.token` file is no longer read or written; delete it if you like.
 
+### Hands-free voice
+
+The waveform opens a full-screen conversation. While you speak, local captions preview what Friday hears. After a pause, the final transcript goes to the selected chat provider. Use the microphone button outside this view for a note you can review before sending.
+
+Friday can give a short spoken answer while showing the details on screen. With voice notes enabled, the browser uses its local voice if the optional neural voice is unavailable. To install the English neural voice on another Mac, use a separate environment and the [Kokoro ONNX model files](https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0).
+
+```bash
+voice_dir="$HOME/.local/share/friday/voice-kokoro"
+mkdir -p "$voice_dir"
+uv venv --python 3.13 "$voice_dir/venv"
+uv pip install --python "$voice_dir/venv/bin/python" kokoro-onnx==0.6.1
+for file in kokoro-v1.0.int8.onnx voices-v1.0.bin
+do
+  curl -fSL "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/$file" -o "$voice_dir/$file"
+done
+```
+
+Reload Friday after installation. Speech synthesis runs locally on demand, keeps its model warm for 15 minutes of inactivity and returns audio directly to the browser.
+
 ### Voice notes
 
 Voice notes are transcribed **on this Mac**: no cloud speech API, no API spend, and the audio never leaves the machine. The engine is

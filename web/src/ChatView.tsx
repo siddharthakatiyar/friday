@@ -74,7 +74,7 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
   const conversation = useConversation({
     enabled: stage && available, page: showing ? view.snapshot : null,
     navigate: view.navigate, caption: showing ? view.caption : undefined,
-    limit: voice?.max_seconds ?? 120, model: state?.chat_models?.selected,
+    natural: voice?.natural, limit: voice?.max_seconds ?? 120, model: state?.chat_models?.selected,
     show: (text, display) => { if (showing) view.close(); setAnswer(text); setRevealed(display); stick.current = true; },
   });
   const { phase, start, pause, interrupt, muted } = conversation;
@@ -82,10 +82,10 @@ export function ChatView({ messages, hasMore, catchingUp, loadOlder, thinking, e
   const speaking = phase === "Speaking";
   const action = paused ? "Resume voice" : "Pause voice";
   const guidance = !live ? "Offline" : !available ? "Return to plain chat with voice enabled" :
-    conversation.hint || (paused ? "Ready when you are" : speaking ? "Speak or tap to interrupt" :
-    phase === "Listening" ? "Speak naturally. Pauses send automatically." :
-    phase === "Hearing you" ? "I’m listening…" : phase === "Thinking" ? "Waiting for Friday" :
-    phase === "Connecting" ? "Opening microphone" : "Transcribing locally");
+    conversation.hint || (paused ? "Ready when you are" : speaking ? "You can interrupt me" :
+    phase === "Listening" ? "What’s on your mind?" :
+    phase === "Hearing you" ? "I’m listening…" : phase === "Thinking" ? "Let me check…" :
+    phase === "Connecting" ? "Just a moment…" : "One moment…");
   const [drag, setDrag] = useState(false);
   const byId = new Map(messages.map((m) => [m.id, m]));
 

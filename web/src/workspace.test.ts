@@ -7,7 +7,7 @@ const day = { decisions: [...group, { id: "x", task: "T-2", kind: "conflict", te
   counts: { running: 1 }, coverage: [{ source: "GitHub", state: "stale" }] } as WorkDay;
 
 it("uses safe counts for speech and discloses missing coverage", () => {
-  expect(briefCaption(day)).toBe("2 items need you. That includes 1 merge conflict and 2 closed pull requests. 1 running. Some sources need checking.");
+  expect(briefCaption(day)).toBe("You’ve got 2 things waiting for your input. That includes 1 merge conflict and 2 closed pull requests. 1 task is still running. I couldn’t verify every source.");
 });
 
 it("resolves explicit navigation without treating instructions or confirmations as view requests", () => {

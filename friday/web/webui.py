@@ -492,6 +492,8 @@ class EventStream:
 class WebUI:
     def __init__(self, p: "portal.Portal") -> None:
         from friday.voice_preview import Captions
+        from friday.speech import Speaker
+        self.speaker = Speaker()
         self.captions = Captions()
         self.portal, self.bot = p, p.bot
         self.hub = hub_of(p.bot)
@@ -623,6 +625,7 @@ class WebUI:
             rec = self._voice_info(arg("request_id"))
             return self._json(200 if rec else 404, rec or {"error": "unknown request"})
         if path == "/api/web/me":
+            from friday import speech
             chat = self.chat
             ready, hint = voice.status(config.VOICE)
             if ready and config.VOICE.backend == "faster-whisper" and not self.stopping:
@@ -632,7 +635,8 @@ class WebUI:
                     log.warning("Voice preview could not start")
             return self._json(200, {"user": sess["user"], "chat": chat is not None, "max_upload": config.MAX_DOC_BYTES,
                                     "owner": config.OWNER_NAME, "adapter": config.CHAT, "jira_site": config.JIRA_SITE or "",
-                                    "voice": {"ready": ready, "hint": hint, "max_seconds": config.VOICE.max_seconds},
+                                    "voice": {"ready": ready, "hint": hint, "max_seconds": config.VOICE.max_seconds,
+                                              **({"natural": True} if ready and speech.available() else {})},
                                     "orchid_plans": {"enabled": _plans(bot) is not None, "repos": _plans(bot).plannable() if _plans(bot) else []}})
         if path == "/api/web/saved-task":
             row = bot.store.get(arg("id"))
@@ -756,6 +760,14 @@ class WebUI:
         data = self._data(body)
         if data is None:
             return self._json(400, {"error": "bad json"})
+        if path == "/api/web/speak":
+            text = data.get("text")
+            if set(data) != {"text"} or not isinstance(text, str) or not text.strip() or len(text) > 360:
+                return self._json(400, {"error": "Expected a short spoken reply"})
+            audio = await self.speaker.speak(text) if config.VOICE.enabled and not self.stopping else None
+            if not audio:
+                return self._json(503, {"error": "Local voice unavailable"})
+            return self.portal._resp(200, audio, "audio/wav")
         if path == "/api/web/chat-model":
             from friday import t3chat
             model = data.get("model")
@@ -1272,6 +1284,8 @@ class WebUI:
                 parts = [st.chat_get(mid) for mid in self.bot.team.voice_answers.get(rid, ())]
                 if parts and all(row and row["role"] == "bot" and not row.get("edited") for row in parts):
                     rec["answer"] = trace.redact("".join(row["text"] for row in parts))
+                    if rid in self.bot.team.voice_spoken:
+                        rec["spoken"] = trace.redact(self.bot.team.voice_spoken[rid])
                     if rid in self.bot.team.voice_display:
                         rec["display"] = self.bot.team.voice_display[rid]
         return rec
@@ -1460,6 +1474,7 @@ class WebUI:
         finish flushing) is cut. Never waits longer than STOP_GRACE + STOP_CUT_WAIT."""
         self.stopping = True
         await self.captions.close()
+        await self.speaker.close()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + STOP_GRACE
         while pending := self._unclosed():

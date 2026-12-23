@@ -132,7 +132,7 @@ export interface TaskDetail {
 export interface TraceEvent { n: number; ts: string; kind: "say" | "think" | "tool" | "result" | "you"; text: string; tool?: string; ok?: boolean }
 export interface Trace { id: string; status: string; running: boolean; session: boolean; events: TraceEvent[]; next: number; total: number; error?: string }
 /** Voice notes (friday/voice.py): ready to transcribe locally, and if not, what to run. */
-export interface VoiceInfo { ready: boolean; hint: string; max_seconds: number }
+export interface VoiceInfo { natural?: boolean; ready: boolean; hint: string; max_seconds: number }
 /** Whether the owner can ask Orchid for plans here (Orchid on), and the repos it may plan for. */
 export interface PlansInfo { enabled: boolean; repos: string[] }
 export interface Me { user: string; chat: boolean; max_upload: number; owner: string; adapter: string; jira_site?: string; voice?: VoiceInfo; orchid_plans?: PlansInfo }
