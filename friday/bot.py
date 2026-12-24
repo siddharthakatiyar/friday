@@ -1048,7 +1048,7 @@ class Bot:
         deadline, warned = time.time() + 1800, False
         while True:
             clash = {o.tid: sorted(set(names) & self.repos_of(o.tid)) for o in list(self.slots.values())
-                     if o is not sess and o.tid != "chat" and set(names) & self.repos_of(o.tid)}
+                     if o is not sess and o.tid != "chat" and not self.investigating(o.tid) and set(names) & self.repos_of(o.tid)}
             if not clash:
                 return None
             if not warned:
@@ -2852,8 +2852,9 @@ class Bot:
         return sorted(self.turns, key=lambda t: (-t.priority, t.seq))
 
     def footprint(self, tid: str) -> tuple[set[str], set[str]]:
-        """(repos, deploy targets) a task occupies: approved/known repos, targets it holds, targets its repos map to."""
-        repos = self.repos_of(tid)
+        """(repos, deploy targets) a task occupies: approved/known repos, targets it holds, targets its repos map to.
+        A read-only investigation occupies only targets it holds."""
+        repos = set() if self.investigating(tid) else self.repos_of(tid)
         held = {lk["target"] for lk in self.store.locks() if lk["task_id"] == tid}
         return repos, held | targets.predict_targets(repos)
 

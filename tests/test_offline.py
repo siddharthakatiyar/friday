@@ -2138,6 +2138,17 @@ async def test_parallel_scheduler_and_conflicts():
         b.store.kv_set_json("approved_repos:D-4", ["filesvc"])
         c = b.conflicts(e5)
         assert c and ("repo filesvc" in c)
+        d4 = botmod.Turn("D-4", "work", None, 0)
+        for reader, turn in (("E-5", e5), ("D-4", e5)):
+            b.store.merge_details(reader, mode="investigate")
+            assert b.conflicts(turn) is None, reader
+            b.store.merge_details(reader, mode="implement")
+            assert b.conflicts(turn), reader
+        b.slots["E-5"] = b.make_session("E-5")
+        b.store.merge_details("D-4", mode="investigate")
+        assert b.conflicts(d4) is None
+        said = len(b.tg.sent)
+        assert await asyncio.wait_for(b.wait_repos_free(b.slots["E-5"], ["filesvc"]), 2) is None and len(b.tg.sent) == said
         b.slots.clear()
 
 
