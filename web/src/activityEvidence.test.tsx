@@ -279,6 +279,42 @@ describe("running activity in Desk without N+1 polling", () => {
 });
 
 describe("TaskView running row and evidence timeline", () => {
+  it.each(["Local", "Orchid"])("limits migration approval to one local dev target (%s)", async executor => {
+    const task = makeTask("T-10", { repo: "acme-api", status: "waiting", running: false });
+    const state = makeState({ tasks: [task] });
+    vi.spyOn(api, "task").mockResolvedValue(makeDetail(task.id, {
+      status: task.status, running: false, repo: task.repo, dev_migrations: true, execution: { ...makeDetail(task.id).execution!, executor },
+    }));
+    vi.spyOn(api, "trace").mockResolvedValue({ id: task.id, status: task.status, running: false, session: true, events: [], next: 0, total: 0 });
+    const preview = vi.spyOn(api, "devMigrations").mockResolvedValue({
+      items: ["app", "app_org"].map(database => ({
+        database, repo: task.repo, branch: task.branch, path: "create.sql", sql: "CREATE TABLE demo (id integer);",
+        digest: database, head: "abc", approval: "key-" + database, state: null,
+      })),
+    });
+    const apply = vi.spyOn(api, "applyMigration").mockResolvedValue({ message: "Applied to dev app_org" });
+    render(
+      <ShellCtx.Provider value={{ owner: "Sid", live: true, state, route: { kind: "task", id: task.id }, go: vi.fn(), paused: false, palette: vi.fn() }}>
+        <TicketCtx.Provider value={{ site: "https://acme.atlassian.net", projects: [], view: vi.fn(), draft: vi.fn() }}>
+          <TaskView task={task} rowKey="m1" lastMessageId={0} paused={false} />
+        </TicketCtx.Provider>
+      </ShellCtx.Provider>,
+    );
+    if (executor === "Orchid") {
+      await screen.findByText(/Linked run orc-10/);
+      expect(screen.queryByText("Review dev migrations")).toBeNull();
+      return;
+    }
+    fireEvent.click(await screen.findByText("Review dev migrations"));
+    fireEvent.click(await screen.findByText("Dev · app_org · create.sql"));
+    expect(preview).toHaveBeenCalledWith(task.id);
+    expect(apply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Approve on app_org"));
+    await screen.findByText("Applied to dev app_org");
+    expect(apply).toHaveBeenCalledExactlyOnceWith(task.id, "key-app_org");
+    expect(screen.getByText("Dev · app · create.sql")).toBeTruthy();
+  });
+
   it("reuses api.task for both TaskView and Desk, shows compact running row and visible evidence timeline, and opens sources", async () => {
     const task = makeTask("T-10");
     const detail = makeDetail("T-10", {

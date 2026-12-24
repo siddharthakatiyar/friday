@@ -69,7 +69,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from friday import audit
 from friday import claudetrace as trace
-from friday import config, harden
+from friday import config, dev_migrations, harden
 from friday import contextos
 from friday import handoff, inbox, jira, knowledge, learn, prompts, prwatch, rulebook
 from friday import voice, workday, workitems
@@ -83,7 +83,7 @@ from friday.web.hub import hub_of
 log = logging.getLogger("workbot")
 
 STATIC = Path(__file__).resolve().parent / "static"
-UPLOAD_PATHS = ("/api/web/upload", "/api/web/audio", "/api/web/meeting-note")
+UPLOAD_PATHS = ("/api/web/upload", "/api/web/audio", "/api/web/meeting-note", "/api/web/voice-preview")
 MEETING_NOTE_MAX_SECONDS = 60
 MEETING_NOTE_TIMEOUT_SECONDS = 60
 MEETING_CONSENT_HEADER = "x-friday-meeting-consent"
@@ -197,7 +197,7 @@ def web_state(bot: Any) -> dict:
         "SELECT * FROM tasks WHERE status IN ('done','skipped','discontinued') AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?", (cutoff, SETTLED_MAX)).fetchall()
     day_tok = st.day_tokens()
     stuck = {n["task"] for n in needs if n["kind"] == "conflict"}
-    return {"workday": view, "tasks": [light_task(bot, r, nset, stuck) for r in rows], "needs": needs, "plans": plan_rows(bot),
+    return {"chat_models": bot.team.chat_models(), "workday": view, "tasks": [light_task(bot, r, nset, stuck) for r in rows], "needs": needs, "plans": plan_rows(bot),
             "learning": knowledge.visible(st), "mentions": st.kv_json("mentions:status", {}) if config.SLACK_ENABLED else None,
             "orchid_costs": orchid_costs(st), "refresh": st.kv_json("morning:fetch", {}),
             "orchid_capacity": st.kv_json("orchid:capacity", {}) if getattr(bot, "orchid", None) else None,
@@ -350,7 +350,7 @@ def task_detail(bot: Any, row: Any) -> dict:
             "context": learn.context_of(row), "ticket": ticket_key_of(row), "repo": row["repo"] or "", "branch": row["branch"] or "", "pr": pr_header(row, urls), "prs": urls,
             "percent": view["percent"], "note": view["note"], "why_waiting": view["why_waiting"], "spent": view["spent"], "cost": view["cost"],
             "summary": trace.redact(view["summary"]), "steps": view["steps"], "handed_off": view["handed_off"],
-            "actions": actions, "change_hold": hold, "execution": route, "events": clean_events(ev), "messages": msgs,
+            "actions": actions, "dev_migrations": dev_migrations.offered(row["repo"]), "change_hold": hold, "execution": route, "events": clean_events(ev), "messages": msgs,
             "session": bool(row["session_id"]), "tokens": task_tokens(bot, tid), "testing": not row["skip_testing"],
             "scope": st.kv_json(f"orchid:scope:{tid}"),
             "pending_revisions": pending_revisions,
@@ -491,6 +491,11 @@ class EventStream:
 
 class WebUI:
     def __init__(self, p: "portal.Portal") -> None:
+        from friday.voice_preview import Captions
+        from friday.speech import Speaker
+        self.migrations = dev_migrations.Approvals()
+        self.speaker = Speaker()
+        self.captions = Captions()
         self.portal, self.bot = p, p.bot
         self.hub = hub_of(p.bot)
         self._watch: asyncio.Task | None = None
@@ -621,11 +626,18 @@ class WebUI:
             rec = self._voice_info(arg("request_id"))
             return self._json(200 if rec else 404, rec or {"error": "unknown request"})
         if path == "/api/web/me":
+            from friday import speech
             chat = self.chat
             ready, hint = voice.status(config.VOICE)
+            if ready and config.VOICE.backend == "faster-whisper" and not self.stopping:
+                try:
+                    await self.captions.prepare(config.VOICE)
+                except OSError:
+                    log.warning("Voice preview could not start")
             return self._json(200, {"user": sess["user"], "chat": chat is not None, "max_upload": config.MAX_DOC_BYTES,
                                     "owner": config.OWNER_NAME, "adapter": config.CHAT, "jira_site": config.JIRA_SITE or "",
-                                    "voice": {"ready": ready, "hint": hint, "max_seconds": config.VOICE.max_seconds},
+                                    "voice": {"ready": ready, "hint": hint, "max_seconds": config.VOICE.max_seconds,
+                                              **({"natural": True} if ready and speech.available() else {})},
                                     "orchid_plans": {"enabled": _plans(bot) is not None, "repos": _plans(bot).plannable() if _plans(bot) else []}})
         if path == "/api/web/saved-task":
             row = bot.store.get(arg("id"))
@@ -729,6 +741,17 @@ class WebUI:
     # ── POST ──
     async def _post(self, path: str, q: dict, body: bytes, headers: dict[str, str], sess: dict) -> bytes:
         bot = self.bot
+        if path == "/api/web/voice-preview":
+            from friday.voice_preview import pcm
+            if config.VOICE.backend != "faster-whisper" or not voice.status(config.VOICE)[0]:
+                return self._json(503, {"error": "Local transcription unavailable"})
+            try:
+                audio = pcm(body)
+            except ValueError:
+                return self._json(400, {"error": "Expected short mono PCM"})
+            if not audio or len(audio) > config.VOICE.max_seconds * 32000 or q:
+                return self._json(400, {"error": "Invalid preview"})
+            return self._json(200, {"text": await self.captions.read(audio, config.VOICE)})
         if path == "/api/web/meeting-note":
             return await self._meeting_note(q, headers, body)
         if path in UPLOAD_PATHS:
@@ -738,6 +761,27 @@ class WebUI:
         data = self._data(body)
         if data is None:
             return self._json(400, {"error": "bad json"})
+        if path == "/api/web/speak":
+            text = data.get("text")
+            if set(data) != {"text"} or not isinstance(text, str) or not text.strip() or len(text) > 360:
+                return self._json(400, {"error": "Expected a short spoken reply"})
+            audio = await self.speaker.speak(text) if config.VOICE.enabled and not self.stopping else None
+            if not audio:
+                return self._json(503, {"error": "Local voice unavailable"})
+            return self.portal._resp(200, audio, "audio/wav")
+        if path == "/api/web/chat-model":
+            from friday import t3chat
+            model = data.get("model")
+            if isinstance(model, str) and model.startswith(t3chat.PREFIX):
+                await t3chat.refresh(bot.team)
+            current = bot.team.chat_models()
+            if set(data) != {"previous", "model"} or not isinstance(model, str) or model not in current["choices"]:
+                return self._json(400, {"error": "Choose a Friday chat model from the list."})
+            if current["busy"] or data["previous"] != current["selected"]:
+                return self._json(409, {"error": "Friday is busy or the model changed. Check the picker and try again."})
+            with bot.store._tx():
+                bot.store.kv_set("chat:t3:selected", model)
+            return self._json(200, bot.team.chat_models())
         if path == "/api/web/orchid-settings":
             if set(data) != {"previous", "settings"}:
                 return self._json(400, {"error": "Expected previous and new worker settings"})
@@ -789,6 +833,14 @@ class WebUI:
             return await self._link_ticket(data)
         if path == "/api/web/lesson":
             return await self._review_lesson(data)
+        if path == "/api/web/dev-migration":
+            import subprocess
+            try:
+                return self._json(200, await self.migrations.handle(bot, data))
+            except (OSError, subprocess.SubprocessError, UnicodeError, TimeoutError):
+                return self._json(409, {"error": "Couldn’t verify migration state. Check the task before retrying."})
+            except ValueError as exc:
+                return self._json(409, {"error": str(exc) or "Unsupported migration."})
         if path == "/api/web/plan-start":
             return await self._plan_start(data)
         if path == "/api/web/plan-action":
@@ -1238,6 +1290,13 @@ class WebUI:
             else:
                 msg = saved.get("message", {})
                 rec.update(text=trace.redact(msg.get("text", "")), task=msg.get("_task", ""))
+                parts = [st.chat_get(mid) for mid in self.bot.team.voice_answers.get(rid, ())]
+                if parts and all(row and row["role"] == "bot" and not row.get("edited") for row in parts):
+                    rec["answer"] = trace.redact("".join(row["text"] for row in parts))
+                    if rid in self.bot.team.voice_spoken:
+                        rec["spoken"] = trace.redact(self.bot.team.voice_spoken[rid])
+                    if rid in self.bot.team.voice_display:
+                        rec["display"] = self.bot.team.voice_display[rid]
         return rec
 
     async def _review_voice(self, task: str, reply: str, rid: str, body: bytes) -> bytes:
@@ -1372,8 +1431,13 @@ class WebUI:
 
     async def _watch_loop(self) -> None:
         self._last = ""
+        from friday import t3chat
+        next_catalog = 0.0
         while self.hub.watching:
             try:
+                if time.monotonic() >= next_catalog:
+                    next_catalog = time.monotonic() + 120
+                    self.bot.spawn(t3chat.refresh(self.bot.team))
                 state = web_state(self.bot)
                 blob = json.dumps(state, sort_keys=True)
                 if blob != self._last:
@@ -1418,6 +1482,8 @@ class WebUI:
         accepted before the listener closed) is ended too; whatever is still open after STOP_GRACE (a stalled client, a socket that will not
         finish flushing) is cut. Never waits longer than STOP_GRACE + STOP_CUT_WAIT."""
         self.stopping = True
+        await self.captions.close()
+        await self.speaker.close()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + STOP_GRACE
         while pending := self._unclosed():

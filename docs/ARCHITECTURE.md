@@ -593,7 +593,7 @@ Because bypass mode runs everything anyway, this list's practical effect is to s
 
 ### 5.3 Repo guard
 
-Plan approval no longer blocks edits; see 2.14 and 4.4. The only enforced repo rule is "two running tasks may not work in the same repo" (`wait_repos_free` at plan time, `conflicts()` at scheduling time).
+Plan approval no longer blocks edits; see 2.14 and 4.4. The only enforced repo rule is "two running tasks may not work in the same repo" (`wait_repos_free` at plan time, `conflicts()` at scheduling time). Read-only investigations are exempt: they run alongside any task in the same repo.
 
 ### 5.4 Teammate is read-only
 

@@ -55,10 +55,29 @@ class Workspace:
 
 
 @dataclass(frozen=True)
+class MigrationTarget:
+    repo: str
+    database: str
+    base: str
+    folder: str
+    branch_suffix: str = ""
+
+
+@dataclass(frozen=True)
+class Migrations:
+    """`[dev.migrations]`: which repos may offer reviewed dev migrations. The first target is the primary repo."""
+    pull_requests: str
+    service_prefix: str
+    role: str
+    targets: tuple[MigrationTarget, ...]
+
+
+@dataclass(frozen=True)
 class Dev:
     deploy_dir: str = ""                                  # deploy-scripts checkout ("" = <workspace.dir>/deploy-scripts)
     policy_file: str = ""                                 # dev policy JSON; relative paths resolve against friday.toml
     policy: dict | None = None                            # or the same policy inline as [dev.policy]
+    migrations: Migrations | None = None
     restore_branch: str = "main"                          # redeployed after a slot is released ("" disables)
     restore_timeout: int = 1200
 
@@ -419,11 +438,12 @@ _FIELDS: tuple[_F, ...] = (
 
 # `dev.policy` is an inline table with the dev policy's own schema (config.validate_dev_policy).
 _DEV_POLICY_KEY = ("dev", "policy")
+_MIGRATIONS_KEY = ("dev", "migrations")
 # `orchid.repos` is a table of tables (one per repository), validated by `_orchid_repos` below.
 _ORCHID_REPOS_KEY = ("orchid", "repos")
 _ORCHID_ROUTING_KEY = ("orchid", "routing")
 _GITHUB_CHECKS_KEY = ("github", "required_checks")
-_FREE_TABLES = (_DEV_POLICY_KEY, _ORCHID_REPOS_KEY, _ORCHID_ROUTING_KEY, _GITHUB_CHECKS_KEY)
+_FREE_TABLES = (_DEV_POLICY_KEY, _MIGRATIONS_KEY, _ORCHID_REPOS_KEY, _ORCHID_ROUTING_KEY, _GITHUB_CHECKS_KEY)
 
 # Variables that stay in the environment on purpose: secrets, and process wiring that is not policy.
 ENV_ONLY = ("ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "WORKBOT_SLACK_BOT_TOKEN", "WORKBOT_SLACK_APP_TOKEN", "WORKBOT_ENV_FILE", "FRIDAY_CONFIG")
@@ -614,6 +634,12 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
         p = Path(values[("dev", "policy_file")]).expanduser()
         values[("dev", "policy_file")] = str(p if p.is_absolute() else path.parent / p)
 
+    present, raw_migrations = _get(data, _MIGRATIONS_KEY)
+    try:
+        migrations = _migrations(raw_migrations) if present else None
+    except SettingsError as e:
+        raise SettingsError(f"{path}: {e}") from None
+
     present, raw_checks = _get(data, _GITHUB_CHECKS_KEY)
     try:
         github_checks = _github_checks(raw_checks) if present else ()
@@ -644,6 +670,8 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
                 kw[fl.name] = values[sub]
             elif sub == _DEV_POLICY_KEY:
                 kw[fl.name] = policy
+            elif sub == _MIGRATIONS_KEY:
+                kw[fl.name] = migrations
             elif sub == _GITHUB_CHECKS_KEY:
                 kw[fl.name] = github_checks
             elif sub == _ORCHID_REPOS_KEY:
@@ -685,6 +713,31 @@ def load_settings(environ: Mapping[str, str] | None = None, home: Path | None = 
 
 _REPO_URL = re.compile(r"^(https://|ssh://|git@)\S+$")
 _ORCHID_REPO_KEYS = {"url", "owned_files", "required_tests", "base_ref", "prohibited_files", "frozen_interfaces", "risk"}
+
+
+_MIGRATION_KEYS = {"pull_requests": r"[\w.-]+/[\w.-]+", "service_prefix": r"[a-z][a-z0-9_]{0,40}", "role": r"[a-z][a-z0-9_]{0,62}"}
+_TARGET_KEYS = {"repo": r"\w[\w.-]*", "database": r"[a-z][a-z0-9_]{0,62}", "base": r"\w[\w./-]*", "folder": r"\w[\w-]*(?:/\w[\w-]*)*",
+                "branch_suffix": r"(?:-[\w-]+)?"}
+
+
+def _migrations(raw: Any) -> Migrations:
+    key = "dev.migrations"
+
+    def strs(table: Any, spec: dict[str, str], optional: tuple[str, ...] = ()) -> dict[str, str]:
+        if not isinstance(table, dict) or set(table) - set(spec) or set(spec) - set(table) - set(optional):
+            raise SettingsError(f"{key} needs exactly these keys: {', '.join(spec)}")
+        for name, value in table.items():
+            if not isinstance(value, str) or not re.fullmatch(spec[name], value, re.ASCII):
+                raise SettingsError(f"{key}: {name} is not valid")
+        return table
+
+    if not isinstance(raw, dict) or not isinstance(raw.get("targets"), list) or not raw["targets"]:
+        raise SettingsError(f"{key} needs at least one [[{key}.targets]] table")
+    top = strs({k: v for k, v in raw.items() if k != "targets"}, _MIGRATION_KEYS)
+    targets = tuple(MigrationTarget(**strs(t, _TARGET_KEYS, ("branch_suffix",))) for t in raw["targets"])
+    if len({t.repo for t in targets}) != len(targets):
+        raise SettingsError(f"{key}: each target needs its own repo")
+    return Migrations(**top, targets=targets)
 
 
 def _github_checks(raw: Any) -> tuple[tuple[str, str, tuple[str, ...]], ...]:

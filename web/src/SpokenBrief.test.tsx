@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acquireMicLock,
+  speakConversation,
   releaseMicLock,
   SPOKEN_BRIEF_LOCK,
   SPOKEN_BRIEF_STORAGE_KEY,
@@ -689,5 +690,44 @@ it("keeps chat capture and a meeting note mutually exclusive in one tab", async 
   } finally {
     releaseMicLock("chat");
     releaseMicLock("meeting");
+  }
+});
+
+it("only plays through the owning conversation's microphone lock", async () => {
+  const synth = installSynth([makeVoice({})]);
+  installLocks();
+  expect(await acquireMicLock("duplex")).toBe(true);
+  try {
+    await speakConversation("Unrelated", "other");
+    expect(synth.speak).not.toHaveBeenCalled();
+    const pending = speakConversation("Friday reply", "duplex");
+    expect(synth.speak).toHaveBeenCalledOnce();
+    expect(await acquireMicLock("meeting")).toBe(false);
+    stopSpeaking();
+    await pending;
+    expect(await acquireMicLock("meeting")).toBe(false);
+  } finally {
+    releaseMicLock("duplex");
+  }
+});
+
+it("finishes long conversation replies and never resumes the queue after an interruption", async () => {
+  const synth = installSynth([makeVoice({})]);
+  installLocks();
+  expect(await acquireMicLock("long")).toBe(true);
+  try {
+    const text = "A complete sentence about the next project. ".repeat(13).trim();
+    const pending = speakConversation(text, "long");
+    for (let n = 0; n < synth.utterances.length && n < 12; n++) synth.utterances[n].onend?.();
+    await pending;
+    expect(synth.utterances.map(u => u.text).join(" ")).toBe(text);
+    const stopped = speakConversation(text, "long");
+    const count = synth.utterances.length;
+    stopSpeaking();
+    synth.utterances[count-1].onend?.();
+    await stopped;
+    expect(synth.utterances.length).toBe(count);
+  } finally {
+    releaseMicLock("long");
   }
 });

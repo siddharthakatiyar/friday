@@ -168,7 +168,7 @@ the bot at startup with the key named, and it never falls back to something loos
 |---|---|---|
 | `[owner]` | `name`, `role`, `company` | `WORKBOT_OWNER_NAME`, `_OWNER_ROLE`, `WORKBOT_COMPANY` |
 | `[workspace]` | `dir`, `allowed_repos`, `allowed_paths` | `WORKBOT_CWD`; the two lists are new (empty = no extra limit) |
-| `[dev]` | `deploy_dir`, `policy_file` or inline `[dev.policy]`, `restore_branch`, `restore_timeout` | `WORKBOT_DEPLOY_DIR`, `WORKBOT_DEV_POLICY`, `WORKBOT_RESTORE_BRANCH`, `_RESTORE_TIMEOUT` |
+| `[dev]` | `deploy_dir`, `policy_file` or inline `[dev.policy]`, optional `[dev.migrations]` ([docs](docs/work-assistant/DEV_MIGRATIONS.md)), `restore_branch`, `restore_timeout` | `WORKBOT_DEPLOY_DIR`, `WORKBOT_DEV_POLICY`, `WORKBOT_RESTORE_BRANCH`, `_RESTORE_TIMEOUT` |
 | `[runtime]` | `always_on`, `quit_hour`, `start_hour`, `parallel`, `portal_port`, `learn` | `WORKBOT_ALWAYS_ON`, `_QUIT_HOUR`, `_START_HOUR`, `_PARALLEL`, `_PORTAL_PORT`, `_LEARN` |
 | `[security]` | `audit_retention_days` (90), `audit_keep_text` (false), `outbox_dir` (state/outbox) | none. The audit log and the file outbox, see [docs/SECURITY_CONTROLS.md](docs/SECURITY_CONTROLS.md) |
 | `[providers]`, `[providers.t3]` | `executor` (`local_claude`, or the optional `t3`, see [docs/T3.md](docs/T3.md)), `model`, `effort`; `api_calls`, `api_provider`, `api_anthropic_model`, `api_deepseek_model`, `api_cache_ttl`; `t3`: `instance`, `project_id`, `routine_approvals` | `WORKBOT_EXECUTOR`; model and effort were constants. Pinned on a task when it starts. The `api_*` keys are the small direct API calls below (off by default) |
@@ -367,6 +367,25 @@ header). Uploads are checked (origin and header) before a byte is read, are capp
 served back only as inline images or as downloads under `CSP: sandbox`. Staged files nobody used are swept hourly, and files in the chat history
 are deleted `[chat.web] attachment_retention_days` (default 90, `0` = keep) after their message; the text stays. The page itself runs under a
 strict CSP (no inline script, no CDN, nothing external). An old `state/portal.token` file is no longer read or written; delete it if you like.
+
+### Hands-free voice
+
+The waveform opens a full-screen conversation. While you speak, local captions preview what Friday hears. After a pause, the final transcript goes to the selected chat provider. Use the microphone button outside this view for a note you can review before sending.
+
+Friday can give a short spoken answer while showing the details on screen. Hands-free mode uses a single local English voice blended from Bella and Sarah. Written answers stay in chat. If neural playback is unavailable, Friday shows the answer and keeps listening without switching to browser speech. To install the English neural voice on another Mac, use a separate environment and the [Kokoro ONNX model files](https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0).
+
+```bash
+voice_dir="$HOME/.local/share/friday/voice-kokoro"
+mkdir -p "$voice_dir"
+uv venv --python 3.13 "$voice_dir/venv"
+uv pip install --python "$voice_dir/venv/bin/python" kokoro-onnx==0.6.1
+for file in kokoro-v1.0.int8.onnx voices-v1.0.bin
+do
+  curl -fSL "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/$file" -o "$voice_dir/$file"
+done
+```
+
+Reload Friday after installation. Speech synthesis runs locally on demand, keeps its model warm for 15 minutes of inactivity and returns audio directly to the browser.
 
 ### Voice notes
 

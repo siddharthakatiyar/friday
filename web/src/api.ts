@@ -41,7 +41,7 @@ export interface HistoryPage { messages: ChatMessage[]; more: boolean; head_rev:
 
 export type JiraReceipt = { ok: boolean; key: string; url: string; task?: string; notes?: string[]; state?: "created" }
   | { ok: false; state: "checking"; marker: string };
-export interface VoiceReceipt { state: string; text?: string; routed?: string; request_id: string; task?: string; target?: string; reply_to?: number | null }
+export interface VoiceReceipt { spoken?: string; display?: boolean; answer?: string; destination?: string; state: string; text?: string; routed?: string; request_id: string; task?: string; target?: string; reply_to?: number | null }
 export const api = {
   me: () => call<Me>("GET", "/api/web/me"),
   work: <T = WorkItem>(body: object) => call<{ result: T }>("POST", "/api/web/work", body),
@@ -78,6 +78,7 @@ export const api = {
     call<{ ok: boolean; message: string; task: string }>("POST", "/api/web/backlog-start", { key, summary, confirm: true, ...(skipTesting ? { skip_testing: true } : {}) }),
   linkTicket: (task: string, key: string) => call<{ ok: boolean; message: string; task: string; ticket: string }>("POST", "/api/web/link-ticket", { task, key }),
   unlinkTicket: (task: string) => call<{ ok: boolean; message: string; task: string; ticket: string }>("POST", "/api/web/link-ticket", { task, unlink: true }),
+  chatModel: (previous: string, model: string) => call<import("./types").ChatModels>("POST", "/api/web/chat-model", { previous, model }),
   settings: () => call<SettingsData>("GET", "/api/web/orchid-settings"),
   saveSettings: (previous: WorkerSettings, settings: WorkerSettings) =>
     call<SettingsData>("POST", "/api/web/orchid-settings", { previous, settings }),
@@ -89,6 +90,8 @@ export const api = {
   evidence: (id: string) => call<OrchidEvidence>("GET", `/api/web/orchid-evidence?id=${encodeURIComponent(id)}`),
   plan: (id: string) => call<PlanDetail>("GET", `/api/web/plan?id=${encodeURIComponent(id)}`),
   /** Ask Orchid for a plan of a task's work (its title and description) or of a typed objective; nothing runs until a revision is approved. */
+  devMigrations: (task: string) => call<{ items: { database: string; repo: string; head: string; branch: string; path: string; sql: string; digest: string; approval: string; state: string | null }[] }>("POST", "/api/web/dev-migration", { task }),
+  applyMigration: (task: string, approval: string) => call<{ message: string }>("POST", "/api/web/dev-migration", { task, approval, confirm: true }),
   planStart: (body: { task?: string; repo?: string; objective?: string; notes?: string; draft?: object }) =>
     call<{ ok: boolean; message: string; plan: string | null }>("POST", "/api/web/plan-start", { ...body, confirm: true }),
   /** Decide on the revision the page shows. A 409 means it moved on (or Orchid refused): reload and show the current one. */
@@ -99,6 +102,15 @@ export const api = {
   createTicket: (body: CreateBody) => call<JiraReceipt>("POST", "/api/web/create-ticket", body),
   checkTicket: (request_id: string) => call<JiraReceipt>("POST", "/api/web/check-ticket", { request_id }),
   receipt: (rid: string) => call<VoiceReceipt>("GET", "/api/web/receipt?request_id=" + encodeURIComponent(rid)),
+  speech: async (text: string, signal: AbortSignal) => {
+    const response = await fetch("/api/web/speak", {
+      method: "POST", cache: "no-store", credentials: "omit", signal,
+      headers: { ...UI_HEADER, "Content-Type": "application/json" }, body: JSON.stringify({ text }),
+    });
+    if (!response.ok) throw new Error("Local voice unavailable");
+    return response.arrayBuffer();
+  },
+  voicePreview: (body: Blob, signal: AbortSignal) => call<{text: string}>("POST", "/api/web/voice-preview", body, {}, signal),
   taskAudio: (task: string, blob: Blob, signal: AbortSignal, request_id: string, reply_to?: number) =>
     call<VoiceReceipt>("POST", "/api/web/audio?" + new URLSearchParams({
       task, request_id, mime: blob.type || "audio/webm", ...(reply_to ? { reply_to: String(reply_to) } : {}),

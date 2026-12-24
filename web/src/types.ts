@@ -30,7 +30,8 @@ export interface BotInfo {
   slots_used: number; slots_total: number | null; teammate: string;
 }
 import type { WorkState } from "./workTypes";
-export interface State extends WorkState { tasks: Task[]; needs: Need[]; bot: BotInfo; plans?: PlanRow[] }
+export interface ChatModels { t3_error?: boolean; selected: string; choices: Record<string, string>; busy: boolean }
+export interface State extends WorkState { chat_models?: ChatModels; tasks: Task[]; needs: Need[]; bot: BotInfo; plans?: PlanRow[] }
 /** Orchid plans (friday/executors/orchid_plans.py): an objective broken into a DAG of tasks that runs once the owner approves a revision. */
 export type PlanStatus = "GENERATING" | "DRAFT" | "REJECTED" | "FAILED" | "APPROVED" | "RUNNING" | "BLOCKED" | "DONE";
 export interface PlanCounts { total: number; done: number; active: number; waiting: number; blocked: number }
@@ -102,6 +103,7 @@ export interface TaskDetail {
   handoff?: { name: string; status: string; detail: string }[];
   verification?: { parent: string; environment?: string; targets: Record<string, string>; current: boolean; superseded: string[] } | null;
   verifications?: string[];
+  dev_migrations?: boolean;
   remote_active?: boolean;
   remote_stop?: string | null;
   pending_revisions?: number;
@@ -131,7 +133,7 @@ export interface TaskDetail {
 export interface TraceEvent { n: number; ts: string; kind: "say" | "think" | "tool" | "result" | "you"; text: string; tool?: string; ok?: boolean }
 export interface Trace { id: string; status: string; running: boolean; session: boolean; events: TraceEvent[]; next: number; total: number; error?: string }
 /** Voice notes (friday/voice.py): ready to transcribe locally, and if not, what to run. */
-export interface VoiceInfo { ready: boolean; hint: string; max_seconds: number }
+export interface VoiceInfo { natural?: boolean; ready: boolean; hint: string; max_seconds: number }
 /** Whether the owner can ask Orchid for plans here (Orchid on), and the repos it may plan for. */
 export interface PlansInfo { enabled: boolean; repos: string[] }
 export interface Me { user: string; chat: boolean; max_upload: number; owner: string; adapter: string; jira_site?: string; voice?: VoiceInfo; orchid_plans?: PlansInfo }

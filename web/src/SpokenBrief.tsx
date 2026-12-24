@@ -257,11 +257,12 @@ export function setMicActive(source: string, active: boolean): void {
   }
 }
 
-async function speakLocal(text: string, voice: SpeechSynthesisVoice, ownerId: string): Promise<void> {
+async function speakLocal(text: string, voice: SpeechSynthesisVoice, ownerId: string, micId?: string): Promise<void> {
+  const blocked = () => micId ? micSources.size !== 1 || !micSources.has(micId) : micSources.size > 0;
   const synth = getSynth();
   if (!synth || typeof SpeechSynthesisUtterance === "undefined") return;
   if (voice.localService !== true) return;
-  if (micSources.size > 0) return;
+  if (blocked()) return;
   if (typeof document !== "undefined" && document.hidden) return;
   if (!hasAudioTabCoordination()) return;
 
@@ -273,13 +274,13 @@ async function speakLocal(text: string, voice: SpeechSynthesisVoice, ownerId: st
 
   const lockResult = ensureTabAudioLock();
   const granted = typeof lockResult === "boolean" ? lockResult : await lockResult;
-  if (!granted || token !== currentToken || micSources.size > 0 || (typeof document !== "undefined" && document.hidden)) {
+  if (!granted || token !== currentToken || blocked() || (typeof document !== "undefined" && document.hidden)) {
     releaseClaimant(claimant);
     return;
   }
 
   await new Promise<void>((resolve) => {
-    if (token !== currentToken || micSources.size > 0 || (typeof document !== "undefined" && document.hidden)) {
+    if (token !== currentToken || blocked() || (typeof document !== "undefined" && document.hidden)) {
       releaseClaimant(claimant);
       resolve();
       return;
@@ -309,26 +310,49 @@ async function speakLocal(text: string, voice: SpeechSynthesisVoice, ownerId: st
     };
     activeSession = { token, ownerId, finish: () => finish(false) };
     setSpeaking(true);
-    timer = setTimeout(() => {
+    let remaining = text;
+    function play() {
+      if (settled || token !== currentToken || blocked() || document.hidden) return finish(false);
+      let end = remaining.length;
+      if (end > MAX_CAPTION_CHARS) {
+        const part = remaining.slice(0, MAX_CAPTION_CHARS);
+        const sentence = Math.max(part.lastIndexOf(". "), part.lastIndexOf("? "), part.lastIndexOf("! "));
+        const space = part.lastIndexOf(" ");
+        end = sentence >= 0 ? sentence + 1 : space > 0 ? space : MAX_CAPTION_CHARS;
+      }
+      const chunk = remaining.slice(0, end);
+      remaining = remaining.slice(end).trimStart();
+      timer = setTimeout(() => {
+        finish(false);
+        try { synth!.cancel(); } catch { return; }
+      }, Math.max(15000, chunk.length * 160));
       try {
-        synth.cancel();
+        const utterance = new SpeechSynthesisUtterance(chunk);
+        utterance.voice = voice;
+        if (voice.lang) utterance.lang = voice.lang;
+        utterance.onend = () => {
+          if (settled) return;
+          clearTimeout(timer);
+          if (remaining) play();
+          else finish(true);
+        };
+        utterance.onerror = () => finish(false);
+        synth!.speak(utterance);
       } catch {
         finish(false);
-        return;
       }
-      finish(false);
-    }, Math.max(15000, text.length * 160));
-    try {
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.voice = voice;
-      if (voice.lang) utterance.lang = voice.lang;
-      utterance.onend = () => finish(true);
-      utterance.onerror = () => finish(false);
-      synth.speak(utterance);
-    } catch {
-      finish(false);
     }
+    play();
   });
+}
+
+export async function speakConversation(text: string, micId: string) {
+  const voice = pickLocalVoice();
+  if (!voice || !hasAudioTabCoordination()) return false;
+  const spoken = text.replace(/`{3}[\s\S]*?(?:`{3}|$)/g, "Code is on screen.")
+    .replace(/https?:\/\/\S+/g, "link").replace(/[*#`_]/g, "").replace(/\s+/g, " ").trim();
+  if (spoken) await speakLocal(spoken, voice, "conversation", micId);
+  return true;
 }
 
 function SpeakerIcon({ muted }: { muted: boolean }) {
