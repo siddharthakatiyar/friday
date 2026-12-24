@@ -74,7 +74,7 @@ TEAM_TOOLS = (
 
 SECRET_SUFFIX = {".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3", ".env"}
 SECRET_PARTS = {".ssh", ".aws", ".gnupg"}
-SECRET_NAMES = {".claude.json", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "credentials", "credentials.json", "id_rsa",
+SECRET_NAMES = {"t3-chat.json", ".claude.json", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "credentials", "credentials.json", "id_rsa",
                 "id_ed25519", "id_ecdsa", "api-testing.json"}
 SAFE_READERS = {"cat", "ls", "head", "tail", "grep", "egrep", "rg", "wc", "sort", "uniq", "cut", "tr", "jq", "date", "pwd",
                 "echo", "printf", "which", "stat", "file", "du", "df", "basename", "dirname", "realpath", "tree", "diff",
@@ -362,6 +362,8 @@ def snapshot_delta(prev: str, cur: str, now: dt.datetime | None = None) -> str:
     lines with "+", in order. Falls back to the full `cur` when the diff would not be shorter. Pure text."""
     import difflib
     a, b = prev.splitlines(), cur.splitlines()
+    if now and prev.startswith("<workbot_state as_of=") and cur.startswith("<workbot_state as_of="):
+        a, b = a[1:], b[1:]
     out: list[str] = []
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         if tag == "equal":
@@ -445,7 +447,14 @@ def build_tools(bot: Any) -> dict[str, tuple[str, dict, Callable[[dict], Awaitab
         if d.get("extra_context"):
             L.append("extra context: " + short(d["extra_context"], 500))
         if row["summary"]:
-            L.append("last summary:\n" + row["summary"][-1500:])
+            summary = row["summary"]
+            if len(summary) == 4000:
+                report = st.kv_get(f"lastreport:{tid}") or ""
+                if report.startswith(summary):
+                    summary = report
+            if len(summary) > 1500:
+                summary = summary[:950] + "\n[… middle omitted …]\n" + summary[-520:]
+            L.append("last summary:\n" + summary)
         ev = st.recent_events(tid, 12)
         L.append("recent events:\n" + ("\n".join(f"  {e['ts'][5:16]} {e['kind']}: {short(e['text'], 200)}" for e in ev) or "  (none)"))
         return "\n".join(L)
@@ -914,10 +923,9 @@ def _owner_tool_request(team, name, args):
             return {"id": tid, "text": requests[0], "_test_notes": notes, "parallel": False}
         if (row and row["status"] not in (*CLOSED, "triaged") and not team.bot.investigating(tid)
                 and team.bot.store.details(tid).get("mode") != "verify" and not team.bot.change_hold(tid)):
-            if (len(batch) == len(requests) == 1 and intents[0]["outcome"] == "implement"
-                    and investigation.scoped_change_notes(requests[0], notes)):
+            if (len(batch) == len(requests) == 1 and investigation.scoped_change_notes(requests[0], notes)):
                 return {"id": tid, "text": requests[0], "_change_notes": notes, "parallel": False}
-            raise ValueError("Only teammate notes requested observation. No work started or hold created. "
+            raise ValueError("Your notes read as a blanket stop or the requested change is unclear. No work started or hold created. "
                              "Check task_detail. Do not retry or create a duplicate task.")
     if (name in ("start_task", "message_task") and len(batch) == len(requests) == 1
             and not investigation.observation_only(args.get("notes" if name == "start_task" else "text") or "")
@@ -1032,6 +1040,11 @@ class Teammate:
         Session = mod.Session
         self.outcome_cls = mod.Outcome
         self.bot = bot
+        self.voice_spoken: dict[str, str] = {}
+        self.voice_display: dict[str, bool] = {}
+        self.voice_answers: dict[str, tuple[int, ...]] = {}
+        self.t3_models: dict[str, str] = {}
+        self.t3_error = False
         self.pending: list[dict] = []     # messages waiting for the next turn
         self.wake = asyncio.Event()
         self.mcp, self.tools = build_team_mcp(bot, self)   # tools: name -> async fn(args) -> text (what the MCP handlers call)
@@ -1089,7 +1102,13 @@ class Teammate:
         """Take consecutive requests for one destination, preserving their arrival order."""
         where = destination(self.pending[0])
         end = 1
+
+        def individual(item):
+            return item.get("via") == "voice" and item.get("request_id")
+
         while end < len(self.pending) and destination(self.pending[end]) == where:
+            if individual(self.pending[0]) or individual(self.pending[end]):
+                break
             end += 1
         batch, self.pending = self.pending[:end], self.pending[end:]
         return batch
@@ -1244,6 +1263,10 @@ class Teammate:
                 self._pend_drop(batch)
                 if receipt:
                     st.kv_set("sent:" + receipt, None)
+        if settle and complete and len(batch) == 1 and batch[0].get("via") == "voice" and batch[0].get("request_id"):
+            self.voice_answers[batch[0]["request_id"]] = tuple(ids)
+            while len(self.voice_answers) > 32:
+                del self.voice_answers[next(iter(self.voice_answers))]
         return complete
 
     async def _clear_reactions(self, batch: list[dict], *, recover: bool = False) -> None:
@@ -1278,6 +1301,11 @@ class Teammate:
             await asyncio.sleep(TYPING_EVERY)
 
     # ── session ──
+    def chat_models(self) -> dict:
+        from friday import t3chat
+        return {"selected": self.bot.store.kv_get("chat:t3:selected") or t3chat.DEFAULT, "choices": self.t3_models,
+                "busy": self.active, "t3_error": self.t3_error}
+
     def options(self, resume: str | None = None, session_id: str | None = None) -> ClaudeAgentOptions:
         bot, sess = self.bot, self.sess
 
@@ -1304,7 +1332,8 @@ class Teammate:
 
     async def _connect(self, **kw: Any) -> None:
         self.sess.cost_fresh = bool(kw.get("session_id")) and not kw.get("resume")
-        self.sess.client = ClaudeSDKClient(self.options(**kw))
+        options = self.options(**kw)
+        self.sess.client = ClaudeSDKClient(options)
         self.sess.epoch = self.bot.account_epoch
         await self.sess.client.connect()
 
@@ -1371,8 +1400,26 @@ class Teammate:
                                 "I've got your message and will answer then.", final=False)
             await asyncio.sleep(max(0.01, min(RL_POLL, bot.rl_until - time.time())))
 
+    def _t3_route(self, batch: list[dict]) -> str | None:
+        if destination(batch[0]) is not None:
+            return None
+        from friday.web.webui import _web_chat
+        if _web_chat(self.bot) is not None:
+            return self.chat_models()["selected"]
+        return self.bot.store.kv_get("chat:t3:selected")
+
     async def attempt(self, batch: list[dict]):
         bot, sess = self.bot, self.sess
+        if selected := self._t3_route(batch):
+            from friday import t3chat
+            self.idle_compact_at = None
+            await self._drop()
+            try:
+                async with asyncio.timeout(TURN_TIMEOUT):
+                    return await t3chat.answer(self, batch, selected)
+            except Exception as exc:
+                log.warning("T3 chat failed (%s)", type(exc).__name__)
+                return ""
         if sess.client and sess.epoch != bot.account_epoch:
             await self._drop()                    # the Claude login was switched: reconnect on the new one
         mode = await self.ensure_client()
@@ -1500,9 +1547,16 @@ class Teammate:
         calls_before = len(self.sess.calls)
         typing: asyncio.Task | None = None
         try:
-            await self._wait_rate_limit()
+            if not self._t3_route(batch):
+                await self._wait_rate_limit()
             typing = asyncio.create_task(self._typing_loop())
             out = await self.attempt(batch)
+            if isinstance(out, str):
+                if team_actions.uncertain(self, batch) or (not out and team_actions.pending(self, batch)):
+                    await self._interrupted(batch)
+                else:
+                    await self.send(out or "I couldn’t verify the reply from T3. I did not retry your request.")
+                return
             if await self._hold_failed_action(batch, out):
                 return
             if bot.is_auth_failed(out):
@@ -1587,6 +1641,11 @@ class Teammate:
                     self.idle_compact_at = None
                     await self._drop()
                     bot.store.kv_set(SESSION_KV, None)
+                    self._t3_context = None
+                    from friday import chatweek, t3chat
+                    with bot.store._tx():
+                        bot.store.kv_set(t3chat.THREAD, None)
+                        bot.store.kv_set(chatweek.KEY, None)
                 if time.monotonic() >= next_delivery:
                     await self._flush_replies()
                     next_delivery = time.monotonic() + DELIVERY_RETRY

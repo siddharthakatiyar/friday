@@ -89,7 +89,7 @@ export function useBriefView() {
     }
     const caption = items[0].kind === "closed_pr"
       ? items.length === 1 ? "One pull request closed without merging." : items.length + " pull requests closed without merging."
-      : items[0].kind === "conflict" ? "One merge conflict." : "Decision details on screen.";
+      : items[0].kind === "conflict" ? "This one has a merge conflict." : "Here’s what needs your input.";
     visit({ ...page, title: "Decision " + (index + 1), caption, selected: index });
     return true;
   }
@@ -150,18 +150,18 @@ export function useBriefView() {
       if (!choices.length) { notify("No matching work task on this desk."); return false; }
       const id = choices.length === 1 ? choices[0] : "";
       visit({ kind, id, choices, query, title: id || "Choose a task",
-        caption: !id ? "More than one task matches." : request.prs ? "Pull requests for this task." : "Task details." }, replace);
+        caption: !id ? "I found a few matches. Which one did you mean?" : request.prs ? "Here are the pull requests for that task." : "Here’s what I have on that task." }, replace);
     } else if (kind === "brief" || kind === "briefing") {
       visit({ kind: "brief", groups: decisionGroups(day), query, caption: briefCaption(day),
         briefing: kind === "briefing" ? day : undefined, title: kind === "briefing" ? "Work briefing" : "Needs you" }, replace);
     } else if (kind === "changes") {
       visit({ kind, query, title: "Changes", entries: day.changed, caption: day.changed.length
-        ? `${day.changed.length} update${day.changed.length === 1 ? "" : "s"} since your last acknowledgment.`
-        : "No changes recorded since your last acknowledgment." }, replace);
+        ? `${day.changed.length} update${day.changed.length === 1 ? "" : "s"} since you last acknowledged your updates.`
+        : "I haven’t seen any changes since you last acknowledged your updates." }, replace);
     } else {
       if (kind === "away" && !last) {
         visit({ kind: "changes", query, title: "Changes", entries: day.changed,
-          caption: "No last visit saved in this tab. Showing changes since your last acknowledgment." }, replace);
+          caption: "I don’t know when you left, so I’m showing what changed since you last acknowledged your updates." }, replace);
         return true;
       }
       const title = { today: "Today’s records", recall: "Previous decisions", compare: "Desk coverage",
@@ -174,7 +174,7 @@ export function useBriefView() {
   function close() { resetSelection(); setHistory([]); }
   const stale = !!selected && !group;
   return { page, open, navigate, back, close, rows, detail, snapshot, proposal, propose, task, group,
-    setTarget, caption: stale ? "This decision changed." : proposal ? "Review the change on screen before confirming." : feedback || page?.caption };
+    setTarget, caption: stale ? "This decision changed." : proposal ? "Take a look at the change before you confirm it." : feedback || page?.caption };
 }
 
 type View = ReturnType<typeof useBriefView>;

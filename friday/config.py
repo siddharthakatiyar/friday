@@ -186,6 +186,7 @@ GH_ORG = _S.github.org                                                          
 
 # Dev environments: the deploy-scripts checkout and the optional JSON policy (see docs/ARCHITECTURE.md, "Dev policy file").
 DEPLOY_DIR = Path(_S.dev.deploy_dir or WORK_DIR / "deploy-scripts").expanduser()
+DEV_MIGRATIONS = _S.dev.migrations
 DEV_POLICY_PATH = _S.dev.policy_file
 DEV_POLICY_INLINE = _S.dev.policy                      # the [dev.policy] table, or None
 

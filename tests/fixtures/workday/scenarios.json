@@ -10,6 +10,7 @@
     "test_jira_create_lost_reply_reopens_and_reconciles_exact_label_once",
     "test_morning_refresh_rotates_pool_and_persists_last_success",
     "test_mentions_checkpoint_pages_before_fair_triage_and_recover_missing_verdicts",
+    "test_workday_running_followup_needs_only_real_decisions",
     "test_workday_presentation_twelve_task_fixture",
     "test_workday_presentation_mirrors_attention_classification",
     "test_workday_unifies_owner_decisions_and_is_not_acknowledged_by_a_read",

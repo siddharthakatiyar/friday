@@ -44,10 +44,10 @@ export function briefCaption(day: WorkDay) {
     closed && `${closed} closed pull request${closed === 1 ? "" : "s"}`,
   ].filter(Boolean);
   return [
-    groups.length ? `${groups.length} item${groups.length === 1 ? " needs" : "s need"} you.` : "No decisions in the current brief.",
+    groups.length ? `You’ve got ${groups.length} ${groups.length === 1 ? "thing" : "things"} waiting for your input.` : "There’s nothing you need to decide right now.",
     details.length ? `That includes ${details.join(" and ")}.` : "",
-    day.counts.running ? `${day.counts.running} running.` : "",
-    day.coverage.some(c => !["current", "off", "no linked PRs", "all merged"].includes(c.state)) ? "Some sources need checking." : "",
+    day.counts.running ? `${day.counts.running} ${day.counts.running === 1 ? "task is" : "tasks are"} still running.` : "",
+    day.coverage.some(c => !["current", "off", "no linked PRs", "all merged"].includes(c.state)) ? "I couldn’t verify every source." : "",
   ].filter(Boolean).join(" ");
 }
 

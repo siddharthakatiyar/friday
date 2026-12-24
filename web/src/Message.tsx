@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { fetchFile } from "./api";
 import { hm, parseLocal, size } from "./format";
 import { Glyph, Icon } from "./icons";
+import { messagePresentation } from "./report";
 import { Markdown } from "./markdown";
 import { firstName, useShell } from "./shellctx";
 import { useTickets } from "./TicketCtx";
@@ -91,21 +92,28 @@ export function Message({ m, byId, onReply, onClick }: { m: ChatMessage; byId: M
   const { draft } = useTickets();
   const parent = m.reply_to ? byId.get(m.reply_to) : undefined;
   const bot = m.role === "bot";
+  const { decision, answer, details, task } = messagePresentation(m);
+  const quote = bot ? answer : m.text;
+  const parentQuote = parent?.role === "bot" ? messagePresentation(parent).answer : parent?.text;
   const tools = (
     <div className="tools">
       <button type="button" className="mini" onClick={() => draft({ message: { id: m.id, ts: m.ts } })}><Icon name="ticket" size={12} />Make this a ticket</button>
       {!bot && state?.workday && <button type="button" className="mini" onClick={() => go({ kind: "desk", section: "from-" + m.id })}>Save follow-up</button>}
-      <button type="button" className="mini ghost reply" onClick={() => onReply({ id: m.id, text: m.text || m.attach?.name || "message" })} aria-label="Reply to this message">Reply</button>
+      <button type="button" className="mini ghost reply" onClick={() => onReply({ id: m.id, text: quote || m.attach?.name || "message" })} aria-label="Reply to this message">Reply</button>
     </div>
   );
-  const hasCard = !!m.buttons?.some((r) => r.length);
+  const actions = m.buttons?.some(row => row.length) && (
+    <div className="btns">{m.buttons.flatMap(row => row.map(([label, data]) =>
+      <button type="button" key={data} className="btn" onClick={() => onClick(m, data)}>{stripLead(label)}</button>
+    ))}</div>
+  );
   return (
     <article className={`msg ${bot ? "fr" : "you"}`} data-id={m.id}>
       <time className="tm" dateTime={m.ts}>{hm(parseLocal(m.ts))}</time>
       <div className="mbody">
         <div className="who">{bot ? <><Glyph size={14} />F.R.I.D.A.Y.</> : (firstName(owner) || "You").toUpperCase()}{m.edited && <span className="ed">edited</span>}</div>
-        {parent && <div className="replied">↩ {parent.text.slice(0, 140) || (parent.attach?.name ?? "message")}</div>}
-        {hasCard && bot ? (
+        {parent && <div className="replied">↩ {parentQuote?.slice(0, 140) || (parent.attach?.name ?? "message")}</div>}
+        {decision && bot ? (
           <div className="confirm brk">
             <div className="eyebrow"><i />{eyebrow(m.text)}</div>
             <div className="cardtext">{m.text && <Markdown text={stripLead(m.text)} />}</div>
@@ -119,11 +127,15 @@ export function Message({ m, byId, onReply, onClick }: { m: ChatMessage; byId: M
         ) : (
           <>
             {!bot && m.attach?.kind === "audio" && <Heard m={m} />}
-            {m.text && <div className={bot ? "say" : "me"}><Markdown text={m.text} /></div>}
+            {m.text && <div className={bot ? "say" : "me"}><Markdown text={bot ? answer : m.text} /></div>}
             <Attachment m={m} />
-            {m.buttons && (
-              <div className="btns">{m.buttons.flatMap((row) => row.map(([label, data]) => <button type="button" key={data} className="btn" onClick={() => onClick(m, data)}>{label}</button>))}</div>
-            )}
+            {bot && (details || actions) ? (
+              <details className="report-more">
+                <summary>{details ? "Full report" : "Actions"}{task && " · " + task}</summary>
+                {details && <div className="say"><Markdown text={details} /></div>}
+                {actions}
+              </details>
+            ) : actions}
           </>
         )}
       </div>

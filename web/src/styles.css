@@ -815,3 +815,20 @@ body { font-size: 13px; }
 .model-picker { min-width: 0; flex: 1; }
 .model-picker .model-control span { color: var(--text-2); font-size: 12px; }
 .model-picker .model-control select { background: var(--bg-1); }
+
+@media (max-width: 600px) {
+  .ctools:has(.mp-trigger) .hint { display: none; }
+}
+.chat-provider { padding: 10px 14px; color: var(--text-2); font-size: 12px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.chat-provider p { margin: 5px 0 10px; line-height: 1.5; }
+.chat-provider .btn + .btn { margin-left: 6px; }
+.model-catalog summary { cursor: pointer; color: var(--text-2); }
+.model-catalog input { margin: 12px 0; width: 100%; padding: 9px; background: var(--bg-2); color: var(--text); border: 1px solid var(--line-2); border-radius: 6px; }
+.model-catalog ul { max-height: 32vh; overflow: auto; list-style: none; margin: 0; padding: 0; }
+.model-catalog li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.model-catalog li span { color: var(--text-2); font-size: 12px; }
+
+.report-more { margin-top: 6px; min-width: 0; }
+.report-more > summary { width: fit-content; cursor: pointer; color: var(--text-2); font: 500 12px/1.7 var(--sans); }
+.report-more > summary:hover { color: var(--text); }
+.report-more[open] > summary { margin-bottom: 10px; }

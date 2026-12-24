@@ -1,0 +1,46 @@
+.mp-trigger, .mp-dialog button, .mp-models label, .mp-grid footer, .mp-list>div, .mp-grid aside>div { display:flex; align-items:center; gap:8px; }
+.mp-trigger { max-width:55%; min-width:0; color:var(--text-2); padding:6px; border-radius:6px; font:500 12px var(--sans); }
+.mp-trigger span:not(.provider-mark), .mp-list button span:nth-child(2) { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.mp-trigger:hover,.mp-dialog button:hover,.mp-current { background:var(--bg-3); color:var(--text); }
+.provider-mark { display:inline-grid; place-items:center; width:21px; flex:none; font:600 11px var(--mono); color:var(--text); }
+.mark-claudeAgent { color:#df8059; font-size:23px; }
+.mark-codex,.mark-opencode { font-size:20px; }
+.mark-antigravity,.mark-antigravity_2 { color:var(--work); border:1px solid currentColor; border-radius:6px; height:20px; }
+.mark-antigravity_2 { color:var(--accent); }
+.mp-dialog { position:fixed; inset:auto; margin:0; width:min(635px,100vw - 16px); max-width:none; max-height:calc(100dvh - 16px); border-radius:12px; padding:0; color:var(--text); background:var(--bg-2); border:1px solid var(--line-3); box-shadow:0 14px 46px #0005; font:14px var(--sans); }
+.mp-dialog::backdrop { background:#0002; }
+.mp-grid { display:grid; grid-template-columns:52px minmax(0,1fr) 32%; grid-template-rows:minmax(0,1fr) auto; height:min(449px,100dvh - 20px); }
+.mp-grid nav,.mp-grid aside,.mp-list { overflow:auto; scrollbar-width:thin; padding:8px; }
+.mp-grid nav { border-right:1px solid var(--line); }
+.mp-grid nav button { width:100%; height:42px; justify-content:center; color:var(--text-2); font-size:13px; border-radius:5px; }
+.mp-grid nav button[aria-pressed=true] { color:var(--accent); background:var(--bg-3); box-shadow:inset -2px 0 var(--work); }
+.mp-models { display:flex; flex-direction:column; min-width:0; }
+.mp-models label,.mp-grid aside>div { color:var(--text-2); min-height:46px; border-bottom:1px solid var(--line-2); margin:0 10px; }
+.mp-models label:focus-within { border-color:var(--work); }
+.mp-models input { background:none; border:0; min-width:0; width:100%; outline:none; color:var(--text); font:inherit; }
+.mp-list>div { border-radius:6px; gap:0; padding-right:6px; }
+.mp-list button:first-child { flex:1; min-width:0; text-align:left; padding:8px; min-height:40px; border-radius:6px; }
+.mp-star { color:var(--text-3); padding:7px; font-size:18px; }
+.mp-star[aria-pressed=true] { color:#db9f37; }
+.mp-grid kbd { padding:3px 5px; background:var(--line); color:var(--text-2); border-radius:4px; font:11px var(--mono); }
+.mp-grid aside { border-left:1px solid var(--line); padding-top:0; }
+.mp-grid aside>div,.mp-grid aside button { justify-content:space-between; }
+.mp-grid aside button { width:100%; padding:10px; border-radius:6px; }
+.mp-grid aside button[aria-pressed=true] { color:var(--accent); background:var(--bg-3); }
+.mp-grid footer { grid-column:1/-1; border-top:1px solid var(--line); padding:10px 12px; }
+.mp-grid small { color:var(--text-2); line-height:1.35; margin-right:auto; }
+.mp-grid footer .btn { white-space:nowrap; }
+.mp-grid footer button:last-child { color:var(--on-accent); background:var(--accent); }
+@media(max-width:600px) {
+ .mp-dialog { bottom:8px!important; }
+ .mp-grid { height:min(550px,100dvh - 20px); grid-template-columns:minmax(0,1fr); grid-template-rows:54px minmax(0,1fr) auto auto; }
+ .mp-grid nav,.mp-grid aside { display:flex; gap:4px; padding:5px; border:0; border-bottom:1px solid var(--line); }
+ .mp-grid nav button,.mp-grid aside button { width:auto; min-width:44px; flex:none; white-space:nowrap; }
+ .mp-grid aside>div,.mp-grid kbd,.mp-trigger small { display:none; }
+ .mp-grid footer { flex-wrap:wrap; justify-content:flex-end; }
+ .mp-grid footer small { width:100%; }
+}
+.mp-dialog button:disabled { color:var(--text-3); cursor:not-allowed; opacity:.65; }
+.orchid-settings .model-row .mp-trigger { max-width:100%; flex:1; min-height:38px; border:1px solid var(--line-2); background:var(--bg-2); }
+.orchid-settings .model-row .mp-trigger span { width:auto; flex:initial; }
+.orchid-settings .mp-trigger svg { margin-left:auto; }

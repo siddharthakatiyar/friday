@@ -6,6 +6,7 @@ import { EMPTY, taskVoice } from "./copy";
 import { hm, when } from "./format";
 import { Icon } from "./icons";
 import { TaskLessons } from "./LessonsView";
+import { messagePresentation } from "./report";
 import { Markdown } from "./markdown";
 import { planRepoChoice, planStartSpec, planStatusLabel } from "./plans";
 import { useShell } from "./shellctx";
@@ -69,6 +70,42 @@ function TraceRow({ it }: { it: Extract<Item, { type: "trace" }> }) {
 }
 
 interface Props { task: Task; rowKey: string; lastMessageId: number; paused: boolean }
+
+function DevMigrations({ id }: { id: string }) {
+  const [items, setItems] = useState<Awaited<ReturnType<typeof api.devMigrations>>["items"]>([]);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function review(approval?: string) {
+    if (busy) return;
+    setBusy(true);
+    setMessage(approval ? "Confirm this migration on your Mac." : "Checking pinned commits…");
+    try {
+      if (approval) {
+        const result = await api.applyMigration(id, approval);
+        setMessage(result.message);
+        setItems(current => current.filter(item => item.approval !== approval));
+      } else {
+        const result = await api.devMigrations(id);
+        setItems(result.items);
+        setMessage(result.items.length ? "Each approval expires in five minutes. Existing objects cause a rollback." : "No supported migrations found on the pinned commits.");
+      }
+    } catch (e) {
+      setItems([]);
+      setMessage(e instanceof Error ? e.message : "Couldn’t verify migration status.");
+    } finally { setBusy(false); }
+  }
+  return <section>
+    <button className="btn sm" disabled={busy} onClick={() => void review()}>Review dev migrations</button>
+    <div className="sub" role="status">{message}</div>
+    {items.map(m => <details key={m.digest}>
+      <summary>Dev · {m.database} · {m.path}</summary>
+      <div className="sub">{m.repo} · {m.branch} · {m.head.slice(0, 10)} · {m.digest.slice(0, 12)}</div>
+      <pre style={{ overflowX: "auto" }}>{m.sql}</pre>
+      {m.state ? <span>{m.state === "applied" ? "Applied" : "Result unknown. Check the schema."}</span> :
+        <button className="btn sm" disabled={busy} onClick={() => void review(m.approval)}>Approve on {m.database}</button>}
+    </details>)}
+  </section>;
+}
 
 export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
   const notify = useNotify();
@@ -308,6 +345,9 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
             Open investigation {d.change_hold.investigation}</button>}{" "}
           {!isSettled(task.status) && <button className="btn sm" disabled={d.remote_active || d.running} onClick={() => void act("allow_changes")}>Lift hold</button>}
         </div>}
+        {live && d?.id === id && d.execution?.executor === "Local" && !d.change_hold && !running && !d.remote_active &&
+          task.context === "work" && ["waiting", "review", "pr_open"].includes(task.status) &&
+          d.dev_migrations && <DevMigrations key={id} id={id} />}
         {d && <ExecutionChoice detail={d} select={id => go({ kind: "task", id })} />}
         {!!d?.pending_revisions && <div className="sub" role="status">{d.pending_revisions} revisions awaiting receipts. Stop withdraws any unsent or pending changes.</div>}
         {d?.scope && <div className="sub" role="status">Scope · {d.scope.gate} · {d.scope.status}{d.scope.choice ? " · " + d.scope.choice : ""}{d.scope.status === "waiting" && " · Review the exact paths in the decision card below."}</div>}
@@ -380,7 +420,7 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
             {visible.map((it) => {
               if (it.type === "trace") return <TraceRow key={it.key} it={it} />;
               if (it.type === "bot") {
-                const card = it.buttons?.some((r) => r.length);
+                const card = messagePresentation(it).decision;
                 return (
                   <Row key={it.key} time={it.t} node={card ? "ask" : "dot"} kind={card ? "ask" : "note"}>
                     {card ? (
@@ -389,7 +429,12 @@ export function TaskView({ task, rowKey, lastMessageId, paused }: Props) {
                         <Markdown text={it.text || it.attach || ""} />
                         <div className="btns">{it.buttons!.flatMap((row, ri) => row.map(([label, data], bi) => <button type="button" key={data} className={`btn ${ri === 0 && bi === 0 ? "pri" : ""}`} onClick={() => void tap(it.id, data)}>{label}</button>))}</div>
                       </div>
-                    ) : <div className="note"><Markdown text={it.text || (it.attach ? it.attach : "")} /></div>}
+                    ) : <div className="note">
+                      <Markdown text={it.text || it.attach || ""} />
+                      {it.buttons?.some(row => row.length) && <div className="btns">{it.buttons.flat().map(([label, data]) =>
+                        <button type="button" key={data} className="btn sm" onClick={() => void tap(it.id, data)}>{label}</button>
+                      )}</div>}
+                    </div>}
                   </Row>
                 );
               }
