@@ -20886,6 +20886,27 @@ async def test_investigation_read_only_at_intake_resume_and_plan():
                               ("Bash", "git push"), ("Bash", "python3 demo.py")]:
                 hook = await b.gate_hook(sess, {"tool_name": name, "tool_input": {"command": cmd}}, None, None)
                 assert hook["hookSpecificOutput"]["permissionDecision"] == "deny", (name, cmd)
+            asked, answers = [], [True, False]
+            async def approve(title, detail, tid="chat"):
+                asked.append(detail)
+                return answers.pop(0)
+            async def gate(cmd, name="Bash", **kw):
+                out = await b.gate_hook(sess, {"tool_name": name, "tool_input": {"command": cmd, **kw}}, None, None)
+                return out["hookSpecificOutput"]["permissionDecision"]
+            with patched((b, "approve", approve)):
+                assert await gate("wc -l a.py") == "deny" and not asked
+                assert await gate("wc -l a.py") == "allow" and asked == ["$ wc -l a.py"]
+                assert await gate("wc -l b.py") == "deny" and await gate("wc -l b.py") == "deny" and len(asked) == 2
+                for cmd in ("git push", "git -C acme-api commit -m x", "./deploy.sh dev api main", "gh pr create", "./db.sh jsmon --write 'x'", "redis-cli -h redis-user del a", "x" * 1201, "echo a\u202eb", ""):
+                    assert [await gate(cmd), await gate(cmd)] == ["deny", "deny"], cmd
+                assert [await gate("ls", run_in_background=True) for _ in range(2)] == ["deny", "deny"]
+                assert [await gate("", "Write") for _ in range(2)] == ["deny", "deny"] and len(asked) == 2
+                async def stopped(title, detail, tid="chat"):
+                    sess.stop_requested = True
+                    return True
+                with patched((b, "approve", stopped)):
+                    assert [await gate("wc -l c.py"), await gate("wc -l c.py")] == ["deny", "deny"]
+                sess.stop_requested = False
             for cmd in ["git -C acme-api show origin/main:src/file.py", "git log -n3 --oneline"]:
                 assert not await b.gate_hook(sess, {"tool_name": "Bash", "tool_input": {"command": cmd}}, None, None)
             await b.record_outcome(sess, turn, row, "queued", botmod.Outcome(result(), INVESTIGATION_REPORT, True))

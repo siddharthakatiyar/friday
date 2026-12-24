@@ -297,6 +297,7 @@ class Session:
         self.client: ClaudeSDKClient | None = None
         self.busy = False
         self.stop_requested = False
+        self.refused_commands: set[str] = set()
         self.orchid_taken = False                # the plan step just revealed a repo Orchid owns: this turn was handed over
         self.plan_pending = False                # a work turn whose repo is still unknown: no mutating tool before propose_plan
         self.last_activity = ""
@@ -1268,11 +1269,24 @@ class Bot:
                 if devpolicy.dev_allowed(name, tool, inp.get("cwd")):
                     return self._allow("Approved this deployment on the recorded dev heads.")
         if self.investigating(sess.tid):
-            if not await self._investigation_allowed(sess.tid, name, inp.get("tool_input") or {}):
-                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                               "permissionDecisionReason": investigation.denied(
-                                                   bool(self.store.details(sess.tid).get("source_scope")))}}
-            return {}
+            tool = inp.get("tool_input") or {}
+            if await self._investigation_allowed(sess.tid, name, tool):
+                return {}
+            scoped = bool(self.store.details(sess.tid).get("source_scope"))
+            reason = investigation.denied(scoped)
+            if name == "Bash" and not scoped and investigation.can_ask(tool) and not needs_gate(name, tool, "work"):
+                cmd = tool["command"]
+                if cmd not in sess.refused_commands:
+                    sess.refused_commands.add(cmd)
+                    reason += f" If only this exact command will do, run it again unchanged and {OWNER} gets an Allow / Deny card."
+                elif await self.approve("one command outside this investigation's read-only list", describe_tool(name, tool), sess.tid):
+                    if not (sess.stop_requested or self.closed_status(sess.tid) or (sess.turn and not self.turn_current(sess.turn))):
+                        return self._allow(f"{OWNER} approved this exact command once.")
+                    reason = "The owner stopped or closed this turn."
+                else:
+                    reason = f"{OWNER} did not approve this command. Don't retry it. Report what you could not check."
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": reason}}
         if sess.plan_pending and name in self.PLAN_GATE_TOOLS:
             # the repo is still unknown: a batched Bash/Write beside propose_plan must not change anything before the plan
             # step decides local vs Orchid

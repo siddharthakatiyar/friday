@@ -16,7 +16,9 @@ Trace the failing path across repositories, test hypotheses against evidence and
 For dev data, run one read per Bash call: `{config.tilde(config.DEPLOY_DIR)}/db.sh <db> "SELECT ..."` (also --describe TABLE,
 --tables, --csv, --raw, --timeout N) or `{config.tilde(config.DEPLOY_DIR)}/redis.sh <target> <read command>`. Use the full
 script path and quote the SQL. No pipes, redirections, SQL files or writes. Never reach a database any other way.
-If a script refuses, report it. Query only what the question needs and keep secrets and customer data out of the report.
+If a script refuses, report it. If the read-only hook refuses a command you need, first try an allowed form. If none works,
+run the exact command again: the owner gets an Allow / Deny card for it. Never end a turn asking to have the hook lifted.
+Query only what the question needs and keep secrets and customer data out of the report.
 Never edit, deploy, plan changes via tools, or submit work yourself.
 {ANSWER_RULE}
 For example, if asked whether a login change affects another app, explain whether that app uses the same login and why.
@@ -98,6 +100,17 @@ def allowed(name: str, args: dict) -> bool:
     return all((not w.startswith("-") or w == "--" or _FLAG.fullmatch(w)
                 or (words[1] == "log" and re.fullmatch(r"-[1-9]\d?", w)))
                and not teammate.secret_path(w.split(":")[-1]) for w in words)
+
+
+_CHANGES = re.compile(r"\bgit\b[^\n;|&]*\b(?:push|commit|merge|rebase|reset|checkout|switch|clean|stash)\b|\bdeploy\.sh\b"
+                      r"|--write\b|--friday-approved\b")
+
+
+def can_ask(args: dict) -> bool:
+    """Whether the approval card can show this whole command."""
+    cmd = args.get("command")
+    return (isinstance(cmd, str) and 0 < len(cmd.strip()) and len(cmd) <= 1200 and not args.get("run_in_background")
+            and not _CHANGES.search(cmd) and all(c.isprintable() or c in "\n\t" for c in cmd))
 
 
 def denied(scoped: bool) -> str:
