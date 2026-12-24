@@ -11,6 +11,7 @@ company = "Acme"              # named in prompts ("" = none)
 [workspace]
 dir = "~/code"                # every repo the agents work in, and their cwd
 allowed_repos = []            # repo directory names a plan may change; [] = any repo under dir
+default_access = []           # folders where read-only investigations may run read commands without asking, e.g. ["~/code"]
 allowed_paths = []            # extra directories files may be sent from, besides dir, your home and the temp dir
 
 [dev]

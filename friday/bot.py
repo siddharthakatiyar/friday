@@ -1194,10 +1194,10 @@ class Bot:
         await self._mark_card(cid, "✅ allowed in chat" if allow else "❌ denied in chat")
         return tid
 
-    async def _investigation_allowed(self, tid: str, name: str, args: dict) -> bool:
-        if not investigation.allowed(name, args):
-            return False
+    async def _investigation_allowed(self, tid: str, name: str, args: dict, cwd: str | None = None) -> bool:
         scope = self.store.details(tid).get("source_scope")
+        if not (investigation.allowed(name, args) if scope else await asyncio.to_thread(investigation.allowed, name, args, cwd or str(self.work_dir))):
+            return False
         return not scope or await asyncio.to_thread(tasksource.allows, scope, name, args)
 
     async def can_use_tool(self, sess: "Session", name: str, inp: dict, ctx: ToolPermissionContext):
@@ -1270,7 +1270,7 @@ class Bot:
                     return self._allow("Approved this deployment on the recorded dev heads.")
         if self.investigating(sess.tid):
             tool = inp.get("tool_input") or {}
-            if await self._investigation_allowed(sess.tid, name, tool):
+            if await self._investigation_allowed(sess.tid, name, tool, inp.get("cwd")):
                 return {}
             scoped = bool(self.store.details(sess.tid).get("source_scope"))
             reason = investigation.denied(scoped)

@@ -52,6 +52,7 @@ class Workspace:
     dir: str = "~/code"                                   # every repo the agents work in, and their cwd
     allowed_repos: tuple[str, ...] = ()                   # repo directory names a plan may touch; () = any repo in dir
     allowed_paths: tuple[str, ...] = ()                   # extra directories files may be sent from (on top of dir, home, tmp)
+    default_access: tuple[str, ...] = ()                  # folders where investigations may run read commands without asking
 
 
 @dataclass(frozen=True)
@@ -338,6 +339,7 @@ _FIELDS: tuple[_F, ...] = (
     _F(("owner", "company"), "str", "WORKBOT_COMPANY"),
     _F(("workspace", "dir"), "str", "WORKBOT_CWD"),
     _F(("workspace", "allowed_repos"), "strlist"),
+    _F(("workspace", "default_access"), "strlist"),
     _F(("workspace", "allowed_paths"), "strlist"),
     _F(("dev", "deploy_dir"), "str", "WORKBOT_DEPLOY_DIR"),
     _F(("dev", "policy_file"), "str", "WORKBOT_DEV_POLICY"),
@@ -893,6 +895,10 @@ def _cross_check(s: Settings, path: str) -> None:
         raise SettingsError(f"{path}: chat.adapter = \"slack\" needs chat.slack.owner_id or chat.slack.owner_name")
     if s.providers.executor == "t3" and not (s.providers.t3.instance and s.providers.t3.project_id):
         raise SettingsError(f"{path}: providers.executor = \"t3\" needs providers.t3.instance and providers.t3.project_id")
+    for r in s.workspace.default_access:
+        folder = Path(r).expanduser()
+        if not folder.is_absolute() or Path.home().resolve().is_relative_to(folder.resolve()):
+            raise SettingsError(f"{path}: workspace.default_access needs absolute folders (or ~/...) below your home, not {r!r}")
     for r in s.workspace.allowed_repos:
         if "/" in r or r in (".", ".."):
             raise SettingsError(f"{path}: workspace.allowed_repos entries are repo directory names, not paths: {r!r}")

@@ -66,7 +66,7 @@ with that investigation. The main chat can also pass new evidence to it by task 
 - `/investigate DESCRIPTION` always starts local diagnosis. The investigator uses the local Claude executor,
   ContextOS reads, file searches, a restricted set of Git reads, and dev data reads through deploy-scripts'
   `db.sh` and `redis.sh`. It cannot fetch, run arbitrary shell commands, write data, reach a database any other
-  way, deploy, edit or ship. For another command, repeating it unchanged shows the owner an Allow / Deny card
+  way, deploy, edit or ship. Read commands inside `workspace.default_access` folders also run without asking. For another command, repeating it unchanged shows the owner an Allow / Deny card
   for that one run. Data deletion and writes, Git changes, deploys and outward actions have no such card. An investigation tied to recorded worktrees has no data access.
   If the configured executor lacks this gate, it stops.
 - A diagnosis alone ends at findings. A ready report offers **Implement** and **Fix locally**. Both start a
