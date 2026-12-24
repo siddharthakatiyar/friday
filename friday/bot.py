@@ -1270,8 +1270,8 @@ class Bot:
         if self.investigating(sess.tid):
             if not await self._investigation_allowed(sess.tid, name, inp.get("tool_input") or {}):
                 return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                               "permissionDecisionReason": "Read-only investigation. Use only the listed task worktrees. "
-                                                                           "Report missing or changed sources. Implement separately."}}
+                                               "permissionDecisionReason": investigation.denied(
+                                                   bool(self.store.details(sess.tid).get("source_scope")))}}
             return {}
         if sess.plan_pending and name in self.PLAN_GATE_TOOLS:
             # the repo is still unknown: a batched Bash/Write beside propose_plan must not change anything before the plan

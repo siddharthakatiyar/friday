@@ -20837,6 +20837,32 @@ async def test_investigation_review_buttons_are_current_and_single_use():
             fake.stop()
 
 
+@test
+def test_investigation_reads_dev_data_only_through_deploy_scripts():
+    from friday import investigation
+    with tempfile.TemporaryDirectory() as d:
+        ds = _deploy_fixture(Path(d).resolve())
+        with patched((config, "DEPLOY_DIR", ds)):
+            ok = lambda c, **kw: investigation.allowed("Bash", {"command": c, **kw})  # noqa: E731
+            db, redis = f"{ds}/db.sh", f"{ds}/redis.sh"
+            for cmd in (f'{db} jsmon "select 1"', f"{db} jsmon_org --csv \"SELECT count(*) FROM issues WHERE title ILIKE '%s3%'\"",
+                        f"{db} jsmon --timeout 30 'with a as (select 1)\nselect * from a'", f"{db} jsmon --describe issues",
+                        f"{db} jsmon --tables", f"{redis} redis-user llen queue:x", f"{redis} redis-user --scan --pattern 'queue:*'",
+                        "git log --oneline -n5"):
+                assert ok(cmd), cmd
+            for cmd in (f'{db} jsmon --write "update t set a=1 where id=1"', f'{db} jsmon "delete from t"', f"{db} jsmon -f /tmp/q.sql",
+                        f"{db} jsmon --friday-approved", f'{db} jsmon --max-rows 5 "select 1"', f"{db} jsmon", f"{db} jsmon select 1",
+                        f'{db} jsmon "select 1" "select 2"', f'{db} jsmon "select $(id)"', f'{db} jsmon "select `id`"',
+                        f'{db} jsmon "select 1" | sh', f'{db} jsmon "select 1" > /tmp/x', f'{db} jsmon "select 1"; id',
+                        f'{db} jsmon "select 1" && id', f'{db} jsmon "select 1"\nid', f'X=1 {db} jsmon "select 1"',
+                        f'{db} jsmon "select 1" &', f"{db} jsmon 'select 1", 'db.sh jsmon "select 1"', f'/tmp/db.sh jsmon "select 1"',
+                        f"{redis} redis-user set a 1", f"{redis} redis-user del a", f"{redis} redis-user --raw del a",
+                        f"{redis} redis-user", f"{redis} redis-user --eval x", "psql -c 'select 1'", "ssh pgsql-dev"):
+                assert not ok(cmd), cmd
+            assert not ok(f'{db} jsmon "select 1"', run_in_background=True)
+            assert "db.sh" in investigation.denied(False) and "worktrees" in investigation.denied(True)
+
+
 @orchid_test
 async def test_investigation_read_only_at_intake_resume_and_plan():
     with tempfile.TemporaryDirectory() as d:
