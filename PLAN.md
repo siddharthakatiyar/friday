@@ -4,6 +4,8 @@
 
 **Implementation · 20 December 2026.** [Friday #79](https://github.com/siddharthakatiyar/friday/pull/79) and [Orchid #45](https://github.com/siddharthakatiyar/orchid/pull/45) cover all 48 findings with linked regressions. The seven workday workflows now have a first release for a single owner. The running installations are unchanged. The original evidence and line numbers below refer to the audit revisions.
 
+**Next phase · 22 December 2026.** [Voice-first workspace](docs/work-assistant/VOICE_WORKSPACE.md) keeps Quiet Instrument, brings work data into both side panels and lets the owner inspect evidence by voice. This is a proposal.
+
 - Start with the [owner guide](docs/work-assistant/GUIDE.md) for private follow-ups, the Desk, review and Stop.
 - Use the [implementation record](docs/work-assistant/IMPLEMENTATION.md) and [test links](docs/work-assistant/BACKLOG.md) to check the changes.
 - Check [rollout and reversal](docs/work-assistant/ROLLOUT.md) before considering a live switch. The offline workday replay covers all nine scenarios.
