@@ -20898,6 +20898,80 @@ async def test_investigation_review_buttons_are_current_and_single_use():
 
 
 @test
+def test_default_access_folders_allow_only_reads_inside():
+    from friday.safety.folders import reads_inside
+    from friday.teammate import secret_path
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d).resolve()
+        code, out = root / "code", root / "private"
+        repo, scripts = code / "api", code / "deploy-scripts"
+        for p in (repo / "src", repo / "config", scripts / "config", out):
+            p.mkdir(parents=True)
+        for p in (repo / "src/a.go", repo / "b.md", repo / ".env", repo / "config/credentials.json", scripts / "config/redis.json", out / "x.go"):
+            p.write_text("x")
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (code / "link").symlink_to(out)
+        ok = lambda c, cwd=code: reads_inside(c, str(cwd), (code,), closed=(scripts / "config",), secret=secret_path)  # noqa: E731
+        for cmd in (f"ls {code}", "ls -la api", f"git -C {repo} rev-parse --abbrev-ref HEAD", f'git -C {repo} grep -l "Dangling Host" origin/main',
+                    f"git -C {repo} branch -a", f"git -C {repo} log -6 --format=%h%x09%ad%x09%s --date=short origin/dev",
+                    f'git -C {repo} grep -n -i "s3\\|takeover" origin/main -- src/a.go', f"cd {repo} && git status --short | head -20",
+                    f"cd {repo} && git show HEAD:src/a.go 2>/dev/null | sed -n '1,40p'", "cat api/src/*.go | wc -l; pwd",
+                    "find api -name '*.go' -not -path '*/vendor/*' 2>&1 | sort | uniq -c", "rg -n 'a|b' api -g '*.{ts,go}' | head -n 5",
+                    "grep -rn --include='*.go' '/v1/x' api", "grep -n x api/b.md || echo none", "head -5 api/b.md && tail -n +2 api/b.md",
+                    "jq -r '.a[]' api/b.md", "git -C api branch --list 'feature/*'", "echo 'a > b; rm x'", "ls api\nls deploy-scripts"):
+            assert ok(cmd), cmd
+        for cmd in ("ls ..", f"ls {out}", "cat link/x.go", f"cat {out}/x.go", "cat api/../../private/x.go", "cat ~/.ssh/id_rsa", "ls ~", "ls /",
+                    "cat api/.env", "cat api/.e*", "cat api/config/*", "cat api/config/credentials.json", "cat deploy-scripts/config/redis.json",
+                    "cat */config/*", "cat api/.git/config", "git -C api show HEAD:.env", "rg x", "rg x deploy-scripts", "rg --hidden x api",
+                    "rg -uu x api", "rg --pre sh x api", "rg -g '.env*' x api", "grep -rn x api", "grep -rn --include='.env*' x api",
+                    "grep -Rn --include='*.go' x api", "diff -r api deploy-scripts", "sort -o api/b.md api/b.md", "sort --output=x api/b.md",
+                    "uniq api/b.md api/c.md", "find api -delete", "find api -exec rm {} ;", "find api -fprint0 x", "tree -o x api", "sed -i s/a/b/ api/b.md",
+                    "sed -n 1,2p api/b.md -i", "sed -n 'w x' api/b.md", "awk 1 api/b.md", "tail -f api/b.md", "jq env api/b.md", "date -s 1",
+                    "git -C api branch new", "git -C api branch -D x", "git -C api branch --sort=x new", "git -C api branch -dr x", "git -C api tag v1",
+                    "git -C api checkout x", "git -C api push", "git -C api fetch", "git -C api reflog expire", "git -C api stash", "git -C api remote add a b",
+                    "git -C api log --output=x", "git -C api log --outp=x", "git -C api grep -Oless x", "git -C api grep --open=less x",
+                    "git -C api diff --no-index a b", f"git -C api diff b.md {scripts}", "git -c core.pager=x log", f"git -C {out} log", "git log",
+                    "ls api > x", "ls api >> x", "ls api 2> x", "cat < api/b.md", "ls $(id)", "ls `id`", 'ls "$(id)"', "ls $HOME", 'ls "$HOME"',
+                    "ls api & rm x", "ls api; rm x", "ls api | xargs rm", "ls api | tee x", "ls api && rm x", "ls api\nrm x", "X=1 ls api", "(ls api)",
+                    "cat <(id)", "ls {api,..}", "sort a '|' cat -o api/x", "cd .. && ls", "cd missing && ls", "cd api || ls ..", "cd - && ls",
+                    "./ls api", "python3 -c 1", "bash -c ls", "ls api #x", "ls 'api", "ls >/dev/nullx", "", "ls " + "a" * 2000, "ls a\u202eb"):
+            assert not ok(cmd), cmd
+        assert not ok("ls", out) and not ok("cat x.go", out) and ok(f"ls {code}", out)
+        assert not reads_inside("ls", str(code), ())
+
+
+@test
+async def test_default_access_needs_no_card_and_settings_refuse_home():
+    from friday import settings
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d).resolve()
+        (root / "code/api").mkdir(parents=True)
+        b = new_bot(root)
+        b.store.create_task("T-1", "adhoc", "Look", {"mode": "investigate"}, status="working")
+        sess = b.make_session("T-1")
+        async def gate(cmd):
+            out = await b.gate_hook(sess, {"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(root / "code")}, None, None)
+            return out.get("hookSpecificOutput", {}).get("permissionDecision", "none")
+        with patched((config, "DEFAULT_ACCESS", (root / "code",))):
+            assert await gate("ls api | head -5") == "none"
+            assert await gate("touch api/x") == "deny"
+            b.store.merge_details("T-1", source_scope={"checkouts": [], "branch": "x", "missing": []})
+            assert await gate("ls api | head -5") == "deny"
+            b.store.merge_details("T-1", source_scope=None)
+        with patched((config, "DEFAULT_ACCESS", ())):
+            assert await gate("ls api | head -6") == "deny"
+        b.store.close()
+        f = root / "friday.toml"
+        for value, good in (("~/code", True), ("~", False), ("/", False), ("code", False)):
+            f.write_text(f'[workspace]\ndefault_access = ["{value}"]\n')
+            try:
+                got = settings.load_settings({"FRIDAY_CONFIG": str(f)}, root).workspace.default_access
+                assert good and got == (value,), value
+            except settings.SettingsError:
+                assert not good, value
+
+
+@test
 def test_investigation_reads_dev_data_only_through_deploy_scripts():
     from friday import investigation
     with tempfile.TemporaryDirectory() as d:

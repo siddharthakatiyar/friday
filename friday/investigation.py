@@ -4,7 +4,7 @@ import shlex
 
 from friday import config, teammate
 from friday.prompts import ANSWER_RULE, CODE_COMMENT_RULE, OWNER_INTERACTION_RULE
-from friday.safety import dataguard
+from friday.safety import dataguard, folders
 
 RULES = f"""You are Friday's read-only incident investigator. This task is ONLY diagnosis, including on follow-ups.
 {CODE_COMMENT_RULE}
@@ -16,6 +16,7 @@ Trace the failing path across repositories, test hypotheses against evidence and
 For dev data, run one read per Bash call: `{config.tilde(config.DEPLOY_DIR)}/db.sh <db> "SELECT ..."` (also --describe TABLE,
 --tables, --csv, --raw, --timeout N) or `{config.tilde(config.DEPLOY_DIR)}/redis.sh <target> <read command>`. Use the full
 script path and quote the SQL. No pipes, redirections, SQL files or writes. Never reach a database any other way.
+{f"Inside {', '.join(config.tilde(f) for f in config.DEFAULT_ACCESS)} you may also run and pipe read commands: ls, cat, head, tail, sed -n, wc, jq, find, rg, git reads, or grep -r with --include. No redirections, variables or loops." if config.DEFAULT_ACCESS else ""}
 If a script refuses, report it. If the read-only hook refuses a command you need, first try an allowed form. If none works,
 run the exact command again: the owner gets an Allow / Deny card for it. Never end a turn asking to have the hook lifted.
 Query only what the question needs and keep secrets and customer data out of the report.
@@ -80,7 +81,16 @@ def data_read(cmd: str) -> bool:
     return queries == 1
 
 
-def allowed(name: str, args: dict) -> bool:
+def _folder_names() -> str:
+    return ", ".join(config.tilde(f) for f in config.DEFAULT_ACCESS)
+
+
+def folder_read(cmd: str, cwd: str) -> bool:
+    ds = config.DEPLOY_DIR
+    return folders.reads_inside(cmd, cwd, config.DEFAULT_ACCESS, closed=(ds / "config", ds / "logs"), secret=teammate.secret_path)
+
+
+def allowed(name: str, args: dict, cwd: str | None = None) -> bool:
     if name in {"mcp__workbot__report_progress", "mcp__contextos__get_context", "mcp__contextos__ctx_scope",
                 "mcp__contextos__ctx_read_file", "mcp__contextos__ctx_expand", "mcp__contextos__ctx_symbol",
                 "mcp__contextos__ctx_trace", "mcp__contextos__ctx_links", "mcp__contextos__ctx_resolve_import"}:
@@ -90,7 +100,7 @@ def allowed(name: str, args: dict) -> bool:
     if name != "Bash":
         return False
     cmd = args.get("command", "").strip()
-    if data_read(cmd):
+    if data_read(cmd) or (cwd is not None and folder_read(cmd, cwd)):
         return not args.get("run_in_background")
     if not _GIT.fullmatch(cmd):
         return False
@@ -120,7 +130,9 @@ def denied(scoped: bool) -> str:
     ds = config.tilde(config.DEPLOY_DIR)
     return ("Read-only investigation. Bash runs one plain command per call: git show, log, diff, grep or rev-parse, "
             f'`{ds}/db.sh <db> "SELECT ..."` or `{ds}/redis.sh <target> <read command>`. '
-            "No pipes, redirections, chaining or writes. Rephrase it that way, or report what you could not check.")
+            + (f"Inside {_folder_names()}, read commands (ls, cat, head, tail, sed -n, wc, jq, find, rg, git reads, or grep -r with --include) "
+               "can also be piped or chained. " if config.DEFAULT_ACCESS else "No pipes or chaining. ")
+            + "No redirections or writes. Rephrase it that way, or report what you could not check.")
 
 
 def ready_repo(fields: dict, report: str) -> str:

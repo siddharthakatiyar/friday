@@ -167,7 +167,7 @@ the bot at startup with the key named, and it never falls back to something loos
 | Section | Keys | Replaces |
 |---|---|---|
 | `[owner]` | `name`, `role`, `company` | `WORKBOT_OWNER_NAME`, `_OWNER_ROLE`, `WORKBOT_COMPANY` |
-| `[workspace]` | `dir`, `allowed_repos`, `allowed_paths` | `WORKBOT_CWD`; the two lists are new (empty = no extra limit) |
+| `[workspace]` | `dir`, `allowed_repos`, `default_access`, `allowed_paths` | `WORKBOT_CWD`; the two lists are new (empty = no extra limit) |
 | `[dev]` | `deploy_dir`, `policy_file` or inline `[dev.policy]`, optional `[dev.migrations]` ([docs](docs/work-assistant/DEV_MIGRATIONS.md)), `restore_branch`, `restore_timeout` | `WORKBOT_DEPLOY_DIR`, `WORKBOT_DEV_POLICY`, `WORKBOT_RESTORE_BRANCH`, `_RESTORE_TIMEOUT` |
 | `[runtime]` | `always_on`, `quit_hour`, `start_hour`, `parallel`, `portal_port`, `learn` | `WORKBOT_ALWAYS_ON`, `_QUIT_HOUR`, `_START_HOUR`, `_PARALLEL`, `_PORTAL_PORT`, `_LEARN` |
 | `[security]` | `audit_retention_days` (90), `audit_keep_text` (false), `outbox_dir` (state/outbox) | none. The audit log and the file outbox, see [docs/SECURITY_CONTROLS.md](docs/SECURITY_CONTROLS.md) |
@@ -180,6 +180,10 @@ the bot at startup with the key named, and it never falls back to something loos
 | `[chat.web]` | `attachment_retention_days` (default 90, 0 = keep) | `WORKBOT_WEB_ATTACHMENT_DAYS` |
 | `[jira]` | `project`, `jql`, `board_jql`, `site`, `board_column`, `poll_seconds`, `review_move`, `review_status`, `reviewer_id`, `close_on_done` (default true: a ticket in Jira's Done status category closes its task), `backlog_jql` (the web UI's Backlog; default `assignee = currentUser() AND statusCategory != Done ...`), `done_statuses` (statuses such as `MERGED` that mean done although the workflow files them outside the Done category) | `WORKBOT_JQL`, `WORKBOT_JIRA_*` |
 | `[github]` | `accounts`, `alt_user`, `org`, optional `required_checks` by owner/repository and base branch | `WORKBOT_GH_*` |
+
+`workspace.default_access` lists folders where read-only investigations can run read commands (such as `ls`, `cat`, `rg`, `find`
+and `git log`, also piped or chained) without an Allow / Deny card. Writes, secret files such as `.env`, `.git` internals and the
+deploy-scripts `config` and `logs` folders are not included. Your whole home folder is refused.
 
 `workspace.allowed_repos` (repo directory names) limits what `propose_plan` will approve. `workspace.allowed_paths` no longer
 widens what can be sent: `send_photo` / `send_file` only read from the outbox (`security.outbox_dir`, default `state/outbox`) and the bot's inbox.

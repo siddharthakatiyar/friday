@@ -50,6 +50,7 @@ CHAT = _S.chat.adapter                               # where the owner talks to 
 CHAT_ID = 1                                          # placeholder "chat id" every adapter-fed update carries; Bot.poll compares it against self.tg.chat_id
 WORK_DIR = Path(_S.workspace.dir).expanduser()        # workspace root: every repo the agents work in
 ALLOWED_REPOS = frozenset(_S.workspace.allowed_repos)  # repo dir names a plan may touch; empty = any repo under WORK_DIR
+DEFAULT_ACCESS = tuple(Path(p).expanduser() for p in _S.workspace.default_access)
 ALLOWED_PATHS = tuple(Path(p).expanduser() for p in _S.workspace.allowed_paths)   # extra roots files may be sent from
 ALWAYS_ON = _S.runtime.always_on                      # 24x7: never signs off, any turn at any hour (False = old hours)
 QUIT_HOUR = _S.runtime.quit_hour
